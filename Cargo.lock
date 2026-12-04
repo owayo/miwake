@@ -566,6 +566,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "miwake-nn"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "miwake-core",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "miwake-ops"
 version = "0.1.0"
 dependencies = [
