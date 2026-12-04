@@ -10,6 +10,7 @@ members = [
     "crates/miwake-cli",
     "bindings/python",
     "bindings/ruby/ext/miwake",
+    "xtask",
 ]
 # Python と Ruby の拡張は、それぞれ maturin と rb-sys がビルドする。
 # Ruby の拡張は Windows では x86_64-pc-windows-gnu 向けにしかリンクできないので、
@@ -22,6 +23,7 @@ default-members = [
     "crates/miwake-nn",
     "crates/miwake",
     "crates/miwake-cli",
+    "xtask",
 ]
 
 [workspace.package]
