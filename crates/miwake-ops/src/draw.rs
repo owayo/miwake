@@ -38,7 +38,7 @@ pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Resu
     let left = clip(x0, left_end);
     let right = clip(right_start, x1);
 
-    let mut buf = ImageBuf::new(img.width(), img.height(), img.format())?;
+    let mut buf = ImageBuf::new_like(img);
     let stride = buf.stride();
     pixel::for_each_band_auto(&mut buf, |band_y0, band| {
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {

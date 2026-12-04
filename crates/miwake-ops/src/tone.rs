@@ -3,18 +3,16 @@
 //!
 //! 値は 0〜1 に正規化して扱う。整数の画像は、`f64` のスカラ計算で対応表 (`u8` は 256、
 //! `u16` は 65536 の項目) を作って当てるので、結果は OS・CPU・スレッド数によらずビット単位で
-//! 同じになる。べき乗と三角関数は `libm` で計算し、整数に直すときは最近接 (ちょうど半分は
+//! 同じになる。べき乗などは `libm` で計算し、整数に直すときは最近接 (ちょうど半分は
 //! 切り上げ) に丸めて 0〜最大値に収める。`f32` の画像は値ごとに同じ式を `f64` で計算し、
 //! 範囲外の値の扱いは関数ごとに書く。
 //!
 //! 対象のチャネルは [`Channels`] で選ぶ (既定は色のチャネルで、アルファは変えない)。
 //! 乗算済みの画像は、いったん非乗算に戻してから当て、乗算済みに戻す。
 
-use std::f64::consts::PI;
-
 use miwake_core::{Error, Image, ImageBuf, Result, SampleType};
 
-use crate::pixel::{self, IntSample, Sample};
+use crate::pixel::{self, IntSample, SampleMath};
 use crate::{Channels, color, stats};
 
 /// レベル補正の値 ([`levels`])。すべて 0〜1 に正規化した値。
@@ -47,9 +45,10 @@ impl Default for Levels {
 
 /// レベル補正 (ImageMagick の `-level` に出力の範囲を足したもの)。
 ///
-/// `t = clamp((v - black) / (white - black), 0, 1)`、`v' = t^(1/gamma) × (out_white - out_black) + out_black`。
-/// `white > black`、`gamma > 0` でなければエラー。`f32` の画像では、`[black, white]` の外の値は
-/// 端に寄る (式の `clamp` による)。
+/// `t = clamp((v - black) / (white - black), 0, 1)`、`s = t^(1/gamma)`、
+/// `v' = out_black × (1 - s) + out_white × s`。`s` が 0 と 1 の端では、ちょうど `out_black` と
+/// `out_white` になる。`white > black`、`gamma > 0` でなければエラー。`f32` の画像では、
+/// `[black, white]` の外の値は端に寄る (式の `clamp` による)。
 pub fn levels(img: &Image, p: &Levels, ch: Channels) -> Result<Image> {
     let f = levels_curve(p)?;
     apply(img, ch, f)
@@ -86,14 +85,30 @@ fn levels_curve(p: &Levels) -> Result<impl Fn(f64) -> f64 + Sync + Send + Copy +
     let exponent = 1.0 / gamma;
     Ok(move |v: f64| {
         let t = ((v - black) / range).clamp(0.0, 1.0);
-        let t = if gamma == 1.0 {
+        let s = if gamma == 1.0 {
             t
         } else {
             libm::pow(t, exponent)
         };
-        // 両端 (t = 0, 1) でちょうど out_black、out_white になる形で補間する
-        out_black * (1.0 - t) + out_white * t
+        lerp(out_black, out_white, s)
     })
+}
+
+/// `a` から `b` への線形補間 (`t` は 0〜1)。
+///
+/// 両端 (`t = 0`、`t = 1`) でちょうど `a`、`b` になり、`t` について単調で、`a` と `b` の
+/// 間から出ない (C++ の `std::lerp` と同じ作り)。`a` と `b` は有限であること。
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+        // 2 つの積は t について同じ向きに動くので、和も単調。端では片方が 0 になる
+        return t * b + (1.0 - t) * a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let x = a + t * (b - a);
+    // 丸めで b を越えないようにする
+    if b > a { x.min(b) } else { x.max(b) }
 }
 
 /// ガンマ補正。`v' = v^(1/g)`。`g > 0` でなければエラー。
@@ -118,12 +133,26 @@ pub fn gamma(img: &Image, g: f64, ch: Channels) -> Result<Image> {
     })
 }
 
-/// 明るさとコントラスト (ImageMagick の `-brightness-contrast` と同じ式)。
+/// 明るさとコントラスト (ImageMagick 7.1.2-36 の `BrightnessContrastImage`、つまり
+/// `-brightness-contrast` と同じ式)。
 ///
-/// 引数は -1〜1 (ImageMagick の百分率を 100 で割ったもの)。
-/// `slope = tan(π × (contrast + 1) / 4)` (負なら 0、`contrast = 0` ならちょうど 1)、
-/// `intercept = brightness + ((1 - brightness) / 2) × (1 - slope)`、`v' = slope × v + intercept`。
-/// 範囲外の引数はエラー。`f32` の画像では結果を 0〜1 に収めない。
+/// 引数は -1〜1 (ImageMagick の百分率を 100 で割ったもの)。傾きは、コントラストが負なら
+/// `slope = 1 + contrast` (-1 で 0)、0 以上なら `slope = 1 / (1 - contrast)`。`1 - contrast` が
+/// 1e-14 (百分率では ImageMagick の `MagickEpsilon` の 1e-12) より小さければ、ImageMagick の
+/// `MagickSafeReciprocal` と同じく `slope = 1e14` にする (コントラスト 1 はこれ)。ImageMagick は
+/// `intercept = (brightness - 0.5) × slope + 0.5` として `v' = slope × v + intercept` を当てる。
+/// ここでは同じ式を、傾きが大きくても桁が落ちない `v' = slope × (v - (0.5 - brightness)) + 0.5` の順に
+/// 計算する。明るさにも傾きが掛かるので、`v = 0.5 - brightness` はどのコントラストでも 0.5 になり、
+/// コントラスト -1 では明るさによらず一様に 0.5 になる。`contrast = 0` なら `v' = v + brightness`
+/// (明るさを足すだけ。既定の `(0, 0)` は何も変えない)。
+///
+/// 引数は渡された `f64` の値のまま使い、上の順に `f64` で計算する。整数の画像は `v = k / 最大値` とし、
+/// `floor(v' × 最大値 + 0.5)` を 0〜最大値に収める (最近接で、ちょうど半分は切り上げ。ImageMagick の
+/// HDRI でない版の `ClampToQuantum` と同じ丸め方)。`f32` の画像では収めない (HDRI 版と同じ)。
+/// 10 進の手計算でちょうど半分になる値は、`f64` の引数と計算の誤差で 1 小さくなることがある
+/// (`u8` の 15 を明るさ 0・コントラスト -0.6 で変えると、手計算は 82.5 で 83 になるが、`f64` の -0.6 は
+/// -3/5 よりわずかに大きいので 82 になる。ImageMagick の Q16 版は内部の丸めで 83 を返す)。
+/// 範囲外の引数はエラー。
 pub fn brightness_contrast(
     img: &Image,
     brightness: f64,
@@ -137,32 +166,49 @@ pub fn brightness_contrast(
             )));
         }
     }
-    let slope = if contrast == 0.0 {
-        1.0
+    if contrast == 0.0 {
+        return apply(img, ch, move |v: f64| v + brightness);
+    }
+    let slope = brightness_contrast_slope(contrast);
+    let pivot = 0.5 - brightness;
+    apply(img, ch, move |v: f64| slope * (v - pivot) + 0.5)
+}
+
+/// [`brightness_contrast`] の傾き (ImageMagick の `BrightnessContrastImage` の `slope` と同じ)。
+fn brightness_contrast_slope(contrast: f64) -> f64 {
+    if contrast < 0.0 {
+        1.0 + contrast
+    } else if 1.0 - contrast < 1e-14 {
+        // 100 × MagickSafeReciprocal(100 - 100 × contrast)。差が MagickEpsilon 未満なら逆数を 1e12 とする
+        1e14
     } else {
-        libm::tan(PI * (contrast + 1.0) / 4.0).max(0.0)
-    };
-    let intercept = brightness + ((1.0 - brightness) / 2.0) * (1.0 - slope);
-    apply(img, ch, move |v: f64| slope * v + intercept)
+        1.0 / (1.0 - contrast)
+    }
 }
 
 /// トーンカーブ。点 `(x, y)` を通る単調な 3 次の曲線 (Fritsch–Carlson の単調 3 次補間)。
 ///
-/// 点は x で並べ替えて使う。2 点以上が要り、x の重複や有限でない値はエラー。点が単調なら
-/// 曲線も単調で、行き過ぎない。最初の点より左と最後の点より右は、端の y で平らに延ばす
-/// (`f32` の範囲外の値も同じ)。2 点なら直線になる。
+/// 点は x で並べ替えて使う。2 点以上が要り、x の重複や有限でない値、隣り合う点の傾きが
+/// 有限にならない組 (x が近すぎる、離れすぎている) はエラー。各区間の曲線は両端の点の y の
+/// 間から出ないので、点が単調なら曲線も単調で、行き過ぎない。両端の傾きが区間の傾きと同じ
+/// 区間は直線 (2 点なら全体が直線) で、点の上ではちょうど点の y になる。最初の点より左と
+/// 最後の点より右は、端の y で平らに延ばす (`f32` の範囲外の値も同じ)。
 pub fn curves(img: &Image, points: &[(f64, f64)], ch: Channels) -> Result<Image> {
     let curve = MonotoneCubic::new(points)?;
     apply(img, ch, move |v: f64| curve.eval(v))
 }
 
 /// 単調 3 次補間 (Fritsch–Carlson)。
+///
+/// 区間ごとに、両端の点での傾きを区間の傾き (y の差 / x の差) で割った値 `(α, β)` を持つ。
+/// どちらも 0 以上で、半径 3 の円に収めてあるので、曲線は区間の両端の y の間から出ない。
+/// 比で持つので、傾きがどれほど急でも途中の値があふれない。
 #[derive(Clone, Debug)]
 struct MonotoneCubic {
     xs: Vec<f64>,
     ys: Vec<f64>,
-    /// 各点での傾き。
-    ms: Vec<f64>,
+    /// 区間ごとの `(α, β)`。
+    shape: Vec<(f64, f64)>,
 }
 
 impl MonotoneCubic {
@@ -192,38 +238,64 @@ impl MonotoneCubic {
         let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
         let ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
         let n = xs.len();
-        // 各区間の傾き
-        let d: Vec<f64> = (0..n - 1)
-            .map(|k| (ys[k + 1] - ys[k]) / (xs[k + 1] - xs[k]))
-            .collect();
-        // 端は片側の傾き、内側は両側の平均 (符号が変わる点と平らな点は 0)
-        let mut ms = vec![0.0; n];
-        ms[0] = d[0];
-        ms[n - 1] = d[n - 2];
-        for k in 1..n - 1 {
-            ms[k] = if d[k - 1] * d[k] <= 0.0 {
-                0.0
-            } else {
-                (d[k - 1] + d[k]) / 2.0
-            };
-        }
-        // 行き過ぎないよう傾きを抑える
+        // 区間の傾き。x の差か傾きが有限でなければ、曲線を作れない
+        let mut d = Vec::with_capacity(n - 1);
         for k in 0..n - 1 {
-            if d[k] == 0.0 {
-                ms[k] = 0.0;
-                ms[k + 1] = 0.0;
-                continue;
+            let h = xs[k + 1] - xs[k];
+            let slope = (ys[k + 1] - ys[k]) / h;
+            if !(h.is_finite() && slope.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "curve points {:?} and {:?} are too close together or too far apart",
+                    pts[k],
+                    pts[k + 1]
+                )));
             }
-            let a = ms[k] / d[k];
-            let b = ms[k + 1] / d[k];
-            let s = a * a + b * b;
-            if s > 9.0 {
-                let tau = 3.0 / s.sqrt();
-                ms[k] = tau * a * d[k];
-                ms[k + 1] = tau * b * d[k];
+            d.push(slope);
+        }
+        // 点での傾き: 端は片側の区間の傾き (比は 1)、内側は両側の区間の傾きの平均で、
+        // 向きが変わる点と平らな点は 0。比は傾きの差が極端だと +∞ にあふれうる
+        let same_way = |a: f64, b: f64| a != 0.0 && b != 0.0 && (a > 0.0) == (b > 0.0);
+        let mut shape: Vec<(f64, f64)> = (0..n - 1)
+            .map(|k| {
+                if d[k] == 0.0 {
+                    return (0.0, 0.0);
+                }
+                let alpha = if k == 0 {
+                    1.0
+                } else if same_way(d[k - 1], d[k]) {
+                    (d[k - 1] / d[k] + 1.0) / 2.0
+                } else {
+                    0.0
+                };
+                let beta = if k == n - 2 {
+                    1.0
+                } else if same_way(d[k], d[k + 1]) {
+                    (1.0 + d[k + 1] / d[k]) / 2.0
+                } else {
+                    0.0
+                };
+                (alpha, beta)
+            })
+            .collect();
+        // 行き過ぎないよう、(α, β) を半径 3 の円に寄せる。点の傾きは隣の区間と共有なので、
+        // 縮めた傾きは隣の区間の比にも同じ割合で効かせる (傾きを書き換えていく元の手順と同じ)
+        for k in 0..n - 1 {
+            // あふれた比は、2 乗の和があふれない大きな有限の値として扱う
+            let alpha = shape[k].0.min(f64::MAX / 2.0);
+            let beta = shape[k].1.min(f64::MAX / 2.0);
+            let r = libm::hypot(alpha, beta);
+            if r > 3.0 {
+                let tau = 3.0 / r;
+                shape[k] = (alpha * tau, beta * tau);
+                if k > 0 {
+                    shape[k - 1].1 *= tau;
+                }
+                if k + 1 < n - 1 {
+                    shape[k + 1].0 *= tau;
+                }
             }
         }
-        Ok(MonotoneCubic { xs, ys, ms })
+        Ok(MonotoneCubic { xs, ys, shape })
     }
 
     fn eval(&self, x: f64) -> f64 {
@@ -238,15 +310,21 @@ impl MonotoneCubic {
             return self.ys[n - 1];
         }
         let k = self.xs.partition_point(|&v| v <= x) - 1;
-        let h = self.xs[k + 1] - self.xs[k];
-        let t = (x - self.xs[k]) / h;
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-        let h10 = t3 - 2.0 * t2 + t;
-        let h01 = -2.0 * t3 + 3.0 * t2;
-        let h11 = t3 - t2;
-        h00 * self.ys[k] + h10 * h * self.ms[k] + h01 * self.ys[k + 1] + h11 * h * self.ms[k + 1]
+        let t = (x - self.xs[k]) / (self.xs[k + 1] - self.xs[k]);
+        let (alpha, beta) = self.shape[k];
+        let s = if alpha == 1.0 && beta == 1.0 {
+            // 両端の傾きが区間の傾きと同じなら直線
+            t
+        } else {
+            // エルミート補間を、区間の y の差に対する割合 (0〜1) で表したもの
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h01 = 3.0 * t2 - 2.0 * t3;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h11 = t3 - t2;
+            (h01 + alpha * h10 + beta * h11).clamp(0.0, 1.0)
+        };
+        lerp(self.ys[k], self.ys[k + 1], s)
     }
 }
 
@@ -434,8 +512,8 @@ pub fn posterize(img: &Image, levels: u32, ch: Channels) -> Result<Image> {
 /// 対応表を当てる。
 ///
 /// `table` は 0〜1 を等間隔に標本化した出力の値 (正規化した値) で、長さは 2 以上。間は
-/// 線形補間する。0 より小さい入力と 1 より大きい入力 (`f32` の範囲外の値) は端の値になる。
-/// 有限でない値を含む表はエラー。
+/// 線形補間し、標本の位置 (0 と 1 を含む) ではちょうど表の値になる。0 より小さい入力と
+/// 1 より大きい入力 (`f32` の範囲外の値) は端の値になる。有限でない値を含む表はエラー。
 pub fn lut(img: &Image, table: &[f64], ch: Channels) -> Result<Image> {
     if table.len() < 2 {
         return Err(Error::invalid(format!(
@@ -456,8 +534,7 @@ pub fn lut(img: &Image, table: &[f64], ch: Channels) -> Result<Image> {
         }
         let pos = v.clamp(0.0, 1.0) * last as f64;
         let i = (pos.floor() as usize).min(last - 1);
-        let frac = pos - i as f64;
-        table[i] + (table[i + 1] - table[i]) * frac
+        lerp(table[i], table[i + 1], pos - i as f64)
     })
 }
 
@@ -515,9 +592,9 @@ fn build_table<T: IntSample>(f: &impl Fn(f64) -> f64) -> Vec<T> {
 }
 
 /// マスクのチャネルのサンプルを `g` で写す。ほかのチャネルはそのまま。
-fn map_samples<T: Sample>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) -> Result<Image> {
+fn map_samples<T: SampleMath>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) -> Result<Image> {
     let n = img.channels();
-    let mut buf = ImageBuf::new(img.width(), img.height(), img.format())?;
+    let mut buf = ImageBuf::new_like(img);
     let every = mask == pixel::all_bits(img.layout());
     let selected: Vec<bool> = (0..n).map(|c| (mask >> c) & 1 == 1).collect();
     pixel::map_rows::<T, T, _>(img, &mut buf, |s, d| {
@@ -619,11 +696,25 @@ mod tests {
         for v in 0..256usize {
             // 実装と同じ順に計算する
             let t = ((v as f64 / 255.0 - 0.2) / (0.6 - 0.2)).clamp(0.0, 1.0);
-            let y = libm::pow(t, 1.0 / 2.0) * (0.9 - 0.1) + 0.1;
+            let y = lerp(0.1, 0.9, libm::pow(t, 1.0 / 2.0));
             assert_eq!(out[v], pixel::quantize(y, 255) as u8, "v = {v}");
         }
         assert_eq!(out[0], 26);
         assert_eq!(out[255], 230);
+        // 出力の端はちょうど指定した値になる (0.5 / 255 は 0.5 段で、切り上げて 1)
+        let edge = Levels {
+            out_black: 254.5 / 255.0,
+            out_white: 0.5 / 255.0,
+            ..Levels::default()
+        };
+        let out = bytes(&levels(&gray(&[0, 255]), &edge, Channels::Color).unwrap());
+        assert_eq!(
+            out,
+            [
+                pixel::quantize(254.5 / 255.0, 255) as u8,
+                pixel::quantize(0.5 / 255.0, 255) as u8
+            ]
+        );
         assert!(
             levels(
                 &ramp(),
@@ -687,25 +778,155 @@ mod tests {
         let b =
             bytes(&brightness_contrast(&gray(&[0, 100, 250]), 0.2, 0.0, Channels::Color).unwrap());
         assert_eq!(b, [51, 151, 255]);
-        // コントラストを上げると 0.5 を中心に傾きが tan(3π/8) になる
-        let slope = libm::tan(PI * (0.5 + 1.0) / 4.0);
-        let intercept = 0.0 + ((1.0 - 0.0) / 2.0) * (1.0 - slope);
-        let c = bytes(
-            &brightness_contrast(&gray(&[0, 100, 128, 200, 255]), 0.0, 0.5, Channels::Color)
-                .unwrap(),
-        );
-        let want: Vec<u8> = [0.0f64, 100.0, 128.0, 200.0, 255.0]
-            .iter()
-            .map(|v| pixel::quantize(slope * (v / 255.0) + intercept, 255) as u8)
-            .collect();
-        assert_eq!(c, want);
-        assert_eq!(c[0], 0);
-        assert_eq!(c[4], 255);
-        // コントラスト -1 は灰色一色
-        let flat = bytes(&brightness_contrast(&ramp(), 0.0, -1.0, Channels::Color).unwrap());
-        assert!(flat.iter().all(|&v| v == 128));
         assert!(brightness_contrast(&ramp(), 1.5, 0.0, Channels::Color).is_err());
+        assert!(brightness_contrast(&ramp(), 0.0, -1.5, Channels::Color).is_err());
         assert!(brightness_contrast(&ramp(), 0.0, f64::NAN, Channels::Color).is_err());
+    }
+
+    /// ImageMagick 7.1.2-36 の `BrightnessContrastImage` の式から手で求めた値と一致する。
+    ///
+    /// 百分率の `B`・`C` に対し `slope = 100 / (100 - C)` (C ≥ 0) または `C / 100 + 1` (C < 0)、
+    /// `intercept = (B / 100 - 0.5) × slope + 0.5`、`v' = slope × v + intercept`。整数は
+    /// `round(v' × 255)` を 0〜255 に収める。式の値は、ちょうど半分にならない組を選んである
+    /// (丸めの境目と、10 進ではちょうど半分になる組は、途中で別に確かめる)。
+    #[test]
+    fn brightness_contrast_follows_imagemagick() {
+        let values = [0u8, 50, 100, 127, 128, 150, 200, 255];
+        let run = |b: f64, c: f64| {
+            bytes(&brightness_contrast(&gray(&values), b, c, Channels::Color).unwrap())
+        };
+        // C = 60: slope 2.5、intercept -0.75。v' × 255 = 2.5 × v - 191.25
+        assert_eq!(run(0.0, 0.6), [0, 0, 59, 126, 129, 184, 255, 255]);
+        // C = 60、B = -20: intercept -1.25。v' × 255 = 2.5 × v - 318.75
+        assert_eq!(run(-0.2, 0.6), [0, 0, 0, 0, 1, 56, 181, 255]);
+        // C = 50、B = 25: slope 2、intercept 0。v' × 255 = 2 × v (明るさも傾き倍で効く)
+        assert_eq!(run(0.25, 0.5), [0, 100, 200, 254, 255, 255, 255, 255]);
+        // C = -50: slope 0.5、intercept 0.25。v' × 255 = 0.5 × v + 63.75
+        assert_eq!(run(0.0, -0.5), [64, 89, 114, 127, 128, 139, 164, 191]);
+        // C = -50、B = 20: intercept 0.35。v' × 255 = 0.5 × v + 89.25
+        assert_eq!(run(0.2, -0.5), [89, 114, 139, 153, 153, 164, 189, 217]);
+        // C = -50、B = -100: intercept -0.25。v' × 255 = 0.5 × v - 63.75
+        assert_eq!(run(-1.0, -0.5), [0, 0, 0, 0, 0, 11, 36, 64]);
+        // 端の値。C = -100 は傾き 0 で、明るさによらず 0.5 (127.5 を切り上げて 128)
+        for b in [-1.0, -0.3, 0.0, 0.7, 1.0] {
+            assert!(run(b, -1.0).iter().all(|&v| v == 128), "{b}");
+        }
+        // C = 100 は傾き 1e14 (MagickSafeReciprocal(0) = 1e12 の 100 倍)。0.5 - B を境に 0 と 255 に分かれる
+        assert_eq!(run(0.0, 1.0), [0, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(run(-0.2, 1.0), [0, 0, 0, 0, 0, 0, 255, 255]);
+        assert!(run(-1.0, 1.0).iter().all(|&v| v == 0));
+        assert!(run(1.0, 0.6).iter().all(|&v| v == 255));
+        // B = ±100 で C = 0 は、1 を足すか引くだけ
+        assert!(run(1.0, 0.0).iter().all(|&v| v == 255));
+        assert!(run(-1.0, 0.0).iter().all(|&v| v == 0));
+        // 1 - contrast が 1e-14 より小さいときも傾きは 1e14 (それ以上は大きくならない)。
+        // 1e-14 以上なら 1 / (1 - contrast) のまま (2^-46 ≈ 1.4e-14 で 2^46 ≈ 7.0e13)
+        assert_eq!(brightness_contrast_slope(1.0), 1e14);
+        assert_eq!(brightness_contrast_slope(1.0 - 2f64.powi(-50)), 1e14);
+        assert_eq!(brightness_contrast_slope(1.0 - 2f64.powi(-47)), 1e14);
+        assert_eq!(
+            brightness_contrast_slope(1.0 - 2f64.powi(-46)),
+            2f64.powi(46)
+        );
+        assert_eq!(brightness_contrast_slope(0.5), 2.0);
+        assert_eq!(brightness_contrast_slope(-0.25), 0.75);
+        assert_eq!(brightness_contrast_slope(-1.0), 0.0);
+
+        // 丸めの境目。C = 0 では v' = v + B なので、0 に 0.5 を足すと 127.5 で切り上げて 128、
+        // そのすぐ下の f64 なら 127
+        let zero = gray(&[0]);
+        let edge = |b: f64| bytes(&brightness_contrast(&zero, b, 0.0, Channels::Color).unwrap())[0];
+        assert_eq!(edge(0.5f64.next_down()), 127);
+        assert_eq!(edge(0.5), 128);
+        assert_eq!(edge(0.5f64.next_up()), 128);
+        // 10 進ではちょうど半分 (0.4 × (15 - 127.5) + 127.5 = 82.5) でも、f64 の -0.6 は -3/5 より
+        // わずかに大きく、厳密に計算しても 82.5 の下なので 82
+        assert_eq!(
+            bytes(&brightness_contrast(&gray(&[15]), 0.0, -0.6, Channels::Color).unwrap()),
+            [82]
+        );
+
+        // u16: C = 60 で v' × 65535 = 2.5 × v - 49151.25
+        let u = testutil::from_fn_u16(3, 1, Layout::Gray, |x, _, _| {
+            [20000, 32768, 40000][x as usize]
+        });
+        assert_eq!(
+            values_u16(&brightness_contrast(&u, 0.0, 0.6, Channels::Color).unwrap()),
+            [849, 32769, 50849]
+        );
+        // C = -100 は u16 でも明るさによらず 0.5 (32767.5 を切り上げて 32768)
+        for b in [-1.0, 0.0, 0.4] {
+            assert!(
+                values_u16(&brightness_contrast(&u, b, -1.0, Channels::Color).unwrap())
+                    .iter()
+                    .all(|&v| v == 32768),
+                "{b}"
+            );
+        }
+
+        // f32 は収めない。値は 2 進で割り切れる組なので、式の値がそのまま出る
+        let f = testutil::from_fn_f32(5, 1, Layout::Gray, |x, _, _| {
+            [-0.5, 0.0, 0.25, 0.5, 1.5][x as usize]
+        });
+        // C = 50、B = 25: v' = 2 × v
+        assert_eq!(
+            values_f32(&brightness_contrast(&f, 0.25, 0.5, Channels::Color).unwrap()),
+            [-1.0, 0.0, 0.5, 1.0, 3.0]
+        );
+        // C = -50、B = -25: v' = 0.5 × v + 0.125
+        assert_eq!(
+            values_f32(&brightness_contrast(&f, -0.25, -0.5, Channels::Color).unwrap()),
+            [-0.125, 0.125, 0.25, 0.375, 0.875]
+        );
+        // C = 100 でも、境 (0.5 - B) の値は桁落ちせずに 0.5 になる
+        assert_eq!(
+            values_f32(&brightness_contrast(&f, 0.0, 1.0, Channels::Color).unwrap())[3],
+            0.5
+        );
+        assert_eq!(
+            values_f32(&brightness_contrast(&f, 0.25, 1.0, Channels::Color).unwrap())[2],
+            0.5
+        );
+    }
+
+    /// ImageMagick の並べ方 (百分率から `slope` と `intercept` を作り、`slope × v + intercept`) で
+    /// 計算した値と、`u8` と `u16` の全値で一致する (式の取り違えを見る試験。丸める前の値がちょうど
+    /// 半分のごく近くにあって、計算の順の違いで丸めが分かれうるものは除き、丸めの境目は
+    /// `brightness_contrast_follows_imagemagick` の決まった値で確かめる)。
+    #[test]
+    fn brightness_contrast_matches_the_imagemagick_order() {
+        let ramp16 = testutil::from_fn_u16(65536, 1, Layout::Gray, |x, _, _| x as u16);
+        for b in [-1.0, -0.6, -0.15, 0.0, 0.05, 0.3, 0.8, 1.0] {
+            for c in [-1.0, -0.7, -0.2, 0.0, 0.1, 0.45, 0.6, 0.9] {
+                let (bp, cp) = (100.0 * b, 100.0 * c);
+                let slope = if cp < 0.0 {
+                    0.01 * cp + 1.0
+                } else {
+                    100.0 / (100.0 - cp)
+                };
+                let intercept = (0.01 * bp - 0.5) * slope + 0.5;
+                let u8s: Vec<u32> =
+                    bytes(&brightness_contrast(&ramp(), b, c, Channels::Color).unwrap())
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect();
+                let u16s: Vec<u32> =
+                    values_u16(&brightness_contrast(&ramp16, b, c, Channels::Color).unwrap())
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect();
+                for (max, got) in [(255u32, u8s), (65535, u16s)] {
+                    for (q, &g) in got.iter().enumerate() {
+                        let y = (slope * (q as f64 / max as f64) + intercept) * max as f64;
+                        if (y - y.floor() - 0.5).abs() < 1e-6 {
+                            continue;
+                        }
+                        let want = (y + 0.5).floor().clamp(0.0, max as f64) as u32;
+                        assert_eq!(g, want, "b={b} c={c} max={max} q={q}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -738,7 +959,70 @@ mod tests {
         let c = MonotoneCubic::new(&[(0.0, 0.0), (0.4, 0.5), (0.6, 0.5), (1.0, 1.0)]).unwrap();
         for i in 0..=100 {
             let x = 0.4 + 0.2 * i as f64 / 100.0;
-            assert!((c.eval(x) - 0.5).abs() < 1e-12);
+            assert_eq!(c.eval(x), 0.5);
+        }
+    }
+
+    #[test]
+    fn curves_are_exact_on_lines_and_robust_to_extreme_points() {
+        // 直線の区間は 3 次式を通さずに補間する: 17 × 0.5 = 8.5 段で、切り上げて 9
+        let half =
+            bytes(&curves(&gray(&[17]), &[(0.0, 0.0), (1.0, 0.5)], Channels::Color).unwrap());
+        assert_eq!(half, [9]);
+        // 一直線に並ぶ 3 点も直線
+        let pts = [(0.0, 0.0), (0.5, 0.25), (1.0, 0.5)];
+        let mid = MonotoneCubic::new(&pts).unwrap();
+        assert!(mid.shape.iter().all(|&s| s == (1.0, 1.0)));
+        // 点の上ではちょうど点の y になる
+        let c = MonotoneCubic::new(&[(0.0, 0.1), (0.3, 0.7), (0.55, 0.75), (1.0, 0.2)]).unwrap();
+        for (x, y) in [(0.0, 0.1), (0.3, 0.7), (0.55, 0.75), (1.0, 0.2)] {
+            assert_eq!(c.eval(x), y);
+        }
+        // x が近すぎて傾きが有限にならない点はエラー
+        assert!(curves(&ramp(), &[(0.0, 0.0), (1e-310, 1.0)], Channels::Color).is_err());
+        assert!(
+            curves(
+                &ramp(),
+                &[(-f64::MAX, 0.0), (f64::MAX, 1.0)],
+                Channels::Color
+            )
+            .is_err()
+        );
+        // 傾きの比が f64 であふれるほど極端でも、値は有限で、単調で、端の y の間に収まる
+        let c = MonotoneCubic::new(&[(0.0, 0.0), (1e-300, 1.0), (1.0, 1.0 + 1e-15)]).unwrap();
+        let ys: Vec<f64> = (0..=1000).map(|i| c.eval(i as f64 / 1000.0)).collect();
+        assert!(
+            ys.iter()
+                .all(|y| y.is_finite() && (0.0..=1.0 + 1e-15).contains(y))
+        );
+        assert!(ys.windows(2).all(|w| w[0] <= w[1]));
+        let c = MonotoneCubic::new(&[(0.0, 0.0), (1.0, 1e-300), (2.0, 1e10)]).unwrap();
+        assert!(c.shape.iter().all(|&(a, b)| a.is_finite() && b.is_finite()));
+        let ys: Vec<f64> = (0..=1000).map(|i| c.eval(i as f64 / 500.0)).collect();
+        assert!(ys.iter().all(|y| y.is_finite() && (0.0..=1e10).contains(y)));
+        assert!(ys.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn lerp_is_exact_monotone_and_bounded() {
+        for (a, b) in [
+            (0.1, 0.9),
+            (0.9, 0.1),
+            (-0.3, 0.7),
+            (0.7, -0.3),
+            (0.0, 1.0),
+            (2.5, 2.5),
+        ] {
+            assert_eq!(lerp(a, b, 0.0), a);
+            assert_eq!(lerp(a, b, 1.0), b);
+            let ys: Vec<f64> = (0..=1000).map(|i| lerp(a, b, i as f64 / 1000.0)).collect();
+            let (lo, hi) = (a.min(b), a.max(b));
+            assert!(ys.iter().all(|y| (lo..=hi).contains(y)));
+            if a <= b {
+                assert!(ys.windows(2).all(|w| w[0] <= w[1]));
+            } else {
+                assert!(ys.windows(2).all(|w| w[0] >= w[1]));
+            }
         }
     }
 
@@ -810,6 +1094,20 @@ mod tests {
         assert!(posterize(&ramp(), 1, Channels::Color).is_err());
         let l = bytes(&lut(&gray(&[0, 64, 128, 255]), &[1.0, 0.0, 1.0], Channels::Color).unwrap());
         assert_eq!(l, [255, 127, 1, 255]);
+        // 端ではちょうど表の値になる (0.5 / 255 は 0.5 段で、切り上げて 1)
+        let l = bytes(&lut(&gray(&[255]), &[1.0, 0.5 / 255.0], Channels::Color).unwrap());
+        assert_eq!(l, [pixel::quantize(0.5 / 255.0, 255) as u8]);
+        assert_eq!(l, [1]);
+        // 256 項目の表は、u8 の値ごとにちょうど表の値を引く
+        let table: Vec<f64> = (0..256)
+            .map(|i| testutil::hash(i, 0, 0, 5) as f64 / u32::MAX as f64)
+            .collect();
+        let l = bytes(&lut(&ramp(), &table, Channels::Color).unwrap());
+        let want: Vec<u8> = table
+            .iter()
+            .map(|&v| pixel::quantize(v, 255) as u8)
+            .collect();
+        assert_eq!(l, want);
         assert!(lut(&ramp(), &[0.5], Channels::Color).is_err());
         assert!(lut(&ramp(), &[0.5, f64::NAN], Channels::Color).is_err());
         let f = testutil::from_fn_f32(3, 1, Layout::Gray, |x, _, _| [-1.0, 0.25, 2.0][x as usize]);

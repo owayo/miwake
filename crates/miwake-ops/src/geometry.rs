@@ -252,14 +252,9 @@ fn content_box(img: &Image, extent: impl Fn(u32) -> Option<(u32, u32)> + Sync) -
 }
 
 /// 上下を反転する。
-///
-/// # Panics
-///
-/// 画素数の上限 (`miwake_core::limits::set_max_pixels`) を、入力の画素数より小さく下げた
-/// あとに呼んだとき (出力を確保できない)。
 pub fn flip_vertical(img: &Image) -> Image {
     let h = img.height();
-    let mut buf = pixel::alloc_infallible(img.width(), h, img.format());
+    let mut buf = ImageBuf::new_like(img);
     let stride = buf.stride();
     pixel::for_each_band_auto(&mut buf, |y0, band| {
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {
@@ -270,13 +265,9 @@ pub fn flip_vertical(img: &Image) -> Image {
 }
 
 /// 左右を反転する。
-///
-/// # Panics
-///
-/// [`flip_vertical`] と同じ。
 pub fn flip_horizontal(img: &Image) -> Image {
     let bpp = img.bytes_per_pixel();
-    let mut buf = pixel::alloc_infallible(img.width(), img.height(), img.format());
+    let mut buf = ImageBuf::new_like(img);
     let stride = buf.stride();
     pixel::for_each_band_auto(&mut buf, |y0, band| {
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {
@@ -289,10 +280,6 @@ pub fn flip_horizontal(img: &Image) -> Image {
 /// 時計回りに `turns` × 90 度回す。負なら反時計回り (4 で割った余りで決まる)。
 ///
 /// 0 回 (4 の倍数) なら入力をそのまま (複製で) 返す。
-///
-/// # Panics
-///
-/// [`flip_vertical`] と同じ。
 pub fn rotate90(img: &Image, turns: i32) -> Image {
     match turns.rem_euclid(4) {
         0 => img.clone(),
@@ -306,7 +293,7 @@ pub fn rotate90(img: &Image, turns: i32) -> Image {
 fn rotate_half(img: &Image) -> Image {
     let h = img.height();
     let bpp = img.bytes_per_pixel();
-    let mut buf = pixel::alloc_infallible(img.width(), h, img.format());
+    let mut buf = ImageBuf::new_like(img);
     let stride = buf.stride();
     pixel::for_each_band_auto(&mut buf, |y0, band| {
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {
@@ -339,7 +326,7 @@ fn reverse_pixels(src: &[u8], out: &mut [u8], bpp: usize) {
 /// 90 度回す。`clockwise` なら時計回り、そうでなければ反時計回り。
 fn rotate_quarter(img: &Image, clockwise: bool) -> Image {
     let (w, h) = (img.width(), img.height());
-    let mut buf = pixel::alloc_infallible(h, w, img.format());
+    let mut buf = ImageBuf::new_like_transposed(img);
     let geometry = Quarter {
         clockwise,
         src_width: w as usize,

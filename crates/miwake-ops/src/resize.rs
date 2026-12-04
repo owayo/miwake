@@ -21,11 +21,12 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 use miwake_core::{ColorSpace, Error, Image, ImageBuf, Rect, Result, SampleType};
 
-use crate::pixel::{self, IntSample, Sample};
+use crate::pixel::{self, IntSample, SampleMath};
 
 /// 縦と横の両方を指定したときの合わせ方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -165,13 +166,87 @@ fn sinc(x: f64) -> f64 {
     }
 }
 
-/// [`resize`] の指定。
+/// 出力の大きさの指定 ([`ResizeOptions::target`])。辺の長さは 0 にできない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetSize {
+    /// 幅だけ。高さは縦横比を保って決める。
+    Width(NonZeroU32),
+    /// 高さだけ。幅は縦横比を保って決める。
+    Height(NonZeroU32),
+    /// 幅と高さ。合わせ方は [`ResizeOptions::fit`] に従う。
+    Size {
+        /// 幅。
+        width: NonZeroU32,
+        /// 高さ。
+        height: NonZeroU32,
+    },
+}
+
+impl TargetSize {
+    /// 省略できる幅と高さから作る。両方とも無いか、0 があればエラー。
+    ///
+    /// JSON や言語の拡張のキーワード引数 (`width`、`height`) から作るときに使う。
+    pub fn from_sides(width: Option<u32>, height: Option<u32>) -> Result<TargetSize> {
+        let side = |v: Option<u32>| match v {
+            None => Ok(None),
+            Some(v) => NonZeroU32::new(v).map(Some).ok_or(()),
+        };
+        match (side(width), side(height)) {
+            (Ok(Some(width)), Ok(Some(height))) => Ok(TargetSize::Size { width, height }),
+            (Ok(Some(width)), Ok(None)) => Ok(TargetSize::Width(width)),
+            (Ok(None), Ok(Some(height))) => Ok(TargetSize::Height(height)),
+            (Ok(None), Ok(None)) => Err(Error::invalid("resize needs a width, a height or both")),
+            _ => {
+                let show = |v: Option<u32>| v.map_or("auto".to_string(), |v| v.to_string());
+                Err(Error::invalid(format!(
+                    "resize width and height must be positive (got {}x{})",
+                    show(width),
+                    show(height)
+                )))
+            }
+        }
+    }
+
+    /// 指定した幅。高さだけの指定なら `None`。
+    pub fn width(self) -> Option<u32> {
+        match self {
+            TargetSize::Width(w) | TargetSize::Size { width: w, .. } => Some(w.get()),
+            TargetSize::Height(_) => None,
+        }
+    }
+
+    /// 指定した高さ。幅だけの指定なら `None`。
+    pub fn height(self) -> Option<u32> {
+        match self {
+            TargetSize::Height(h) | TargetSize::Size { height: h, .. } => Some(h.get()),
+            TargetSize::Width(_) => None,
+        }
+    }
+}
+
+/// [`resize`] の指定。
+///
+/// 大きさの無い指定には意味が無いので、`Default` は持たない。[`ResizeOptions::width`]、
+/// [`ResizeOptions::height`]、[`ResizeOptions::size`] (0 はエラー) か [`ResizeOptions::new`] で
+/// 作り、ほかの項目は既定 ([`Fit::Stretch`]、[`Filter::Lanczos3`]、`linear = false`) から
+/// フィールドへの代入か `with_*` で変える。項目を足せるよう、構造体の式では作れない。
+///
+/// ```
+/// use miwake_ops::resize::{Filter, Fit, ResizeOptions};
+///
+/// # fn main() -> miwake_core::Result<()> {
+/// let thumb = ResizeOptions::width(320)?;
+/// let cover = ResizeOptions::size(320, 240)?.with_fit(Fit::Cover).with_filter(Filter::Box);
+/// assert_eq!(thumb.target.height(), None);
+/// assert_eq!(cover.fit, Fit::Cover);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ResizeOptions {
-    /// 出力の幅。`None` なら高さから縦横比を保って決める。
-    pub width: Option<u32>,
-    /// 出力の高さ。`None` なら幅から縦横比を保って決める。
-    pub height: Option<u32>,
+    /// 出力の大きさ。
+    pub target: TargetSize,
     /// 幅と高さの両方を指定したときの合わせ方。
     pub fit: Fit,
     /// 再標本化のフィルタ。
@@ -180,16 +255,46 @@ pub struct ResizeOptions {
     pub linear: bool,
 }
 
-impl Default for ResizeOptions {
-    /// 大きさの指定なし、[`Fit::Stretch`]、[`Filter::Lanczos3`]、`linear = false`。
-    fn default() -> ResizeOptions {
+impl ResizeOptions {
+    /// 大きさ `target` の指定。ほかの項目は既定 ([`Fit::Stretch`]、[`Filter::Lanczos3`]、
+    /// `linear = false`)。
+    pub fn new(target: TargetSize) -> ResizeOptions {
         ResizeOptions {
-            width: None,
-            height: None,
+            target,
             fit: Fit::Stretch,
             filter: Filter::Lanczos3,
             linear: false,
         }
+    }
+
+    /// 幅だけの指定 (高さは縦横比を保って決める)。0 はエラー。
+    pub fn width(width: u32) -> Result<ResizeOptions> {
+        TargetSize::from_sides(Some(width), None).map(ResizeOptions::new)
+    }
+
+    /// 高さだけの指定 (幅は縦横比を保って決める)。0 はエラー。
+    pub fn height(height: u32) -> Result<ResizeOptions> {
+        TargetSize::from_sides(None, Some(height)).map(ResizeOptions::new)
+    }
+
+    /// 幅と高さの指定 (合わせ方は [`ResizeOptions::fit`])。0 はエラー。
+    pub fn size(width: u32, height: u32) -> Result<ResizeOptions> {
+        TargetSize::from_sides(Some(width), Some(height)).map(ResizeOptions::new)
+    }
+
+    /// 合わせ方を変えたもの。
+    pub fn with_fit(self, fit: Fit) -> ResizeOptions {
+        ResizeOptions { fit, ..self }
+    }
+
+    /// フィルタを変えたもの。
+    pub fn with_filter(self, filter: Filter) -> ResizeOptions {
+        ResizeOptions { filter, ..self }
+    }
+
+    /// リニア光で計算するかどうかを変えたもの。
+    pub fn with_linear(self, linear: bool) -> ResizeOptions {
+        ResizeOptions { linear, ..self }
     }
 }
 
@@ -197,9 +302,9 @@ impl Default for ResizeOptions {
 ///
 /// 幅と高さの片方だけなら、もう片方は縦横比を保って `max(1, round(...))` にする。両方なら
 /// `fit` に従う ([`Fit::Contain`] は枠に収まる最大、[`Fit::Cover`] は枠を覆う最小にして
-/// 中央を切り出す。切り出す位置は `floor((拡大縮小後 - 枠) / 2)`)。どちらも無いか、0 なら
-/// エラー。出力の大きさが入力と同じなら、入力をそのまま (複製、[`Fit::Cover`] で切り出す
-/// ときは切り出したビュー) 返す。
+/// 中央を切り出す。切り出す位置は `floor((拡大縮小後 - 枠) / 2)`)。縦横比から決めた辺が
+/// `u32` に収まらなければエラー。出力の大きさが入力と同じなら、入力をそのまま (複製、
+/// [`Fit::Cover`] で切り出すときは切り出したビュー) 返す。
 ///
 /// `linear` なら、色のチャネルを sRGB からリニアに直した浮動小数点で計算し、sRGB に戻す
 /// (アルファはそのまま。色空間の印が [`ColorSpace::Linear`] の画像と [`Filter::Nearest`] では
@@ -222,13 +327,7 @@ pub fn resize(img: &Image, opts: &ResizeOptions) -> Result<Image> {
 pub fn resize_exact(img: &Image, width: u32, height: u32, filter: Filter) -> Result<Image> {
     resize(
         img,
-        &ResizeOptions {
-            width: Some(width),
-            height: Some(height),
-            fit: Fit::Stretch,
-            filter,
-            linear: false,
-        },
+        &ResizeOptions::size(width, height)?.with_filter(filter),
     )
 }
 
@@ -274,19 +373,17 @@ fn output_len(v: u64) -> Result<u32> {
 
 fn target_for(img: &Image, opts: &ResizeOptions) -> Result<Target> {
     let (w, h) = (img.width(), img.height());
-    Ok(match (opts.width, opts.height) {
-        (Some(0), _) | (_, Some(0)) => {
-            return Err(Error::invalid(format!(
-                "resize width and height must be positive (got {:?}x{:?})",
-                opts.width, opts.height
-            )));
+    Ok(match opts.target {
+        TargetSize::Width(tw) => {
+            let tw = tw.get();
+            Target::full(tw, output_len(scale_len(h, tw, w))?)
         }
-        (None, None) => {
-            return Err(Error::invalid("resize needs a width, a height or both"));
+        TargetSize::Height(th) => {
+            let th = th.get();
+            Target::full(output_len(scale_len(w, th, h))?, th)
         }
-        (Some(tw), None) => Target::full(tw, output_len(scale_len(h, tw, w))?),
-        (None, Some(th)) => Target::full(output_len(scale_len(w, th, h))?, th),
-        (Some(tw), Some(th)) => {
+        TargetSize::Size { width, height } => {
+            let (tw, th) = (width.get(), height.get());
             // 幅で決まるのは tw / w <= th / h のとき (Contain)、tw / w >= th / h のとき (Cover)
             let by_width = tw as u64 * h as u64;
             let by_height = th as u64 * w as u64;
@@ -1068,7 +1165,7 @@ impl<T: IntSample, A: Acc> Kernel for IntKernel<T, A> {
 }
 
 /// 浮動小数点で再標本化する (`f32` の画像と、`linear` のとき)。
-fn resample_float<T: Sample>(src: &Image, axes: &Axes<'_>, linear: bool, buf: &mut ImageBuf) {
+fn resample_float<T: SampleMath>(src: &Image, axes: &Axes<'_>, linear: bool, buf: &mut ImageBuf) {
     // 乗算済みの画像は、リニアにするときだけアルファで割ってから扱う (sRGB の乗算済みの値は
     // そのままリニアにできない)。リニアにしないなら、値をそのまま畳み込む
     let weighted = match Alpha::of(src) {
@@ -1097,7 +1194,7 @@ struct FloatKernel<T> {
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: Sample> FloatKernel<T> {
+impl<T: SampleMath> FloatKernel<T> {
     /// 色の値を計算に使う値 (正規化した値。`linear` ならリニア) にする。
     #[inline]
     fn decode(&self, v: T) -> f64 {
@@ -1115,7 +1212,7 @@ impl<T: Sample> FloatKernel<T> {
     }
 }
 
-impl<T: Sample> Kernel for FloatKernel<T> {
+impl<T: SampleMath> Kernel for FloatKernel<T> {
     type W = f64;
     type Value = f32;
     type Acc = f64;
@@ -1238,12 +1335,7 @@ mod tests {
     }
 
     fn size(w: Option<u32>, h: Option<u32>, fit: Fit) -> ResizeOptions {
-        ResizeOptions {
-            width: w,
-            height: h,
-            fit,
-            ..ResizeOptions::default()
-        }
+        ResizeOptions::new(TargetSize::from_sides(w, h).unwrap()).with_fit(fit)
     }
 
     #[test]
@@ -1254,12 +1346,10 @@ mod tests {
             assert!(out.same_pixels(&img), "{filter:?}");
             let out = resize(
                 &img,
-                &ResizeOptions {
-                    width: Some(17),
-                    linear: true,
-                    filter,
-                    ..ResizeOptions::default()
-                },
+                &ResizeOptions::width(17)
+                    .unwrap()
+                    .with_linear(true)
+                    .with_filter(filter),
             )
             .unwrap();
             assert!(out.same_pixels(&img), "{filter:?}");
@@ -1457,11 +1547,7 @@ mod tests {
         // リニアで計算しても一様なまま
         let lin = resize(
             &img_rgb_uniform(),
-            &ResizeOptions {
-                width: Some(31),
-                linear: true,
-                ..ResizeOptions::default()
-            },
+            &ResizeOptions::width(31).unwrap().with_linear(true),
         )
         .unwrap();
         assert!(every_pixel_is(&bytes(&lin), &[12, 200, 77]));
@@ -1495,13 +1581,10 @@ mod tests {
     fn cover_with_a_huge_virtual_size() {
         // 131072x1 を 1x65536 で覆うと、仮想の幅は 2^33 (u32 に収まらない)。中央の列は 65535
         let img = testutil::from_fn_u16(131072, 1, Layout::Gray, |x, _, _| x as u16);
-        let opts = ResizeOptions {
-            width: Some(1),
-            height: Some(65536),
-            fit: Fit::Cover,
-            filter: Filter::Nearest,
-            linear: false,
-        };
+        let opts = ResizeOptions::size(1, 65536)
+            .unwrap()
+            .with_fit(Fit::Cover)
+            .with_filter(Filter::Nearest);
         let out = resize(&img, &opts).unwrap();
         assert_eq!((out.width(), out.height()), (1, 65536));
         assert!(values_u16(&out).iter().all(|&v| v == 65535));
@@ -1522,20 +1605,18 @@ mod tests {
                 let out = resize_exact(&img, w, h, filter).unwrap();
                 assert!(out.format().premultiplied);
                 let v = bytes(&out);
-                assert!(v.chunks_exact(2).all(|p| p[0] <= p[1]), "{filter:?} {v:?}");
+                let pixels = v.as_chunks::<2>().0;
+                assert!(pixels.iter().all(|p| p[0] <= p[1]), "{filter:?} {v:?}");
             }
         }
     }
 
     #[test]
     fn alpha_ties_and_float_edge_cases() {
-        let lin = ResizeOptions {
-            width: Some(1),
-            height: Some(1),
-            filter: Filter::Box,
-            linear: true,
-            ..ResizeOptions::default()
-        };
+        let lin = ResizeOptions::size(1, 1)
+            .unwrap()
+            .with_filter(Filter::Box)
+            .with_linear(true);
         // リニアでもアルファは生の値で平均するので、ちょうど半分は切り上がる
         let u = testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| [65535, x as u16][c]);
         assert_eq!(values_u16(&resize(&u, &lin).unwrap()), [65535, 1]);
@@ -1571,13 +1652,10 @@ mod tests {
         assert_eq!(bytes(&out), [255, 0, 0, 128]);
         let out = resize(
             &img,
-            &ResizeOptions {
-                width: Some(1),
-                height: Some(1),
-                filter: Filter::Box,
-                linear: true,
-                ..ResizeOptions::default()
-            },
+            &ResizeOptions::size(1, 1)
+                .unwrap()
+                .with_filter(Filter::Box)
+                .with_linear(true),
         )
         .unwrap();
         assert_eq!(bytes(&out), [255, 0, 0, 128]);
@@ -1601,13 +1679,10 @@ mod tests {
             bytes(&resize_exact(&img, 1, 1, Filter::Box).unwrap()),
             [128]
         );
-        let lin = ResizeOptions {
-            width: Some(1),
-            height: Some(1),
-            filter: Filter::Box,
-            linear: true,
-            ..ResizeOptions::default()
-        };
+        let lin = ResizeOptions::size(1, 1)
+            .unwrap()
+            .with_filter(Filter::Box)
+            .with_linear(true);
         assert_eq!(bytes(&resize(&img, &lin).unwrap()), [188]);
         // リニアの印がある画像は、そのまま平均する
         let marked = img.with_color_space(ColorSpace::Linear);
@@ -1659,10 +1734,35 @@ mod tests {
                 .width(),
             2
         );
-        assert!(resize(&img, &size(None, None, Fit::Stretch)).is_err());
-        assert!(resize(&img, &size(Some(0), None, Fit::Stretch)).is_err());
-        assert!(resize(&img, &size(Some(10), Some(0), Fit::Cover)).is_err());
+        // 大きさの無い指定と 0 の辺は、作るときにエラーになる
+        assert!(TargetSize::from_sides(None, None).is_err());
+        assert!(TargetSize::from_sides(Some(0), None).is_err());
+        assert!(TargetSize::from_sides(Some(10), Some(0)).is_err());
+        assert!(ResizeOptions::width(0).is_err());
+        assert!(ResizeOptions::height(0).is_err());
+        assert!(ResizeOptions::size(0, 10).is_err());
+        assert!(resize_exact(&img, 0, 10, Filter::Box).is_err());
         assert!(resize_exact(&img, u32::MAX, u32::MAX, Filter::Box).is_err());
+    }
+
+    #[test]
+    fn target_sides() {
+        let w = TargetSize::from_sides(Some(3), None).unwrap();
+        assert_eq!((w.width(), w.height()), (Some(3), None));
+        let h = TargetSize::from_sides(None, Some(4)).unwrap();
+        assert_eq!((h.width(), h.height()), (None, Some(4)));
+        let both = TargetSize::from_sides(Some(3), Some(4)).unwrap();
+        assert_eq!((both.width(), both.height()), (Some(3), Some(4)));
+        let opts = ResizeOptions::size(3, 4).unwrap();
+        assert_eq!(opts.target, both);
+        assert_eq!(
+            (opts.fit, opts.filter, opts.linear),
+            (Fit::Stretch, Filter::Lanczos3, false)
+        );
+        let msg = TargetSize::from_sides(None, Some(0))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(msg, "resize width and height must be positive (got autox0)");
     }
 
     #[test]
@@ -1671,13 +1771,10 @@ mod tests {
         for filter in FILTERS {
             let cover = resize(
                 &img,
-                &ResizeOptions {
-                    width: Some(30),
-                    height: Some(30),
-                    fit: Fit::Cover,
-                    filter,
-                    linear: false,
-                },
+                &ResizeOptions::size(30, 30)
+                    .unwrap()
+                    .with_fit(Fit::Cover)
+                    .with_filter(filter),
             )
             .unwrap();
             // 30 / 40 で高さが決まり、幅は round(90 × 30 / 40) = 68 (67.5 を切り上げ)
@@ -1742,7 +1839,7 @@ mod tests {
         assert_eq!(Filter::parse(" BICUBIC ").unwrap(), Filter::Bicubic);
         assert_eq!(Filter::parse("triangle").unwrap(), Filter::Bilinear);
         assert!(Filter::parse("gaussian").is_err());
-        assert_eq!(ResizeOptions::default().filter, Filter::Lanczos3);
+        assert_eq!(ResizeOptions::width(1).unwrap().filter, Filter::Lanczos3);
     }
 
     #[test]
@@ -1758,15 +1855,7 @@ mod tests {
             resize_exact(&img, 1000, 37, Filter::Mitchell).unwrap()
         });
         testutil::assert_thread_invariant(|| {
-            resize(
-                &img,
-                &ResizeOptions {
-                    width: Some(640),
-                    linear: true,
-                    ..ResizeOptions::default()
-                },
-            )
-            .unwrap()
+            resize(&img, &ResizeOptions::width(640).unwrap().with_linear(true)).unwrap()
         });
         let u = testutil::noise_u16(1000, 1000, Layout::Rgb, 14);
         testutil::assert_thread_invariant(|| resize_exact(&u, 499, 501, Filter::Lanczos3).unwrap());

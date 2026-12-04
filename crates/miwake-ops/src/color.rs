@@ -1,19 +1,24 @@
 //! 画素の形式の変換。グレー化、チャネルの並び、アルファの乗算、サンプルの型、
 //! チャネルの分解と合成。
 
-use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
+use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, Sample, SampleType};
 
-use crate::pixel::{self, IntSample, Sample};
+use crate::pixel::{self, IntSample, SampleMath};
 
 /// グレー化の重み。
+///
+/// `u8` と `u16` は、重みを 32768 倍して丸めた 15 ビットの固定小数で計算し、ちょうど半分は
+/// 切り上げる (`(R × wr + G × wg + B × wb + 16384) >> 15`)。`f32` は `f64` で重みを掛けて
+/// `f32` に丸める。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum GrayWeights {
-    /// ITU-R BT.601 (0.299, 0.587, 0.114)。
+    /// ITU-R BT.601 (0.299, 0.587, 0.114)。整数の重みは (9798, 19235, 3735) で、OpenCV の
+    /// `cvtColor(COLOR_RGB2GRAY)` と同じ。
     #[default]
     Bt601,
-    /// ITU-R BT.709 (0.2126, 0.7152, 0.0722)。
+    /// ITU-R BT.709 (0.2126, 0.7152, 0.0722)。整数の重みは (6966, 23436, 2366)。
     Bt709,
-    /// R、G、B の平均。
+    /// R、G、B の平均。整数は `(R + G + B + 1) / 3`。
     Average,
 }
 
@@ -34,18 +39,18 @@ impl GrayWeights {
 }
 
 /// 輝度を計算できるサンプルの型。
-trait Luma: Sample {
+trait Luma: SampleMath {
     /// R、G、B から輝度を計算する。
     fn luma(r: Self, g: Self, b: Self, weights: GrayWeights) -> Self;
 }
 
-/// 整数の輝度。BT.601 と BT.709 は 14 ビットの固定小数で、0.5 を足して切り捨てる。
-/// BT.601 の係数 (4899, 9617, 1868) は OpenCV の 14 ビットのもの。平均は `(R + G + B + 1) / 3`。
+/// 整数の輝度 ([`GrayWeights`] の式)。重みの和はどちらも 32768 なので、`u16` の最大値でも
+/// 途中の値は `65535 × 32768 + 16384 < 2^31` で `u32` に収まる。
 #[inline]
 fn luma_int(r: u32, g: u32, b: u32, weights: GrayWeights) -> u32 {
     match weights {
-        GrayWeights::Bt601 => (r * 4899 + g * 9617 + b * 1868 + 8192) >> 14,
-        GrayWeights::Bt709 => (r * 3483 + g * 11718 + b * 1183 + 8192) >> 14,
+        GrayWeights::Bt601 => (r * 9798 + g * 19235 + b * 3735 + 16384) >> 15,
+        GrayWeights::Bt709 => (r * 6966 + g * 23436 + b * 2366 + 16384) >> 15,
         GrayWeights::Average => (r + g + b + 1) / 3,
     }
 }
@@ -80,11 +85,13 @@ impl Luma for f32 {
 /// グレーにする。
 ///
 /// アルファがあれば `GrayA` (アルファはそのまま写す)、無ければ `Gray` を返す。グレーの入力は
-/// そのまま (複製で) 返す。BGR の並びも R、G、B を正しく拾う。`u8` と `u16` は 14 ビットの
-/// 固定小数で計算する。OpenCV 4.x の `cvtColor(RGB2GRAY)` は `u8` を 15 ビットの係数で計算する
-/// ので、1 だけ違う画素がある (`(R, G, B) = (0, 0, 250)` はこちらが 29、OpenCV は 28)。`f32` は
-/// `f64` で重みを掛けて `f32` に戻す (範囲外の値もそのまま)。乗算済みの画像は、乗算済みの
-/// まま計算する (重みの和は 1 なので、乗算済みの輝度になる)。
+/// そのまま (複製で) 返す。BGR の並びも R、G、B を正しく拾う。式は [`GrayWeights`] のとおり。
+///
+/// BT.601 の `u8` と `u16` は、OpenCV の `cvtColor(COLOR_RGB2GRAY)` と画素単位で一致する
+/// (opencv-python 5.1.0 で、`u8` は全 2^24 色、`u16` は乱数の 262,144 画素で確かめた)。
+/// `f32` は OpenCV が `f32` で計算するので丸めが違い、`[0, 1]` の入力で 2e-7 以内の差が出る。
+/// `f32` の範囲外の値もそのまま計算する。乗算済みの画像は、乗算済みのまま計算する (重みの
+/// 和は 1 なので、乗算済みの輝度になる)。
 ///
 /// カラーの ICC プロファイルはグレーの画像には使えないので、引き継がない (色空間の印は残す)。
 pub fn gray(img: &Image, weights: GrayWeights) -> Result<Image> {
@@ -97,11 +104,7 @@ pub fn gray(img: &Image, weights: GrayWeights) -> Result<Image> {
     } else {
         Layout::Gray
     };
-    let mut buf = ImageBuf::new(
-        img.width(),
-        img.height(),
-        img.format().with_layout(out_layout),
-    )?;
+    let mut buf = ImageBuf::new_like_format(img, img.format().with_layout(out_layout))?;
     let alpha = layout.alpha_index();
     match img.sample_type() {
         SampleType::U8 => gray_rows::<u8>(img, &mut buf, rgb, alpha, weights),
@@ -179,7 +182,7 @@ pub fn to_layout(img: &Image, layout: Layout) -> Result<Image> {
     let plan = layout_plan(from, layout);
     let mut format = img.format().with_layout(layout);
     format.premultiplied = format.premultiplied && from.has_alpha() && layout.has_alpha();
-    let mut buf = ImageBuf::new(img.width(), img.height(), format)?;
+    let mut buf = ImageBuf::new_like_format(img, format)?;
     match img.sample_type() {
         SampleType::U8 => convert_layout::<u8>(img, &mut buf, &plan),
         SampleType::U16 => convert_layout::<u16>(img, &mut buf, &plan),
@@ -223,7 +226,7 @@ pub fn premultiply(img: &Image) -> Result<Image> {
     }
     let mut format = img.format();
     format.premultiplied = true;
-    let mut buf = ImageBuf::new(img.width(), img.height(), format)?;
+    let mut buf = ImageBuf::new_like_format(img, format)?;
     let n = img.channels();
     match img.sample_type() {
         SampleType::U8 => premultiply_rows::<u8>(img, &mut buf, n, alpha),
@@ -269,7 +272,7 @@ pub fn unpremultiply(img: &Image) -> Result<Image> {
     }
     let mut format = img.format();
     format.premultiplied = false;
-    let mut buf = ImageBuf::new(img.width(), img.height(), format)?;
+    let mut buf = ImageBuf::new_like_format(img, format)?;
     let n = img.channels();
     match img.sample_type() {
         SampleType::U8 => unpremultiply_rows::<u8>(img, &mut buf, n, alpha),
@@ -317,7 +320,7 @@ pub fn depth(img: &Image, sample: SampleType) -> Result<Image> {
     if from == sample {
         return Ok(img.clone());
     }
-    let mut buf = ImageBuf::new(img.width(), img.height(), img.format().with_sample(sample))?;
+    let mut buf = ImageBuf::new_like_format(img, img.format().with_sample(sample))?;
     match (from, sample) {
         (SampleType::U8, SampleType::U16) => {
             convert_samples::<u8, u16>(img, &mut buf, |v| v as u16 * 257)
@@ -343,7 +346,7 @@ pub fn depth(img: &Image, sample: SampleType) -> Result<Image> {
     Ok(buf.into_image().inherit_metadata(img))
 }
 
-fn convert_samples<S: bytemuck::Pod, D: bytemuck::Pod>(
+fn convert_samples<S: Sample, D: Sample>(
     img: &Image,
     buf: &mut ImageBuf,
     f: impl Fn(S) -> D + Sync,
@@ -370,39 +373,28 @@ pub fn channel(img: &Image, index: usize) -> Result<Image> {
     if img.layout() == Layout::Gray {
         return Ok(img.clone());
     }
-    let mut buf = ImageBuf::new(img.width(), img.height(), plane_format(img))?;
+    let mut buf = ImageBuf::new_like_plane(img);
     extract(img, index, &mut buf);
     Ok(buf.into_image())
 }
 
-/// すべてのチャネルを、メモリ上の順に `Gray` の画像として取り出す。
-///
-/// # Panics
-///
-/// 画素数の上限 (`miwake_core::limits::set_max_pixels`) を、入力の画素数より小さく下げた
-/// あとに呼んだとき (出力を確保できない)。
+/// すべてのチャネルを、メモリ上の順に `Gray` の画像として取り出す。ICC プロファイルは
+/// 引き継がない (色空間の印は残す)。
 pub fn split(img: &Image) -> Vec<Image> {
     if img.layout() == Layout::Gray {
         return vec![img.clone()];
     }
     (0..img.channels())
         .map(|index| {
-            let mut buf = pixel::alloc_infallible(img.width(), img.height(), plane_format(img));
+            let mut buf = ImageBuf::new_like_plane(img);
             extract(img, index, &mut buf);
             buf.into_image()
         })
         .collect()
 }
 
-/// 取り出した 1 チャネルの画像の形式。
-fn plane_format(img: &Image) -> PixelFormat {
-    let mut format = PixelFormat::new(img.sample_type(), Layout::Gray);
-    format.color_space = img.format().color_space;
-    format
-}
-
 fn extract(img: &Image, index: usize, buf: &mut ImageBuf) {
-    fn go<T: bytemuck::Pod + Send + Sync>(img: &Image, index: usize, buf: &mut ImageBuf) {
+    fn go<T: Sample>(img: &Image, index: usize, buf: &mut ImageBuf) {
         let n = img.channels();
         pixel::map_rows::<T, T, _>(img, buf, |s, d| {
             for (o, p) in d.iter_mut().zip(s.chunks_exact(n)) {
@@ -457,8 +449,8 @@ pub fn merge(planes: &[Image], layout: Layout) -> Result<Image> {
     }
     let mut format = PixelFormat::new(first.sample_type(), layout);
     format.color_space = first.format().color_space;
-    let mut buf = ImageBuf::new(first.width(), first.height(), format)?;
-    fn go<T: bytemuck::Pod + Send + Sync>(planes: &[Image], buf: &mut ImageBuf) {
+    let mut buf = ImageBuf::new_like_format(first, format)?;
+    fn go<T: Sample>(planes: &[Image], buf: &mut ImageBuf) {
         let n = planes.len();
         let stride = buf.stride();
         pixel::for_each_band_auto(buf, |y0, band| {
@@ -516,8 +508,9 @@ mod tests {
         for layout in [Layout::Rgb, Layout::Bgr] {
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt601).unwrap();
             assert_eq!(g.layout(), Layout::Gray);
-            // 最後の画素は 250 × 0.114 = 28.5 で、切り上げて 29 (OpenCV 4.x の 15 ビットの係数では 28)
-            assert_eq!(bytes(&g), [76, 150, 29, 130, 255, 29]);
+            // 最後の画素は 250 × 0.114 = 28.5 だが、整数の重みでは 250 × 3735 / 32768 = 28.496 で
+            // 28 (OpenCV と同じ)
+            assert_eq!(bytes(&g), [76, 150, 29, 130, 255, 28]);
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt709).unwrap();
             assert_eq!(bytes(&g), [54, 182, 18, 151, 255, 18]);
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Average).unwrap();
@@ -546,8 +539,8 @@ mod tests {
             for (p, g) in pairs {
                 let (r, gg, b) = (p[0] as u32, p[1] as u32, p[2] as u32);
                 let want = match w {
-                    GrayWeights::Bt601 => (r * 4899 + gg * 9617 + b * 1868 + 8192) >> 14,
-                    GrayWeights::Bt709 => (r * 3483 + gg * 11718 + b * 1183 + 8192) >> 14,
+                    GrayWeights::Bt601 => (r * 9798 + gg * 19235 + b * 3735 + 16384) >> 15,
+                    GrayWeights::Bt709 => (r * 6966 + gg * 23436 + b * 2366 + 16384) >> 15,
                     GrayWeights::Average => (r + gg + b + 1) / 3,
                 };
                 assert_eq!(g, &[want as u8, p[3]]);
@@ -563,7 +556,7 @@ mod tests {
         // BGR で x=0 は R、x=1 は G、x=2 は B
         assert_eq!(
             values_u16(&gray(&img, GrayWeights::Bt601).unwrap()),
-            [19596, 38467, 7472]
+            [19596, 38469, 7470]
         );
         let f = testutil::from_fn_f32(1, 1, Layout::Rgb, |_, _, c| [1.0, 0.5, 0.0][c]);
         let g = values_f32(&gray(&f, GrayWeights::Bt601).unwrap());
@@ -580,6 +573,97 @@ mod tests {
                 .is_none()
         );
         assert!(to_layout(&c, Layout::Bgr).unwrap().icc_profile().is_some());
+    }
+
+    /// opencv-python 5.1.0 の `cv2.cvtColor(.., cv2.COLOR_RGB2GRAY)` の出力。整数は、重みの和の
+    /// 端数がちょうど半分の色 (切り上げる)、半分の 1 つ手前の色 (`u16` だけ。`u8` の色には無い)、
+    /// 最大値、固定シードの乱数。
+    const OPENCV_U8: [([u8; 3], u8); 12] = [
+        ([0, 0, 250], 28),
+        ([255, 255, 255], 255),
+        ([1, 1, 1], 1),
+        ([0, 12, 4], 8),
+        ([85, 145, 105], 123),
+        ([170, 110, 150], 133),
+        ([78, 91, 115], 90),
+        ([220, 217, 51], 199),
+        ([205, 54, 26], 96),
+        ([87, 0, 212], 50),
+        ([162, 221, 159], 196),
+        ([126, 201, 255], 185),
+    ];
+    const OPENCV_U16: [([u16; 3], u16); 16] = [
+        ([65535, 65535, 65535], 65535),
+        ([65535, 0, 0], 19596),
+        ([0, 65535, 0], 38469),
+        ([0, 0, 65535], 7470),
+        ([0, 0, 16384], 1868),
+        ([0, 0, 49152], 5603),
+        ([0, 9973, 1959], 6078),
+        ([0, 0, 28377], 3234),
+        ([0, 0, 61145], 6969),
+        ([0, 9973, 13952], 7444),
+        ([58394, 3917, 10458], 20952),
+        ([31892, 52228, 45059], 45330),
+        ([50432, 20251, 50513], 32725),
+        ([31995, 34707, 60057], 36786),
+        ([423, 18268, 37544], 15129),
+        ([63937, 64210, 1207], 56947),
+    ];
+    const OPENCV_F32: [([f32; 3], f32); 8] = [
+        ([0.80766076, 0.93774825, 0.05362928], 0.79806256),
+        ([0.69919705, 0.27691817, 0.596538], 0.4396162),
+        ([0.51220816, 0.94721544, 0.51519334], 0.7678978),
+        ([0.629809, 0.3049966, 0.7022824], 0.44740608),
+        ([0.40064716, 0.9585965, 0.26960552], 0.71322465),
+        ([0.07878876, 0.13753986, 0.5155078], 0.16306162),
+        ([0.029181063, 0.07663697, 0.29014456], 0.08678752),
+        ([0.79660785, 0.70664924, 0.43642855], 0.7027417),
+    ];
+
+    /// 論理の (R, G, B) の並び `px` から、並び `layout` のメモリ上のチャネル `c` の値を引く
+    /// 関数を作る (アルファは `opaque`)。
+    fn pick<T: Copy>(px: &[([T; 3], T)], layout: Layout, opaque: T) -> impl Fn(u32, usize) -> T {
+        let idx = layout.rgb_indices().unwrap();
+        move |x, c| match idx.iter().position(|&i| i == c) {
+            Some(k) => px[x as usize].0[k],
+            None => opaque,
+        }
+    }
+
+    #[test]
+    fn gray_bt601_matches_opencv() {
+        for layout in [Layout::Rgb, Layout::Bgr, Layout::Bgra] {
+            let name = layout.name();
+            let out = if layout.has_alpha() {
+                Layout::GrayA
+            } else {
+                Layout::Gray
+            };
+            // gray と to_layout は同じ式。どちらも OpenCV と一致する
+            let check = |img: &Image| {
+                let g = gray(img, GrayWeights::Bt601).unwrap();
+                assert!(g.same_pixels(&to_layout(img, out).unwrap()), "{name}");
+                to_layout(img, Layout::Gray).unwrap()
+            };
+
+            let f = pick(&OPENCV_U8, layout, 255);
+            let img = Image::from_fn_u8(OPENCV_U8.len() as u32, 1, layout, |x, _, c| f(x, c));
+            let want: Vec<u8> = OPENCV_U8.iter().map(|p| p.1).collect();
+            assert_eq!(bytes(&check(&img.unwrap())), want, "{name}");
+
+            let f = pick(&OPENCV_U16, layout, 65535);
+            let img = testutil::from_fn_u16(OPENCV_U16.len() as u32, 1, layout, |x, _, c| f(x, c));
+            let want: Vec<u16> = OPENCV_U16.iter().map(|p| p.1).collect();
+            assert_eq!(values_u16(&check(&img)), want, "{name}");
+
+            // f32 は OpenCV が f32 で計算するので、丸めの分だけ違ってよい
+            let f = pick(&OPENCV_F32, layout, 1.0);
+            let img = testutil::from_fn_f32(OPENCV_F32.len() as u32, 1, layout, |x, _, c| f(x, c));
+            for (got, (_, want)) in values_f32(&check(&img)).iter().zip(OPENCV_F32) {
+                assert!((got - want).abs() <= 2e-7, "{name}: {got} vs {want}");
+            }
+        }
     }
 
     #[test]

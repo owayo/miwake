@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
+use miwake_core::{Error, Image, ImageBuf, Layout, Result, Sample, SampleType};
 use rayon::prelude::*;
 
 /// この画素数以上の画像は、行の束ごとに並列に処理する。
@@ -56,8 +56,8 @@ where
 /// 入力の各行を、同じ大きさの出力の各行に写す。`f(入力の行, 出力の行)`。
 pub(crate) fn map_rows<S, D, F>(img: &Image, buf: &mut ImageBuf, f: F)
 where
-    S: bytemuck::Pod,
-    D: bytemuck::Pod,
+    S: Sample,
+    D: Sample,
     F: Fn(&[S], &mut [D]) + Send + Sync,
 {
     let stride = buf.stride();
@@ -66,15 +66,6 @@ where
             f(cast(img.row(y0 + i as u32)), cast_mut(out));
         }
     });
-}
-
-/// 出力の画像を確保する。失敗を返せない操作 (反転、回転、分解) のためのもの。
-///
-/// 入力の画像と同じ画素数なので、失敗するのは画素数の上限 (`limits::set_max_pixels`) を
-/// 入力より小さく下げたあとだけ。そのときはパニックする。
-pub(crate) fn alloc_infallible(width: u32, height: u32, format: PixelFormat) -> ImageBuf {
-    ImageBuf::new(width, height, format)
-        .unwrap_or_else(|e| panic!("cannot allocate a {width}x{height} image: {e}"))
 }
 
 /// バイト列をサンプルの列として読む。行の先頭はサンプルの大きさにそろっている。
@@ -102,8 +93,10 @@ pub(crate) fn quantize(v: f64, max: u32) -> u32 {
     }
 }
 
-/// サンプルの型 (`u8`/`u16`/`f32`) を総称的に扱うための性質。
-pub(crate) trait Sample: bytemuck::Pod + Send + Sync {
+/// サンプルの型ごとの、加工に要る計算 (正規化、丸め、アルファ、sRGB)。
+///
+/// サンプルの型そのもの (`u8`/`u16`/`f32`) は [`miwake_core::Sample`] が表す。
+pub(crate) trait SampleMath: Sample {
     /// 正規化した値を返す (整数は最大値で割る。`f32` はそのまま)。
     fn unit(self) -> f64;
     /// 正規化した値から作る。整数は丸めて収め、`f32` はそのまま (範囲外も残す)。
@@ -156,7 +149,7 @@ fn linear_table_u16() -> &'static [f32] {
 }
 
 /// 整数のサンプルの型 (`u8`/`u16`)。
-pub(crate) trait IntSample: Sample {
+pub(crate) trait IntSample: SampleMath {
     /// 最大値。
     const MAX: u32;
     /// 値。
@@ -165,7 +158,7 @@ pub(crate) trait IntSample: Sample {
     fn from_u32(v: u32) -> Self;
 }
 
-impl Sample for u8 {
+impl SampleMath for u8 {
     #[inline]
     fn unit(self) -> f64 {
         self as f64 / 255.0
@@ -208,7 +201,7 @@ impl IntSample for u8 {
     }
 }
 
-impl Sample for u16 {
+impl SampleMath for u16 {
     #[inline]
     fn unit(self) -> f64 {
         self as f64 / 65535.0
@@ -251,7 +244,7 @@ impl IntSample for u16 {
     }
 }
 
-impl Sample for f32 {
+impl SampleMath for f32 {
     #[inline]
     fn unit(self) -> f64 {
         self as f64
