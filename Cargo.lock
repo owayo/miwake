@@ -297,6 +297,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "daachorse"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6662915a20ca97f4c293df4b589dda442f852429f50fda4f1d779f12cb7fe98f"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -586,6 +592,18 @@ dependencies = [
  "miwake-core",
  "rayon",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "miwake-ocr"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "daachorse",
+ "miwake-core",
+ "miwake-nn",
+ "miwake-ops",
  "serde_json",
 ]
 

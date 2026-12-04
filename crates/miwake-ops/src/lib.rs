@@ -17,6 +17,7 @@
 
 mod channels;
 pub mod color;
+pub mod components;
 pub mod draw;
 pub mod geometry;
 mod pixel;

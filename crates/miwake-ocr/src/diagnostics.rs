@@ -1,0 +1,285 @@
+//! 診断と学習のための記録。[`Engine::prepare`](crate::Engine::prepare) と
+//! [`Engine::trace_line`](crate::Engine::trace_line) が返す。
+//!
+//! 前処理・レイアウト・行の入力・復号の途中の値を、比較と学習の入力の取り出しのために公開する。
+//! 中身は認識の手順に合わせて変わるので、版の間の互換は約束しない (型はすべて
+//! `#[non_exhaustive]`)。認識の結果だけが要るなら [`Engine::recognize`](crate::Engine::recognize)
+//! を使う。
+
+use miwake_core::{Image, Rect};
+use miwake_nn::Tensor;
+
+use crate::result::{Direction, TextLine};
+
+/// 前処理とレイアウトの記録、行ごとのモデルの入力。
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Preparation {
+    /// 入力の画像の幅。
+    pub width: u32,
+    /// 入力の画像の高さ。
+    pub height: u32,
+    /// グレー (`u8` の 1 チャネル、暗い背景の反転の前)。
+    pub gray: Image,
+    /// 暗い背景の反転の判定。
+    pub inversion: Inversion,
+    /// 反転した後のグレー。反転しなかったときは `None` ([`Preparation::gray`] のまま)。
+    pub inverted_gray: Option<Image>,
+    /// 二値化の判定。
+    pub binarization: Binarization,
+    /// 二値の画像 (`u8` の 1 チャネル、0 が文字、255 が背景)。
+    pub binary: Image,
+    /// 書字方向の判定。
+    pub orientation: OrientationInfo,
+    /// 行の検出の各段の矩形。
+    pub layout: LayoutInfo,
+    /// 認識する行 (読む順)。
+    pub lines: Vec<PreparedLine>,
+}
+
+/// 暗い背景の反転の判定。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Inversion {
+    /// 反転の前のグレーの Otsu のしきい値 (この値以下が暗い側)。
+    pub threshold: u8,
+    /// しきい値以下の画素の割合。
+    pub dark_fraction: f64,
+    /// 反転したかどうか。
+    pub inverted: bool,
+}
+
+/// 二値化の判定。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Binarization {
+    /// (反転の後の) グレーの Otsu のしきい値。
+    pub threshold: u8,
+    /// Otsu で二値化したときの前景 (文字) の割合。
+    pub foreground_ratio: f32,
+    /// 使った二値化。
+    pub method: BinarizeMethod,
+}
+
+/// 二値化の方法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BinarizeMethod {
+    /// 画像全体の Otsu のしきい値。
+    Otsu,
+    /// Sauvola の局所的なしきい値 (Otsu の前景が 1% 未満か 60% 以上のとき)。
+    Sauvola,
+}
+
+/// ページの射影から見た書字方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Orientation {
+    /// 横書き。
+    Horizontal,
+    /// 縦書き。
+    Vertical,
+    /// どちらとも言えない (横書きとして読む)。
+    Mixed,
+}
+
+/// 書字方向の判定。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct OrientationInfo {
+    /// 行ごとの前景の数の鋭さ (分散 ÷ 平均²)。
+    pub row_sharpness: f64,
+    /// 列ごとの前景の数の鋭さ。
+    pub column_sharpness: f64,
+    /// 射影から判定した方向。
+    pub detected: Orientation,
+    /// ページが縦長 (高さが幅の 1.5 倍以上) か。縦書きはこのときだけ採る。
+    pub looks_vertical: bool,
+    /// 採った方向。
+    pub used: Orientation,
+}
+
+/// 行の検出の方法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LineMethod {
+    /// 行ごとの射影 (横書き)。
+    Projection,
+    /// 連結成分を縦の重なりでまとめる (射影で行が見つからないとき)。
+    Components,
+    /// 列ごとの射影 (縦書き)。
+    Columns,
+}
+
+/// 行の検出の各段の矩形。どれも読む順。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LayoutInfo {
+    /// 行の検出の方法。
+    pub method: LineMethod,
+    /// 検出した行。
+    pub detected: Vec<Rect>,
+    /// ルビを分けたときの、検出した行ごとの本文とルビ。分けないときは `None`。
+    pub ruby: Option<Vec<RubySplit>>,
+    /// ルビを分けた後の行 (本文の矩形)。
+    pub after_ruby: Vec<Rect>,
+    /// 1 字の離れた画を 1 つにまとめたか。
+    pub merged_strokes: bool,
+    /// まとめた後の行。
+    pub after_merge: Vec<Rect>,
+    /// 小さな記号のために枠の高さを残したか。
+    pub tiny_mark_frame: bool,
+    /// 枠を残した後の行。
+    pub after_tiny_mark: Vec<Rect>,
+    /// 行ごとに、左右の余白を切り詰めたか。
+    pub trimmed: Vec<bool>,
+    /// 認識する行。
+    pub lines: Vec<Rect>,
+}
+
+/// 1 行の本文とルビ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RubySplit {
+    /// 本文の矩形 (ルビが本文に当たらないときは行の矩形のまま)。
+    pub body: Rect,
+    /// ルビの矩形 (連結成分の番号の順)。
+    pub ruby: Vec<Rect>,
+}
+
+/// 認識する 1 行と、そのモデルの入力。
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PreparedLine {
+    /// 行の矩形 (入力の画像の座標)。
+    pub rect: Rect,
+    /// 書字方向。縦書きの行は 90° 回して横書きの入力にする。
+    pub direction: Direction,
+    /// ルビの矩形。
+    pub ruby: Vec<Rect>,
+    /// モデルの入力 (`[1, C, H, W]`)。通常は 1 つ、[`Mode::Accurate`](crate::Mode::Accurate) では
+    /// 元のグレー・画を太らせたもの・細らせたものの 3 つ。
+    pub inputs: Vec<Tensor>,
+    /// 入力の中の、行の画像が占める幅 (右はモデルの埋め草)。
+    pub content_width: usize,
+}
+
+/// 1 行の認識の記録。
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct LineTrace {
+    /// モデルの出力 (入力ごと、`[1, T, C]`)。
+    pub outputs: Vec<Tensor>,
+    /// 出力ごとの復号。
+    pub decodes: Vec<DecodeTrace>,
+    /// 複数の入力の票。入力が 1 つのときは `None`。
+    pub vote: Option<Vote>,
+    /// 票で選んだ文字列と確信度 (入力が 1 つならその復号)。
+    pub voted: Decoded,
+    /// 単語の間の空白の復元。
+    pub spaces: Spaces,
+    /// 小書きの仮名の補正。
+    pub small_kana: SmallKana,
+    /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ)。
+    pub line: TextLine,
+}
+
+/// 1 つの出力の復号。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DecodeTrace {
+    /// 貪欲な復号 (フレームごとの最大のクラス)。
+    pub greedy: Decoded,
+    /// 貪欲な復号の文字の位置 (フレーム)。
+    pub spans: Vec<Span>,
+    /// 貪欲な復号が空白だけのときの、フレームを通した集計。試さなければ `None`。
+    pub tla: Option<Decoded>,
+    /// 集計の結果を採ったか。
+    pub tla_used: bool,
+    /// 確信度が低いときのビーム探索。試さなければ `None`。
+    pub beam: Option<Decoded>,
+    /// ビーム探索の文字列を採ったか。
+    pub beam_used: bool,
+    /// この出力の結果。
+    pub result: Decoded,
+    /// 結果を出した復号。
+    pub decoder: Decoder,
+}
+
+/// 文字列と確信度。
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct Decoded {
+    /// 文字列。
+    pub text: String,
+    /// 確信度。
+    pub confidence: f32,
+}
+
+impl Decoded {
+    pub(crate) fn new(text: String, confidence: f32) -> Decoded {
+        Decoded { text, confidence }
+    }
+}
+
+/// 1 文字が占めるフレームの区間 `[start, end)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Span {
+    /// 文字 (クラスの文字列の先頭の文字)。
+    pub character: char,
+    /// 最初のフレーム。
+    pub start: usize,
+    /// 最後のフレームの次。
+    pub end: usize,
+}
+
+/// 結果を出した復号。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Decoder {
+    /// 出力が空 (フレームかクラスが 0)。
+    None,
+    /// 貪欲な復号。
+    Greedy,
+    /// フレームを通した集計。
+    Tla,
+    /// ビーム探索。
+    Beam,
+}
+
+/// 複数の入力の票。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Vote {
+    /// 選んだ文字列。
+    pub winner: String,
+    /// その文字列の票の数。
+    pub votes: usize,
+    /// どの文字列も 2 票に届かず、元のグレーの入力の結果を採ったか。
+    pub fallback_to_original: bool,
+}
+
+/// 単語の間の空白の復元。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Spaces {
+    /// 復元を試したか (英数字が 2 字以上あるとき)。
+    pub checked: bool,
+    /// 文字の位置に使った入力の番号。
+    pub variant: Option<usize>,
+    /// 復元の前の文字列。
+    pub before: String,
+    /// 復元の後の文字列。
+    pub after: String,
+}
+
+/// 小書きの仮名の補正。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SmallKana {
+    /// 1 文字の行の、ページの高さに対する行の中心の位置。1 文字でなければ `None`。
+    pub center: Option<f32>,
+    /// 小書きに直したか。
+    pub corrected: bool,
+}
