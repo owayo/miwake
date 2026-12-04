@@ -1,0 +1,21 @@
+[package]
+name = "miwake-ruby"
+description = "Ruby bindings for miwake"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "miwake"
+crate-type = ["cdylib"]
+
+[dependencies]
+magnus.workspace = true
+miwake.workspace = true
+rb-sys = { workspace = true, features = ["stable-api-compiled-fallback"] }
+
+[lints]
+workspace = true

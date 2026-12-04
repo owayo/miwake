@@ -1,0 +1,20 @@
+[package]
+name = "miwake-python"
+description = "Python bindings for miwake"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_miwake"
+crate-type = ["cdylib"]
+
+[dependencies]
+miwake.workspace = true
+pyo3 = { workspace = true, features = ["abi3-py311"] }
+
+[lints]
+workspace = true

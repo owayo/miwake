@@ -1,0 +1,281 @@
+//! スコアの計算。すべての経路 (基準実装・直接計算・枝刈り) がここの関数でスコアを出す。
+//!
+//! 整数の画像では、積和 P と窓の和 S・二乗和 Q を整数で求め、ここで決まった順の演算で `f64` にする。
+//! IEEE 754 の四則と平方根は正しく丸められるので、どの CPU でも同じビット列になる。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::metric::Metric;
+
+/// 照合に使うチャネルの最大数 (RGB の 3。アルファは照合しない)。
+pub(crate) const MAX_C: usize = 4;
+
+/// テンプレートの統計 (整数の画像)。
+#[derive(Clone, Debug)]
+pub(crate) struct TStats {
+    /// 照合するチャネルの数。
+    pub c: usize,
+    /// 照合する画素の数 (マスクの内側)。
+    pub m: u64,
+    /// チャネルごとの和。
+    pub s: [u64; MAX_C],
+    /// チャネルごとの二乗和。
+    pub q: [u64; MAX_C],
+    /// 二乗和の全チャネルの合計。
+    pub q_total: u64,
+    /// zncc の分母のテンプレート側 `Σ_c (m Q_c - S_c²)`。
+    pub dt: i128,
+    /// サンプルの最大値 (255 か 65535)。
+    pub max: u64,
+}
+
+impl TStats {
+    pub(crate) fn new(c: usize, m: u64, s: [u64; MAX_C], q: [u64; MAX_C], max: u64) -> TStats {
+        let mi = m as i128;
+        let mut dt = 0i128;
+        let mut q_total = 0u64;
+        for k in 0..c {
+            dt += mi * q[k] as i128 - (s[k] as i128) * (s[k] as i128);
+            q_total += q[k];
+        }
+        TStats {
+            c,
+            m,
+            s,
+            q,
+            q_total,
+            dt,
+            max,
+        }
+    }
+}
+
+/// zncc を整数の分子 `a` と分母の 2 つの因子から出す。窓の分散が 0 なら 0。
+///
+/// `di` と `dt` を固定すると `a` について単調なので、`a` の上限を渡せばスコアの上限になる。
+#[inline]
+pub(crate) fn zncc_from(a: i128, di: i128, dt: i128) -> f64 {
+    if di <= 0 || dt <= 0 {
+        return 0.0;
+    }
+    let den = ((di as f64) * (dt as f64)).sqrt();
+    (a as f64 / den).clamp(-1.0, 1.0)
+}
+
+/// ncc を積和と二乗和から出す。分母が 0 なら 0。
+#[inline]
+pub(crate) fn ncc_from(p: u64, qi: u64, qt: u64) -> f64 {
+    let den = ((qi as f64) * (qt as f64)).sqrt();
+    if den == 0.0 {
+        return 0.0;
+    }
+    (p as f64 / den).clamp(0.0, 1.0)
+}
+
+/// 積和の指標のスコア (整数の画像)。
+#[inline]
+pub(crate) fn corr_score(
+    metric: Metric,
+    p: u64,
+    s: &[u64; MAX_C],
+    q: &[u64; MAX_C],
+    t: &TStats,
+) -> f64 {
+    let c = t.c;
+    match metric {
+        Metric::Zncc | Metric::Ccoeff => {
+            let m = t.m as i128;
+            let mut a = m * p as i128;
+            let mut di = 0i128;
+            for k in 0..c {
+                let sk = s[k] as i128;
+                a -= sk * t.s[k] as i128;
+                di += m * q[k] as i128 - sk * sk;
+            }
+            if metric == Metric::Zncc {
+                zncc_from(a, di, t.dt)
+            } else {
+                a as f64 / t.m as f64
+            }
+        }
+        Metric::Ncc => ncc_from(p, q[..c].iter().sum(), t.q_total),
+        Metric::Ssd => ssd_from(p, q[..c].iter().sum(), t.q_total) as f64,
+        Metric::SsdNormed => {
+            let qi: u64 = q[..c].iter().sum();
+            ssd_normed_from(ssd_from(p, qi, t.q_total), qi, t.q_total)
+        }
+        Metric::Ccorr => p as f64,
+        Metric::Sad | Metric::SadNormed | Metric::Exact => {
+            unreachable!("not a correlation metric")
+        }
+    }
+}
+
+/// 差の二乗和 `Q_I - 2P + Q_T` (整数)。
+#[inline]
+pub(crate) fn ssd_from(p: u64, qi: u64, qt: u64) -> u128 {
+    (qi as u128 + qt as u128) - 2 * p as u128
+}
+
+/// `ssd / sqrt(Q_I Q_T)`。分母が 0 なら 1 (OpenCV と同じ)。
+#[inline]
+pub(crate) fn ssd_normed_from(ssd: u128, qi: u64, qt: u64) -> f64 {
+    let den = ((qi as f64) * (qt as f64)).sqrt();
+    if den == 0.0 {
+        return 1.0;
+    }
+    ssd as f64 / den
+}
+
+/// 差の絶対値の指標のスコア (整数の画像)。
+#[inline]
+pub(crate) fn sad_score(metric: Metric, sad: u64, t: &TStats) -> f64 {
+    match metric {
+        Metric::Sad => sad as f64,
+        Metric::SadNormed => 1.0 - sad as f64 / (t.max as f64 * t.m as f64 * t.c as f64),
+        _ => unreachable!("not an absolute-difference metric"),
+    }
+}
+
+/// テンプレートの統計 (`f32` の画像)。
+#[derive(Clone, Debug)]
+pub(crate) struct TStatsF {
+    pub c: usize,
+    pub m: f64,
+    /// チャネルごとの平均。
+    pub mean: [f64; MAX_C],
+    /// 平均を引いた二乗和の合計。
+    pub var_sum: f64,
+    /// 二乗和の合計。
+    pub q_total: f64,
+}
+
+/// `f32` の画像の 1 位置の統計。平均を先に引いて桁落ちを避ける。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WStatsF {
+    /// 積和。
+    pub p: f64,
+    /// 平均を引いた積和 `Σ (I - μ_I)(T - μ_T)`。
+    pub a: f64,
+    /// 平均を引いた二乗和。
+    pub var_sum: f64,
+    /// 二乗和。
+    pub q_total: f64,
+    /// 差の二乗和。
+    pub ssd: f64,
+    /// 差の絶対値の和。
+    pub sad: f64,
+    /// 差の絶対値の最大。
+    pub max_abs: f64,
+}
+
+/// `f32` の画像のスコア。
+pub(crate) fn float_score(metric: Metric, w: &WStatsF, t: &TStatsF, tolerance: f64) -> f64 {
+    match metric {
+        Metric::Zncc => {
+            let den = (w.var_sum * t.var_sum).sqrt();
+            if den > 0.0 && w.var_sum > 0.0 {
+                (w.a / den).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        Metric::Ncc => {
+            let den = (w.q_total * t.q_total).sqrt();
+            if den > 0.0 { (w.p / den).clamp(0.0, 1.0) } else { 0.0 }
+        }
+        Metric::Ssd => w.ssd,
+        Metric::SsdNormed => {
+            let den = (w.q_total * t.q_total).sqrt();
+            if den > 0.0 { w.ssd / den } else { 1.0 }
+        }
+        Metric::Ccorr => w.p,
+        Metric::Ccoeff => w.a,
+        Metric::Sad => w.sad,
+        Metric::SadNormed => 1.0 - w.sad / (t.m * t.c as f64),
+        Metric::Exact => {
+            if w.max_abs <= tolerance {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// 大きいほど良い向きにそろえた値 (キー)。小さいほど良い指標は符号を反転する。NaN は最悪にする。
+#[inline]
+pub(crate) fn key_of(metric: Metric, score: f64) -> f64 {
+    if score.is_nan() {
+        f64::NEG_INFINITY
+    } else if metric.higher_is_better() {
+        score
+    } else {
+        -score
+    }
+}
+
+/// キーの順序を保つ `u64` への写像。
+#[inline]
+fn encode(v: f64) -> u64 {
+    let b = v.to_bits();
+    if b >> 63 == 1 { !b } else { b | (1 << 63) }
+}
+
+#[inline]
+fn decode(e: u64) -> f64 {
+    if e >> 63 == 1 {
+        f64::from_bits(e & !(1 << 63))
+    } else {
+        f64::from_bits(!e)
+    }
+}
+
+/// スレッド間で共有する暫定の最良のキー。負の値も正しく比べる。
+pub(crate) struct AtomicKey(AtomicU64);
+
+impl AtomicKey {
+    pub(crate) fn new(v: f64) -> AtomicKey {
+        AtomicKey(AtomicU64::new(encode(v)))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> f64 {
+        decode(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn fetch_max(&self, v: f64) {
+        self.0.fetch_max(encode(v), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_key_orders_negative_values() {
+        let k = AtomicKey::new(f64::NEG_INFINITY);
+        for v in [-3.5, -0.0, -1e-300, 2.0, -7.0, 1.5] {
+            k.fetch_max(v);
+        }
+        assert_eq!(k.load(), 2.0);
+        let k = AtomicKey::new(-5.0);
+        k.fetch_max(-6.0);
+        assert_eq!(k.load(), -5.0);
+        k.fetch_max(-4.25);
+        assert_eq!(k.load(), -4.25);
+    }
+
+    #[test]
+    fn zncc_is_monotone_in_numerator() {
+        let (di, dt) = (12_345i128, 67_890i128);
+        let mut prev = f64::NEG_INFINITY;
+        for a in -30_000i128..30_000 {
+            let s = zncc_from(a, di, dt);
+            assert!(s >= prev);
+            prev = s;
+        }
+    }
+}

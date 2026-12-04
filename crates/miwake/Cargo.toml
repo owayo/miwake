@@ -1,0 +1,20 @@
+[package]
+name = "miwake"
+description = "Fast template matching and ImageMagick-style image processing in pure Rust"
+readme = "../../README.md"
+keywords = ["image", "template-matching", "opencv", "imagemagick", "ocr"]
+categories = ["multimedia::images", "computer-vision"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+miwake-codec.workspace = true
+miwake-core.workspace = true
+miwake-match.workspace = true
+miwake-ops.workspace = true
+
+[lints]
+workspace = true
