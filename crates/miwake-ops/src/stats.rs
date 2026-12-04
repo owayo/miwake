@@ -304,10 +304,7 @@ fn float_stats(img: &Image) -> Vec<ChannelStats> {
             t.sum += q.sum;
         }
     }
-    let means: Vec<f64> = total
-        .iter()
-        .map(|t| t.sum / t.count as f64)
-        .collect();
+    let means: Vec<f64> = total.iter().map(|t| t.sum / t.count as f64).collect();
     let squares = map_bands(img, |rows| {
         let mut s = vec![0.0f64; n];
         for y in rows {
@@ -357,7 +354,11 @@ fn float_median(img: &Image, c: usize) -> f64 {
     if !len.is_multiple_of(2) {
         return upper as f64;
     }
-    let lower = below.iter().copied().max_by(f32::total_cmp).unwrap_or(upper);
+    let lower = below
+        .iter()
+        .copied()
+        .max_by(f32::total_cmp)
+        .unwrap_or(upper);
     (lower as f64 + upper as f64) / 2.0
 }
 
@@ -394,15 +395,21 @@ mod tests {
 
     #[test]
     fn histogram_per_channel_u16_f32() {
-        let img = Image::from_fn_u8(3, 2, Layout::Bgra, |x, _, c| (x * 100 + c as u32) as u8).unwrap();
+        let img =
+            Image::from_fn_u8(3, 2, Layout::Bgra, |x, _, c| (x * 100 + c as u32) as u8).unwrap();
         let h = histogram(&testutil::strided(&img), 256).unwrap();
         assert_eq!(h.counts.len(), 4);
         assert_eq!(h.counts[2][202], 2);
         assert_eq!(h.counts[3][3], 2);
         // u16 の 256 ビンは v × 256 / 65535 の切り捨て (255 は 0 番、257 は 1 番)
-        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| [0, 255, 257, 65535][x as usize]);
+        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| {
+            [0, 255, 257, 65535][x as usize]
+        });
         let h = histogram(&u, 256).unwrap();
-        assert_eq!((h.counts[0][0], h.counts[0][1], h.counts[0][255]), (2, 1, 1));
+        assert_eq!(
+            (h.counts[0][0], h.counts[0][1], h.counts[0][255]),
+            (2, 1, 1)
+        );
         let f = testutil::from_fn_f32(7, 1, Layout::Gray, |x, _, _| {
             [-0.5, 0.0, 0.49, 0.5, 1.0, 2.0, f32::NAN][x as usize]
         });
@@ -420,24 +427,46 @@ mod tests {
         assert!((s.stddev - 125f64.sqrt() / 255.0).abs() < 1e-15);
         assert_eq!(s.median, 15.0 / 255.0);
         assert_eq!(stats(&gray(&[5, 1, 3])).unwrap()[0].median, 3.0 / 255.0);
-        let img = Image::from_fn_u8(2, 2, Layout::GrayA, |x, y, c| if c == 1 { 255 } else { (x + 2 * y) as u8 }).unwrap();
+        let img = Image::from_fn_u8(2, 2, Layout::GrayA, |x, y, c| {
+            if c == 1 { 255 } else { (x + 2 * y) as u8 }
+        })
+        .unwrap();
         let s = stats(&testutil::strided(&img)).unwrap();
-        assert_eq!(s[1], ChannelStats { min: 1.0, max: 1.0, mean: 1.0, stddev: 0.0, median: 1.0 });
+        assert_eq!(
+            s[1],
+            ChannelStats {
+                min: 1.0,
+                max: 1.0,
+                mean: 1.0,
+                stddev: 0.0,
+                median: 1.0
+            }
+        );
         assert_eq!(s[0].median, 1.5 / 255.0);
         let u = testutil::from_fn_u16(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
         let s = stats(&u).unwrap()[0];
-        assert_eq!((s.min, s.max, s.mean, s.stddev, s.median), (0.0, 1.0, 0.5, 0.5, 0.5));
+        assert_eq!(
+            (s.min, s.max, s.mean, s.stddev, s.median),
+            (0.0, 1.0, 0.5, 0.5, 0.5)
+        );
     }
 
     #[test]
     fn float_stats_skip_nan() {
-        let f = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| [f32::NAN, 1.0, 2.0, 4.0][x as usize]);
+        let f = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| {
+            [f32::NAN, 1.0, 2.0, 4.0][x as usize]
+        });
         let s = stats(&f).unwrap()[0];
         assert_eq!((s.min, s.max, s.median), (1.0, 4.0, 2.0));
         assert!((s.mean - 7.0 / 3.0).abs() < 1e-12);
-        let var = ((1.0f64 - 7.0 / 3.0).powi(2) + (2.0f64 - 7.0 / 3.0).powi(2) + (4.0f64 - 7.0 / 3.0).powi(2)) / 3.0;
+        let var = ((1.0f64 - 7.0 / 3.0).powi(2)
+            + (2.0f64 - 7.0 / 3.0).powi(2)
+            + (4.0f64 - 7.0 / 3.0).powi(2))
+            / 3.0;
         assert!((s.stddev - var.sqrt()).abs() < 1e-12);
-        let even = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| [3.0, -1.0, 2.0, 10.0][x as usize]);
+        let even = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| {
+            [3.0, -1.0, 2.0, 10.0][x as usize]
+        });
         assert_eq!(stats(&even).unwrap()[0].median, 2.5);
         let nan = testutil::from_fn_f32(2, 1, Layout::Gray, |_, _, _| f32::NAN);
         assert!(stats(&nan).unwrap()[0].mean.is_nan());
@@ -447,7 +476,8 @@ mod tests {
     fn large_results_do_not_depend_on_threads() {
         let img = noise_u8(1000, 1000, Layout::Rgb, 21);
         let one = testutil::with_threads(1, || (histogram(&img, 7).unwrap(), stats(&img).unwrap()));
-        let eight = testutil::with_threads(8, || (histogram(&img, 7).unwrap(), stats(&img).unwrap()));
+        let eight =
+            testutil::with_threads(8, || (histogram(&img, 7).unwrap(), stats(&img).unwrap()));
         assert_eq!(one, eight);
         let total: u64 = one.0.counts[1].iter().sum();
         assert_eq!(total, 1_000_000);

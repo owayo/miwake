@@ -13,6 +13,8 @@
 //! 対応していないサンプルの型は [`Error::UnsupportedFormat`](miwake_core::Error::UnsupportedFormat)
 //! で返す。
 
+#![warn(missing_docs)]
+
 mod channels;
 pub mod color;
 pub mod draw;

@@ -87,8 +87,7 @@ pub(crate) fn map_row<T: Sample>(
 /// 並べ替えも乗算の戻しも要らず、行が詰まっていれば借りる。
 pub(crate) fn packed_u8<'a>(img: &'a Image, order: &[usize]) -> Cow<'a, [u8]> {
     let alpha = premultiplied_alpha(img);
-    let identity =
-        order.len() == img.channels() && order.iter().enumerate().all(|(k, &i)| k == i);
+    let identity = order.len() == img.channels() && order.iter().enumerate().all(|(k, &i)| k == i);
     if identity
         && alpha.is_none()
         && let Some(bytes) = img.packed_bytes()

@@ -231,7 +231,9 @@ impl Sample for f32 {
 /// そのまま (メモリ上の順) 使う。それ以外の長さと、有限でない値はエラー。
 pub(crate) fn expand_color(values: &[f64], layout: Layout, what: &str) -> Result<Vec<f64>> {
     if let Some(v) = values.iter().find(|v| !v.is_finite()) {
-        return Err(Error::invalid(format!("{what} values must be finite (got {v})")));
+        return Err(Error::invalid(format!(
+            "{what} values must be finite (got {v})"
+        )));
     }
     let n = layout.channels();
     match values.len() {
@@ -366,7 +368,10 @@ mod tests {
             expand_color(&[0.5], Layout::Rgba, "fill").unwrap(),
             vec![0.5, 0.5, 0.5, 1.0]
         );
-        assert_eq!(expand_color(&[0.5], Layout::Gray, "fill").unwrap(), vec![0.5]);
+        assert_eq!(
+            expand_color(&[0.5], Layout::Gray, "fill").unwrap(),
+            vec![0.5]
+        );
         assert_eq!(
             expand_color(&[0.1, 0.2], Layout::GrayA, "fill").unwrap(),
             vec![0.1, 0.2]

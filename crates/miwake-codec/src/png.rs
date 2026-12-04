@@ -111,9 +111,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<(Image, u8)> 
     reader.finish().map_err(decode_error)?;
     if sample == SampleType::U16 {
         // PNG はビッグエンディアン
-        for px in buf.data_mut().chunks_exact_mut(2) {
-            let v = u16::from_be_bytes([px[0], px[1]]);
-            px.copy_from_slice(&v.to_ne_bytes());
+        for px in buf.data_mut().as_chunks_mut::<2>().0 {
+            *px = u16::from_be_bytes(*px).to_ne_bytes();
         }
     }
     let icc = reader.info().icc_profile.as_deref().map(Arc::from);

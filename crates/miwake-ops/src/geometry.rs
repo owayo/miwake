@@ -199,11 +199,7 @@ fn content_box_int<T: IntSample>(img: &Image, background: &[f64], fuzz: f64) -> 
         .collect();
     content_box(img, |y| {
         let row: &[T] = pixel::cast(img.row(y));
-        let is_background = |p: &[T]| {
-            p.iter()
-                .zip(&tables)
-                .all(|(v, t)| t[v.get() as usize])
-        };
+        let is_background = |p: &[T]| p.iter().zip(&tables).all(|(v, t)| t[v.get() as usize]);
         row_extent(row, n, is_background)
     })
 }
@@ -247,10 +243,7 @@ fn content_box(img: &Image, extent: impl Fn(u32) -> Option<(u32, u32)> + Sync) -
     let h = img.height();
     let bounds = if pixel::is_large(img.pixel_count()) {
         miwake_core::parallel::install(|| {
-            (0..h)
-                .into_par_iter()
-                .map(per_row)
-                .reduce(|| None, merge)
+            (0..h).into_par_iter().map(per_row).reduce(|| None, merge)
         })
     } else {
         (0..h).map(per_row).fold(None, merge)
@@ -459,8 +452,10 @@ mod tests {
 
     #[test]
     fn pad_2d_and_fill_rules() {
-        let img = Image::from_fn_u8(2, 2, Layout::Rgba, |x, y, c| (10 * (y * 2 + x) + c as u32) as u8)
-            .unwrap();
+        let img = Image::from_fn_u8(2, 2, Layout::Rgba, |x, y, c| {
+            (10 * (y * 2 + x) + c as u32) as u8
+        })
+        .unwrap();
         let p = pad(&img, 1, 1, 0, 0, PadMode::Constant, &[1.0]).unwrap();
         assert_eq!((p.width(), p.height()), (3, 3));
         // 長さ 1 の fill はアルファを 1 にする
@@ -475,7 +470,11 @@ mod tests {
         assert_eq!(&edge.row(0)[..4], &img.row(0)[..4]);
         assert_eq!(&edge.row(5)[12..16], &img.row(1)[4..8]);
         // 余白が無ければそのまま
-        assert!(pad(&img, 0, 0, 0, 0, PadMode::Constant, &[0.0]).unwrap().same_pixels(&img));
+        assert!(
+            pad(&img, 0, 0, 0, 0, PadMode::Constant, &[0.0])
+                .unwrap()
+                .same_pixels(&img)
+        );
         assert!(pad(&img, u32::MAX, 0, 0, 0, PadMode::Edge, &[]).is_err());
     }
 
@@ -506,7 +505,8 @@ mod tests {
 
     #[test]
     fn pad_u16_and_f32() {
-        let img = testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| (x * 1000 + c as u32) as u16);
+        let img =
+            testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| (x * 1000 + c as u32) as u16);
         let p = pad(&img, 1, 0, 0, 0, PadMode::Constant, &[0.5]).unwrap();
         assert_eq!(p.row_u16(0), &[32768, 65535, 0, 1, 1000, 1001]);
         let f = testutil::from_fn_f32(1, 1, Layout::Gray, |_, _, _| 0.25);
@@ -543,18 +543,35 @@ mod tests {
     fn trim_alpha_and_float() {
         // 色は同じでもアルファが違えば背景ではない
         let img = Image::from_fn_u8(4, 3, Layout::Rgba, |x, y, c| {
-            if c == 3 && x == 2 && y == 1 { 0 } else if c == 3 { 255 } else { 10 }
+            if c == 3 && x == 2 && y == 1 {
+                0
+            } else if c == 3 {
+                255
+            } else {
+                10
+            }
         })
         .unwrap();
         let (_, r) = trim(&img, 0.0, None).unwrap();
         assert_eq!(r, Rect::new(2, 1, 1, 1));
         let f = testutil::from_fn_f32(5, 4, Layout::Gray, |x, y, _| {
-            if (x, y) == (1, 2) { 0.5 } else if (x, y) == (3, 0) { f32::NAN } else { 0.0 }
+            if (x, y) == (1, 2) {
+                0.5
+            } else if (x, y) == (3, 0) {
+                f32::NAN
+            } else {
+                0.0
+            }
         });
         let (t, r) = trim(&f, 0.1, None).unwrap();
         assert_eq!(r, Rect::new(1, 0, 3, 3));
         assert_eq!(t.row_f32(2), &[0.5, 0.0, 0.0]);
-        let u = testutil::from_fn_u16(3, 3, Layout::Gray, |x, y, _| if (x, y) == (2, 2) { 300 } else { 0 });
+        let u = testutil::from_fn_u16(
+            3,
+            3,
+            Layout::Gray,
+            |x, y, _| if (x, y) == (2, 2) { 300 } else { 0 },
+        );
         let (_, r) = trim(&u, 0.0, None).unwrap();
         assert_eq!(r, Rect::new(2, 2, 1, 1));
         let (_, r) = trim(&u, 300.0 / 65535.0, None).unwrap();
@@ -583,7 +600,9 @@ mod tests {
         let imgs = [
             noise_u8(13, 7, Layout::Rgb, 2),
             testutil::noise_u16(9, 11, Layout::Bgra, 3),
-            testutil::from_fn_f32(6, 5, Layout::GrayA, |x, y, c| x as f32 * 0.1 - y as f32 + c as f32),
+            testutil::from_fn_f32(6, 5, Layout::GrayA, |x, y, c| {
+                x as f32 * 0.1 - y as f32 + c as f32
+            }),
             noise_u8(70, 130, Layout::GrayA, 4),
         ];
         for img in &imgs {

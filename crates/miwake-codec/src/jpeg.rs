@@ -44,6 +44,7 @@ struct Head {
 
 /// ヘッダを読む。大きさの上限は JPEG の最大 (65535) にしておき、miwake の上限は呼び出し側で確かめる。
 fn read_head(bytes: &[u8]) -> Result<Head> {
+    check_frame_type(bytes)?;
     let mut d = decoder(bytes, ColorSpace::RGB, MAX_SIDE, MAX_SIDE);
     d.decode_headers().map_err(decode_error)?;
     let info = d
@@ -59,6 +60,62 @@ fn read_head(bytes: &[u8]) -> Result<Head> {
         icc: d.icc_profile(),
         orientation: d.exif().map_or(1, |e| exif::orientation(e)),
     })
+}
+
+/// 最初のフレームヘッダ (SOFn) の符号化の方式と精度を確かめる。
+///
+/// zune-jpeg が読めるのは 8 ビットのハフマン符号 (SOF0〜SOF2) だけ。算術符号・可逆・階層や
+/// 12 ビットの JPEG は、壊れたファイルではないので [`Error::UnsupportedFormat`] にする
+/// (zune-jpeg はこれらを形式の誤りとして返す)。SOFn が見つからなければ何もしない。
+fn check_frame_type(bytes: &[u8]) -> Result<()> {
+    let mut i = 2;
+    while let Some(&b) = bytes.get(i) {
+        if b != 0xFF {
+            i += 1;
+            continue;
+        }
+        while bytes.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let Some(&marker) = bytes.get(i) else {
+            break;
+        };
+        i += 1;
+        match marker {
+            // 長さを持たないマーカー
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // SOS や EOI より後ろにフレームヘッダは来ない
+            0xD9 | 0xDA => break,
+            // SOFn (DHT・JPG・DAC を除く)
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                if marker > 0xC2 {
+                    return Err(Error::unsupported(format!(
+                        "JPEG coding process SOF{} (arithmetic, lossless or hierarchical) is not supported",
+                        marker - 0xC0
+                    )));
+                }
+                // 長さ (2 バイト) の後ろが精度
+                if let Some(&precision) = bytes.get(i + 2)
+                    && precision != 8
+                {
+                    return Err(Error::unsupported(format!(
+                        "{precision}-bit JPEG is not supported (only 8-bit)"
+                    )));
+                }
+                break;
+            }
+            _ => {}
+        }
+        let Some(len) = bytes.get(i..i + 2) else {
+            break;
+        };
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        if len < 2 {
+            break;
+        }
+        i += len;
+    }
+    Ok(())
 }
 
 /// 復号の段取り。
@@ -142,12 +199,16 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<(Image, u8)> 
     let image = if plan.to_gray {
         let mut rgb = vec![0u8; size];
         d.decode_into(&mut rgb).map_err(decode_error)?;
-        let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::U8, Layout::Gray))?;
+        let mut buf = ImageBuf::new(
+            width,
+            height,
+            PixelFormat::new(SampleType::U8, Layout::Gray),
+        )?;
         if buf.data().len() * 3 != size {
             return Err(Error::internal("JPEG output buffer size mismatch"));
         }
-        for (g, p) in buf.data_mut().iter_mut().zip(rgb.chunks_exact(3)) {
-            *g = luma(p[0], p[1], p[2]);
+        for (g, &[r, gr, b]) in buf.data_mut().iter_mut().zip(rgb.as_chunks::<3>().0) {
+            *g = luma(r, gr, b);
         }
         buf.into_image()
     } else {
@@ -352,7 +413,9 @@ mod tests {
         let mut v = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD9, 0x00, 0x00];
         assert!(!has_eoi(&v));
         // SOS と、FF00・RST を含む符号化されたデータ
-        v.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD3, 0x56]);
+        v.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD3, 0x56,
+        ]);
         assert!(!has_eoi(&v));
         v.extend_from_slice(&[0xFF, 0xFF, 0xD9]);
         assert!(has_eoi(&v));

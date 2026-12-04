@@ -2,7 +2,7 @@
 //!
 //! 読み込みは信頼できない入力を前提にする。壊れたファイルや途中で切れたファイルは、
 //! パニックせずに [`Error::Decode`] を返す。画素のバッファを確保する前に、ヘッダの幅と高さを
-//! 画素数の上限 ([`DecodeOptions::limit_pixels`]、無ければ [`limits::max_pixels`]) で確かめる。
+//! 画素数の上限 ([`limits::max_pixels`] と [`DecodeOptions::limit_pixels`]) で確かめる。
 //!
 //! 形式はファイルの中身 (先頭のバイト列) で判定し、拡張子は見ない。
 //! 書き出しでは、画像の ICC プロファイルを埋め込む。
@@ -138,7 +138,8 @@ pub struct ImageInfo {
 pub struct DecodeOptions {
     /// JPEG を輝度だけ復号し、`Gray` で返す。ほかの形式では無視する。
     pub gray: bool,
-    /// 画素数の上限。`None` なら [`limits::max_pixels`]。
+    /// 画素数の上限。全体の上限 ([`limits::max_pixels`]) に加えて確かめるので、
+    /// 全体の上限より緩めることはできない。`None` なら全体の上限だけ。
     pub limit_pixels: Option<u64>,
 }
 

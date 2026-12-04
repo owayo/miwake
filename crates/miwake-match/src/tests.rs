@@ -5,11 +5,12 @@
 
 use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType, simd};
 
-use crate::bound::BlockPlan;
+use crate::bound::{BlockPlan, BoundScratch};
+use crate::kernels::Kernels;
 use crate::prep::Prepared;
 use crate::reference;
-use crate::score::key_of;
-use crate::window::WindowSums;
+use crate::score::{corr_score, key_of};
+use crate::window::RowSums;
 use crate::*;
 
 struct Rng(u64);
@@ -477,10 +478,16 @@ fn score_map_matches_reference_bits() {
     }
 }
 
-/// 全位置で `P ≤ P_hi` を確かめる (0・1・255 の画像、いろいろなブロックとマスク)。
+/// 全位置で `P ≤ P_hi` を確かめ、上界のキーが `corr_score` と同じビット列になることを確かめる
+/// (0・1・255 の画像、いろいろなブロックとマスク、タイルの位置、両方のカーネル)。
 #[test]
 fn bound_is_an_upper_bound_everywhere() {
     let mut rng = Rng(2024);
+    let corr: Vec<Metric> = Metric::ALL
+        .into_iter()
+        .filter(|m| m.is_correlation())
+        .collect();
+    let kernel_sets = [Kernels::select(), Kernels::scalar()];
     for case in 0..60 {
         let kind = [Kind::Ternary, Kind::Noise, Kind::Flat][case % 3];
         let layout = [Layout::Gray, Layout::Rgb, Layout::Bgra][case % 3];
@@ -502,28 +509,45 @@ fn bound_is_an_upper_bound_everywhere() {
             continue;
         };
         let (nx, ny) = ((w - tw + 1) as usize, (h - th + 1) as usize);
-        let mut sums = WindowSums::default();
-        sums.compute::<u8>(&img, &prep, 0, 0, nx, ny);
+        let tiles = [(0, 0, nx, ny), (nx / 3, ny / 3, nx - nx / 3, ny - ny / 3)];
         for mb in 1..=6usize {
             let plan = BlockPlan::new(&prep, mb);
-            let mut scr = Default::default();
-            let mut p_hi = Vec::new();
-            plan.tile_p_hi(&img, &prep, &sums, 0, 0, nx, ny, &mut scr, &mut p_hi);
-            for y in 0..ny {
-                for x in 0..nx {
-                    let mut p = 0u64;
-                    for ty in 0..prep.h {
-                        let row = img.row((y + ty) as u32);
-                        for i in 0..prep.row_len() {
-                            p += row[x * prep.cpp + i] as u64
-                                * prep.t8[ty * prep.row_len() + i] as u64;
+            for (ki, ks) in kernel_sets.iter().enumerate() {
+                let metric = corr[(case + mb + ki) % corr.len()];
+                for &(xs, ys, tw, th) in &tiles {
+                    let mut sums = RowSums::default();
+                    let mut scr = BoundScratch::default();
+                    sums.start::<u8>(&img, &prep, xs, ys, tw);
+                    plan.start(&img, &prep, &mut scr, xs, ys, tw);
+                    for y in ys..ys + th {
+                        sums.row::<u8>(&img, &prep, y);
+                        plan.row(&img, &prep, metric, &mut scr, y, &sums, ks.taps, ks.keys);
+                        for xx in 0..tw {
+                            let x = xs + xx;
+                            let mut p = 0u64;
+                            for ty in 0..prep.h {
+                                let row = img.row((y + ty) as u32);
+                                for i in 0..prep.row_len() {
+                                    p += row[x * prep.cpp + i] as u64
+                                        * prep.t8[ty * prep.row_len() + i] as u64;
+                                }
+                            }
+                            let p_hi = scr.work.p_hi[xx];
+                            assert!(
+                                p as f64 <= p_hi,
+                                "case={case} mb={mb} ({x},{y}) p={p} hi={p_hi}"
+                            );
+                            let (s, q) = sums.at(prep.c(), xx);
+                            let want =
+                                key_of(metric, corr_score(metric, p_hi as u64, &s, &q, &prep.ts));
+                            assert_eq!(
+                                scr.work.key[xx].to_bits(),
+                                want.to_bits(),
+                                "case={case} mb={mb} {metric:?} ({x},{y}) {} vs {want}",
+                                scr.work.key[xx]
+                            );
                         }
                     }
-                    assert!(
-                        p <= p_hi[y * nx + x],
-                        "case={case} mb={mb} ({x},{y}) p={p} hi={}",
-                        p_hi[y * nx + x]
-                    );
                 }
             }
         }
@@ -540,11 +564,12 @@ fn window_sums_match_direct_sums() {
         let (nx, ny) = (18usize, 15usize);
         // タイルを位置の途中から始める
         let (xs, ys, tw, th) = (3usize, 2usize, nx - 5, ny - 4);
-        let mut sums = WindowSums::default();
-        sums.compute::<u8>(&img, &prep, xs, ys, tw, th);
+        let mut sums = RowSums::default();
+        sums.start::<u8>(&img, &prep, xs, ys, tw);
         for yy in 0..th {
+            sums.row::<u8>(&img, &prep, ys + yy);
             for xx in 0..tw {
-                let (s, q) = sums.at(3, yy * tw + xx);
+                let (s, q) = sums.at(3, xx);
                 let mut ws = [0u64; 3];
                 let mut wq = [0u64; 3];
                 for ty in 0..prep.h {

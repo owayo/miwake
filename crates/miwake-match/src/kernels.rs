@@ -8,6 +8,8 @@
 
 use miwake_core::simd::{self, SimdLevel};
 
+use crate::bound;
+
 /// 窓とテンプレート (`u8`)。
 #[derive(Clone, Copy)]
 pub(crate) struct Win<'a> {
@@ -54,6 +56,10 @@ pub(crate) struct Kernels {
     pub dot_win: DotWinFn,
     pub sad_win: SadWinFn,
     pub within_win: WithinWinFn,
+    /// 枝刈りの上界の積和 ([`crate::bound`])。
+    pub taps: bound::TapFn,
+    /// 枝刈りの上界とキー ([`crate::bound`])。
+    pub keys: bound::KeysFn,
     pub level: SimdLevel,
 }
 
@@ -61,11 +67,16 @@ impl Kernels {
     pub(crate) fn select() -> Kernels {
         let level = simd::level();
         #[cfg(target_arch = "x86_64")]
-        if matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512) && std::arch::is_x86_feature_detected!("avx2") {
+        if matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512)
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            let fma = std::arch::is_x86_feature_detected!("fma");
             return Kernels {
                 dot_win: x86::dot_win,
                 sad_win: x86::sad_win,
                 within_win: x86::within_win,
+                taps: if fma { bound::x86::taps } else { bound::taps_scalar },
+                keys: if fma { bound::x86::keys } else { bound::keys_scalar },
                 level: SimdLevel::Avx2,
             };
         }
@@ -77,6 +88,8 @@ impl Kernels {
             dot_win: dot_win_scalar,
             sad_win: sad_win_scalar,
             within_win: within_win_scalar,
+            taps: bound::taps_scalar,
+            keys: bound::keys_scalar,
             level: SimdLevel::Scalar,
         }
     }

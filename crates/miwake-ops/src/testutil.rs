@@ -21,7 +21,10 @@ pub(crate) fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
 pub(crate) fn assert_thread_invariant(f: impl Fn() -> Image) {
     let one = with_threads(1, &f);
     let eight = with_threads(8, &f);
-    assert!(one.same_pixels(&eight), "results differ between 1 and 8 threads");
+    assert!(
+        one.same_pixels(&eight),
+        "results differ between 1 and 8 threads"
+    );
 }
 
 /// 画素ごとの関数から `u16` の画像を作る。
@@ -31,8 +34,7 @@ pub(crate) fn from_fn_u16(
     layout: Layout,
     f: impl Fn(u32, u32, usize) -> u16,
 ) -> Image {
-    let mut buf =
-        ImageBuf::new(width, height, PixelFormat::new(SampleType::U16, layout)).unwrap();
+    let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::U16, layout)).unwrap();
     let c = layout.channels();
     for y in 0..height {
         let row = buf.row_u16_mut(y);
@@ -52,8 +54,7 @@ pub(crate) fn from_fn_f32(
     layout: Layout,
     f: impl Fn(u32, u32, usize) -> f32,
 ) -> Image {
-    let mut buf =
-        ImageBuf::new(width, height, PixelFormat::new(SampleType::F32, layout)).unwrap();
+    let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::F32, layout)).unwrap();
     let c = layout.channels();
     for y in 0..height {
         let row = buf.row_f32_mut(y);

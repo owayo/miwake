@@ -62,8 +62,20 @@ mod tests {
 
     fn tiff(little: bool, tag: u16, ty: u16, value: u32) -> Vec<u8> {
         let mut v = Vec::new();
-        let u16b = |x: u16| if little { x.to_le_bytes() } else { x.to_be_bytes() };
-        let u32b = |x: u32| if little { x.to_le_bytes() } else { x.to_be_bytes() };
+        let u16b = |x: u16| {
+            if little {
+                x.to_le_bytes()
+            } else {
+                x.to_be_bytes()
+            }
+        };
+        let u32b = |x: u32| {
+            if little {
+                x.to_le_bytes()
+            } else {
+                x.to_be_bytes()
+            }
+        };
         v.extend_from_slice(if little { b"II" } else { b"MM" });
         v.extend_from_slice(&u16b(42));
         v.extend_from_slice(&u32b(8));

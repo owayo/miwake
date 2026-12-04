@@ -45,11 +45,6 @@ use crate::prep::Prepared;
 use crate::score::key_of;
 use crate::select::{Cand, nms};
 
-#[doc(hidden)]
-pub fn __prof_take() -> [u64; 4] {
-    std::array::from_fn(|i| engine::PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed))
-}
-
 pub use crate::metric::{Metric, Threshold};
 pub use crate::prep::MaskMode;
 

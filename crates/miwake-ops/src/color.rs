@@ -504,7 +504,13 @@ mod tests {
 
     #[test]
     fn gray_matches_opencv_integer_formula() {
-        let px = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [12, 200, 77], [255, 255, 255]];
+        let px = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [12, 200, 77],
+            [255, 255, 255],
+        ];
         for layout in [Layout::Rgb, Layout::Bgr] {
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt601).unwrap();
             assert_eq!(g.layout(), Layout::Gray);
@@ -548,9 +554,14 @@ mod tests {
 
     #[test]
     fn gray_u16_f32_and_gray_input() {
-        let img = testutil::from_fn_u16(3, 1, Layout::Bgr, |x, _, c| if c == 2 - x as usize { 65535 } else { 0 });
+        let img = testutil::from_fn_u16(3, 1, Layout::Bgr, |x, _, c| {
+            if c == 2 - x as usize { 65535 } else { 0 }
+        });
         // BGR で x=0 は R、x=1 は G、x=2 は B
-        assert_eq!(values_u16(&gray(&img, GrayWeights::Bt601).unwrap()), [19596, 38467, 7472]);
+        assert_eq!(
+            values_u16(&gray(&img, GrayWeights::Bt601).unwrap()),
+            [19596, 38467, 7472]
+        );
         let f = testutil::from_fn_f32(1, 1, Layout::Rgb, |_, _, c| [1.0, 0.5, 0.0][c]);
         let g = values_f32(&gray(&f, GrayWeights::Bt601).unwrap());
         assert!((g[0] - (0.299 + 0.5 * 0.587) as f32).abs() < 1e-6);
@@ -559,29 +570,56 @@ mod tests {
         // カラーの ICC は引き継がない
         let icc: Arc<[u8]> = Arc::from(vec![9u8]);
         let c = noise_u8(2, 2, Layout::Rgb, 1).with_icc_profile(Some(icc));
-        assert!(gray(&c, GrayWeights::Bt601).unwrap().icc_profile().is_none());
+        assert!(
+            gray(&c, GrayWeights::Bt601)
+                .unwrap()
+                .icc_profile()
+                .is_none()
+        );
         assert!(to_layout(&c, Layout::Bgr).unwrap().icc_profile().is_some());
     }
 
     #[test]
     fn layout_conversions() {
-        let img = Image::from_fn_u8(2, 1, Layout::Rgb, |x, _, c| (x * 10 + c as u32 + 1) as u8).unwrap();
-        assert_eq!(bytes(&to_layout(&img, Layout::Bgr).unwrap()), [3, 2, 1, 13, 12, 11]);
+        let img =
+            Image::from_fn_u8(2, 1, Layout::Rgb, |x, _, c| (x * 10 + c as u32 + 1) as u8).unwrap();
+        assert_eq!(
+            bytes(&to_layout(&img, Layout::Bgr).unwrap()),
+            [3, 2, 1, 13, 12, 11]
+        );
         let rgba = to_layout(&img, Layout::Rgba).unwrap();
         assert_eq!(bytes(&rgba), [1, 2, 3, 255, 11, 12, 13, 255]);
-        assert_eq!(bytes(&to_layout(&rgba, Layout::Bgra).unwrap()), [3, 2, 1, 255, 13, 12, 11, 255]);
+        assert_eq!(
+            bytes(&to_layout(&rgba, Layout::Bgra).unwrap()),
+            [3, 2, 1, 255, 13, 12, 11, 255]
+        );
         assert!(to_layout(&rgba, Layout::Rgb).unwrap().same_pixels(&img));
-        let g = Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| (x * 100 + c as u32 * 7) as u8).unwrap();
-        assert_eq!(bytes(&to_layout(&g, Layout::Bgra).unwrap()), [0, 0, 0, 7, 100, 100, 100, 107]);
-        assert_eq!(bytes(&to_layout(&g, Layout::Rgb).unwrap()), [0, 0, 0, 100, 100, 100]);
+        let g = Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| {
+            (x * 100 + c as u32 * 7) as u8
+        })
+        .unwrap();
+        assert_eq!(
+            bytes(&to_layout(&g, Layout::Bgra).unwrap()),
+            [0, 0, 0, 7, 100, 100, 100, 107]
+        );
+        assert_eq!(
+            bytes(&to_layout(&g, Layout::Rgb).unwrap()),
+            [0, 0, 0, 100, 100, 100]
+        );
         assert_eq!(bytes(&to_layout(&g, Layout::Gray).unwrap()), [0, 100]);
         let px = rgb_pixels(Layout::Bgra, &[[255, 0, 0]]);
         assert_eq!(bytes(&to_layout(&px, Layout::GrayA).unwrap()), [76, 200]);
         assert_eq!(bytes(&to_layout(&px, Layout::Gray).unwrap()), [76]);
         let u = testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| 5);
-        assert_eq!(values_u16(&to_layout(&u, Layout::Rgba).unwrap()), [5, 5, 5, 65535]);
+        assert_eq!(
+            values_u16(&to_layout(&u, Layout::Rgba).unwrap()),
+            [5, 5, 5, 65535]
+        );
         let f = testutil::from_fn_f32(1, 1, Layout::Rgb, |_, _, c| c as f32);
-        assert_eq!(values_f32(&to_layout(&f, Layout::Bgra).unwrap()), [2.0, 1.0, 0.0, 1.0]);
+        assert_eq!(
+            values_f32(&to_layout(&f, Layout::Bgra).unwrap()),
+            [2.0, 1.0, 0.0, 1.0]
+        );
         // 乗算済みの印は、アルファが残るときだけ残す
         let pm = noise_u8(2, 2, Layout::Rgba, 3).with_premultiplied(true);
         assert!(to_layout(&pm, Layout::Bgra).unwrap().format().premultiplied);
@@ -591,29 +629,52 @@ mod tests {
     #[test]
     fn premultiply_round_trip() {
         let img = Image::from_fn_u8(4, 1, Layout::Rgba, |x, _, c| {
-            [[255, 128, 0, 128], [100, 50, 25, 3], [9, 9, 9, 0], [77, 88, 99, 255]][x as usize][c]
+            [
+                [255, 128, 0, 128],
+                [100, 50, 25, 3],
+                [9, 9, 9, 0],
+                [77, 88, 99, 255],
+            ][x as usize][c]
         })
         .unwrap();
         let p = premultiply(&img).unwrap();
         assert!(p.format().premultiplied);
-        assert_eq!(bytes(&p), [128, 64, 0, 128, 1, 1, 0, 3, 0, 0, 0, 0, 77, 88, 99, 255]);
+        assert_eq!(
+            bytes(&p),
+            [128, 64, 0, 128, 1, 1, 0, 3, 0, 0, 0, 0, 77, 88, 99, 255]
+        );
         assert!(premultiply(&p).unwrap().same_pixels(&p));
         let u = unpremultiply(&p).unwrap();
         assert!(!u.format().premultiplied);
-        assert_eq!(bytes(&u), [255, 128, 0, 128, 85, 85, 0, 3, 0, 0, 0, 0, 77, 88, 99, 255]);
+        assert_eq!(
+            bytes(&u),
+            [255, 128, 0, 128, 85, 85, 0, 3, 0, 0, 0, 0, 77, 88, 99, 255]
+        );
         // 印の無い画像と、アルファの無い画像はそのまま
         assert!(unpremultiply(&img).unwrap().same_pixels(&img));
         let rgb = noise_u8(3, 3, Layout::Rgb, 1);
         assert!(premultiply(&rgb).unwrap().same_pixels(&rgb));
         // 不透明なら往復で変わらない
-        let opaque = Image::from_fn_u8(16, 16, Layout::GrayA, |x, y, c| if c == 1 { 255 } else { (x * 16 + y) as u8 }).unwrap();
-        assert!(unpremultiply(&premultiply(&opaque).unwrap()).unwrap().same_pixels(&opaque));
+        let opaque = Image::from_fn_u8(16, 16, Layout::GrayA, |x, y, c| {
+            if c == 1 { 255 } else { (x * 16 + y) as u8 }
+        })
+        .unwrap();
+        assert!(
+            unpremultiply(&premultiply(&opaque).unwrap())
+                .unwrap()
+                .same_pixels(&opaque)
+        );
         let u16img = testutil::from_fn_u16(1, 1, Layout::GrayA, |_, _, c| [65535, 32768][c]);
         assert_eq!(values_u16(&premultiply(&u16img).unwrap()), [32768, 32768]);
-        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| [[0.5, 0.5], [0.3, 0.0]][x as usize][c]);
+        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+            [[0.5, 0.5], [0.3, 0.0]][x as usize][c]
+        });
         let pf = premultiply(&f).unwrap();
         assert_eq!(values_f32(&pf), [0.25, 0.5, 0.0, 0.0]);
-        assert_eq!(values_f32(&unpremultiply(&pf).unwrap()), [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(
+            values_f32(&unpremultiply(&pf).unwrap()),
+            [0.5, 0.5, 0.0, 0.0]
+        );
     }
 
     #[test]
@@ -626,12 +687,23 @@ mod tests {
         let f = depth(&img, SampleType::F32).unwrap();
         assert_eq!(values_f32(&f)[51], 0.2);
         assert!(depth(&f, SampleType::U8).unwrap().same_pixels(&img));
-        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| [128, 129, 385, 386][x as usize]);
+        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| {
+            [128, 129, 385, 386][x as usize]
+        });
         assert_eq!(bytes(&depth(&u, SampleType::U8).unwrap()), [0, 1, 1, 2]);
-        let f = testutil::from_fn_f32(5, 1, Layout::Gray, |x, _, _| [0.5, -1.0, 2.0, f32::NAN, 0.6 / 255.0][x as usize]);
-        assert_eq!(bytes(&depth(&f, SampleType::U8).unwrap()), [128, 0, 255, 0, 1]);
+        let f = testutil::from_fn_f32(5, 1, Layout::Gray, |x, _, _| {
+            [0.5, -1.0, 2.0, f32::NAN, 0.6 / 255.0][x as usize]
+        });
+        assert_eq!(
+            bytes(&depth(&f, SampleType::U8).unwrap()),
+            [128, 0, 255, 0, 1]
+        );
         assert_eq!(values_u16(&depth(&f, SampleType::U16).unwrap())[0], 32768);
-        let fu = depth(&testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| 65535), SampleType::F32).unwrap();
+        let fu = depth(
+            &testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| 65535),
+            SampleType::F32,
+        )
+        .unwrap();
         assert_eq!(values_f32(&fu), [1.0]);
         assert!(depth(&img, SampleType::U8).unwrap().same_pixels(&img));
     }
@@ -648,16 +720,32 @@ mod tests {
             assert!(merge(&planes, layout).unwrap().same_pixels(&img));
         }
         let img = noise_u8(3, 2, Layout::Bgr, 1);
-        assert_eq!(bytes(&channel(&img, 2).unwrap()), bytes(&img).iter().skip(2).step_by(3).copied().collect::<Vec<_>>());
+        assert_eq!(
+            bytes(&channel(&img, 2).unwrap()),
+            bytes(&img)
+                .iter()
+                .skip(2)
+                .step_by(3)
+                .copied()
+                .collect::<Vec<_>>()
+        );
         assert!(channel(&img, 3).is_err());
         let planes = split(&img);
         assert!(merge(&planes[..2], Layout::Rgb).is_err());
-        assert!(merge(&[planes[0].clone(), planes[1].clone(), img.clone()], Layout::Rgb).is_err());
+        assert!(
+            merge(
+                &[planes[0].clone(), planes[1].clone(), img.clone()],
+                Layout::Rgb
+            )
+            .is_err()
+        );
         let small = noise_u8(2, 2, Layout::Gray, 1);
         assert!(merge(&[planes[0].clone(), planes[1].clone(), small], Layout::Rgb).is_err());
         let wide = depth(&planes[0], SampleType::U16).unwrap();
         assert!(merge(&[wide, planes[1].clone(), planes[2].clone()], Layout::Rgb).is_err());
-        let f = testutil::from_fn_f32(2, 2, Layout::Rgba, |x, y, c| (x + y) as f32 + c as f32 * 0.25);
+        let f = testutil::from_fn_f32(2, 2, Layout::Rgba, |x, y, c| {
+            (x + y) as f32 + c as f32 * 0.25
+        });
         assert!(merge(&split(&f), Layout::Rgba).unwrap().same_pixels(&f));
     }
 

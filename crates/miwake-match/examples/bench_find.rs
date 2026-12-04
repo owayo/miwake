@@ -80,18 +80,9 @@ fn main() {
                 threshold: Threshold::Value(0.9),
                 ..opts
             };
-            let _ = miwake_match::__prof_take();
             let t0 = Instant::now();
             let (ms, rep) = find_all_with_report(&img, &t, &opts).unwrap();
             let dt = t0.elapsed();
-            let p = miwake_match::__prof_take();
-            println!(
-                "  thread-ms: sums={:.1} p_hi={:.1} (box={:.1}) key={:.1}",
-                p[0] as f64 / 1e6,
-                p[1] as f64 / 1e6,
-                p[3] as f64 / 1e6,
-                p[2] as f64 / 1e6
-            );
             println!(
                 "find_all {:>9} {:>8.2} ms  hits={}  evaluated={} / {}",
                 rep.path.name(),

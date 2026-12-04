@@ -142,12 +142,8 @@ fn named_mask(names: NamedChannels, layout: Layout) -> Result<u8> {
     if names.is_empty() {
         return Err(Error::invalid("channel specification selects no channels"));
     }
-    let missing = |name: &str| {
-        Error::invalid(format!(
-            "a {} image has no {name} channel",
-            layout.name()
-        ))
-    };
+    let missing =
+        |name: &str| Error::invalid(format!("a {} image has no {name} channel", layout.name()));
     let mut mask = 0u8;
     let rgb = layout.rgb_indices();
     for (bit, k, name) in [

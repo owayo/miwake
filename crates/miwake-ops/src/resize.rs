@@ -10,12 +10,15 @@
 //! 横の結果は 7 ビットの余分な精度を持って縦に渡し、最後にだけ丸めて (最近接、ちょうど半分は
 //! 切り上げ) 0〜最大値に収める。積和の型は、重みから求めた値の上限に応じて `i32`、`i64`、
 //! `i128` から選ぶので、あふれない。結果は OS・CPU・スレッド数によらずビット単位で同じになる。
+//! 縦の畳み込みは入力の行を上から流しながら行い、途中の値はフィルタの台ほどの行数しか持たない
+//! (縦横比の極端な画像でも、使うメモリは出力の数行ぶんで済む)。
 //!
 //! 非乗算のアルファを持つ画像は、色にアルファを掛けた値 (整数では丸めない積 `c × a`) を
 //! 畳み込み、最後に色の積和をアルファの積和で割って戻す (丸めたアルファが 0 なら色は 0)。
 //! 透明な画素の色がにじまず、一様な画像は色もアルファも変わらない。乗算済みの印のある画像は
 //! そのまま畳み込む。
 
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
@@ -198,13 +201,14 @@ impl Default for ResizeOptions {
 /// エラー。出力の大きさが入力と同じなら、入力をそのまま (複製、[`Fit::Cover`] で切り出す
 /// ときは切り出したビュー) 返す。
 ///
-/// `linear` なら、色のチャネルを sRGB からリニアに直した `f32` で計算し、sRGB に戻す
+/// `linear` なら、色のチャネルを sRGB からリニアに直した浮動小数点で計算し、sRGB に戻す
 /// (アルファはそのまま。色空間の印が [`ColorSpace::Linear`] の画像と [`Filter::Nearest`] では
 /// 何もしない。印が `Unknown` の画像は sRGB とみなす)。整数の画像では、このときも結果は
 /// ビット単位で同じになる。乗算済みの画像は、いったん非乗算に戻して計算する。
 ///
 /// `f32` の画像は `f64` で積和を取り、結果を 0〜1 に収めない (Lanczos などのリンギングで
-/// わずかに範囲を外れることがある)。ICC プロファイルと色空間の印は引き継ぐ。
+/// わずかに範囲を外れることがある。非乗算のアルファを持つ画像では、アルファの積和がごく
+/// 小さい画素の色が大きく外れることもある)。ICC プロファイルと色空間の印は引き継ぐ。
 pub fn resize(img: &Image, opts: &ResizeOptions) -> Result<Image> {
     let target = target_for(img, opts)?;
     resample(img, target, opts.filter, opts.linear)
@@ -366,7 +370,8 @@ fn nearest(src: &Image, t: &Target, same_w: bool, same_h: bool, buf: &mut ImageB
         if same {
             i
         } else {
-            let v = (2 * (offset as u128 + i as u128) + 1) * src_len as u128 / (2 * virt_len as u128);
+            let v =
+                (2 * (offset as u128 + i as u128) + 1) * src_len as u128 / (2 * virt_len as u128);
             v.min(src_len as u128 - 1) as u32
         }
     };
@@ -379,15 +384,20 @@ fn nearest(src: &Image, t: &Target, same_w: bool, same_h: bool, buf: &mut ImageB
     let bpp = src.bytes_per_pixel();
     let stride = buf.stride();
     let parallel = is_large_job(src, buf);
-    pixel::for_each_band(buf, pixel::default_band_rows(t.out_w), parallel, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            gather(src.row(ys[y0 as usize + i]), &xs, out, bpp);
-        }
-    });
+    pixel::for_each_band(
+        buf,
+        pixel::default_band_rows(t.out_w),
+        parallel,
+        |y0, band| {
+            for (i, out) in band.chunks_exact_mut(stride).enumerate() {
+                pick_pixels(src.row(ys[y0 as usize + i]), &xs, out, bpp);
+            }
+        },
+    );
 }
 
 /// 行 `row` から、位置 `xs` の画素を順に集める。
-fn gather(row: &[u8], xs: &[u32], out: &mut [u8], bpp: usize) {
+fn pick_pixels(row: &[u8], xs: &[u32], out: &mut [u8], bpp: usize) {
     fn go<const N: usize>(row: &[u8], xs: &[u32], out: &mut [u8]) {
         let (row, _) = row.as_chunks::<N>();
         for (o, &x) in out.as_chunks_mut::<N>().0.iter_mut().zip(xs) {
@@ -415,13 +425,18 @@ fn is_large_job(src: &Image, buf: &ImageBuf) -> bool {
 }
 
 /// 1 つの軸の再標本化の重み。
+///
+/// 出力の位置 `i` は、入力の `[start[i], start[i] + taps[i])` (窓) を読む。窓の始まりと
+/// 終わりは、どちらも `i` について減らない (縦の畳み込みはこれを前提に入力の行を流す)。
 struct Weights<W> {
-    /// 出力の位置ごとの、最初のタップの入力の位置。
+    /// 出力の位置ごとの、窓の始まり。
     start: Vec<usize>,
-    /// 出力の位置ごとのタップの数。
+    /// 出力の位置ごとのタップの数 (1 以上)。
     taps: Vec<usize>,
-    /// 1 つの出力の位置が使える重みの数 (`w` の 1 区画の大きさ)。
+    /// タップの数の最大 (`w` の 1 区画の大きさ)。
     ksize: usize,
+    /// 縮小かどうか (入力のほうが長い)。
+    shrink: bool,
     /// 重み。出力の位置ごとに `ksize` 個 (使わない分は 0)。
     w: Vec<W>,
 }
@@ -430,19 +445,22 @@ impl<W> Weights<W> {
     /// 出力の位置 `[i0, i1)` が読む入力の範囲。
     fn span(&self, i0: usize, i1: usize) -> (usize, usize) {
         let lo = self.start[i0..i1].iter().copied().min().unwrap_or(0);
-        let hi = (i0..i1)
-            .map(|i| self.start[i] + self.taps[i])
-            .max()
-            .unwrap_or(lo);
+        let hi = (i0..i1).map(|i| self.end(i)).max().unwrap_or(lo);
         (lo, hi)
     }
 
-    /// 同じタップの位置で、重みだけを差し替える。
+    /// 出力の位置 `i` の窓の終わり (含まない)。
+    fn end(&self, i: usize) -> usize {
+        self.start[i] + self.taps[i]
+    }
+
+    /// 同じ窓で、重みだけを差し替える。
     fn with<V>(&self, w: Vec<V>) -> Weights<V> {
         Weights {
             start: self.start.clone(),
             taps: self.taps.clone(),
             ksize: self.ksize,
+            shrink: self.shrink,
             w,
         }
     }
@@ -467,41 +485,46 @@ impl Weights<f64> {
         let scale = src_len as f64 / virt_len as f64;
         let filterscale = scale.max(1.0);
         let support = filter.support() * filterscale;
-        let ksize = (support.ceil() as usize) * 2 + 1;
         let inv = 1.0 / filterscale;
+        let center = |i: usize| ((offset as u64 + i as u64) as f64 + 0.5) * scale;
         let count = count as usize;
+        let last = src_len as i64 - 1;
+        // 窓は Pillow と同じく、0.5 を足して 0 の方向に切り捨てる。丸めの誤差で空にならないよう
+        // 少なくとも 1 タップにする (どちらの端も単調に増えるまま)
         let mut start = Vec::with_capacity(count);
         let mut taps = Vec::with_capacity(count);
+        for i in 0..count {
+            let c = center(i);
+            let lo = ((c - support + 0.5) as i64).clamp(0, last);
+            let hi = ((c + support + 0.5) as i64).clamp(lo + 1, last + 1);
+            start.push(lo as usize);
+            taps.push((hi - lo) as usize);
+        }
+        let ksize = taps.iter().copied().max().unwrap_or(1);
         let mut w = vec![0.0f64; count * ksize];
         for (i, k) in w.chunks_exact_mut(ksize).enumerate() {
-            let center = ((offset as u64 + i as u64) as f64 + 0.5) * scale;
-            // Pillow と同じく、0.5 を足して 0 の方向に切り捨てる
-            let lo = ((center - support + 0.5) as i64).max(0) as usize;
-            let hi = ((center + support + 0.5) as i64).clamp(0, src_len as i64) as usize;
-            let n = hi.saturating_sub(lo).min(ksize);
+            let (lo, c) = (start[i], center(i));
+            let k = &mut k[..taps[i]];
             let mut sum = 0.0;
-            for (t, v) in k[..n].iter_mut().enumerate() {
-                *v = filter.kernel(((lo + t) as f64 - center + 0.5) * inv);
+            for (t, v) in k.iter_mut().enumerate() {
+                *v = filter.kernel(((lo + t) as f64 - c + 0.5) * inv);
                 sum += *v;
             }
-            if n > 0 && sum != 0.0 && sum.is_finite() {
-                for v in &mut k[..n] {
+            if sum != 0.0 && sum.is_finite() {
+                for v in k.iter_mut() {
                     *v /= sum;
                 }
-                start.push(lo);
-                taps.push(n);
             } else {
-                // 重みがすべて 0 (起きないはずだが): 中心を含む画素だけを取る
-                k.fill(0.0);
-                k[0] = 1.0;
-                start.push((center as usize).min(src_len as usize - 1));
-                taps.push(1);
+                // 重みの和が 0 (起きないはずだが): 窓の平均にする
+                let n = k.len() as f64;
+                k.fill(1.0 / n);
             }
         }
         Weights {
             start,
             taps,
             ksize,
+            shrink: src_len > virt_len,
             w,
         }
     }
@@ -566,8 +589,10 @@ trait Kernel: Sync {
 
 /// 出力のすべての行を計算する。
 ///
-/// 縦に畳み込むときは、出力の行の束ごとに、その束が読む入力の行だけを横に畳み込んでから
-/// 縦に畳み込む。束の境目の入力の行は両方の束で計算するが、各行の結果は束の切り方によらない。
+/// 縦に畳み込むときは、出力の行の束ごとに、その束が読む入力の行を上から順に横に畳み込みながら
+/// 縦に畳み込む (拡大は [`gather`]、縮小は [`scatter`])。どちらも途中の値はフィルタの台ほどの
+/// 行数しか持たないので、縦横比の極端な画像でも使うメモリは増えない。束の境目の入力の行は
+/// 両方の束で計算するが、各行の結果は束の切り方によらない。
 fn run<K: Kernel>(
     k: &K,
     src: &Image,
@@ -575,9 +600,7 @@ fn run<K: Kernel>(
     v: Option<&Weights<K::W>>,
     buf: &mut ImageBuf,
 ) {
-    let n = src.channels();
-    let in_len = src.width() as usize * n;
-    let out_len = buf.width() as usize * n;
+    let out_len = buf.width() as usize * src.channels();
     let stride = buf.stride();
     let parallel = is_large_job(src, buf);
     let Some(v) = v else {
@@ -587,7 +610,7 @@ fn run<K: Kernel>(
         };
         let rows = pixel::default_band_rows(buf.width());
         pixel::for_each_band(buf, rows, parallel, |y0, band| {
-            let mut load = vec![K::Value::default(); in_len];
+            let mut load = vec![K::Value::default(); src.width() as usize * src.channels()];
             let mut acc = vec![K::Acc::default(); out_len];
             for (i, out) in band.chunks_exact_mut(stride).enumerate() {
                 k.load(src.row(y0 + i as u32), &mut load);
@@ -600,34 +623,143 @@ fn run<K: Kernel>(
     let rows = vertical_band_rows(buf.height(), src.height(), parallel);
     let passes = if h.is_some() { 2 } else { 1 };
     pixel::for_each_band(buf, rows, parallel, |y0, band| {
-        let count = band.len() / stride;
-        let (s0, s1) = v.span(y0 as usize, y0 as usize + count);
-        let mut mid = vec![K::Value::default(); (s1 - s0) * out_len];
-        let mut load = vec![K::Value::default(); in_len];
-        let mut acc = vec![K::Acc::default(); out_len];
-        for (sy, m) in (s0..s1).zip(mid.chunks_exact_mut(out_len)) {
-            let row = src.row(sy as u32);
-            match h {
-                Some(h) => {
-                    k.load(row, &mut load);
-                    k.convolve(h, &load, &mut acc);
-                    for (o, &a) in m.iter_mut().zip(&acc) {
-                        *o = k.carry(a);
-                    }
-                }
-                None => k.load(row, m),
-            }
-        }
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            let oy = y0 as usize + i;
-            acc.fill(K::Acc::default());
-            let start = v.start[oy];
-            for (t, &w) in v.of(oy).iter().enumerate() {
-                k.add_row(&mut acc, &mid[(start + t - s0) * out_len..][..out_len], w);
-            }
-            k.finish(&acc, passes, pixel::cast_mut(out));
+        let mut source = Rows::new(k, src, h, out_len);
+        let outs = band.chunks_exact_mut(stride);
+        if v.shrink {
+            scatter(k, &mut source, v, y0 as usize, outs, out_len, passes);
+        } else {
+            gather(k, &mut source, v, y0 as usize, outs, out_len, passes);
         }
     });
+}
+
+/// 縦に渡す入力の行を作る。入力の行を読み、横の大きさが変わるなら横に畳み込む。
+struct Rows<'a, K: Kernel> {
+    k: &'a K,
+    src: &'a Image,
+    h: Option<&'a Weights<K::W>>,
+    /// 読み込んだ入力の行。
+    load: Vec<K::Value>,
+    /// 横の積和。
+    acc: Vec<K::Acc>,
+}
+
+impl<'a, K: Kernel> Rows<'a, K> {
+    fn new(k: &'a K, src: &'a Image, h: Option<&'a Weights<K::W>>, out_len: usize) -> Self {
+        let (load, acc) = if h.is_some() {
+            let in_len = src.width() as usize * src.channels();
+            (
+                vec![K::Value::default(); in_len],
+                vec![K::Acc::default(); out_len],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Rows {
+            k,
+            src,
+            h,
+            load,
+            acc,
+        }
+    }
+
+    /// 入力の行 `y` を、縦に渡す値にして `out` に書く。
+    fn produce(&mut self, y: usize, out: &mut [K::Value]) {
+        let row = self.src.row(y as u32);
+        match self.h {
+            Some(h) => {
+                self.k.load(row, &mut self.load);
+                self.k.convolve(h, &self.load, &mut self.acc);
+                for (o, &a) in out.iter_mut().zip(&self.acc) {
+                    *o = self.k.carry(a);
+                }
+            }
+            None => self.k.load(row, out),
+        }
+    }
+}
+
+/// 拡大の縦の畳み込み。出力の行ごとに、窓の入力の行を輪のバッファから集めて足す。
+///
+/// バッファは窓の最大 (`ksize` 行) だけ持つ。窓は単調に進むので、各入力の行は束の中で 1 回だけ作る。
+fn gather<'o, K: Kernel>(
+    k: &K,
+    source: &mut Rows<'_, K>,
+    v: &Weights<K::W>,
+    y0: usize,
+    outs: impl Iterator<Item = &'o mut [u8]>,
+    out_len: usize,
+    passes: u32,
+) {
+    let cap = v.ksize;
+    let mut ring = vec![K::Value::default(); cap * out_len];
+    let mut held = vec![usize::MAX; cap];
+    let mut acc = vec![K::Acc::default(); out_len];
+    for (oy, out) in (y0..).zip(outs) {
+        let (start, ws) = (v.start[oy], v.of(oy));
+        // 窓は cap 行以下なので、窓の中の行どうしが同じ場所を取り合うことはない
+        for sy in start..start + ws.len() {
+            let slot = sy % cap;
+            if held[slot] != sy {
+                source.produce(sy, &mut ring[slot * out_len..][..out_len]);
+                held[slot] = sy;
+            }
+        }
+        acc.fill(K::Acc::default());
+        for (sy, &w) in (start..).zip(ws) {
+            k.add_row(&mut acc, &ring[(sy % cap) * out_len..][..out_len], w);
+        }
+        k.finish(&acc, passes, pixel::cast_mut(out));
+    }
+}
+
+/// 縮小の縦の畳み込み。入力の行を上から 1 回ずつ作り、その行が窓に入る出力の行の積和に足す。
+///
+/// 積和を持つのは、窓が今の入力の行にかかっている出力の行 (フィルタの台ほどの行数) だけ。
+/// 各出力の行には窓の中の順に足すので、[`gather`] と同じ結果になる。
+fn scatter<'o, K: Kernel>(
+    k: &K,
+    source: &mut Rows<'_, K>,
+    v: &Weights<K::W>,
+    y0: usize,
+    outs: impl ExactSizeIterator<Item = &'o mut [u8]>,
+    out_len: usize,
+    passes: u32,
+) {
+    let end = y0 + outs.len();
+    let mut outs = outs;
+    let (s0, s1) = v.span(y0, end);
+    let mut row = vec![K::Value::default(); out_len];
+    // 窓が始まって、まだ終わっていない出力の行 [done, started) の積和
+    let mut active: VecDeque<Vec<K::Acc>> = VecDeque::new();
+    let mut spare: Vec<Vec<K::Acc>> = Vec::new();
+    let (mut done, mut started) = (y0, y0);
+    for sy in s0..s1 {
+        source.produce(sy, &mut row);
+        while started < end && v.start[started] <= sy {
+            let mut acc = spare.pop().unwrap_or_default();
+            acc.clear();
+            acc.resize(out_len, K::Acc::default());
+            active.push_back(acc);
+            started += 1;
+        }
+        for (oy, acc) in (done..).zip(active.iter_mut()) {
+            let t = sy - v.start[oy];
+            if t < v.taps[oy] {
+                k.add_row(acc, &row, v.w[oy * v.ksize + t]);
+            }
+        }
+        // 窓の終わりは単調に増えるので、終わる行は先頭から順に並ぶ
+        while done < started && v.end(done) <= sy + 1 {
+            let (Some(acc), Some(out)) = (active.pop_front(), outs.next()) else {
+                return;
+            };
+            k.finish(&acc, passes, pixel::cast_mut(out));
+            spare.push(acc);
+            done += 1;
+        }
+    }
 }
 
 /// 縦に畳み込むときの、出力の行の束の大きさ。
@@ -717,11 +849,7 @@ fn resample_int<T: IntSample>(src: &Image, axes: &Axes<'_>, buf: &mut ImageBuf) 
     };
     let h = axes.h.map(Weights::fixed);
     let v = axes.v.map(Weights::fixed);
-    let peak = peak_magnitude(
-        load_max,
-        h.as_ref().map(|q| q.1),
-        v.as_ref().map(|q| q.1),
-    );
+    let peak = peak_magnitude(load_max, h.as_ref().map(|q| q.1), v.as_ref().map(|q| q.1));
     let h = axes.h.zip(h.map(|q| q.0));
     let v = axes.v.zip(v.map(|q| q.0));
     if peak <= i32::MAX as u128 {
@@ -1032,26 +1160,53 @@ mod tests {
         for filter in FILTERS {
             let out = resize_exact(&img, 17, 9, filter).unwrap();
             assert!(out.same_pixels(&img), "{filter:?}");
-            let out = resize(&img, &ResizeOptions { width: Some(17), linear: true, filter, ..ResizeOptions::default() }).unwrap();
+            let out = resize(
+                &img,
+                &ResizeOptions {
+                    width: Some(17),
+                    linear: true,
+                    filter,
+                    ..ResizeOptions::default()
+                },
+            )
+            .unwrap();
             assert!(out.same_pixels(&img), "{filter:?}");
         }
         // 片方の軸だけ大きさが変わるときも、変わらない軸はぼかさない
         let col = gray(1, 4, &[0, 255, 0, 255]);
         let wide = resize_exact(&col, 3, 4, Filter::Mitchell).unwrap();
-        assert_eq!(bytes(&wide), [0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255]);
+        assert_eq!(
+            bytes(&wide),
+            [0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255]
+        );
     }
 
     #[test]
     fn small_exact_values() {
         let row = gray(4, 1, &[10, 20, 30, 41]);
-        assert_eq!(bytes(&resize_exact(&row, 2, 1, Filter::Box).unwrap()), [15, 36]);
-        assert_eq!(bytes(&resize_exact(&row, 2, 1, Filter::Nearest).unwrap()), [20, 41]);
+        assert_eq!(
+            bytes(&resize_exact(&row, 2, 1, Filter::Box).unwrap()),
+            [15, 36]
+        );
+        assert_eq!(
+            bytes(&resize_exact(&row, 2, 1, Filter::Nearest).unwrap()),
+            [20, 41]
+        );
         let two = gray(2, 1, &[0, 100]);
-        assert_eq!(bytes(&resize_exact(&two, 4, 1, Filter::Bilinear).unwrap()), [0, 25, 75, 100]);
-        assert_eq!(bytes(&resize_exact(&two, 4, 1, Filter::Nearest).unwrap()), [0, 0, 100, 100]);
+        assert_eq!(
+            bytes(&resize_exact(&two, 4, 1, Filter::Bilinear).unwrap()),
+            [0, 25, 75, 100]
+        );
+        assert_eq!(
+            bytes(&resize_exact(&two, 4, 1, Filter::Nearest).unwrap()),
+            [0, 0, 100, 100]
+        );
         // 縦も同じ
         let col = gray(1, 2, &[0, 100]);
-        assert_eq!(bytes(&resize_exact(&col, 1, 4, Filter::Bilinear).unwrap()), [0, 25, 75, 100]);
+        assert_eq!(
+            bytes(&resize_exact(&col, 1, 4, Filter::Bilinear).unwrap()),
+            [0, 25, 75, 100]
+        );
         // 2x2 の箱の平均 (縦横の 2 回で丸めは最後だけ)
         let sq = gray(2, 2, &[0, 1, 1, 1]);
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [1]);
@@ -1061,14 +1216,106 @@ mod tests {
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [0]);
     }
 
+    /// 途中の値をすべて持つ素朴な 2 回の畳み込みで、`u8` のグレーを拡大縮小する。
+    fn reference_gray(img: &Image, w: u32, h: u32, filter: Filter) -> Vec<u8> {
+        let (sw, sh) = (img.width() as usize, img.height() as usize);
+        let src = bytes(img);
+        let axis = |s: u32, d: u32| {
+            (s != d).then(|| {
+                let wt = Weights::new(s, d, 0, d, filter);
+                let q = wt.fixed().0;
+                (wt, q)
+            })
+        };
+        let hx = axis(sw as u32, w);
+        let vy = axis(sh as u32, h);
+        let dot = |(wt, q): &(Weights<f64>, Vec<i32>), i: usize, get: &dyn Fn(usize) -> i64| {
+            (0..wt.taps[i])
+                .map(|t| q[i * wt.ksize + t] as i64 * get(wt.start[i] + t))
+                .sum::<i64>()
+        };
+        let (w, h) = (w as usize, h as usize);
+        let mut mid = vec![0i64; sh * w];
+        for y in 0..sh {
+            for x in 0..w {
+                mid[y * w + x] = match &hx {
+                    Some(a) => {
+                        let acc = dot(a, x, &|sx| src[y * sw + sx] as i64);
+                        if vy.is_some() { (acc + 64) >> 7 } else { acc }
+                    }
+                    None => src[y * sw + x] as i64,
+                };
+            }
+        }
+        let shift = if hx.is_some() && vy.is_some() { 21 } else { 14 };
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let acc = match &vy {
+                    Some(b) => dot(b, y, &|sy| mid[sy * w + x]),
+                    None => mid[y * w + x],
+                };
+                out.push(((acc + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_matches_a_plain_two_pass_reference() {
+        let cases = [
+            (13, 7, 5, 29),
+            (9, 40, 30, 3),
+            (40, 9, 7, 9),
+            (17, 17, 17, 5),
+            (1, 3000, 300, 3),
+            (300, 2, 7, 700),
+            // 並列 (束に分ける) になる大きさ
+            (600, 500, 640, 410),
+            (700, 500, 300, 37),
+            (500, 600, 300, 1300),
+        ];
+        for filter in &FILTERS[1..] {
+            for (sw, sh, w, h) in cases {
+                let img = noise_u8(sw, sh, Layout::Gray, sw * 31 + sh);
+                let want = reference_gray(&img, w, h, *filter);
+                for threads in [1, 3, 8] {
+                    // 並列の縮小は、横を先にすべて計算する経路と束ごとに流す経路の両方を通す
+                    for streaming in [false, true] {
+                        FORCE_STREAMING.with(|f| f.set(streaming));
+                        let got =
+                            testutil::with_threads(threads, || resize_exact(&img, w, h, *filter));
+                        FORCE_STREAMING.with(|f| f.set(false));
+                        assert_eq!(
+                            bytes(&got.unwrap()),
+                            want,
+                            "{filter:?} {sw}x{sh} -> {w}x{h}, {threads} threads, {streaming}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn weights_sum_to_one_in_fixed_point() {
         for filter in FILTERS {
-            for (src, dst) in [(7u32, 3u32), (3, 7), (100, 13), (13, 100), (5, 5), (1, 9), (9, 1)] {
+            for (src, dst) in [
+                (7u32, 3u32),
+                (3, 7),
+                (100, 13),
+                (13, 100),
+                (5, 5),
+                (1, 9),
+                (9, 1),
+            ] {
                 let w = Weights::new(src, dst, 0, dst, filter);
                 let (q, max_abs) = w.fixed();
                 for i in 0..dst as usize {
-                    let s: i64 = q[i * w.ksize..][..w.taps[i]].iter().map(|&v| v as i64).sum();
+                    let s: i64 = q[i * w.ksize..][..w.taps[i]]
+                        .iter()
+                        .map(|&v| v as i64)
+                        .sum();
                     assert_eq!(s, ONE as i64, "{filter:?} {src}->{dst} at {i}");
                     let f: f64 = w.of(i).iter().sum();
                     assert!((f - 1.0).abs() < 1e-12);
@@ -1083,14 +1330,22 @@ mod tests {
     fn uniform_images_stay_uniform() {
         for filter in FILTERS {
             for (w, h) in [(1000, 700), (57, 31), (3, 2), (1, 1)] {
-                let img = Image::from_fn_u8(97, 61, Layout::Rgb, |_, _, c| [12, 200, 77][c]).unwrap();
+                let img =
+                    Image::from_fn_u8(97, 61, Layout::Rgb, |_, _, c| [12, 200, 77][c]).unwrap();
                 let out = resize_exact(&img, w, h, filter).unwrap();
-                assert!(every_pixel_is(&bytes(&out), &[12, 200, 77]), "{filter:?} {w}x{h}");
+                assert!(
+                    every_pixel_is(&bytes(&out), &[12, 200, 77]),
+                    "{filter:?} {w}x{h}"
+                );
             }
         }
         // Lanczos3 の縮小: u16、半透明のアルファ付き、f32
         let u = testutil::from_fn_u16(203, 101, Layout::Gray, |_, _, _| 40_000);
-        assert!(values_u16(&resize_exact(&u, 50, 25, Filter::Lanczos3).unwrap()).iter().all(|&v| v == 40_000));
+        assert!(
+            values_u16(&resize_exact(&u, 50, 25, Filter::Lanczos3).unwrap())
+                .iter()
+                .all(|&v| v == 40_000)
+        );
         let a = Image::from_fn_u8(64, 48, Layout::Rgba, |_, _, c| [100, 50, 7, 3][c]).unwrap();
         let out = resize_exact(&a, 13, 7, Filter::Lanczos3).unwrap();
         assert!(every_pixel_is(&bytes(&out), &[100, 50, 7, 3]));
@@ -1100,9 +1355,22 @@ mod tests {
         let f = testutil::from_fn_f32(64, 64, Layout::GrayA, |_, _, c| [0.3, 0.5][c]);
         let out = values_f32(&resize_exact(&f, 10, 10, Filter::Lanczos3).unwrap());
         let near = |v: f32, want: f32| (v - want).abs() < 1e-6;
-        assert!(out.as_chunks::<2>().0.iter().all(|p| near(p[0], 0.3) && near(p[1], 0.5)));
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|p| near(p[0], 0.3) && near(p[1], 0.5))
+        );
         // リニアで計算しても一様なまま
-        let lin = resize(&img_rgb_uniform(), &ResizeOptions { width: Some(31), linear: true, ..ResizeOptions::default() }).unwrap();
+        let lin = resize(
+            &img_rgb_uniform(),
+            &ResizeOptions {
+                width: Some(31),
+                linear: true,
+                ..ResizeOptions::default()
+            },
+        )
+        .unwrap();
         assert!(every_pixel_is(&bytes(&lin), &[12, 200, 77]));
     }
 
@@ -1112,10 +1380,23 @@ mod tests {
 
     #[test]
     fn transparent_colors_do_not_bleed() {
-        let img = Image::from_fn_u8(2, 1, Layout::Rgba, |x, _, c| [[255, 0, 0, 255], [0, 0, 255, 0]][x as usize][c]).unwrap();
+        let img = Image::from_fn_u8(2, 1, Layout::Rgba, |x, _, c| {
+            [[255, 0, 0, 255], [0, 0, 255, 0]][x as usize][c]
+        })
+        .unwrap();
         let out = resize_exact(&img, 1, 1, Filter::Box).unwrap();
         assert_eq!(bytes(&out), [255, 0, 0, 128]);
-        let out = resize(&img, &ResizeOptions { width: Some(1), height: Some(1), filter: Filter::Box, linear: true, ..ResizeOptions::default() }).unwrap();
+        let out = resize(
+            &img,
+            &ResizeOptions {
+                width: Some(1),
+                height: Some(1),
+                filter: Filter::Box,
+                linear: true,
+                ..ResizeOptions::default()
+            },
+        )
+        .unwrap();
         assert_eq!(bytes(&out), [255, 0, 0, 128]);
         // 乗算済みの印があれば、そのまま平均する
         let pm = img.with_premultiplied(true);
@@ -1124,14 +1405,26 @@ mod tests {
         assert!(out.format().premultiplied);
         // すべて透明なら色は 0
         let clear = Image::from_fn_u8(4, 4, Layout::GrayA, |_, _, c| [200, 0][c]).unwrap();
-        assert_eq!(bytes(&resize_exact(&clear, 2, 2, Filter::Lanczos3).unwrap()), [0; 8]);
+        assert_eq!(
+            bytes(&resize_exact(&clear, 2, 2, Filter::Lanczos3).unwrap()),
+            [0; 8]
+        );
     }
 
     #[test]
     fn linear_light_averages() {
         let img = gray(2, 1, &[0, 255]);
-        assert_eq!(bytes(&resize_exact(&img, 1, 1, Filter::Box).unwrap()), [128]);
-        let lin = ResizeOptions { width: Some(1), height: Some(1), filter: Filter::Box, linear: true, ..ResizeOptions::default() };
+        assert_eq!(
+            bytes(&resize_exact(&img, 1, 1, Filter::Box).unwrap()),
+            [128]
+        );
+        let lin = ResizeOptions {
+            width: Some(1),
+            height: Some(1),
+            filter: Filter::Box,
+            linear: true,
+            ..ResizeOptions::default()
+        };
         assert_eq!(bytes(&resize(&img, &lin).unwrap()), [188]);
         // リニアの印がある画像は、そのまま平均する
         let marked = img.with_color_space(ColorSpace::Linear);
@@ -1143,7 +1436,13 @@ mod tests {
         let v = values_f32(&resize(&f, &lin).unwrap())[0];
         assert!((v as f64 - pixel::linear_to_srgb(0.5)).abs() < 1e-6);
         // 乗算済みの画像は、非乗算に戻してから計算する
-        let pm = color::premultiply(&Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| [[0, 255], [255, 255]][x as usize][c]).unwrap()).unwrap();
+        let pm = color::premultiply(
+            &Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| {
+                [[0, 255], [255, 255]][x as usize][c]
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let out = resize(&pm, &lin).unwrap();
         assert!(out.format().premultiplied);
         assert_eq!(bytes(&out), [188, 255]);
@@ -1165,8 +1464,18 @@ mod tests {
         assert_eq!(dims(size(Some(300), Some(50), Fit::Cover)), (300, 50));
         assert_eq!(dims(size(Some(1), None, Fit::Stretch)), (1, 1));
         let small = noise_u8(3, 2, Layout::Gray, 1);
-        assert_eq!(resize(&small, &size(Some(2), None, Fit::Stretch)).unwrap().height(), 1);
-        assert_eq!(resize(&small, &size(None, Some(1), Fit::Stretch)).unwrap().width(), 2);
+        assert_eq!(
+            resize(&small, &size(Some(2), None, Fit::Stretch))
+                .unwrap()
+                .height(),
+            1
+        );
+        assert_eq!(
+            resize(&small, &size(None, Some(1), Fit::Stretch))
+                .unwrap()
+                .width(),
+            2
+        );
         assert!(resize(&img, &size(None, None, Fit::Stretch)).is_err());
         assert!(resize(&img, &size(Some(0), None, Fit::Stretch)).is_err());
         assert!(resize(&img, &size(Some(10), Some(0), Fit::Cover)).is_err());
@@ -1177,7 +1486,17 @@ mod tests {
     fn cover_is_the_center_of_the_full_resize() {
         let img = noise_u8(90, 40, Layout::Rgb, 5);
         for filter in FILTERS {
-            let cover = resize(&img, &ResizeOptions { width: Some(30), height: Some(30), fit: Fit::Cover, filter, linear: false }).unwrap();
+            let cover = resize(
+                &img,
+                &ResizeOptions {
+                    width: Some(30),
+                    height: Some(30),
+                    fit: Fit::Cover,
+                    filter,
+                    linear: false,
+                },
+            )
+            .unwrap();
             // 30 / 40 で高さが決まり、幅は round(90 × 30 / 40) = 68 (67.5 を切り上げ)
             let full = resize_exact(&img, 68, 30, filter).unwrap();
             let center = full.crop(Rect::new(19, 0, 30, 30)).unwrap();
@@ -1201,23 +1520,73 @@ mod tests {
         }
         let u = testutil::noise_u16(23, 19, Layout::Rgb, 9);
         let a = resize_exact(&u, 10, 40, Filter::Bicubic).unwrap();
-        assert!(a.same_pixels(&resize_exact(&testutil::strided(&u), 10, 40, Filter::Bicubic).unwrap()));
+        assert!(
+            a.same_pixels(&resize_exact(&testutil::strided(&u), 10, 40, Filter::Bicubic).unwrap())
+        );
         assert_eq!(a.sample_type(), SampleType::U16);
         // u8 を u16 に広げてから縮めた結果は、u8 の結果とほぼ同じ
         let narrow = resize_exact(&img, 11, 13, Filter::Lanczos3).unwrap();
-        let wide = resize_exact(&color::depth(&img, SampleType::U16).unwrap(), 11, 13, Filter::Lanczos3).unwrap();
+        let wide = resize_exact(
+            &color::depth(&img, SampleType::U16).unwrap(),
+            11,
+            13,
+            Filter::Lanczos3,
+        )
+        .unwrap();
         let back = color::depth(&wide, SampleType::U8).unwrap();
         for (a, b) in bytes(&narrow).iter().zip(bytes(&back)) {
             assert!((*a as i32 - b as i32).abs() <= 1);
         }
         let f = color::depth(&img, SampleType::F32).unwrap();
-        let rf = color::depth(&resize_exact(&f, 11, 13, Filter::Lanczos3).unwrap(), SampleType::U8).unwrap();
+        let rf = color::depth(
+            &resize_exact(&f, 11, 13, Filter::Lanczos3).unwrap(),
+            SampleType::U8,
+        )
+        .unwrap();
         for (a, b) in bytes(&narrow).iter().zip(bytes(&rf)) {
             assert!((*a as i32 - b as i32).abs() <= 1);
         }
         let icc: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![4u8]);
         let r = resize_exact(&img.with_icc_profile(Some(icc)), 5, 5, Filter::Box).unwrap();
         assert_eq!(r.icc_profile(), Some(&[4u8][..]));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tmp() {
+        let threads = miwake_core::parallel::threads();
+        for layout in [Layout::Rgb, Layout::Rgba] {
+            let img = noise_u8(4000, 3000, layout, 1);
+            for (w, h, f) in [
+                (1000, 750, Filter::Lanczos3),
+                (300, 225, Filter::Lanczos3),
+                (1000, 750, Filter::Bilinear),
+                (6000, 4500, Filter::Bicubic),
+            ] {
+                for t in [1, threads] {
+                    for streaming in [false, true] {
+                        if t == 1 && streaming {
+                            continue;
+                        }
+                        FORCE_STREAMING.with(|s| s.set(streaming));
+                        let best = testutil::with_threads(t, || {
+                            (0..7)
+                                .map(|_| {
+                                    let start = std::time::Instant::now();
+                                    let out = resize_exact(&img, w, h, f).unwrap();
+                                    assert_eq!(out.width(), w);
+                                    start.elapsed().as_secs_f64() * 1000.0
+                                })
+                                .fold(f64::INFINITY, f64::min)
+                        });
+                        FORCE_STREAMING.with(|s| s.set(false));
+                        eprintln!(
+                            "{layout:?} {w}x{h} {f:?} threads={t} streaming={streaming}: {best:.1} ms"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1234,14 +1603,34 @@ mod tests {
     #[test]
     fn large_results_do_not_depend_on_threads() {
         let img = noise_u8(1000, 1000, Layout::Rgba, 13);
-        testutil::assert_thread_invariant(|| resize_exact(&img, 333, 271, Filter::Lanczos3).unwrap());
-        testutil::assert_thread_invariant(|| resize_exact(&img, 1500, 1100, Filter::Bicubic).unwrap());
-        testutil::assert_thread_invariant(|| resize_exact(&img, 1000, 37, Filter::Mitchell).unwrap());
         testutil::assert_thread_invariant(|| {
-            resize(&img, &ResizeOptions { width: Some(640), linear: true, ..ResizeOptions::default() }).unwrap()
+            resize_exact(&img, 333, 271, Filter::Lanczos3).unwrap()
+        });
+        testutil::assert_thread_invariant(|| {
+            resize_exact(&img, 1500, 1100, Filter::Bicubic).unwrap()
+        });
+        testutil::assert_thread_invariant(|| {
+            resize_exact(&img, 1000, 37, Filter::Mitchell).unwrap()
+        });
+        testutil::assert_thread_invariant(|| {
+            resize(
+                &img,
+                &ResizeOptions {
+                    width: Some(640),
+                    linear: true,
+                    ..ResizeOptions::default()
+                },
+            )
+            .unwrap()
         });
         let u = testutil::noise_u16(1000, 1000, Layout::Rgb, 14);
         testutil::assert_thread_invariant(|| resize_exact(&u, 499, 501, Filter::Lanczos3).unwrap());
+        // 縮小を束ごとに流す経路も、横を先にすべて計算する経路と同じ結果になる
+        let two_phase = resize_exact(&img, 333, 271, Filter::Lanczos3).unwrap();
+        FORCE_STREAMING.with(|f| f.set(true));
+        let streamed = testutil::with_threads(8, || resize_exact(&img, 333, 271, Filter::Lanczos3));
+        FORCE_STREAMING.with(|f| f.set(false));
+        assert!(streamed.unwrap().same_pixels(&two_phase));
     }
 
     proptest! {

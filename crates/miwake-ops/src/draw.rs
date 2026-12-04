@@ -75,13 +75,23 @@ mod tests {
     use crate::testutil::{self, bytes, noise_u8, values_f32, values_u16};
 
     fn blank(w: u32, h: u32) -> Image {
-        Image::from_packed(w, h, PixelFormat::new(SampleType::U8, Layout::Gray), &vec![0; (w * h) as usize])
-            .unwrap()
+        Image::from_packed(
+            w,
+            h,
+            PixelFormat::new(SampleType::U8, Layout::Gray),
+            &vec![0; (w * h) as usize],
+        )
+        .unwrap()
     }
 
     fn picture(img: &Image) -> Vec<String> {
         (0..img.height())
-            .map(|y| img.row(y).iter().map(|&v| if v == 0 { '.' } else { '#' }).collect())
+            .map(|y| {
+                img.row(y)
+                    .iter()
+                    .map(|&v| if v == 0 { '.' } else { '#' })
+                    .collect()
+            })
             .collect()
     }
 
@@ -89,12 +99,27 @@ mod tests {
     fn outline_and_fill() {
         let img = blank(7, 6);
         let r = draw_rect(&img, Rect::new(1, 1, 5, 4), &[1.0], 1).unwrap();
-        assert_eq!(picture(&r), [".......", ".#####.", ".#...#.", ".#...#.", ".#####.", "......."]);
+        assert_eq!(
+            picture(&r),
+            [
+                ".......", ".#####.", ".#...#.", ".#...#.", ".#####.", "......."
+            ]
+        );
         let r = draw_rect(&img, Rect::new(0, 0, 7, 6), &[1.0], 2).unwrap();
-        assert_eq!(picture(&r), ["#######", "#######", "##...##", "##...##", "#######", "#######"]);
+        assert_eq!(
+            picture(&r),
+            [
+                "#######", "#######", "##...##", "##...##", "#######", "#######"
+            ]
+        );
         // 太さが高さの半分以上なら塗りつぶし
         let r = draw_rect(&img, Rect::new(1, 1, 5, 4), &[1.0], 2).unwrap();
-        assert_eq!(picture(&r), [".......", ".#####.", ".#####.", ".#####.", ".#####.", "......."]);
+        assert_eq!(
+            picture(&r),
+            [
+                ".......", ".#####.", ".#####.", ".#####.", ".#####.", "......."
+            ]
+        );
         let r = draw_rect(&img, Rect::new(2, 2, 3, 3), &[1.0], 100).unwrap();
         assert_eq!(picture(&r)[3], "..###..");
         assert!(draw_rect(&img, Rect::new(0, 0, 0, 3), &[1.0], 1).is_err());
@@ -129,8 +154,14 @@ mod tests {
         assert_eq!(&r.row_u16(0)[2..], &[65535, 65535, 65535, 65535]);
         assert_eq!(values_u16(&r)[..2], values_u16(&u)[..2]);
         let f = testutil::from_fn_f32(2, 1, Layout::Gray, |_, _, _| 0.5);
-        assert_eq!(values_f32(&draw_rect(&f, Rect::new(1, 0, 1, 1), &[2.0], 1).unwrap()), [0.5, 2.0]);
-        assert_eq!(bytes(&draw_rect(&blank(2, 1), Rect::new(0, 0, 1, 1), &[-1.0], 1).unwrap()), [0, 0]);
+        assert_eq!(
+            values_f32(&draw_rect(&f, Rect::new(1, 0, 1, 1), &[2.0], 1).unwrap()),
+            [0.5, 2.0]
+        );
+        assert_eq!(
+            bytes(&draw_rect(&blank(2, 1), Rect::new(0, 0, 1, 1), &[-1.0], 1).unwrap()),
+            [0, 0]
+        );
     }
 
     #[test]

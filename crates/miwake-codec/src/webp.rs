@@ -149,11 +149,12 @@ fn check_first_frame(chunks: &[([u8; 4], &[u8])], width: u32, height: u32) -> Re
         return Err(Error::decode("WebP frame lies outside the canvas"));
     }
     let inner = read_chunks(&frame[16..])?;
-    let size = match inner.first() {
-        Some((id, data)) if id == b"VP8 " => vp8_size(data)?,
-        Some((id, data)) if id == b"VP8L" => vp8l_size(data)?,
-        Some((id, _)) if id == b"ALPH" => match inner.get(1) {
-            Some((id, data)) if id == b"VP8 " => vp8_size(data)?,
+    let chunk = |i: usize| inner.get(i).map(|(id, data)| (id, *data));
+    let size = match chunk(0) {
+        Some((b"VP8 ", data)) => vp8_size(data)?,
+        Some((b"VP8L", data)) => vp8l_size(data)?,
+        Some((b"ALPH", _)) => match chunk(1) {
+            Some((b"VP8 ", data)) => vp8_size(data)?,
             _ => return Err(Error::decode("WebP ALPH chunk is not followed by VP8")),
         },
         _ => return Err(Error::decode("WebP frame has no image data")),

@@ -158,7 +158,11 @@ fn parse_header(b: &[u8]) -> Result<Header> {
                 let alpha = if size >= 56 { u32_at(dib, 52) } else { Some(0) };
                 [u32_at(dib, 40), u32_at(dib, 44), u32_at(dib, 48), alpha]
             } else {
-                let n = if compression == BI_ALPHABITFIELDS { 4 } else { 3 };
+                let n = if compression == BI_ALPHABITFIELDS {
+                    4
+                } else {
+                    3
+                };
                 masks_after = n * 4;
                 let at = |i: usize| {
                     if i < n {
@@ -288,7 +292,7 @@ fn bgrx_has_alpha(h: &Header, data: &[u8]) -> bool {
         }
         let end = (start + row_len).min(data.len() as u64);
         let row = &data[start as usize..end as usize];
-        if row.chunks_exact(4).any(|p| p[3] != 0) {
+        if row.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
             return true;
         }
         start += stride;
@@ -400,25 +404,27 @@ fn decode_plain(h: &Header, plain: Plain, data: &[u8]) -> Result<Image> {
                 let bits = h.bits as usize;
                 let per_byte = 8 / bits;
                 let mask = (1u16 << bits) as usize - 1;
-                for (x, d) in dst.chunks_exact_mut(3).enumerate() {
+                for (x, d) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let byte = src[x / per_byte] as usize;
                     let shift = 8 - bits * (x % per_byte + 1);
-                    d.copy_from_slice(&lut[(byte >> shift) & mask]);
+                    *d = lut[(byte >> shift) & mask];
                 }
             }
             Plain::Bgr24 => {
-                for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                    d.copy_from_slice(&[s[2], s[1], s[0]]);
+                let src = src.as_chunks::<3>().0;
+                for (d, &[b, g, r]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+                    *d = [r, g, b];
                 }
             }
             Plain::Bgrx32 | Plain::Bgra32 { .. } => {
+                let src = src.as_chunks::<4>().0;
                 if layout == Layout::Rgba {
-                    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+                    for (d, &[b, g, r, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                        *d = [r, g, b, a];
                     }
                 } else {
-                    for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0]]);
+                    for (d, &[b, g, r, _]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+                        *d = [r, g, b];
                     }
                 }
             }
@@ -454,7 +460,11 @@ impl RleCanvas {
     /// ファイル上の `r` 行目 (下から) の `x` に番号 `index` の色を置く。
     fn put(&mut self, x: usize, r: usize, index: u8) {
         if x < self.width && r < self.height {
-            let y = if self.top_down { r } else { self.height - 1 - r };
+            let y = if self.top_down {
+                r
+            } else {
+                self.height - 1 - r
+            };
             let color = self.lut[index as usize];
             self.buf.row_mut(y as u32)[x * 3..x * 3 + 3].copy_from_slice(&color);
         }
@@ -470,8 +480,8 @@ fn decode_rle(h: &Header, data: &[u8], four: bool) -> Result<Image> {
         h.height,
         PixelFormat::new(SampleType::U8, Layout::Rgb),
     )?;
-    for px in buf.data_mut().chunks_exact_mut(3) {
-        px.copy_from_slice(&lut[0]);
+    for px in buf.data_mut().as_chunks_mut::<3>().0 {
+        *px = lut[0];
     }
     let mut c = RleCanvas {
         buf,
@@ -480,7 +490,13 @@ fn decode_rle(h: &Header, data: &[u8], four: bool) -> Result<Image> {
         height: h.height as usize,
         top_down: h.top_down,
     };
-    let nibble = |byte: u8, i: usize| if i % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+    let nibble = |byte: u8, i: usize| {
+        if i.is_multiple_of(2) {
+            byte >> 4
+        } else {
+            byte & 0x0F
+        }
+    };
     let (mut x, mut r, mut pos) = (0usize, 0usize, 0usize);
     while r < c.height {
         let (Some(&count), Some(&value)) = (data.get(pos), data.get(pos + 1)) else {
@@ -608,7 +624,11 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
         for m in masks {
             out.extend_from_slice(&m.to_le_bytes());
         }
-        let cs_type = if icc.is_some() { PROFILE_EMBEDDED } else { LCS_SRGB };
+        let cs_type = if icc.is_some() {
+            PROFILE_EMBEDDED
+        } else {
+            LCS_SRGB
+        };
         out.extend_from_slice(&cs_type.to_le_bytes());
         out.extend_from_slice(&[0; 48]);
     }

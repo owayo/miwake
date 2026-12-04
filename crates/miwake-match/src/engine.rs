@@ -15,13 +15,15 @@ use crate::prep::Prepared;
 use crate::reference;
 use crate::score::{AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, sad_score};
 use crate::select::{Cand, better};
-use crate::window::{IntSample, WindowSums};
+use crate::window::{IntSample, RowSums};
 
+/// タイルの幅。
 const TILE_W: usize = 256;
-const TILE_H: usize = 32;
-
-#[doc(hidden)]
-pub static PROF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// タイルの高さの範囲。スレッドあたり 4 枚以上になるように、この範囲で決める。
+const TILE_H_MIN: usize = 16;
+const TILE_H_MAX: usize = 256;
+/// `Best` の枝刈りの 1 段目で、タイルごとに残す候補の数。
+const TOP_K: usize = 16;
 
 /// 取り出し方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +57,24 @@ pub(crate) struct Job<'a> {
     pub cancel: Option<&'a Cancel>,
     pub deadline: Option<Instant>,
     pub tpl: u32,
+    /// `Best` の枝刈りの 3 段目で使う、2 段目までの最良 (キー、y、x)。上界がこのキーと同じで、
+    /// 位置がこれより後ろの候補は、同点でも負けるので評価しない。
+    pub lead: Option<(f64, usize, usize)>,
+}
+
+impl Job<'_> {
+    /// 中断と制限時間を確かめる。
+    fn check(&self) -> Result<()> {
+        if let Some(c) = self.cancel {
+            c.check()?;
+        }
+        if let Some(d) = self.deadline
+            && Instant::now() >= d
+        {
+            return Err(Error::TimeLimit);
+        }
+        Ok(())
+    }
 }
 
 /// 段階ごとの位置の数。
@@ -98,25 +118,40 @@ struct TileOut {
     cands: Vec<Cand>,
     map: Vec<f32>,
     counts: Counts,
+    /// `Best` の枝刈りの 1 段目で残した、上界の大きい候補。
+    top: Vec<Surv>,
+    /// 1 段目で残さなかった位置の、上界のキーの最大 (無ければ負の無限大)。
+    rest: f64,
+}
+
+/// 枝刈りを通った位置と、評価に要る窓の和。
+#[derive(Clone, Copy)]
+struct Surv {
+    key: f64,
+    x: u32,
+    y: u32,
+    s: [u64; MAX_C],
+    q: [u64; MAX_C],
 }
 
 #[derive(Default)]
 struct Scratch {
-    sums: WindowSums,
+    sums: RowSums,
     bound: BoundScratch,
-    p_hi: Vec<u64>,
-    surv: Vec<(f64, u32)>,
+    surv: Vec<Surv>,
     /// `sad` の打ち切りの上限の控え (bar のビット列、上限)。
     sad_cache: Option<(u64, Option<u64>)>,
 }
 
-pub(crate) fn run(job: &Job) -> Result<Outcome> {
-    let nx = job.img.width() as usize - job.prep.w + 1;
-    let ny = job.img.height() as usize - job.prep.h + 1;
+/// 出力の範囲をタイルに分ける。列は [`TILE_W`] ごと、行はスレッドあたり 4 枚以上になる高さで分ける。
+fn make_tiles(nx: usize, ny: usize, threads: usize) -> Vec<Tile> {
+    let cols = nx.div_ceil(TILE_W).max(1);
+    let rows = (4 * threads.max(1)).div_ceil(cols).max(1);
+    let tile_h = ny.div_ceil(rows).clamp(TILE_H_MIN, TILE_H_MAX);
     let mut tiles = Vec::new();
     let mut ys = 0;
     while ys < ny {
-        let th = TILE_H.min(ny - ys);
+        let th = tile_h.min(ny - ys);
         let mut xs = 0;
         while xs < nx {
             let tw = TILE_W.min(nx - xs);
@@ -125,13 +160,97 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         }
         ys += th;
     }
-    let bar = AtomicKey::new(job.thr_key.unwrap_or(f64::NEG_INFINITY));
+    tiles
+}
+
+/// タイルを並列に処理する。`collect` は `Best` の枝刈りの 1 段目 (上界を求めて候補を残すだけ)。
+fn run_tiles(job: &Job, bar: &AtomicKey, tiles: &[Tile], collect: bool) -> Result<Vec<TileOut>> {
     let results: Vec<Result<TileOut>> = parallel::install(|| {
         tiles
             .par_iter()
-            .map_init(Scratch::default, |scr, &t| process(job, &bar, scr, t))
+            .map_init(Scratch::default, |scr, &t| process(job, bar, scr, t, collect))
             .collect()
     });
+    results.into_iter().collect()
+}
+
+/// `Best` の枝刈り。
+///
+/// 1 段目で全タイルの上界を求め、タイルごとに上界の大きい候補を [`TOP_K`] 件残す。2 段目で全タイルの候補を
+/// 上界の大きい順に評価して暫定の最良を上げる。3 段目で、残さなかった位置の上界が暫定の最良に届くタイルだけを、
+/// 上げた暫定の最良で処理し直す。一致する箇所があれば、2 段目のはじめの数件で暫定の最良が上がりきる。
+fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option<Cand>, Counts)> {
+    let first = run_tiles(job, bar, tiles, true)?;
+    let mut counts = Counts::default();
+    let mut top: Vec<Surv> = Vec::new();
+    for t in &first {
+        counts.add(&t.counts);
+        top.extend_from_slice(&t.top);
+    }
+    top.sort_unstable_by(surv_order);
+    let mut best: Option<Cand> = None;
+    for v in &top {
+        if v.key < bar.load() {
+            break;
+        }
+        // 上界が暫定の最良と同じで、位置が後ろなら、同点でも負ける
+        if best.is_some_and(|b| v.key == b.key && (v.y, v.x) > (b.y, b.x)) {
+            continue;
+        }
+        job.check()?;
+        let (x, y) = (v.x as usize, v.y as usize);
+        counts.evaluated += 1;
+        if let Some(score) = eval_int::<u8>(job, x, y, &v.s, &v.q, u64::MAX) {
+            let key = key_of(job.metric, score);
+            if job.thr_key.is_none_or(|t| key >= t) {
+                let c = Cand {
+                    key,
+                    score,
+                    x: v.x,
+                    y: v.y,
+                    tpl: job.tpl,
+                };
+                if best.is_none_or(|b| better(&c, &b)) {
+                    best = Some(c);
+                    bar.fetch_max(key);
+                }
+            }
+        }
+    }
+    // 残さなかった位置が暫定の最良に届くタイルだけを処理し直す。最良と同点にしか届かず、
+    // タイルの全位置が最良より後ろなら、同点でも負けるので飛ばす
+    let lead = best.map(|b| (b.key, b.y as usize, b.x as usize));
+    let again: Vec<Tile> = first
+        .iter()
+        .filter(|t| {
+            let b = bar.load();
+            t.rest > b
+                || (t.rest == b
+                    && !lead.is_some_and(|(k, y, x)| {
+                        k == b && (t.tile.ys > y || (t.tile.ys == y && t.tile.xs > x))
+                    }))
+        })
+        .map(|t| t.tile)
+        .collect();
+    let job3 = Job { lead, ..*job };
+    for t in run_tiles(&job3, bar, &again, false)? {
+        counts.bounded += t.counts.bounded;
+        counts.evaluated += t.counts.evaluated;
+        for c in t.cands {
+            if best.is_none_or(|b| better(&c, &b)) {
+                best = Some(c);
+            }
+        }
+    }
+    counts.pruned = counts.positions.saturating_sub(counts.evaluated);
+    Ok((best, counts))
+}
+
+pub(crate) fn run(job: &Job) -> Result<Outcome> {
+    let nx = job.img.width() as usize - job.prep.w + 1;
+    let ny = job.img.height() as usize - job.prep.h + 1;
+    let bar = AtomicKey::new(job.thr_key.unwrap_or(f64::NEG_INFINITY));
+    let tiles = parallel::install(|| make_tiles(nx, ny, rayon::current_num_threads()));
     let mut out = Outcome {
         cands: Vec::new(),
         map: if job.mode == Mode::Map {
@@ -143,9 +262,14 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         ny,
         counts: Counts::default(),
     };
+    if job.mode == Mode::Best && job.route == Route::Pruned {
+        let (best, counts) = run_best_pruned(job, &bar, &tiles)?;
+        out.cands = best.into_iter().collect();
+        out.counts = counts;
+        return Ok(out);
+    }
     let mut best: Option<Cand> = None;
-    for r in results {
-        let t = r?;
+    for t in run_tiles(job, &bar, &tiles, false)? {
         out.counts.add(&t.counts);
         match job.mode {
             Mode::Best => {
@@ -171,20 +295,39 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
     Ok(out)
 }
 
-fn process(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> Result<TileOut> {
-    if let Some(c) = job.cancel {
-        c.check()?;
-    }
-    if let Some(d) = job.deadline
-        && Instant::now() >= d
-    {
-        return Err(Error::TimeLimit);
-    }
+fn process(
+    job: &Job,
+    bar: &AtomicKey,
+    scr: &mut Scratch,
+    t: Tile,
+    collect: bool,
+) -> Result<TileOut> {
+    job.check()?;
     match job.prep.sample {
-        SampleType::U8 => Ok(tile_int::<u8>(job, bar, scr, t)),
-        SampleType::U16 => Ok(tile_int::<u16>(job, bar, scr, t)),
-        SampleType::F32 => Ok(tile_float(job, bar, t)),
+        SampleType::U8 => tile_int::<u8>(job, bar, scr, t, collect),
+        SampleType::U16 => tile_int::<u16>(job, bar, scr, t, collect),
+        SampleType::F32 => tile_float(job, bar, t),
     }
+}
+
+/// 上界の大きい順。同じなら位置の順 (y → x)。
+fn surv_order(a: &Surv, b: &Surv) -> std::cmp::Ordering {
+    b.key
+        .total_cmp(&a.key)
+        .then(a.y.cmp(&b.y))
+        .then(a.x.cmp(&b.x))
+}
+
+/// 上界の大きい候補を `k` 件だけ残し、外したものの上界の最大を `rest` に入れる。
+fn keep_top(surv: &mut Vec<Surv>, k: usize, rest: &mut f64) {
+    if surv.len() <= k {
+        return;
+    }
+    surv.select_nth_unstable_by(k - 1, surv_order);
+    for v in &surv[k..] {
+        *rest = rest.max(v.key);
+    }
+    surv.truncate(k);
 }
 
 /// 採否を決めて結果に入れる。
@@ -251,6 +394,8 @@ impl<'a> Sink<'a> {
             cands: self.cands,
             map: self.map,
             counts,
+            top: Vec::new(),
+            rest: f64::NEG_INFINITY,
         }
     }
 }
@@ -382,139 +527,201 @@ fn sad_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
     Some(lo)
 }
 
-fn tile_int<S: Elem>(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> TileOut {
+fn tile_int<S: Elem>(
+    job: &Job,
+    bar: &AtomicKey,
+    scr: &mut Scratch,
+    t: Tile,
+    collect: bool,
+) -> Result<TileOut> {
     let prep = job.prep;
     let Tile { xs, ys, tw, th } = t;
-    let n = tw * th;
     let c = prep.c();
     let corr = job.metric.is_correlation();
+    let need_sums = corr && job.route != Route::Reference;
     let mut counts = Counts {
-        positions: n as u64,
+        positions: (tw * th) as u64,
         ..Counts::default()
     };
     let mut sink = Sink::new(job, bar, t);
-    let t0 = Instant::now();
-    if corr && job.route != Route::Reference {
-        scr.sums.compute::<S>(job.img, prep, xs, ys, tw, th);
+    let plan = match job.route {
+        Route::Pruned => Some(job.plan.expect("pruned route needs a block plan")),
+        _ => None,
+    };
+    if need_sums {
+        scr.sums.start::<S>(job.img, prep, xs, ys, tw);
     }
-    PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Some(plan) = plan {
+        plan.start(job.img, prep, &mut scr.bound, xs, ys, tw);
+        counts.bounded = counts.positions;
+    }
+    scr.surv.clear();
+    // 1 段目で残す候補の下限 (TOP_K 件そろうまでは負の無限大) と、外した候補の上界の最大
+    let mut kth = f64::NEG_INFINITY;
+    let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
-    match job.route {
-        Route::Reference => {
-            for i in 0..n {
-                let (x, y) = (xs + i % tw, ys + i / tw);
-                counts.evaluated += 1;
-                sink.put(
-                    x,
-                    y,
-                    i,
-                    reference::score_at(job.img, prep, job.metric, x, y),
-                );
-            }
+    for yy in 0..th {
+        let y = ys + yy;
+        job.check()?;
+        if need_sums {
+            scr.sums.row::<S>(job.img, prep, y);
         }
-        Route::Direct => {
-            for i in 0..n {
-                let (x, y) = (xs + i % tw, ys + i / tw);
-                let (s, q) = if corr {
-                    scr.sums.at(c, i)
-                } else {
-                    (zero, zero)
-                };
-                let limit = if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
-                    Some(u64::MAX)
-                } else {
-                    let b = bar.load();
-                    match scr.sad_cache {
-                        Some((bits, l)) if bits == b.to_bits() => l,
-                        _ => {
-                            let l = sad_limit(job.metric, &prep.ts, b);
-                            scr.sad_cache = Some((b.to_bits(), l));
-                            l
+        match job.route {
+            Route::Reference => {
+                for xx in 0..tw {
+                    let x = xs + xx;
+                    counts.evaluated += 1;
+                    sink.put(
+                        x,
+                        y,
+                        yy * tw + xx,
+                        reference::score_at(job.img, prep, job.metric, x, y),
+                    );
+                }
+            }
+            Route::Direct => {
+                for xx in 0..tw {
+                    let x = xs + xx;
+                    let (s, q) = if corr {
+                        scr.sums.at(c, xx)
+                    } else {
+                        (zero, zero)
+                    };
+                    let limit =
+                        if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
+                            Some(u64::MAX)
+                        } else {
+                            let b = bar.load();
+                            match scr.sad_cache {
+                                Some((bits, l)) if bits == b.to_bits() => l,
+                                _ => {
+                                    let l = sad_limit(job.metric, &prep.ts, b);
+                                    scr.sad_cache = Some((b.to_bits(), l));
+                                    l
+                                }
+                            }
+                        };
+                    let Some(limit) = limit else {
+                        counts.pruned += 1;
+                        continue;
+                    };
+                    counts.evaluated += 1;
+                    match eval_int::<S>(job, x, y, &s, &q, limit) {
+                        Some(score) => sink.put(x, y, yy * tw + xx, score),
+                        None => counts.pruned += 1,
+                    }
+                }
+            }
+            Route::Pruned => {
+                let plan = plan.expect("pruned route needs a block plan");
+                plan.row(
+                    job.img,
+                    prep,
+                    job.metric,
+                    &mut scr.bound,
+                    y,
+                    &scr.sums,
+                    job.kernels.taps,
+                    job.kernels.keys,
+                );
+                let b0 = bar.load();
+                for xx in 0..tw {
+                    let key_hi = scr.bound.work.key[xx];
+                    if key_hi < b0 {
+                        continue;
+                    }
+                    if job
+                        .lead
+                        .is_some_and(|(k, ly, lx)| key_hi == k && (y, xs + xx) > (ly, lx))
+                    {
+                        continue;
+                    }
+                    if collect && key_hi < kth {
+                        rest = rest.max(key_hi);
+                        continue;
+                    }
+                    let (s, q) = scr.sums.at(c, xx);
+                    let x = xs + xx;
+                    if collect {
+                        scr.surv.push(Surv {
+                            key: key_hi,
+                            x: x as u32,
+                            y: y as u32,
+                            s,
+                            q,
+                        });
+                        if scr.surv.len() >= 4 * TOP_K {
+                            keep_top(&mut scr.surv, TOP_K, &mut rest);
+                            kth = scr.surv.iter().map(|v| v.key).fold(f64::INFINITY, f64::min);
+                        }
+                    } else if job.mode == Mode::Best {
+                        // 上界の大きい順に評価すると、暫定の最良が早く上がる。タイルの最後にまとめる
+                        scr.surv.push(Surv {
+                            key: key_hi,
+                            x: x as u32,
+                            y: y as u32,
+                            s,
+                            q,
+                        });
+                    } else {
+                        counts.evaluated += 1;
+                        if let Some(score) = eval_int::<S>(job, x, y, &s, &q, u64::MAX) {
+                            sink.put(x, y, yy * tw + xx, score);
                         }
                     }
-                };
-                let Some(limit) = limit else {
-                    counts.pruned += 1;
-                    continue;
-                };
-                counts.evaluated += 1;
-                match eval_int::<S>(job, x, y, &s, &q, limit) {
-                    Some(score) => sink.put(x, y, i, score),
-                    None => counts.pruned += 1,
                 }
             }
-        }
-        Route::Pruned => {
-            let plan = job.plan.expect("pruned route needs a block plan");
-            let t1 = Instant::now();
-            plan.tile_p_hi(
-                job.img,
-                prep,
-                &scr.sums,
-                xs,
-                ys,
-                tw,
-                th,
-                &mut scr.bound,
-                &mut scr.p_hi,
-            );
-            PROF[1].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            let t2 = Instant::now();
-            counts.bounded = n as u64;
-            scr.surv.clear();
-            let b0 = bar.load();
-            for i in 0..n {
-                let (s, q) = scr.sums.at(c, i);
-                let key_hi = key_of(
-                    job.metric,
-                    corr_score(job.metric, scr.p_hi[i], &s, &q, &prep.ts),
-                );
-                if key_hi >= b0 {
-                    scr.surv.push((key_hi, i as u32));
-                }
-            }
-            PROF[2].fetch_add(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            if job.mode == Mode::Best {
-                // 上界の大きい順に評価すると、暫定の最良が早く上がる
-                scr.surv
-                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            }
-            for j in 0..scr.surv.len() {
-                let (key_hi, i) = scr.surv[j];
-                if key_hi < bar.load() {
-                    if job.mode == Mode::Best {
-                        break;
-                    }
-                    continue;
-                }
-                let i = i as usize;
-                let (x, y) = (xs + i % tw, ys + i / tw);
-                let (s, q) = scr.sums.at(c, i);
-                counts.evaluated += 1;
-                if let Some(score) = eval_int::<S>(job, x, y, &s, &q, u64::MAX) {
-                    sink.put(x, y, i, score);
-                }
-            }
-            counts.pruned = counts.positions - counts.evaluated;
         }
     }
-    sink.finish(t, counts)
+    if collect {
+        keep_top(&mut scr.surv, TOP_K, &mut rest);
+        let mut out = sink.finish(t, counts);
+        out.top = std::mem::take(&mut scr.surv);
+        out.rest = rest;
+        return Ok(out);
+    }
+    if plan.is_some() {
+        if job.mode == Mode::Best {
+            scr.surv.sort_unstable_by(surv_order);
+            for v in &scr.surv {
+                if v.key < bar.load() {
+                    break;
+                }
+                let (x, y) = (v.x as usize, v.y as usize);
+                counts.evaluated += 1;
+                if let Some(score) = eval_int::<S>(job, x, y, &v.s, &v.q, u64::MAX) {
+                    sink.put(x, y, (y - ys) * tw + (x - xs), score);
+                }
+            }
+        }
+        counts.pruned = counts.positions - counts.evaluated;
+    }
+    Ok(sink.finish(t, counts))
 }
 
-fn tile_float(job: &Job, bar: &AtomicKey, t: Tile) -> TileOut {
+fn tile_float(job: &Job, bar: &AtomicKey, t: Tile) -> Result<TileOut> {
     let prep = job.prep;
     let Tile { xs, ys, tw, th } = t;
-    let n = tw * th;
     let mut sink = Sink::new(job, bar, t);
-    for i in 0..n {
-        let (x, y) = (xs + i % tw, ys + i / tw);
-        let w = reference::float_stats_at(job.img, prep, x, y);
-        sink.put(x, y, i, float_score(job.metric, &w, &prep.tsf, prep.tol_f));
+    for yy in 0..th {
+        job.check()?;
+        let y = ys + yy;
+        for xx in 0..tw {
+            let x = xs + xx;
+            let w = reference::float_stats_at(job.img, prep, x, y);
+            sink.put(
+                x,
+                y,
+                yy * tw + xx,
+                float_score(job.metric, &w, &prep.tsf, prep.tol_f),
+            );
+        }
     }
+    let n = (tw * th) as u64;
     let counts = Counts {
-        positions: n as u64,
-        evaluated: n as u64,
+        positions: n,
+        evaluated: n,
         ..Counts::default()
     };
-    sink.finish(t, counts)
+    Ok(sink.finish(t, counts))
 }
