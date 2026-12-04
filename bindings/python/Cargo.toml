@@ -14,7 +14,12 @@ crate-type = ["cdylib"]
 
 [dependencies]
 miwake.workspace = true
-pyo3 = { workspace = true, features = ["abi3-py311"] }
+# 外のバッファをコピーせずに包む ForeignBuffer (facade は出していない)
+miwake-core.workspace = true
+# abi3-py311: 3.11 以降の通常のビルドに 1 つの wheel で対応する (free-threaded のビルドでは
+# PyO3 が abi3 を外す)。multiple-pymethods: 生成したメソッド (generated/ops.rs) と手で書いた
+# メソッドを、別々の #[pymethods] に置く
+pyo3 = { workspace = true, features = ["abi3-py311", "multiple-pymethods"] }
 
 [lints]
 workspace = true

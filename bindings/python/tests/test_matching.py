@@ -1,0 +1,194 @@
+"""Template matching: Image.find, Template, Matcher and interrupting a search."""
+
+from __future__ import annotations
+
+import _thread
+import threading
+import time
+from pathlib import Path
+
+import miwake as mw
+import numpy as np
+import pytest
+
+IMAGES = Path(__file__).resolve().parents[3] / "conformance" / "images"
+
+
+def test_the_example_of_the_documentation(tmp_path: Path) -> None:
+    """The usage example of docs/python.md runs as written."""
+    screen = mw.open(IMAGES / "screen.png")
+    icon = mw.open(IMAGES / "icon_a.png")
+
+    hit = screen.find(icon, threshold=0.9)  # Match or None
+    assert hit is not None
+    assert (hit.x, hit.y) == (10, 8)
+    assert hit.score == pytest.approx(1.0)
+
+    found = screen.find_all(icon, threshold=0.9, limit=20)
+    assert [m.rect for m in found] == [mw.Rect(10, 8, 12, 10), mw.Rect(60, 40, 12, 10)]
+
+    matcher = mw.Matcher(
+        [
+            mw.Template(mw.open(IMAGES / "icon_a.png"), name="ok"),
+            mw.Template(mw.open(IMAGES / "icon_b.png"), name="cancel"),
+        ],
+        metric="zncc",
+    )
+    frames = [np.array(screen.to("bgra"))]  # numpy.ndarray (H, W, 4), BGRA
+    for frame in frames:
+        seen = {
+            (m.template, m.x, m.y)
+            for m in matcher.find_all(frame, threshold=0.9, layout="bgra")
+        }
+        assert seen == {("ok", 10, 8), ("ok", 60, 40), ("cancel", 40, 20)}
+
+    out = (
+        screen.crop(x=8, y=6, width=80, height=50)
+        .gray()
+        .levels(black=0.05, white=0.95, gamma=1.2)
+        .resize(width=32)
+    )
+    out.save(tmp_path / "out.png")
+    assert (out.width, out.height, out.layout) == (32, 20, "gray")
+
+
+def test_threshold_is_omitted_none_or_a_value(
+    screen: mw.Image, icon_a: mw.Image
+) -> None:
+    """Omitted is the metric's default, None is no threshold, a number is that score."""
+    flipped = icon_a.flip_horizontal()
+    assert screen.find(flipped) is None  # zncc's default 0.8
+    best = screen.find(flipped, threshold=None)
+    assert best is not None
+    assert best.score < 0.8
+    assert screen.find(flipped, threshold=best.score) == best
+    with pytest.raises(mw.InvalidArgumentError, match="threshold"):
+        screen.find(icon_a, metric="ssd")
+    assert screen.find(icon_a, metric="ssd", threshold=0) is not None
+    assert screen.find(icon_a, metric="exact") is not None
+
+
+def test_roi_accepts_rects_and_tuples(screen: mw.Image, icon_a: mw.Image) -> None:
+    """The roi is a Rect or a tuple; results are in the coordinates of the image."""
+    for roi in (mw.Rect(50, 30, 40, 30), (50, 30, 40, 30), [50, 30, 40, 30]):
+        m = screen.find(icon_a, roi=roi)
+        assert m is not None
+        assert (m.x, m.y) == (60, 40)
+    with pytest.raises(mw.InvalidArgumentError):
+        screen.find(icon_a, roi=(0, 0, 5, 5))
+
+
+def test_masks(screen: mw.Image) -> None:
+    """Transparent pixels of a template do not count unless mask="off"."""
+    icon = mw.open(IMAGES / "icon_alpha.png")
+    assert screen.find(icon, threshold=0.999) is not None
+    assert screen.find(icon, threshold=0.999, mask="off") is None
+    mask = mw.open(IMAGES / "mask.png")
+    plain = mw.open(IMAGES / "icon_a.png")
+    m = screen.find(plain, mask=mask)
+    assert m is not None
+    assert (m.x, m.y) == (10, 8)
+    with pytest.raises(mw.InvalidArgumentError, match="mask"):
+        screen.find(plain, mask="none")
+
+
+def test_template_and_matcher_properties(icon_a: mw.Image, icon_b: mw.Image) -> None:
+    """Templates and matchers show what they were made of."""
+    t = mw.Template(icon_a, name="a", mask="off")
+    assert (t.name, t.mask) == ("a", "off")
+    assert t.image.same_pixels(icon_a)
+    matcher = mw.Matcher([t, icon_b], metric="TM_SQDIFF", tolerance=0.1)
+    assert matcher.metric == "ssd"
+    assert matcher.tolerance == 0.1
+    assert len(matcher) == 2
+    assert [x.name for x in matcher.templates] == ["a", None]
+    assert matcher.templates[1].mask == "alpha"
+    with pytest.raises(mw.InvalidArgumentError):
+        mw.Matcher([])
+    with pytest.raises(TypeError):
+        mw.Matcher([np.zeros((2, 2), np.uint8)])
+
+
+def test_match_values(screen: mw.Image, icon_b: mw.Image) -> None:
+    """Match has the rectangle, center, score and template."""
+    m = screen.find(icon_b)
+    assert m is not None
+    assert m.rect == mw.Rect(40, 20, 9, 9)
+    assert m.center == (44.5, 24.5)
+    assert (m.template, m.index) == (0, 0)
+    assert repr(m).startswith("Match(x=40, y=20, width=9, height=9, score=")
+
+
+def test_matcher_borrows_arrays_without_copying(
+    screen: mw.Image, icon_a: mw.Image
+) -> None:
+    """Arrays given to a Matcher are read in place, and their layout is given."""
+    matcher = mw.Matcher([icon_a])
+    rgb = np.array(screen)
+    found = matcher.find_all(rgb)
+    assert [(m.x, m.y) for m in found] == [(10, 8), (60, 40)]
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    assert [(m.x, m.y) for m in matcher.find_all(bgr, layout="bgr")] == [
+        (10, 8),
+        (60, 40),
+    ]
+    assert matcher.find_all(bgr) != found  # read as RGB, the colors are swapped
+    gray = mw.Matcher([icon_a.gray()])
+    assert gray.find(np.array(screen.gray())) is not None
+    with pytest.raises(mw.InvalidArgumentError, match="layout"):
+        matcher.find(screen, layout="bgr")
+    with pytest.raises(mw.UnsupportedFormatError):
+        matcher.find(np.zeros((64, 96, 3), np.int32))
+
+
+def test_borrowed_buffers_are_released_after_the_call(icon_a: mw.Image) -> None:
+    """A search borrows a bytearray only during the call; then it can be resized."""
+    data = bytearray(np.array(mw.open(IMAGES / "screen.png")).tobytes())
+    array = np.frombuffer(data, np.uint8).reshape(64, 96, 3)
+    matcher = mw.Matcher([icon_a])
+    assert len(matcher.find_all(array)) == 2
+    del array
+    data.extend(b"\0")  # no export is left after the call
+
+
+def test_deadline(screen: mw.Image, icon_a: mw.Image) -> None:
+    """A deadline that has passed raises TimeLimitError, which is a TimeoutError."""
+    with pytest.raises(mw.TimeLimitError):
+        screen.find(icon_a, deadline=0)
+    with pytest.raises(TimeoutError):
+        mw.Matcher([icon_a]).find_all(screen, deadline=0)
+    with pytest.raises(mw.InvalidArgumentError, match="deadline"):
+        screen.find(icon_a, deadline=-1)
+
+
+def test_searches_run_in_parallel_threads(screen: mw.Image, icon_a: mw.Image) -> None:
+    """Searches from several threads give the same results (the GIL is released)."""
+    expected = screen.find_all(icon_a)
+    results: list[list[mw.Match]] = []
+
+    def work() -> None:
+        results.append(screen.find_all(icon_a))
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [expected] * 8
+
+
+def test_ctrl_c_interrupts_a_long_search() -> None:
+    """KeyboardInterrupt stops a search on the main thread promptly."""
+    # minutes of work, so the interrupt surely comes during the search
+    rng = np.random.default_rng(7)
+    big = mw.Image.from_buffer(rng.integers(0, 255, (3000, 3000), dtype=np.uint8))
+    template = mw.Image.from_buffer(rng.integers(0, 255, (200, 200), dtype=np.uint8))
+    timer = threading.Timer(0.3, _thread.interrupt_main)
+    start = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            big.score_map(template, metric="ssd", deadline=60)
+    finally:
+        timer.cancel()
+    assert time.monotonic() - start < 30

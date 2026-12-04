@@ -1,0 +1,193 @@
+# Python
+
+The Python package `miwake` (`import miwake as mw`) wraps the Rust library with
+[PyO3](https://pyo3.rs). The operations, their parameters and their defaults are the same as in
+Rust and in pipeline JSON; see the [operation reference](reference/operations.md). [日本語](python.ja.md)
+
+- CPython 3.11 or later. One `abi3` build works on every later version.
+- No runtime dependencies. NumPy and Pillow are used only when you pass their objects.
+- Type stubs (`.pyi`) and docstrings are included; `py.typed` marks the package as typed.
+
+The package is not on PyPI yet. Build it from the repository (needs Rust):
+
+```sh
+pip install ./bindings/python
+```
+
+## Usage
+
+```python
+import miwake as mw
+
+screen = mw.open("screen.png")
+icon = mw.open("icon.png")
+
+hit = screen.find(icon, threshold=0.9)          # Match or None
+if hit:
+    print(hit.x, hit.y, hit.score)
+
+for m in screen.find_all(icon, threshold=0.9, limit=20):
+    print(m.rect, m.score)
+
+# Search several templates together
+matcher = mw.Matcher(
+    [mw.Template(mw.open("ok.png"), name="ok"),
+     mw.Template(mw.open("cancel.png"), name="cancel")],
+    metric="zncc",
+)
+for frame in frames:                             # numpy.ndarray (H, W, 4), BGRA
+    for m in matcher.find_all(frame, threshold=0.9, layout="bgra"):
+        print(m.template, m.x, m.y)
+
+# Processing
+out = (screen.crop(x=100, y=80, width=640, height=360)
+             .gray()
+             .levels(black=0.05, white=0.95, gamma=1.2)
+             .resize(width=320))
+out.save("out.png")
+```
+
+## Images and operations
+
+`mw.Image` is immutable: every operation returns a new image, and copies share their pixels
+(`crop` returns a view without copying). Make one with `mw.open(path)`, `mw.decode(bytes)`,
+`mw.Image.from_buffer(data)` or `mw.Image.from_pil(im)`.
+
+| Member | Meaning |
+|---|---|
+| `width`, `height`, `shape` | Size; `shape` is `(height, width)` for gray and `(height, width, channels)` otherwise |
+| `layout`, `sample_type`, `channels` | `"gray"`, `"graya"`, `"rgb"`, `"rgba"`, `"bgr"`, `"bgra"`; `"u8"`, `"u16"`, `"f32"` |
+| `color_space`, `premultiplied`, `icc_profile` | Labels that do not change the pixels |
+| `to_bytes()`, `same_pixels(other)` | The packed pixels; comparison of size, format and pixels |
+| `relabel(layout)`, `with_color_space(...)`, `with_premultiplied(...)`, `with_icc_profile(...)` | The same pixels with other labels |
+| `save(path)`, `encode(format)` | Write a file or its bytes (PNG, JPEG, WebP, BMP) |
+
+Every operation of the reference is a method with the same name. Required parameters can be
+passed by position or keyword; the others are keyword-only.
+
+- An omitted keyword takes the default of the reference.
+- `None` means what the reference says for null. Where null is not allowed, `None` is a
+  `TypeError`.
+- `threshold` of `find` and `find_all` has three states: omitted is the metric's default
+  (0.8 for zncc), `None` is no threshold (the best position always matches), and a number is
+  that score.
+- Rectangles (`roi`, `rect`) are a `mw.Rect` or an `(x, y, width, height)` tuple.
+  `deadline` is a number of seconds or a `datetime.timedelta`.
+
+Operations release the GIL while they run, so several threads can process images at once.
+Template matching on the main thread can be interrupted with Ctrl-C (`KeyboardInterrupt`).
+
+## Template matching
+
+| Call | Returns |
+|---|---|
+| `img.find(template, ...)` | The best `Match`, or `None` when nothing reaches the threshold |
+| `img.find_all(template, ...)` | Every match, overlaps removed, best first |
+| `img.score_map(template, ...)` | The score of every position as a gray f32 image |
+| `mw.Template(image, name=None, mask="alpha")` | A template for a matcher |
+| `mw.Matcher(templates, metric="zncc", tolerance=0.0)` | Several templates searched together (`find`, `find_all`) |
+
+A `Match` has `x`, `y`, `width`, `height`, `score`, `rect`, `center`, `template` (the name of
+the template, or its index when it has no name) and `index`. `Matcher.find` and
+`Matcher.find_all` also take a NumPy array (or any buffer) instead of an image, read without a
+copy; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
+
+## Pipelines
+
+```python
+recipe = mw.Pipeline().gray().resize(width=320)
+text = recipe.to_json()                  # JSON version 1: defaults written, None left out
+out = mw.Pipeline.from_json(text).run(img)
+```
+
+`Pipeline` methods take the same parameters as the `Image` methods and return a new pipeline.
+Adding an operation checks the names, the types and what making the operation checks (such as
+a resize without a size); the other values (such as the levels of `posterize`) are checked when
+the pipeline runs. `from_json` checks the same things at the same times, and raises
+`UnsupportedFormatError` for a version other than 1. `to_json` raises `InvalidArgumentError`
+for NaN and infinities, which JSON cannot hold. `mw.Pipeline.JSON_SCHEMA_V1` is the JSON Schema.
+
+## NumPy and other buffers
+
+`np.asarray(img)` is a read-only view of the pixels, without a copy. Use `np.array(img)` for a
+writable copy. Inputs are objects with the buffer protocol: `bytes`, `bytearray`,
+`memoryview`, `numpy.ndarray` and others, with uint8, uint16 or float32 elements in the native
+byte order, of shape (H, W) or (H, W, C).
+
+Images keep their pixels, so a buffer the caller could change later is copied when it becomes
+an image. A buffer lent for one call is not copied.
+
+| Input | `Image.from_buffer` (kept) | `Matcher.find_all` etc. (one call) |
+|---|---|---|
+| `bytes`, a read-only `memoryview` of `bytes`, `mw.Image` | Shared, no copy | No copy |
+| `bytearray`, a writable `memoryview` | Copied | No copy |
+| `numpy.ndarray` (read-only ones too) | Copied | No copy |
+
+- `copy=True` always copies. `copy=False` never copies: it raises `InvalidArgumentError` when
+  the input could change later or its strides need a copy. A read-only NumPy array can still
+  change through another view, so it is copied too.
+- While a buffer is borrowed for a call, its size cannot change (resizing a `bytearray` raises
+  `BufferError`). If another thread writes into it during the call, the result is undefined,
+  but nothing outside the buffer is read.
+- Arrays with negative strides, transposed arrays and other non-packed arrays are copied.
+- A 1-D buffer of raw pixels needs `layout`, `width` and `height`, and takes `stride` (bytes
+  from one row to the next) and `sample_type`.
+
+## Pillow
+
+`mw.Image.from_pil(im)` and `img.to_pil()` convert without changing the pixels. Modes `L`,
+`LA`, `RGB`, `RGBA` (and `La`, `RGBa` as premultiplied alpha), `I;16` and `F` map directly;
+`1`, `P`, `PA` and `RGBX` are expanded first; other modes raise `UnsupportedFormatError`. BGR
+images are reordered to RGB for Pillow. The ICC profile is kept.
+
+## OpenCV compatibility
+
+`miwake.compat` has `cv2.matchTemplate` and `cv2.minMaxLoc` with the same arguments and
+results (it needs NumPy):
+
+```python
+from miwake import compat as cv2
+
+result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.min_max_loc(result)
+```
+
+Inputs with 2 or 4 channels raise `UnsupportedFormatError`, because miwake does not match alpha
+as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (float32), not
+weights. `TM_CCOEFF_NORMED` with a template of a single value raises `InvalidArgumentError`,
+because its score is undefined (OpenCV returns zeros).
+
+## Exceptions
+
+Every error of miwake is a subclass of `mw.Error`, one class per kind. Each also derives from
+the built-in exception that code catching built-in errors expects. Arguments of a wrong type
+raise the built-in `TypeError`.
+
+| Class | Also | Raised when |
+|---|---|---|
+| `InvalidArgumentError` | `ValueError` | A value is out of range or does not fit the image |
+| `UnsupportedFormatError` | `ValueError` | A file format or a combination of pixel formats is not supported |
+| `DecodeError` | `ValueError` | An image file is broken |
+| `EncodeError` | `ValueError` | An image cannot be written in the requested format |
+| `LimitExceededError` | `ValueError` | An image is larger than the pixel limit |
+| `IoError` | `OSError` | A file cannot be read or written (`errno` is set) |
+| `IoError.FileNotFoundError` and others | `FileNotFoundError`, ... | The same for missing files, denied access, ... |
+| `TimeLimitError` | `TimeoutError` | The `deadline` of a search ran out |
+| `CancelledError` | | The operation was cancelled |
+| `InternalError` | `RuntimeError` | A bug in miwake (a Rust panic included) |
+
+## Development
+
+The operation methods (`bindings/python/src/generated/ops.rs`) and the type stubs
+(`bindings/python/python/miwake/_miwake.pyi`) are generated by `cargo xtask codegen` from the
+operation declarations; do not edit them by hand. The tests run the shared
+[conformance cases](../conformance/README.md) and check the stubs against the module.
+
+With [mise](https://mise.jdx.dev) (Python, uv and maturin are pinned in `mise.toml`):
+
+```sh
+cd bindings/python
+mise exec -- uv sync                       # test dependencies into .venv
+mise exec -- maturin develop --uv          # build the extension into .venv
+mise exec -- uv run --no-sync pytest
+```

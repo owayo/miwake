@@ -1,0 +1,131 @@
+"""miwake.compat gives the score maps of cv2.matchTemplate (checked against NumPy)."""
+
+from __future__ import annotations
+
+import miwake as mw
+import numpy as np
+import pytest
+from miwake import compat
+
+
+def reference(image: np.ndarray, templ: np.ndarray, method: int) -> np.ndarray:
+    """Compute a score map with the formulas of OpenCV's documentation.
+
+    Args:
+        image: (H, W) or (H, W, C) array.
+        templ: (h, w) or (h, w, C) array.
+        method: One of the TM_* constants.
+
+    Returns:
+        float64 array of shape (H - h + 1, W - w + 1).
+
+    """
+    img = image.astype(np.float64)
+    tpl = templ.astype(np.float64)
+    h, w = tpl.shape[:2]
+    out = np.empty((img.shape[0] - h + 1, img.shape[1] - w + 1))
+    tc = tpl - tpl.mean(axis=(0, 1))
+    for y in range(out.shape[0]):
+        for x in range(out.shape[1]):
+            win = img[y : y + h, x : x + w]
+            wc = win - win.mean(axis=(0, 1))
+            if method == compat.TM_SQDIFF:
+                v = ((win - tpl) ** 2).sum()
+            elif method == compat.TM_SQDIFF_NORMED:
+                v = ((win - tpl) ** 2).sum() / np.sqrt((win**2).sum() * (tpl**2).sum())
+            elif method == compat.TM_CCORR:
+                v = (win * tpl).sum()
+            elif method == compat.TM_CCORR_NORMED:
+                v = (win * tpl).sum() / np.sqrt((win**2).sum() * (tpl**2).sum())
+            elif method == compat.TM_CCOEFF:
+                v = (wc * tc).sum()
+            else:
+                v = (wc * tc).sum() / np.sqrt((wc**2).sum() * (tc**2).sum())
+            out[y, x] = v
+    return out
+
+
+METHODS = [
+    compat.TM_SQDIFF,
+    compat.TM_SQDIFF_NORMED,
+    compat.TM_CCORR,
+    compat.TM_CCORR_NORMED,
+    compat.TM_CCOEFF,
+    compat.TM_CCOEFF_NORMED,
+]
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("channels", [1, 3])
+def test_match_template_matches_the_formulas(method: int, channels: int) -> None:
+    """Every method gives OpenCV's values for uint8 inputs."""
+    rng = np.random.default_rng(method * 10 + channels)
+    shape = (20, 24) if channels == 1 else (20, 24, 3)
+    image = rng.integers(0, 256, shape, dtype=np.uint8)
+    templ = image[5:11, 7:15].copy()
+    templ[0, 0] = 17  # not an exact copy, so every score is finite
+    result = compat.match_template(image, templ, method)
+    assert result.dtype == np.float32
+    assert result.shape == (15, 17)
+    assert result.flags.writeable
+    expected = reference(image, templ, method)
+    scale = max(1.0, float(np.abs(expected).max()))
+    assert np.allclose(result, expected, rtol=1e-4, atol=1e-5 * scale)
+
+
+def test_min_max_loc_finds_the_best_position() -> None:
+    """min_max_loc returns values and (x, y) locations as cv2.minMaxLoc."""
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 256, (30, 40, 3), dtype=np.uint8)
+    templ = image[12:20, 25:33].copy()
+    result = compat.match_template(image, templ, compat.TM_CCOEFF_NORMED)
+    _, score, _, (x, y) = compat.min_max_loc(result)
+    assert (x, y) == (25, 12)
+    assert score == pytest.approx(1.0, abs=1e-6)
+    low, _, (lx, ly), _ = compat.min_max_loc(
+        compat.match_template(image, templ, compat.TM_SQDIFF)
+    )
+    assert (lx, ly, low) == (25, 12, 0.0)
+
+
+def test_result_argument_and_masks() -> None:
+    """result= is filled when it fits; masks pick the pixels that count."""
+    image = np.arange(10 * 12, dtype=np.uint8).reshape(10, 12)
+    templ = image[2:5, 3:7].copy()
+    out = np.zeros((8, 9), np.float32)
+    got = compat.match_template(image, templ, "ssd", result=out)
+    assert got is out
+    mask = np.ones((3, 4), np.uint8)
+    masked = compat.match_template(image, templ, compat.TM_SQDIFF, mask=mask)
+    assert np.array_equal(masked, out)
+    with pytest.raises(mw.UnsupportedFormatError, match="0 and 1"):
+        compat.match_template(image, templ, 0, mask=np.full((3, 4), 0.5, np.float32))
+    values = np.array([[3.0, 1.0], [np.nan, 5.0]], np.float32)
+    assert compat.min_max_loc(values) == (1.0, 5.0, (1, 0), (1, 1))
+    nothing = compat.min_max_loc(values, np.zeros((2, 2), np.uint8))
+    assert nothing == (0.0, 0.0, (-1, -1), (-1, -1))
+
+
+def test_inputs_without_energy() -> None:
+    """Zero inputs score as in OpenCV, but zncc of a flat template raises."""
+    rng = np.random.default_rng(5)
+    image = rng.integers(0, 256, (12, 12), dtype=np.uint8)
+    zero = np.zeros((4, 4), np.uint8)
+    for img, tpl in ((image, zero), (np.zeros_like(image), image[:4, :4].copy())):
+        assert np.all(compat.match_template(img, tpl, compat.TM_SQDIFF_NORMED) == 1)
+        assert np.all(compat.match_template(img, tpl, compat.TM_CCORR_NORMED) == 0)
+    flat_image = np.zeros_like(image)
+    result = compat.match_template(flat_image, image[:4, :4], compat.TM_CCOEFF_NORMED)
+    assert np.all(result == 0)
+    flat = np.full((4, 4), 7, np.uint8)
+    with pytest.raises(mw.InvalidArgumentError, match="zero variance"):
+        compat.match_template(image, flat, compat.TM_CCOEFF_NORMED)
+
+
+def test_alpha_channels_are_refused() -> None:
+    """Four-channel inputs raise instead of giving results that differ from OpenCV."""
+    image = np.zeros((8, 8, 4), np.uint8)
+    with pytest.raises(mw.UnsupportedFormatError, match="alpha"):
+        compat.match_template(image, image[:4, :4], compat.TM_SQDIFF)
+    with pytest.raises(mw.InvalidArgumentError, match="TM_"):
+        compat.match_template(image[:, :, 0], image[:4, :4, 0], 6)

@@ -1,0 +1,189 @@
+# Python
+
+Python のパッケージ `miwake` (`import miwake as mw`) は、Rust のライブラリを
+[PyO3](https://pyo3.rs) で包んだもの。操作の名前、引数、既定値は Rust と Pipeline の JSON と同じで、
+[操作のリファレンス](reference/operations.ja.md) にある。[English](python.md)
+
+- CPython 3.11 以降。`abi3` のビルド 1 つで、それ以降のどの版でも動く。
+- 実行時の依存は無い。NumPy と Pillow は、そのオブジェクトを渡したときだけ使う。
+- 型スタブ (`.pyi`) と docstring を同梱する。`py.typed` で型付きのパッケージと示す。
+
+PyPI にはまだ無い。リポジトリからビルドする (Rust が要る)。
+
+```sh
+pip install ./bindings/python
+```
+
+## 使い方
+
+```python
+import miwake as mw
+
+screen = mw.open("screen.png")
+icon = mw.open("icon.png")
+
+hit = screen.find(icon, threshold=0.9)          # Match または None
+if hit:
+    print(hit.x, hit.y, hit.score)
+
+for m in screen.find_all(icon, threshold=0.9, limit=20):
+    print(m.rect, m.score)
+
+# 複数のテンプレートをまとめて探す
+matcher = mw.Matcher(
+    [mw.Template(mw.open("ok.png"), name="ok"),
+     mw.Template(mw.open("cancel.png"), name="cancel")],
+    metric="zncc",
+)
+for frame in frames:                             # numpy.ndarray (H, W, 4)、BGRA
+    for m in matcher.find_all(frame, threshold=0.9, layout="bgra"):
+        print(m.template, m.x, m.y)
+
+# 加工
+out = (screen.crop(x=100, y=80, width=640, height=360)
+             .gray()
+             .levels(black=0.05, white=0.95, gamma=1.2)
+             .resize(width=320))
+out.save("out.png")
+```
+
+## 画像と操作
+
+`mw.Image` は不変で、どの操作も新しい画像を返す。複製は画素を共有する (`crop` はコピーせずに
+ビューを返す)。作るのは `mw.open(path)`、`mw.decode(bytes)`、`mw.Image.from_buffer(data)`、
+`mw.Image.from_pil(im)`。
+
+| メンバー | 意味 |
+|---|---|
+| `width`、`height`、`shape` | 大きさ。`shape` はグレーなら `(height, width)`、ほかは `(height, width, channels)` |
+| `layout`、`sample_type`、`channels` | `"gray"`、`"graya"`、`"rgb"`、`"rgba"`、`"bgr"`、`"bgra"`。`"u8"`、`"u16"`、`"f32"` |
+| `color_space`、`premultiplied`、`icc_profile` | 画素を変えない印 |
+| `to_bytes()`、`same_pixels(other)` | 詰めて並べた画素。大きさ、形式、画素の比較 |
+| `relabel(layout)`、`with_color_space(...)`、`with_premultiplied(...)`、`with_icc_profile(...)` | 同じ画素に別の印を付けた画像 |
+| `save(path)`、`encode(format)` | ファイルか、その中身のバイト列に書く (PNG、JPEG、WebP、BMP) |
+
+リファレンスの操作は、どれも同じ名前のメソッドになっている。必須の引数は位置でもキーワードでも
+渡せて、ほかはキーワード専用。
+
+- 省略したキーワードは、リファレンスの既定値になる。
+- `None` は、リファレンスで null に書いた意味になる。null を受けない引数の `None` は `TypeError`。
+- `find` と `find_all` の `threshold` は 3 通り。省略は指標の既定値 (zncc なら 0.8)、`None` は
+  しきい値なし (最良の位置が必ず一致になる)、数はその値。
+- 矩形 (`roi`、`rect`) は `mw.Rect` か `(x, y, width, height)` のタプル。`deadline` は秒数か
+  `datetime.timedelta`。
+
+操作は実行の間 GIL を離すので、複数のスレッドで同時に画像を処理できる。メインスレッドの
+テンプレートマッチングは Ctrl-C (`KeyboardInterrupt`) で中断できる。
+
+## テンプレートマッチング
+
+| 呼び出し | 返すもの |
+|---|---|
+| `img.find(template, ...)` | 最良の `Match`。しきい値に届く位置が無ければ `None` |
+| `img.find_all(template, ...)` | 重なりを除いた全件、良い順 |
+| `img.score_map(template, ...)` | 全位置のスコアを f32 のグレーの画像で |
+| `mw.Template(image, name=None, mask="alpha")` | Matcher に渡すテンプレート |
+| `mw.Matcher(templates, metric="zncc", tolerance=0.0)` | 複数のテンプレートをまとめて探す (`find`、`find_all`) |
+
+`Match` は `x`、`y`、`width`、`height`、`score`、`rect`、`center`、`template` (テンプレートの名前。
+名前が無ければ番号)、`index` を持つ。`Matcher.find` と `Matcher.find_all` は、画像の代わりに
+NumPy の配列 (や任意のバッファ) も受け、コピーせずに読む。OpenCV のフレームには `layout="bgr"`
+か `layout="bgra"` を付ける。
+
+## Pipeline
+
+```python
+recipe = mw.Pipeline().gray().resize(width=320)
+text = recipe.to_json()                  # JSON の版 1。既定値も書き、None は省く
+out = mw.Pipeline.from_json(text).run(img)
+```
+
+`Pipeline` のメソッドは `Image` のメソッドと同じ引数を受け、新しい Pipeline を返す。操作を足す
+ときに、名前、型、操作を作るときの検査 (大きさを指定しない resize など) を確かめ、それ以外の値
+(`posterize` の段数など) は実行のときに確かめる。`from_json` も同じことを同じ時点で確かめ、版が
+1 でなければ `UnsupportedFormatError` を送出する。`to_json` は、JSON に書けない NaN と無限大で
+`InvalidArgumentError` を送出する。`mw.Pipeline.JSON_SCHEMA_V1` が JSON Schema。
+
+## NumPy とほかのバッファ
+
+`np.asarray(img)` は、コピーせずに画素を見せる読み取り専用の配列になる。書き込みたいときは
+`np.array(img)` でコピーする。入力は buffer protocol を持つオブジェクト (`bytes`、`bytearray`、
+`memoryview`、`numpy.ndarray` など) で、要素はこのマシンのバイト順の uint8 / uint16 / float32、
+形は (H, W) か (H, W, C)。
+
+画像は画素を持ち続けるので、渡した側が後から書き換えられるバッファは、画像にするときにコピー
+する。1 回の呼び出しの間だけ借りるバッファはコピーしない。
+
+| 入力 | `Image.from_buffer` (持ち続ける) | `Matcher.find_all` など (1 回の呼び出し) |
+|---|---|---|
+| `bytes`、`bytes` の上の読み取り専用の `memoryview`、`mw.Image` | 共有 (コピーなし) | コピーなし |
+| `bytearray`、書き込める `memoryview` | コピー | コピーなし |
+| `numpy.ndarray` (読み取り専用のものも) | コピー | コピーなし |
+
+- `copy=True` は常にコピーする。`copy=False` はコピーしない。後から書き換えられうる入力や、
+  並びの詰め直しが要る入力では `InvalidArgumentError` になる。読み取り専用の NumPy の配列も、
+  書き込める別のビューから書き換えられることがあるので、コピーする。
+- 借りている間は、バッファの大きさは変えられない (`bytearray` の大きさを変えると `BufferError`)。
+  その間に別のスレッドが中身を書き換えた場合の結果は不定。ただし、バッファの外は読まない。
+- 負のストライドの配列、転置した配列など、詰まっていない配列はコピーして受け取る。
+- 1 次元の生の画素列は `layout`、`width`、`height` が要り、`stride` (行の間のバイト数) と
+  `sample_type` も受ける。
+
+## Pillow
+
+`mw.Image.from_pil(im)` と `img.to_pil()` は、画素を変えずに行き来する。モード `L`、`LA`、`RGB`、
+`RGBA` (`La` と `RGBa` はアルファを掛けた色)、`I;16`、`F` はそのまま対応し、`1`、`P`、`PA`、
+`RGBX` は先に広げる。ほかのモードは `UnsupportedFormatError`。BGR の画像は Pillow 向けに RGB に
+並べ替える。ICC プロファイルは保つ。
+
+## OpenCV との互換
+
+`miwake.compat` に、`cv2.matchTemplate` と `cv2.minMaxLoc` と同じ引数で同じ結果を返す関数がある
+(NumPy が要る)。
+
+```python
+from miwake import compat as cv2
+
+result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.min_max_loc(result)
+```
+
+2 チャネルと 4 チャネルの入力は `UnsupportedFormatError` になる。miwake はアルファを色のチャネル
+として照合しないので、先に落とす。マスクは 0 と 0 以外 (uint8) か、0 と 1 (float32) で、重みは
+受けない。値が 1 種類だけのテンプレートを `TM_CCOEFF_NORMED` で探すと、スコアが定まらないので
+`InvalidArgumentError` になる (OpenCV は 0 を返す)。
+
+## 例外
+
+miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ごとに 1 つのクラスがある。組み込みの
+例外を捕まえるコードがそのまま動くよう、対応する組み込みの例外も継承する。型の誤った引数は、
+組み込みの `TypeError` になる。
+
+| クラス | 継承する組み込みの例外 | 起きるとき |
+|---|---|---|
+| `InvalidArgumentError` | `ValueError` | 値が範囲の外か、画像に合わない |
+| `UnsupportedFormatError` | `ValueError` | ファイルの形式や、画素の形式の組み合わせに対応していない |
+| `DecodeError` | `ValueError` | 画像のファイルが壊れている |
+| `EncodeError` | `ValueError` | 指定の形式で書けない |
+| `LimitExceededError` | `ValueError` | 画像が画素数の上限より大きい |
+| `IoError` | `OSError` | ファイルを読み書きできない (`errno` が入る) |
+| `IoError.FileNotFoundError` など | `FileNotFoundError` など | ファイルが無い、アクセスが拒まれた、など |
+| `TimeLimitError` | `TimeoutError` | 探索の `deadline` を過ぎた |
+| `CancelledError` | | 操作が中断された |
+| `InternalError` | `RuntimeError` | miwake の不具合 (Rust のパニックを含む) |
+
+## 開発
+
+操作のメソッド (`bindings/python/src/generated/ops.rs`) と型スタブ
+(`bindings/python/python/miwake/_miwake.pyi`) は、`cargo xtask codegen` が操作の宣言から生成する。
+手で書き換えない。試験は共有の [適合試験](../conformance/README.md) を回し、スタブと拡張の
+食い違いも確かめる。
+
+[mise](https://mise.jdx.dev) を使う場合 (Python、uv、maturin の版は `mise.toml` で固定している):
+
+```sh
+cd bindings/python
+mise exec -- uv sync                       # 試験の依存を .venv に入れる
+mise exec -- maturin develop --uv          # 拡張をビルドして .venv に入れる
+mise exec -- uv run --no-sync pytest
+```

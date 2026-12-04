@@ -1,0 +1,55 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "miwake"
+description = "Image processing and template matching in pure Rust, with OpenCV and ImageMagick compatible operations"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+keywords = ["image-processing", "template-matching", "opencv", "imagemagick", "rust"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
+]
+# 版は Cargo.toml (workspace の version) から maturin が入れる
+dynamic = ["version"]
+# 実行時の依存は無い。NumPy と Pillow は、使うときだけ要る
+dependencies = []
+
+[project.optional-dependencies]
+# miwake.compat (OpenCV の matchTemplate / minMaxLoc と同じ形) は numpy.ndarray を返す
+compat = ["numpy>=1.26"]
+# Image.from_pil と Image.to_pil
+pil = ["pillow>=10.1"]
+
+[project.urls]
+Repository = "https://github.com/owayo/miwake"
+Documentation = "https://github.com/owayo/miwake/blob/main/docs/python.md"
+
+# 試験だけで使う。対応する Python の版ごとに解決した版を uv.lock で固定する
+[dependency-groups]
+dev = [
+    "numpy>=2.0",
+    "pillow>=11.0",
+    "pytest>=9.0",
+]
+
+[tool.maturin]
+# Python の部分 (python/miwake/) と拡張 (miwake._miwake) を 1 つのパッケージにする
+python-source = "python"
+module-name = "miwake._miwake"
+
+[tool.uv]
+# 拡張は `maturin develop` が作って入れる。`uv sync` は試験の依存だけを入れる
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 警告は誤りにする (非推奨の API や、閉じ忘れた資源を見逃さない)
+filterwarnings = ["error"]
