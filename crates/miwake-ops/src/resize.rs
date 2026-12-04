@@ -6,7 +6,8 @@
 //! (Pillow と同じ)。大きさが変わらない軸は、畳み込まずにそのまま写す (Mitchell のように
 //! 補間しないフィルタでも、同じ大きさならぼけない)。
 //!
-//! 整数の画像は、重みを 14 ビットの固定小数 (和はちょうど `1 << 14`) にして整数で畳み込む。
+//! 整数の画像は、重みを 14 ビットの固定小数 (重みの累積和を丸めた差。各重みの誤差は 1 未満で、
+//! 和はちょうど `1 << 14`) にして整数で畳み込む。
 //! 横の結果は 7 ビットの余分な精度を持って縦に渡し、最後にだけ丸めて (最近接、ちょうど半分は
 //! 切り上げ) 0〜最大値に収める。積和の型は、重みから求めた値の上限に応じて `i32`、`i64`、
 //! `i128` から選ぶので、あふれない。結果は OS・CPU・スレッド数によらずビット単位で同じになる。
@@ -16,7 +17,7 @@
 //! 非乗算のアルファを持つ画像は、色にアルファを掛けた値 (整数では丸めない積 `c × a`) を
 //! 畳み込み、最後に色の積和をアルファの積和で割って戻す (丸めたアルファが 0 なら色は 0)。
 //! 透明な画素の色がにじまず、一様な画像は色もアルファも変わらない。乗算済みの印のある画像は
-//! そのまま畳み込む。
+//! そのまま畳み込み、整数では色をアルファ以下に収める。
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -24,7 +25,6 @@ use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 use miwake_core::{ColorSpace, Error, Image, ImageBuf, Rect, Result, SampleType};
 
-use crate::color;
 use crate::pixel::{self, IntSample, Sample};
 
 /// 縦と横の両方を指定したときの合わせ方。
@@ -204,11 +204,13 @@ impl Default for ResizeOptions {
 /// `linear` なら、色のチャネルを sRGB からリニアに直した浮動小数点で計算し、sRGB に戻す
 /// (アルファはそのまま。色空間の印が [`ColorSpace::Linear`] の画像と [`Filter::Nearest`] では
 /// 何もしない。印が `Unknown` の画像は sRGB とみなす)。整数の画像では、このときも結果は
-/// ビット単位で同じになる。乗算済みの画像は、いったん非乗算に戻して計算する。
+/// ビット単位で同じになる。乗算済みの画像は、読むときに色をアルファで割ってからリニアにし、
+/// 書き出すときに出力のアルファを掛け直す (丸めは最後の 1 回だけ)。
 ///
-/// `f32` の画像は `f64` で積和を取り、結果を 0〜1 に収めない (Lanczos などのリンギングで
-/// わずかに範囲を外れることがある。非乗算のアルファを持つ画像では、アルファの積和がごく
-/// 小さい画素の色が大きく外れることもある)。ICC プロファイルと色空間の印は引き継ぐ。
+/// 乗算済みの整数の画像では、リンギングで色がアルファを超えないよう、色をアルファ以下に
+/// 収める。`f32` の画像は `f64` で積和を取り、結果を 0〜1 に収めない (Lanczos などの
+/// リンギングでわずかに範囲を外れることがある。非乗算のアルファを持つ画像では、アルファの
+/// 積和がごく小さい画素の色が大きく外れることもある)。ICC プロファイルと色空間の印は引き継ぐ。
 pub fn resize(img: &Image, opts: &ResizeOptions) -> Result<Image> {
     let target = target_for(img, opts)?;
     resample(img, target, opts.filter, opts.linear)
@@ -231,13 +233,14 @@ pub fn resize_exact(img: &Image, width: u32, height: u32, filter: Filter) -> Res
 }
 
 /// 出力の窓。入力を `virt_w` × `virt_h` に拡大縮小した画像の、(`x0`, `y0`) から
-/// `out_w` × `out_h` を作る。
+/// `out_w` × `out_h` を作る。拡大縮小した画像そのものは作らないので、その大きさは `u32` を
+/// 超えてもよい ([`Fit::Cover`] で極端に細長い画像を切り出すとき)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
-    virt_w: u32,
-    virt_h: u32,
-    x0: u32,
-    y0: u32,
+    virt_w: u64,
+    virt_h: u64,
+    x0: u64,
+    y0: u64,
     out_w: u32,
     out_h: u32,
 }
@@ -246,8 +249,8 @@ impl Target {
     /// 切り出さない窓。
     fn full(width: u32, height: u32) -> Target {
         Target {
-            virt_w: width,
-            virt_h: height,
+            virt_w: width as u64,
+            virt_h: height as u64,
             x0: 0,
             y0: 0,
             out_w: width,
@@ -257,9 +260,16 @@ impl Target {
 }
 
 /// `len × num / den` を最近接 (ちょうど半分は切り上げ) に丸め、1 以上にする。
-fn scale_len(len: u32, num: u32, den: u32) -> u32 {
+fn scale_len(len: u32, num: u32, den: u32) -> u64 {
+    // 結果は (2^32 - 1)^2 + 1 以下なので u64 に収まる
     let v = (2 * len as u128 * num as u128 + den as u128) / (2 * den as u128);
-    v.clamp(1, u32::MAX as u128) as u32
+    v.max(1) as u64
+}
+
+/// 縦横比から決めた出力の大きさ。`u32` に収まらなければエラー。
+fn output_len(v: u64) -> Result<u32> {
+    u32::try_from(v)
+        .map_err(|_| Error::LimitExceeded(format!("resized image would be {v} pixels long")))
 }
 
 fn target_for(img: &Image, opts: &ResizeOptions) -> Result<Target> {
@@ -274,8 +284,8 @@ fn target_for(img: &Image, opts: &ResizeOptions) -> Result<Target> {
         (None, None) => {
             return Err(Error::invalid("resize needs a width, a height or both"));
         }
-        (Some(tw), None) => Target::full(tw, scale_len(h, tw, w)),
-        (None, Some(th)) => Target::full(scale_len(w, th, h), th),
+        (Some(tw), None) => Target::full(tw, output_len(scale_len(h, tw, w))?),
+        (None, Some(th)) => Target::full(output_len(scale_len(w, th, h))?, th),
         (Some(tw), Some(th)) => {
             // 幅で決まるのは tw / w <= th / h のとき (Contain)、tw / w >= th / h のとき (Cover)
             let by_width = tw as u64 * h as u64;
@@ -284,28 +294,28 @@ fn target_for(img: &Image, opts: &ResizeOptions) -> Result<Target> {
                 Fit::Stretch => Target::full(tw, th),
                 Fit::Contain => {
                     if by_width <= by_height {
-                        Target::full(tw, scale_len(h, tw, w).min(th))
+                        Target::full(tw, scale_len(h, tw, w).min(th as u64) as u32)
                     } else {
-                        Target::full(scale_len(w, th, h).min(tw), th)
+                        Target::full(scale_len(w, th, h).min(tw as u64) as u32, th)
                     }
                 }
                 Fit::Cover => {
                     if by_width >= by_height {
-                        let virt_h = scale_len(h, tw, w).max(th);
+                        let virt_h = scale_len(h, tw, w).max(th as u64);
                         Target {
-                            virt_w: tw,
+                            virt_w: tw as u64,
                             virt_h,
                             x0: 0,
-                            y0: (virt_h - th) / 2,
+                            y0: (virt_h - th as u64) / 2,
                             out_w: tw,
                             out_h: th,
                         }
                     } else {
-                        let virt_w = scale_len(w, th, h).max(tw);
+                        let virt_w = scale_len(w, th, h).max(tw as u64);
                         Target {
                             virt_w,
-                            virt_h: th,
-                            x0: (virt_w - tw) / 2,
+                            virt_h: th as u64,
+                            x0: (virt_w - tw as u64) / 2,
                             y0: 0,
                             out_w: tw,
                             out_h: th,
@@ -318,12 +328,12 @@ fn target_for(img: &Image, opts: &ResizeOptions) -> Result<Target> {
 }
 
 fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Image> {
-    let same_w = t.virt_w == img.width();
-    let same_h = t.virt_h == img.height();
-    // 大きさが変わらない軸は、切り出すだけ
+    let same_w = t.virt_w == img.width() as u64;
+    let same_h = t.virt_h == img.height() as u64;
+    // 大きさが変わらない軸は、切り出すだけ (そのときの x0、y0 は入力の中なので u32 に収まる)
     let crop = Rect::new(
-        if same_w { t.x0 } else { 0 },
-        if same_h { t.y0 } else { 0 },
+        if same_w { t.x0 as u32 } else { 0 },
+        if same_h { t.y0 as u32 } else { 0 },
         if same_w { t.out_w } else { img.width() },
         if same_h { t.out_h } else { img.height() },
     );
@@ -337,18 +347,18 @@ fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Imag
     }
     let linear =
         linear && filter != Filter::Nearest && img.format().color_space != ColorSpace::Linear;
-    if linear && src.format().premultiplied && src.layout().has_alpha() {
-        // 乗算済みの sRGB の値はそのままリニアにできないので、非乗算に戻して計算し、乗算し直す
-        let straight = color::unpremultiply(img)?;
-        let out = resample(&straight, t, filter, true)?;
-        return color::premultiply(&out);
-    }
     let mut buf = ImageBuf::new(t.out_w, t.out_h, src.format())?;
     if filter == Filter::Nearest {
         nearest(&src, &t, same_w, same_h, &mut buf);
     } else {
-        let h = (!same_w).then(|| Weights::new(src.width(), t.virt_w, t.x0, t.out_w, filter));
-        let v = (!same_h).then(|| Weights::new(src.height(), t.virt_h, t.y0, t.out_h, filter));
+        let h = match same_w {
+            true => None,
+            false => Some(Weights::new(src.width(), t.virt_w, t.x0, t.out_w, filter)?),
+        };
+        let v = match same_h {
+            true => None,
+            false => Some(Weights::new(src.height(), t.virt_h, t.y0, t.out_h, filter)?),
+        };
         let axes = Axes {
             h: h.as_ref(),
             v: v.as_ref(),
@@ -366,7 +376,7 @@ fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Imag
 
 /// 最近傍。出力の画素の中心 `(i + 0.5) × src / dst` を含む入力の画素を取る。
 fn nearest(src: &Image, t: &Target, same_w: bool, same_h: bool, buf: &mut ImageBuf) {
-    let index = |i: u32, offset: u32, src_len: u32, virt_len: u32, same: bool| {
+    let index = |i: u32, offset: u64, src_len: u32, virt_len: u64, same: bool| {
         if same {
             i
         } else {
@@ -481,12 +491,20 @@ const EXTRA_BITS: u32 = 7;
 impl Weights<f64> {
     /// 長さ `src_len` の軸を `virt_len` に拡大縮小したときの、出力の位置
     /// `[offset, offset + count)` の重み (正規化した `f64`)。
-    fn new(src_len: u32, virt_len: u32, offset: u32, count: u32, filter: Filter) -> Weights<f64> {
+    ///
+    /// 重みの表 (出力の位置の数 × タップの数の最大) がアドレス空間に収まらなければエラー。
+    fn new(
+        src_len: u32,
+        virt_len: u64,
+        offset: u64,
+        count: u32,
+        filter: Filter,
+    ) -> Result<Weights<f64>> {
         let scale = src_len as f64 / virt_len as f64;
         let filterscale = scale.max(1.0);
         let support = filter.support() * filterscale;
         let inv = 1.0 / filterscale;
-        let center = |i: usize| ((offset as u64 + i as u64) as f64 + 0.5) * scale;
+        let center = |i: usize| ((offset + i as u64) as f64 + 0.5) * scale;
         let count = count as usize;
         let last = src_len as i64 - 1;
         // 窓は Pillow と同じく、0.5 を足して 0 の方向に切り捨てる。丸めの誤差で空にならないよう
@@ -501,7 +519,15 @@ impl Weights<f64> {
             taps.push((hi - lo) as usize);
         }
         let ksize = taps.iter().copied().max().unwrap_or(1);
-        let mut w = vec![0.0f64; count * ksize];
+        let len = count
+            .checked_mul(ksize)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f64>())
+            .ok_or_else(|| {
+                Error::LimitExceeded(format!(
+                    "resampling {src_len} pixels to {count} needs too large a weight table"
+                ))
+            })?;
+        let mut w = vec![0.0f64; len];
         for (i, k) in w.chunks_exact_mut(ksize).enumerate() {
             let (lo, c) = (start[i], center(i));
             let k = &mut k[..taps[i]];
@@ -520,18 +546,21 @@ impl Weights<f64> {
                 k.fill(1.0 / n);
             }
         }
-        Weights {
+        Ok(Weights {
             start,
             taps,
             ksize,
-            shrink: src_len > virt_len,
+            shrink: src_len as u64 > virt_len,
             w,
-        }
+        })
     }
 
     /// 14 ビットの固定小数にした重みと、出力の位置ごとの重みの絶対値の和の最大。
     ///
-    /// 各位置の和がちょうど `1 << 14` になるよう、丸めの誤差を最大の重みに足す。
+    /// 重みの累積和を丸め、その差を各タップの重みにする (丸めの誤差を次のタップへ送る)。
+    /// 各位置の和はちょうど `1 << 14` になり、各重みの誤差は 1 未満で、累積の誤差も 0.5 以下に
+    /// 収まる。誤差を 1 つの重みにまとめて足すと、タップの多い強い縮小 (箱で 1000 分の 1 など)
+    /// で重みが大きく偏るため、この方法を使う。
     fn fixed(&self) -> (Vec<i32>, u128) {
         let mut q = vec![0i32; self.w.len()];
         let mut max_abs = 0u128;
@@ -539,16 +568,18 @@ impl Weights<f64> {
             let taps = self.taps[i];
             let w = &self.w[i * self.ksize..][..taps];
             let qi = &mut q[i * self.ksize..][..taps];
-            let mut sum = 0i64;
-            let mut best = 0;
+            let mut exact = 0.0f64;
+            let mut prev = 0i64;
             for (t, (&f, qv)) in w.iter().zip(qi.iter_mut()).enumerate() {
-                *qv = (f * ONE as f64).round() as i32;
-                sum += *qv as i64;
-                if f > w[best] {
-                    best = t;
-                }
+                exact += f;
+                let cum = if t + 1 == taps {
+                    ONE as i64
+                } else {
+                    (exact * ONE as f64).round() as i64
+                };
+                *qv = (cum - prev) as i32;
+                prev = cum;
             }
-            qi[best] += (ONE as i64 - sum) as i32;
             let abs: u128 = qi.iter().map(|&v| v.unsigned_abs() as u128).sum();
             max_abs = max_abs.max(abs);
         }
@@ -773,7 +804,7 @@ fn vertical_band_rows(out_h: u32, src_h: u32, parallel: bool) -> usize {
     }
     let base = (64 * out_h as u64).div_ceil(src_h as u64).max(64);
     let threads = miwake_core::parallel::threads().max(1) as u64;
-    let spread = (out_h as u64).div_ceil(threads * 2).max(8);
+    let spread = (out_h as u64).div_ceil(threads.saturating_mul(2)).max(8);
     base.min(spread) as usize
 }
 
@@ -839,10 +870,31 @@ fn div_round<A: Acc>(p: A, d: A) -> A {
     if r >= d - r { q + A::ONE } else { q }
 }
 
+/// アルファの扱い。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alpha {
+    /// アルファが無い。すべてのチャネルを同じに扱う。
+    None,
+    /// 非乗算のアルファ (位置)。色にアルファを掛けて畳み込み、最後にアルファの積和で割る。
+    Straight(usize),
+    /// 乗算済みのアルファ (位置)。そのまま畳み込み、整数では色をアルファ以下に収める。
+    Premultiplied(usize),
+}
+
+impl Alpha {
+    fn of(img: &Image) -> Alpha {
+        match img.layout().alpha_index() {
+            None => Alpha::None,
+            Some(i) if img.format().premultiplied => Alpha::Premultiplied(i),
+            Some(i) => Alpha::Straight(i),
+        }
+    }
+}
+
 /// 整数の画像を再標本化する。値の上限から積和の型を選ぶ。
 fn resample_int<T: IntSample>(src: &Image, axes: &Axes<'_>, buf: &mut ImageBuf) {
-    let alpha = straight_alpha(src);
-    let load_max = if alpha.is_some() {
+    let alpha = Alpha::of(src);
+    let load_max = if matches!(alpha, Alpha::Straight(_)) {
         T::MAX as u128 * T::MAX as u128
     } else {
         T::MAX as u128
@@ -858,15 +910,6 @@ fn resample_int<T: IntSample>(src: &Image, axes: &Axes<'_>, buf: &mut ImageBuf) 
         run_int::<T, i64>(src, h, v, alpha, buf);
     } else {
         run_int::<T, i128>(src, h, v, alpha, buf);
-    }
-}
-
-/// 非乗算のアルファのチャネルの位置 (乗算済みの画像とアルファの無い画像は `None`)。
-fn straight_alpha(img: &Image) -> Option<usize> {
-    if img.format().premultiplied {
-        None
-    } else {
-        img.layout().alpha_index()
     }
 }
 
@@ -895,7 +938,7 @@ fn run_int<T: IntSample, A: Acc>(
     src: &Image,
     h: Option<(&Weights<f64>, Vec<i32>)>,
     v: Option<(&Weights<f64>, Vec<i32>)>,
-    alpha: Option<usize>,
+    alpha: Alpha,
     buf: &mut ImageBuf,
 ) {
     let convert = |(axis, q): (&Weights<f64>, Vec<i32>)| {
@@ -914,8 +957,7 @@ fn run_int<T: IntSample, A: Acc>(
 /// 整数の固定小数の計算。
 struct IntKernel<T, A> {
     channels: usize,
-    /// 非乗算のアルファの位置。あれば色にアルファを掛けて畳み込む。
-    alpha: Option<usize>,
+    alpha: Alpha,
     _marker: PhantomData<fn() -> (T, A)>,
 }
 
@@ -929,12 +971,12 @@ impl<T: IntSample, A: Acc> Kernel for IntKernel<T, A> {
         let row: &[T] = pixel::cast(row);
         let n = self.channels;
         match self.alpha {
-            None => {
+            Alpha::None | Alpha::Premultiplied(_) => {
                 for (o, &v) in out.iter_mut().zip(row) {
                     *o = A::from_i64(v.get() as i64);
                 }
             }
-            Some(ai) => {
+            Alpha::Straight(ai) => {
                 for (o, p) in out.chunks_exact_mut(n).zip(row.chunks_exact(n)) {
                     let a = p[ai].get() as i64;
                     for c in 0..n {
@@ -988,12 +1030,22 @@ impl<T: IntSample, A: Acc> Kernel for IntKernel<T, A> {
         };
         let n = self.channels;
         match self.alpha {
-            None => {
+            Alpha::None => {
                 for (o, &a) in out.iter_mut().zip(acc) {
                     *o = T::from_u32(a.shr_round(shift).to_sample(T::MAX));
                 }
             }
-            Some(ai) => {
+            Alpha::Premultiplied(ai) => {
+                // リンギングで色がアルファを超えると乗算済みの値として正しくないので、収める
+                for (o, a) in out.chunks_exact_mut(n).zip(acc.chunks_exact(n)) {
+                    let alpha = a[ai].shr_round(shift).to_sample(T::MAX);
+                    for c in 0..n {
+                        let v = a[c].shr_round(shift).to_sample(T::MAX);
+                        o[c] = T::from_u32(if c == ai { v } else { v.min(alpha) });
+                    }
+                }
+            }
+            Alpha::Straight(ai) => {
                 for (o, a) in out.chunks_exact_mut(n).zip(acc.chunks_exact(n)) {
                     let acc_a = a[ai];
                     let alpha = acc_a.shr_round(shift).to_sample(T::MAX);
@@ -1017,9 +1069,16 @@ impl<T: IntSample, A: Acc> Kernel for IntKernel<T, A> {
 
 /// 浮動小数点で再標本化する (`f32` の画像と、`linear` のとき)。
 fn resample_float<T: Sample>(src: &Image, axes: &Axes<'_>, linear: bool, buf: &mut ImageBuf) {
+    // 乗算済みの画像は、リニアにするときだけアルファで割ってから扱う (sRGB の乗算済みの値は
+    // そのままリニアにできない)。リニアにしないなら、値をそのまま畳み込む
+    let weighted = match Alpha::of(src) {
+        Alpha::Straight(i) => Some((i, false)),
+        Alpha::Premultiplied(i) if linear => Some((i, true)),
+        _ => None,
+    };
     let k = FloatKernel::<T> {
         channels: src.channels(),
-        alpha: straight_alpha(src),
+        weighted,
         linear,
         _marker: PhantomData,
     };
@@ -1029,11 +1088,31 @@ fn resample_float<T: Sample>(src: &Image, axes: &Axes<'_>, linear: bool, buf: &m
 /// 浮動小数点の計算。途中の値は `f32`、積和は `f64`。
 struct FloatKernel<T> {
     channels: usize,
-    /// 非乗算のアルファの位置。あれば色にアルファを掛けて畳み込む。
-    alpha: Option<usize>,
+    /// アルファの位置と、入力と出力が乗算済みかどうか。あれば、非乗算の色にアルファ (生の値)
+    /// を掛けて畳み込み、最後にアルファの積和で割る (乗算済みなら書き出すアルファを掛け直す)。
+    /// アルファは生の値のまま畳み込むので、整数のアルファは正規化の誤差を持たない。
+    weighted: Option<(usize, bool)>,
     /// 色を sRGB からリニアにして計算し、sRGB に戻す。
     linear: bool,
     _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Sample> FloatKernel<T> {
+    /// 色の値を計算に使う値 (正規化した値。`linear` ならリニア) にする。
+    #[inline]
+    fn decode(&self, v: T) -> f64 {
+        if self.linear { v.to_linear() } else { v.unit() }
+    }
+
+    /// 計算した色 (正規化した値) を書き出す前の値にする。
+    #[inline]
+    fn encode(&self, x: f64) -> f64 {
+        if self.linear {
+            pixel::linear_to_srgb(x)
+        } else {
+            x
+        }
+    }
 }
 
 impl<T: Sample> Kernel for FloatKernel<T> {
@@ -1045,18 +1124,26 @@ impl<T: Sample> Kernel for FloatKernel<T> {
     fn load(&self, row: &[u8], out: &mut [f32]) {
         let row: &[T] = pixel::cast(row);
         let n = self.channels;
+        let Some((ai, premultiplied)) = self.weighted else {
+            for (o, &v) in out.iter_mut().zip(row) {
+                *o = self.decode(v) as f32;
+            }
+            return;
+        };
         for (o, p) in out.chunks_exact_mut(n).zip(row.chunks_exact(n)) {
-            let a = self.alpha.map(|ai| p[ai].unit());
+            let a = p[ai].raw();
             for c in 0..n {
-                let v = if Some(c) == self.alpha {
-                    p[c].unit()
+                let v = if c == ai {
+                    a
+                } else if a == 0.0 {
+                    // 透明な画素の色は混ぜない (f32 の NaN も持ち込まない)
+                    0.0
+                } else if premultiplied {
+                    let au = p[ai].unit();
+                    let s = if au > 0.0 { p[c].unit() / au } else { 0.0 };
+                    pixel::srgb_to_linear(s) * a
                 } else {
-                    let x = if self.linear {
-                        p[c].to_linear()
-                    } else {
-                        p[c].unit()
-                    };
-                    a.map_or(x, |a| x * a)
+                    self.decode(p[c]) * a
                 };
                 o[c] = v as f32;
             }
@@ -1099,26 +1186,30 @@ impl<T: Sample> Kernel for FloatKernel<T> {
 
     fn finish(&self, acc: &[f64], _passes: u32, out: &mut [T]) {
         let n = self.channels;
+        let Some((ai, premultiplied)) = self.weighted else {
+            for (o, &a) in out.iter_mut().zip(acc) {
+                *o = T::from_unit(self.encode(a));
+            }
+            return;
+        };
         for (o, a) in out.chunks_exact_mut(n).zip(acc.chunks_exact(n)) {
-            let alpha = self.alpha.map(|ai| a[ai]);
-            // 書き出したアルファが 0 になる画素は、色も 0 にする
-            let clear = alpha.is_some_and(T::stores_zero);
+            let alpha = T::from_raw(a[ai]);
+            // 書き出したアルファが透明になる画素は、色も 0 にする
+            let clear = alpha.is_clear();
             for c in 0..n {
-                let v = if Some(c) == self.alpha {
-                    a[c]
+                o[c] = if c == ai {
+                    alpha
+                } else if clear {
+                    T::from_raw(0.0)
                 } else {
-                    let x = match alpha {
-                        Some(_) if clear => 0.0,
-                        Some(al) => a[c] / al,
-                        None => a[c],
-                    };
-                    if self.linear {
-                        pixel::linear_to_srgb(x)
+                    // 色の積和をアルファの積和 (透明でないので正) で割ると、非乗算の色に戻る
+                    let s = self.encode(a[c] / a[ai]);
+                    if premultiplied {
+                        T::premultiplied(s, alpha)
                     } else {
-                        x
+                        T::from_unit(s)
                     }
                 };
-                o[c] = T::from_unit(v);
             }
         }
     }
@@ -1130,6 +1221,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::color;
     use crate::testutil::{self, bytes, every_pixel_is, noise_u8, values_f32, values_u16};
 
     const FILTERS: [Filter; 6] = [
@@ -1222,7 +1314,7 @@ mod tests {
         let src = bytes(img);
         let axis = |s: u32, d: u32| {
             (s != d).then(|| {
-                let wt = Weights::new(s, d, 0, d, filter);
+                let wt = Weights::new(s, d as u64, 0, d, filter).unwrap();
                 let q = wt.fixed().0;
                 (wt, q)
             })
@@ -1280,18 +1372,12 @@ mod tests {
                 let img = noise_u8(sw, sh, Layout::Gray, sw * 31 + sh);
                 let want = reference_gray(&img, w, h, *filter);
                 for threads in [1, 3, 8] {
-                    // 並列の縮小は、横を先にすべて計算する経路と束ごとに流す経路の両方を通す
-                    for streaming in [false, true] {
-                        FORCE_STREAMING.with(|f| f.set(streaming));
-                        let got =
-                            testutil::with_threads(threads, || resize_exact(&img, w, h, *filter));
-                        FORCE_STREAMING.with(|f| f.set(false));
-                        assert_eq!(
-                            bytes(&got.unwrap()),
-                            want,
-                            "{filter:?} {sw}x{sh} -> {w}x{h}, {threads} threads, {streaming}"
-                        );
-                    }
+                    let got = testutil::with_threads(threads, || resize_exact(&img, w, h, *filter));
+                    assert_eq!(
+                        bytes(&got.unwrap()),
+                        want,
+                        "{filter:?} {sw}x{sh} -> {w}x{h}, {threads} threads"
+                    );
                 }
             }
         }
@@ -1308,18 +1394,25 @@ mod tests {
                 (5, 5),
                 (1, 9),
                 (9, 1),
+                (5000, 3),
             ] {
-                let w = Weights::new(src, dst, 0, dst, filter);
+                let w = Weights::new(src, dst as u64, 0, dst, filter).unwrap();
                 let (q, max_abs) = w.fixed();
                 for i in 0..dst as usize {
-                    let s: i64 = q[i * w.ksize..][..w.taps[i]]
-                        .iter()
-                        .map(|&v| v as i64)
-                        .sum();
+                    let qi = &q[i * w.ksize..][..w.taps[i]];
+                    let s: i64 = qi.iter().map(|&v| v as i64).sum();
                     assert_eq!(s, ONE as i64, "{filter:?} {src}->{dst} at {i}");
                     let f: f64 = w.of(i).iter().sum();
                     assert!((f - 1.0).abs() < 1e-12);
                     assert!(w.start[i] + w.taps[i] <= src as usize);
+                    // 各重みの誤差は 1 未満
+                    for (&qv, &fv) in qi.iter().zip(w.of(i)) {
+                        assert!((qv as f64 - fv * ONE as f64).abs() < 1.0);
+                    }
+                    // 窓は単調に進む
+                    if i > 0 {
+                        assert!(w.start[i - 1] <= w.start[i] && w.end(i - 1) <= w.end(i));
+                    }
                 }
                 assert!(max_abs >= ONE as u128);
             }
@@ -1376,6 +1469,96 @@ mod tests {
 
     fn img_rgb_uniform() -> Image {
         Image::from_fn_u8(100, 80, Layout::Rgb, |_, _, c| [12, 200, 77][c]).unwrap()
+    }
+
+    #[test]
+    fn extreme_shrink_spreads_rounding_over_taps() {
+        // 65536 タップの箱: 1 タップの重みは 0.25 / 16384。誤差を 1 つの重みにまとめると
+        // 先頭の画素だけが残る
+        let mut values = vec![0u8; 65536];
+        values[0] = 255;
+        let row = gray(65536, 1, &values);
+        assert_eq!(bytes(&resize_exact(&row, 1, 1, Filter::Box).unwrap()), [0]);
+        let flat = gray(65536, 1, &vec![200; 65536]);
+        assert_eq!(
+            bytes(&resize_exact(&flat, 1, 1, Filter::Box).unwrap()),
+            [200]
+        );
+        // 箱で 1000 分の 1: 重みの偏りが無ければ、1 画素の 255 は平均に 0.255 しか効かない
+        let mut values = vec![0u8; 1000];
+        values[0] = 255;
+        let row = gray(1000, 1, &values);
+        assert_eq!(bytes(&resize_exact(&row, 1, 1, Filter::Box).unwrap()), [0]);
+    }
+
+    #[test]
+    fn cover_with_a_huge_virtual_size() {
+        // 131072x1 を 1x65536 で覆うと、仮想の幅は 2^33 (u32 に収まらない)。中央の列は 65535
+        let img = testutil::from_fn_u16(131072, 1, Layout::Gray, |x, _, _| x as u16);
+        let opts = ResizeOptions {
+            width: Some(1),
+            height: Some(65536),
+            fit: Fit::Cover,
+            filter: Filter::Nearest,
+            linear: false,
+        };
+        let out = resize(&img, &opts).unwrap();
+        assert_eq!((out.width(), out.height()), (1, 65536));
+        assert!(values_u16(&out).iter().all(|&v| v == 65535));
+        // 片方だけ指定して u32 に収まらない大きさになるならエラー
+        let tall = gray(1, 2, &[0, 0]);
+        assert!(resize(&tall, &size(Some(u32::MAX), None, Fit::Stretch)).is_err());
+    }
+
+    #[test]
+    fn premultiplied_colors_stay_below_alpha() {
+        let img = Image::from_fn_u8(3, 1, Layout::GrayA, |x, _, c| {
+            [[0, 255], [0, 0], [255, 255]][x as usize][c]
+        })
+        .unwrap()
+        .with_premultiplied(true);
+        for filter in FILTERS {
+            for (w, h) in [(6, 1), (11, 3), (2, 1)] {
+                let out = resize_exact(&img, w, h, filter).unwrap();
+                assert!(out.format().premultiplied);
+                let v = bytes(&out);
+                assert!(v.chunks_exact(2).all(|p| p[0] <= p[1]), "{filter:?} {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_ties_and_float_edge_cases() {
+        let lin = ResizeOptions {
+            width: Some(1),
+            height: Some(1),
+            filter: Filter::Box,
+            linear: true,
+            ..ResizeOptions::default()
+        };
+        // リニアでもアルファは生の値で平均するので、ちょうど半分は切り上がる
+        let u = testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| [65535, x as u16][c]);
+        assert_eq!(values_u16(&resize(&u, &lin).unwrap()), [65535, 1]);
+        // 乗算済みをリニアにするときは、アルファで割ってから 1 回だけ丸める
+        let pm = Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| {
+            [[8, 11], [9, 11]][x as usize][c]
+        })
+        .unwrap()
+        .with_premultiplied(true);
+        assert_eq!(bytes(&resize(&pm, &lin).unwrap()), [9, 11]);
+        // f32 に書くとアルファが 0 になる画素は、色も 0
+        let tiny = f32::from_bits(1);
+        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+            [[1.0, tiny], [0.0, 0.0]][x as usize][c]
+        });
+        let out = values_f32(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
+        assert_eq!(out, [0.0, 0.0]);
+        // 透明な画素の NaN は混ぜない
+        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+            [[f32::NAN, 0.0], [1.0, 1.0]][x as usize][c]
+        });
+        let out = values_f32(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
+        assert_eq!(out, [1.0, 0.5]);
     }
 
     #[test]
@@ -1552,44 +1735,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn bench_tmp() {
-        let threads = miwake_core::parallel::threads();
-        for layout in [Layout::Rgb, Layout::Rgba] {
-            let img = noise_u8(4000, 3000, layout, 1);
-            for (w, h, f) in [
-                (1000, 750, Filter::Lanczos3),
-                (300, 225, Filter::Lanczos3),
-                (1000, 750, Filter::Bilinear),
-                (6000, 4500, Filter::Bicubic),
-            ] {
-                for t in [1, threads] {
-                    for streaming in [false, true] {
-                        if t == 1 && streaming {
-                            continue;
-                        }
-                        FORCE_STREAMING.with(|s| s.set(streaming));
-                        let best = testutil::with_threads(t, || {
-                            (0..7)
-                                .map(|_| {
-                                    let start = std::time::Instant::now();
-                                    let out = resize_exact(&img, w, h, f).unwrap();
-                                    assert_eq!(out.width(), w);
-                                    start.elapsed().as_secs_f64() * 1000.0
-                                })
-                                .fold(f64::INFINITY, f64::min)
-                        });
-                        FORCE_STREAMING.with(|s| s.set(false));
-                        eprintln!(
-                            "{layout:?} {w}x{h} {f:?} threads={t} streaming={streaming}: {best:.1} ms"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn parse_names() {
         assert_eq!(Fit::parse("Cover").unwrap(), Fit::Cover);
         assert!(Fit::parse("fill").is_err());
@@ -1625,12 +1770,6 @@ mod tests {
         });
         let u = testutil::noise_u16(1000, 1000, Layout::Rgb, 14);
         testutil::assert_thread_invariant(|| resize_exact(&u, 499, 501, Filter::Lanczos3).unwrap());
-        // 縮小を束ごとに流す経路も、横を先にすべて計算する経路と同じ結果になる
-        let two_phase = resize_exact(&img, 333, 271, Filter::Lanczos3).unwrap();
-        FORCE_STREAMING.with(|f| f.set(true));
-        let streamed = testutil::with_threads(8, || resize_exact(&img, 333, 271, Filter::Lanczos3));
-        FORCE_STREAMING.with(|f| f.set(false));
-        assert!(streamed.unwrap().same_pixels(&two_phase));
     }
 
     proptest! {

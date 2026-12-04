@@ -465,7 +465,13 @@ fn keys_body(inp: &RowIn, wk: &mut RowWork) {
     let (tw, np, c) = (inp.tw, inp.np, inp.c);
     let p = inp.plan;
     let ts = inp.ts;
-    for v in [&mut wk.qs, &mut wk.et, &mut wk.ee, &mut wk.p_hi, &mut wk.key] {
+    for v in [
+        &mut wk.qs,
+        &mut wk.et,
+        &mut wk.ee,
+        &mut wk.p_hi,
+        &mut wk.key,
+    ] {
         v.clear();
         v.resize(tw, 0.0);
     }
@@ -604,7 +610,7 @@ pub(crate) mod x86 {
     unsafe fn taps_avx2(t: &Taps, u: &mut [f32], v: &mut [f32], w: Option<&mut [f32]>) {
         let np = t.np;
         let ntap = t.kb * t.c;
-        assert!(np % LANES == 0 && u.len() >= np && v.len() >= np);
+        assert!(np.is_multiple_of(LANES) && u.len() >= np && v.len() >= np);
         let (src, bt) = (&t.src[..ntap], &t.bt[..ntap]);
         // 読み出しの範囲を先に確かめる (各 tap の位置から np 個)
         let max_src = src.iter().copied().max().unwrap_or(0);

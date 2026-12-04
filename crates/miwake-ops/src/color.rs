@@ -8,7 +8,7 @@ use crate::pixel::{self, IntSample, Sample};
 /// グレー化の重み。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum GrayWeights {
-    /// ITU-R BT.601 (0.299, 0.587, 0.114)。OpenCV の `cvtColor(RGB2GRAY)` と同じ。
+    /// ITU-R BT.601 (0.299, 0.587, 0.114)。
     #[default]
     Bt601,
     /// ITU-R BT.709 (0.2126, 0.7152, 0.0722)。
@@ -39,8 +39,8 @@ trait Luma: Sample {
     fn luma(r: Self, g: Self, b: Self, weights: GrayWeights) -> Self;
 }
 
-/// 整数の輝度。BT.601 と BT.709 は 14 ビットの固定小数で、0.5 を足して切り捨てる
-/// (OpenCV の `cvtColor` と同じ係数と丸め)。平均は `(R + G + B + 1) / 3`。
+/// 整数の輝度。BT.601 と BT.709 は 14 ビットの固定小数で、0.5 を足して切り捨てる。
+/// BT.601 の係数 (4899, 9617, 1868) は OpenCV の 14 ビットのもの。平均は `(R + G + B + 1) / 3`。
 #[inline]
 fn luma_int(r: u32, g: u32, b: u32, weights: GrayWeights) -> u32 {
     match weights {
@@ -80,8 +80,9 @@ impl Luma for f32 {
 /// グレーにする。
 ///
 /// アルファがあれば `GrayA` (アルファはそのまま写す)、無ければ `Gray` を返す。グレーの入力は
-/// そのまま (複製で) 返す。BGR の並びも R、G、B を正しく拾う。`u8` と `u16` は整数の固定小数で
-/// 計算し、`u8` の BT.601 は OpenCV の `cvtColor(RGB2GRAY)` と画素単位で一致する。`f32` は
+/// そのまま (複製で) 返す。BGR の並びも R、G、B を正しく拾う。`u8` と `u16` は 14 ビットの
+/// 固定小数で計算する。OpenCV 4.x の `cvtColor(RGB2GRAY)` は `u8` を 15 ビットの係数で計算する
+/// ので、1 だけ違う画素がある (`(R, G, B) = (0, 0, 250)` はこちらが 29、OpenCV は 28)。`f32` は
 /// `f64` で重みを掛けて `f32` に戻す (範囲外の値もそのまま)。乗算済みの画像は、乗算済みの
 /// まま計算する (重みの和は 1 なので、乗算済みの輝度になる)。
 ///
@@ -503,22 +504,24 @@ mod tests {
     }
 
     #[test]
-    fn gray_matches_opencv_integer_formula() {
+    fn gray_integer_formula_exact_values() {
         let px = [
             [255, 0, 0],
             [0, 255, 0],
             [0, 0, 255],
             [12, 200, 77],
             [255, 255, 255],
+            [0, 0, 250],
         ];
         for layout in [Layout::Rgb, Layout::Bgr] {
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt601).unwrap();
             assert_eq!(g.layout(), Layout::Gray);
-            assert_eq!(bytes(&g), [76, 150, 29, 130, 255]);
+            // 最後の画素は 250 × 0.114 = 28.5 で、切り上げて 29 (OpenCV 4.x の 15 ビットの係数では 28)
+            assert_eq!(bytes(&g), [76, 150, 29, 130, 255, 29]);
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt709).unwrap();
-            assert_eq!(bytes(&g), [54, 182, 18, 151, 255]);
+            assert_eq!(bytes(&g), [54, 182, 18, 151, 255, 18]);
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Average).unwrap();
-            assert_eq!(bytes(&g), [85, 85, 85, 96, 255]);
+            assert_eq!(bytes(&g), [85, 85, 85, 96, 255, 83]);
         }
         for layout in [Layout::Rgba, Layout::Bgra] {
             let g = gray(&rgb_pixels(layout, &px), GrayWeights::Bt601).unwrap();

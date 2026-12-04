@@ -31,13 +31,21 @@ fn synth(w: u32, h: u32, cpp: usize, seed: u64) -> Image {
         }
     }
     for _ in 0..400 {
-        let (bx, by) = ((next() % (w as u64 - 120)) as u32, (next() % (h as u64 - 40)) as u32);
+        let (bx, by) = (
+            (next() % (w as u64 - 120)) as u32,
+            (next() % (h as u64 - 40)) as u32,
+        );
         let (bw, bh) = (20 + (next() % 100) as u32, 12 + (next() % 28) as u32);
-        let col = [(next() % 200) as u8, (next() % 200) as u8, (next() % 200) as u8];
+        let col = [
+            (next() % 200) as u8,
+            (next() % 200) as u8,
+            (next() % 200) as u8,
+        ];
         for y in by..(by + bh).min(h) {
             for x in bx..(bx + bw).min(w) {
                 let i = ((y * w + x) as usize) * cpp;
-                let text = (x + y * 3) % 7 < 2 && (x - bx) > 4 && (x - bx) < bw - 4 && (y - by) % 9 < 6;
+                let text =
+                    (x + y * 3) % 7 < 2 && (x - bx) > 4 && (x - bx) < bw - 4 && (y - by) % 9 < 6;
                 for c in 0..cpp.min(3) {
                     bytes[i + c] = if text { 255 - col[c] } else { col[c] };
                 }
@@ -49,7 +57,12 @@ fn synth(w: u32, h: u32, cpp: usize, seed: u64) -> Image {
 }
 
 fn main() {
-    for (cpp, tw, th) in [(1usize, 64u32, 48u32), (3, 64, 48), (3, 32, 24), (3, 128, 96)] {
+    for (cpp, tw, th) in [
+        (1usize, 64u32, 48u32),
+        (3, 64, 48),
+        (3, 32, 24),
+        (3, 128, 96),
+    ] {
         let img = synth(1920, 1080, cpp, 0x5EED);
         let rect = Rect::new(1301, 702, tw, th);
         let t = img.crop(rect).unwrap().copy();

@@ -431,7 +431,7 @@ fn u16_and_f32_match_reference() {
 
 #[test]
 fn multiple_tiles() {
-    // タイル (256×32) をまたぐ大きさ
+    // タイルの幅 (256) をまたぎ、行も複数のタイルに分かれる大きさ
     let mut rng = Rng(5);
     let img = make_u8(&mut rng, 300, 80, Layout::Gray, Kind::Smooth);
     let t = cut(&img, Rect::new(270, 50, 16, 16), &mut rng, 1);
@@ -442,6 +442,27 @@ fn multiple_tiles() {
             ..MatchOptions::default()
         };
         check_all_paths(&img, &t, &base, &[None, Some(4)]);
+    }
+}
+
+/// 同じスコアの一致が多数あるとき、どの経路も最初の位置 (y → x) を返し、同じ件数を返す
+/// (枝刈りの 2 段目・3 段目の同点の扱い)。
+#[test]
+fn many_ties_keep_raster_order() {
+    let mut rng = Rng(77);
+    let cell = make_u8(&mut rng, 8, 6, Layout::Rgb, Kind::Noise);
+    let img = Image::from_fn_u8(600, 90, Layout::Rgb, |x, y, c| {
+        cell.row(y % 6)[(x % 8) as usize * 3 + c]
+    })
+    .unwrap();
+    let t = img.crop(Rect::new(37, 20, 24, 18)).unwrap().copy();
+    for metric in [Metric::Zncc, Metric::Ncc, Metric::Ssd] {
+        let base = MatchOptions {
+            metric,
+            limit: Some(5),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &[None, Some(2), Some(4)]);
     }
 }
 

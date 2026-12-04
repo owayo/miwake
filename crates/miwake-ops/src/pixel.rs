@@ -26,7 +26,8 @@ pub(crate) fn for_each_band<F>(buf: &mut ImageBuf, rows: usize, parallel: bool, 
 where
     F: Fn(u32, &mut [u8]) + Send + Sync,
 {
-    let rows = rows.max(1);
+    // 高さで抑えてから掛ける (ストライド × 高さはバッファの大きさなので、あふれない)
+    let rows = rows.clamp(1, (buf.height() as usize).max(1));
     let chunk = buf.stride() * rows;
     let data = buf.data_mut();
     if parallel {
@@ -107,10 +108,31 @@ pub(crate) trait Sample: bytemuck::Pod + Send + Sync {
     fn unit(self) -> f64;
     /// 正規化した値から作る。整数は丸めて収め、`f32` はそのまま (範囲外も残す)。
     fn from_unit(v: f64) -> Self;
-    /// 正規化した値 `v` を書いたとき 0 になるかどうか。
-    fn stores_zero(v: f64) -> bool;
+    /// 生の値を返す (整数は値そのもの、`f32` は値)。
+    fn raw(self) -> f64;
+    /// 生の値から作る。整数は最近接 (ちょうど半分は切り上げ) に丸めて 0〜最大値に収め
+    /// (NaN は 0)、`f32` はそのまま。
+    fn from_raw(v: f64) -> Self;
+    /// アルファとして透明かどうか (整数は 0、`f32` は 0 以下か NaN)。
+    fn is_clear(self) -> bool;
+    /// 非乗算の色 `s` (正規化した値) にアルファ `a` を掛けた、乗算済みの値。整数は丸めて
+    /// 0〜`a` に収め、`f32` はそのまま。
+    fn premultiplied(s: f64, a: Self) -> Self;
     /// sRGB で符号化した値として読み、リニアにする (整数は表を引く)。
     fn to_linear(self) -> f64;
+}
+
+/// 生の値 `v` を 0〜`max` の整数に丸める。最近接で、ちょうど半分は切り上げる。NaN は 0。
+#[inline]
+fn round_raw(v: f64, max: u32) -> u32 {
+    let x = (v + 0.5).floor();
+    if x >= max as f64 {
+        max
+    } else if x >= 0.0 {
+        x as u32
+    } else {
+        0
+    }
 }
 
 /// `u8` の値ごとの、sRGB からリニアにした値。
@@ -153,8 +175,20 @@ impl Sample for u8 {
         quantize(v, 255) as u8
     }
     #[inline]
-    fn stores_zero(v: f64) -> bool {
-        quantize(v, 255) == 0
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> u8 {
+        round_raw(v, 255) as u8
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        self == 0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: u8) -> u8 {
+        u8::from_raw(s.clamp(0.0, 1.0) * a as f64)
     }
     #[inline]
     fn to_linear(self) -> f64 {
@@ -184,8 +218,20 @@ impl Sample for u16 {
         quantize(v, 65535) as u16
     }
     #[inline]
-    fn stores_zero(v: f64) -> bool {
-        quantize(v, 65535) == 0
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> u16 {
+        round_raw(v, 65535) as u16
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        self == 0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: u16) -> u16 {
+        u16::from_raw(s.clamp(0.0, 1.0) * a as f64)
     }
     #[inline]
     fn to_linear(self) -> f64 {
@@ -215,9 +261,21 @@ impl Sample for f32 {
         v as f32
     }
     #[inline]
-    fn stores_zero(v: f64) -> bool {
-        // 負のアルファは 0 とみなす
-        v.is_nan() || v <= 0.0
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> f32 {
+        v as f32
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        // 負のアルファも透明とみなす
+        self.is_nan() || self <= 0.0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: f32) -> f32 {
+        (s * a as f64) as f32
     }
     #[inline]
     fn to_linear(self) -> f64 {

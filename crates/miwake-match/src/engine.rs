@@ -168,7 +168,9 @@ fn run_tiles(job: &Job, bar: &AtomicKey, tiles: &[Tile], collect: bool) -> Resul
     let results: Vec<Result<TileOut>> = parallel::install(|| {
         tiles
             .par_iter()
-            .map_init(Scratch::default, |scr, &t| process(job, bar, scr, t, collect))
+            .map_init(Scratch::default, |scr, &t| {
+                process(job, bar, scr, t, collect)
+            })
             .collect()
     });
     results.into_iter().collect()
@@ -447,7 +449,12 @@ impl Elem for u16 {
         let p = job.prep;
         let rl = p.row_len();
         (0..p.h)
-            .map(|ty| kernels::dot_u16(&job.img.row_u16((y + ty) as u32)[x0..x0 + rl], &p.t16[ty * rl..(ty + 1) * rl]))
+            .map(|ty| {
+                kernels::dot_u16(
+                    &job.img.row_u16((y + ty) as u32)[x0..x0 + rl],
+                    &p.t16[ty * rl..(ty + 1) * rl],
+                )
+            })
             .sum()
     }
 
@@ -457,7 +464,11 @@ impl Elem for u16 {
         let mut sad = 0u64;
         for ty in 0..p.h {
             let m = p.bmask.as_deref().map(|m| &m[ty * rl..(ty + 1) * rl]);
-            sad += kernels::sad_u16(&job.img.row_u16((y + ty) as u32)[x0..x0 + rl], &p.t16[ty * rl..(ty + 1) * rl], m);
+            sad += kernels::sad_u16(
+                &job.img.row_u16((y + ty) as u32)[x0..x0 + rl],
+                &p.t16[ty * rl..(ty + 1) * rl],
+                m,
+            );
             if sad > limit {
                 return None;
             }
@@ -497,7 +508,13 @@ fn eval_int<S: Elem>(
             S::sad_win(job, x0, y, sad_limit).map(|sad| sad_score(job.metric, sad, &prep.ts))
         }
         Metric::Exact => Some(if S::within_win(job, x0, y) { 1.0 } else { 0.0 }),
-        _ => Some(corr_score(job.metric, S::dot_win(job, x0, y), s, q, &prep.ts)),
+        _ => Some(corr_score(
+            job.metric,
+            S::dot_win(job, x0, y),
+            s,
+            q,
+            &prep.ts,
+        )),
     }
 }
 
@@ -587,20 +604,19 @@ fn tile_int<S: Elem>(
                     } else {
                         (zero, zero)
                     };
-                    let limit =
-                        if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
-                            Some(u64::MAX)
-                        } else {
-                            let b = bar.load();
-                            match scr.sad_cache {
-                                Some((bits, l)) if bits == b.to_bits() => l,
-                                _ => {
-                                    let l = sad_limit(job.metric, &prep.ts, b);
-                                    scr.sad_cache = Some((b.to_bits(), l));
-                                    l
-                                }
+                    let limit = if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
+                        Some(u64::MAX)
+                    } else {
+                        let b = bar.load();
+                        match scr.sad_cache {
+                            Some((bits, l)) if bits == b.to_bits() => l,
+                            _ => {
+                                let l = sad_limit(job.metric, &prep.ts, b);
+                                scr.sad_cache = Some((b.to_bits(), l));
+                                l
                             }
-                        };
+                        }
+                    };
                     let Some(limit) = limit else {
                         counts.pruned += 1;
                         continue;

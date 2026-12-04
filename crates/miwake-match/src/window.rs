@@ -1,10 +1,12 @@
-//! 窓の和 S と二乗和 Q (チャネルごと、マスクの内側) を、出力の行ごとに整数で求める。
+//! 窓の和 S (チャネルごと) と二乗和 Q (照合する全チャネルの合計) を、出力の行ごとに整数で求める。
+//! どちらもマスクの内側だけを数える。
 //!
 //! タイルの列の範囲 `[xs, xs+tw)` を決め、出力の行を上から 1 つずつ進める。
 //!
-//! マスクが無ければ、要素ごとの列の和 (画素のチャネルを並べたまま) を 1 行ずつ下へ滑らせ、
-//! それを横に滑らせる。`u8` で窓の画素が [`NARROW_MAX`] 以下なら二乗和まで `u32` に収まるので、
-//! 列の和を `u32` で数える。途中の値が桁あふれしても、最後の値が収まれば剰余の計算で正しい。
+//! マスクが無ければ、列の和 (和は要素ごと、二乗和は画素ごと) を 1 行ずつ下へ滑らせ、それを横に
+//! 滑らせる。`u8` で窓の画素が [`NARROW_MAX`] 以下なら二乗和まで `u32` に収まるので、`u32` で数える
+//! (狭い経路)。途中の値が桁あふれしても、最後の値が収まれば剰余の計算で正しい。
+//! 横に滑らせるときは、チャネルごとの足し引きを 1 つのループに並べ、依存の鎖を並行に進める。
 //!
 //! マスクがあれば、テンプレートの行ごとの連続区間について、画像の行の累積和の差を足す。
 
@@ -13,8 +15,8 @@ use miwake_core::{Image, SampleType};
 use crate::prep::Prepared;
 use crate::score::MAX_C;
 
-/// 列の和を `u32` で数えられる窓の画素数の上限 (`255² · m < 2^32`)。
-const NARROW_MAX: usize = 66051;
+/// `u32` で数えられる窓の画素数の上限 (`255² · m < 2^32`)。
+pub(crate) const NARROW_MAX: usize = 66051;
 
 /// 整数のサンプル (`u8` か `u16`)。
 pub(crate) trait IntSample: Copy + Send + Sync + 'static {
@@ -46,127 +48,173 @@ impl IntSample for u16 {
     }
 }
 
-/// 列の和の型。足し引きは桁あふれを許す (剰余の計算)。
-trait Acc: Copy + Default {
-    fn of(v: u64) -> Self;
-    fn add(self, o: Self) -> Self;
-    fn sub(self, o: Self) -> Self;
-    fn wide(self) -> u64;
-}
-
-impl Acc for u32 {
-    #[inline]
-    fn of(v: u64) -> u32 {
-        v as u32
-    }
-    #[inline]
-    fn add(self, o: u32) -> u32 {
-        self.wrapping_add(o)
-    }
-    #[inline]
-    fn sub(self, o: u32) -> u32 {
-        self.wrapping_sub(o)
-    }
-    #[inline]
-    fn wide(self) -> u64 {
-        self as u64
-    }
-}
-
-impl Acc for u64 {
-    #[inline]
-    fn of(v: u64) -> u64 {
-        v
-    }
-    #[inline]
-    fn add(self, o: u64) -> u64 {
-        self.wrapping_add(o)
-    }
-    #[inline]
-    fn sub(self, o: u64) -> u64 {
-        self.wrapping_sub(o)
-    }
-    #[inline]
-    fn wide(self) -> u64 {
-        self
-    }
-}
-
-/// 要素ごとの列の和 (和と二乗和)。
+/// 狭い経路の列の和 (`u8` の画像、`u32`)。
 #[derive(Default)]
-struct Cols<A> {
-    s: Vec<A>,
-    q: Vec<A>,
+struct NarrowCols {
+    /// 要素ごとの列の和 (画素のチャネルを並べたまま、`cw * cpp` 要素)。
+    s: Vec<u32>,
+    /// 画素ごとの、照合するチャネルの二乗の和の列の和 (`cw` 要素)。
+    q: Vec<u32>,
 }
 
-impl<A: Acc> Cols<A> {
-    /// 行 `[top, top+h)` の列の和で始める。
-    fn init<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
-        let (w, h, cpp) = (prep.w, prep.h, prep.cpp);
-        let n = (tw + w - 1) * cpp;
-        let x0 = xs * cpp;
+/// 広い経路の列の和 (`u64`)。
+#[derive(Default)]
+struct WideCols {
+    s: Vec<u64>,
+    q: Vec<u64>,
+}
+
+/// 照合するチャネルなら 1、そうでなければ 0 (画素の中の位置ごと)。
+fn weights<const CPP: usize>(prep: &Prepared) -> [u32; CPP] {
+    let mut wt = [0u32; CPP];
+    for &slot in &prep.act {
+        wt[slot] = 1;
+    }
+    wt
+}
+
+impl NarrowCols {
+    fn init<const CPP: usize>(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
+        let cw = tw + prep.w - 1;
         self.s.clear();
-        self.s.resize(n, A::default());
+        self.s.resize(cw * CPP, 0);
         self.q.clear();
-        self.q.resize(n, A::default());
-        for r in top..top + h {
-            let row = &S::row(img, r)[x0..x0 + n];
-            for ((cs, cq), &v) in self.s.iter_mut().zip(self.q.iter_mut()).zip(row) {
-                let v = v.get();
-                *cs = cs.add(A::of(v));
-                *cq = cq.add(A::of(v * v));
+        self.q.resize(cw, 0);
+        let wt = weights::<CPP>(prep);
+        for r in top..top + prep.h {
+            let row = &img.row(r as u32)[xs * CPP..(xs + cw) * CPP];
+            for (cs, &v) in self.s.iter_mut().zip(row) {
+                *cs = cs.wrapping_add(v as u32);
+            }
+            for (cq, px) in self.q.iter_mut().zip(row.chunks_exact(CPP)) {
+                let mut a = 0u32;
+                for j in 0..CPP {
+                    a += wt[j] * (px[j] as u32 * px[j] as u32);
+                }
+                *cq = cq.wrapping_add(a);
             }
         }
     }
 
     /// 行 `top` を外し、行 `top + h` を足す。
-    fn slide<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
-        let n = self.s.len();
-        let x0 = xs * prep.cpp;
-        let add = &S::row(img, top + prep.h)[x0..x0 + n];
-        let sub = &S::row(img, top)[x0..x0 + n];
-        for (((cs, cq), &a), &d) in self.s.iter_mut().zip(self.q.iter_mut()).zip(add).zip(sub) {
-            let (a, d) = (a.get(), d.get());
-            *cs = cs.add(A::of(a)).sub(A::of(d));
-            *cq = cq.add(A::of(a * a)).sub(A::of(d * d));
+    fn slide<const CPP: usize>(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
+        let cw = self.q.len();
+        let wt = weights::<CPP>(prep);
+        let add = &img.row((top + prep.h) as u32)[xs * CPP..(xs + cw) * CPP];
+        let sub = &img.row(top as u32)[xs * CPP..(xs + cw) * CPP];
+        for ((cs, &a), &d) in self.s.iter_mut().zip(add).zip(sub) {
+            *cs = cs.wrapping_add(a as u32).wrapping_sub(d as u32);
+        }
+        for ((cq, pa), pd) in self
+            .q
+            .iter_mut()
+            .zip(add.chunks_exact(CPP))
+            .zip(sub.chunks_exact(CPP))
+        {
+            let (mut a, mut d) = (0u32, 0u32);
+            for j in 0..CPP {
+                a += wt[j] * (pa[j] as u32 * pa[j] as u32);
+                d += wt[j] * (pd[j] as u32 * pd[j] as u32);
+            }
+            *cq = cq.wrapping_add(a).wrapping_sub(d);
         }
     }
 
-    /// 列の和を横に `w` 列ずつ足して、チャネルごとの窓の和を書く。
-    fn horizontal(&self, prep: &Prepared, tw: usize, s: &mut [u64], q: &mut [u64]) {
-        match prep.act.len() {
-            1 => self.horizontal_c::<1>(prep, tw, s, q),
-            2 => self.horizontal_c::<2>(prep, tw, s, q),
-            3 => self.horizontal_c::<3>(prep, tw, s, q),
-            _ => self.horizontal_c::<4>(prep, tw, s, q),
-        }
-    }
-
-    /// チャネルの数を固定して、チャネルごとの足し引きを 1 つのループに並べる (依存の鎖を並行に進める)。
-    fn horizontal_c<const C: usize>(&self, prep: &Prepared, tw: usize, s: &mut [u64], q: &mut [u64]) {
-        let (w, cpp) = (prep.w, prep.cpp);
+    /// 列の和を横に `w` 列ずつ足す。`s[k * tw + x]` と `q[x]` に書く。
+    fn horizontal<const CPP: usize, const C: usize>(&self, prep: &Prepared, tw: usize, s: &mut [u32], q: &mut [u32]) {
+        let w = prep.w;
         let mut slots = [0usize; C];
         slots.copy_from_slice(&prep.act[..C]);
-        let mut rs = [A::default(); C];
-        let mut rq = [A::default(); C];
+        assert!(slots.iter().all(|&j| j < CPP));
+        assert!(self.s.len() >= (tw + w - 1) * CPP && self.q.len() >= tw + w - 1);
+        assert!(s.len() >= C * tw && q.len() >= tw);
+        let (cs, cq) = (&self.s[..], &self.q[..]);
+        let mut rs = [0u32; C];
+        let mut rq = 0u32;
         for i in 0..w {
             for k in 0..C {
-                rs[k] = rs[k].add(self.s[i * cpp + slots[k]]);
-                rq[k] = rq[k].add(self.q[i * cpp + slots[k]]);
+                rs[k] = rs[k].wrapping_add(cs[i * CPP + slots[k]]);
             }
+            rq = rq.wrapping_add(cq[i]);
         }
         for k in 0..C {
-            s[k * tw] = rs[k].wide();
-            q[k * tw] = rq[k].wide();
+            s[k * tw] = rs[k];
         }
+        q[0] = rq;
         for x in 1..tw {
-            let (ia, id) = ((x + w - 1) * cpp, (x - 1) * cpp);
-            for k in 0..C {
-                rs[k] = rs[k].add(self.s[ia + slots[k]]).sub(self.s[id + slots[k]]);
-                rq[k] = rq[k].add(self.q[ia + slots[k]]).sub(self.q[id + slots[k]]);
-                s[k * tw + x] = rs[k].wide();
-                q[k * tw + x] = rq[k].wide();
+            let (ia, id) = ((x + w - 1) * CPP, (x - 1) * CPP);
+            // SAFETY: 添字は上の assert で確かめた範囲に入る (ia + j < (tw + w - 1) * CPP、
+            // x + w - 1 < tw + w - 1、k * tw + x < C * tw)。
+            unsafe {
+                for k in 0..C {
+                    let j = slots[k];
+                    rs[k] = rs[k]
+                        .wrapping_add(*cs.get_unchecked(ia + j))
+                        .wrapping_sub(*cs.get_unchecked(id + j));
+                    *s.get_unchecked_mut(k * tw + x) = rs[k];
+                }
+                rq = rq
+                    .wrapping_add(*cq.get_unchecked(x + w - 1))
+                    .wrapping_sub(*cq.get_unchecked(x - 1));
+                *q.get_unchecked_mut(x) = rq;
             }
+        }
+    }
+}
+
+impl WideCols {
+    fn init<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
+        let cpp = prep.cpp;
+        let cw = tw + prep.w - 1;
+        self.s.clear();
+        self.s.resize(cw * cpp, 0);
+        self.q.clear();
+        self.q.resize(cw, 0);
+        for r in top..top + prep.h {
+            self.add_row::<S>(&S::row(img, r)[xs * cpp..(xs + cw) * cpp], prep, true);
+        }
+    }
+
+    fn add_row<S: IntSample>(&mut self, row: &[S], prep: &Prepared, add: bool) {
+        let cpp = prep.cpp;
+        for (cs, &v) in self.s.iter_mut().zip(row) {
+            *cs = if add {
+                cs.wrapping_add(v.get())
+            } else {
+                cs.wrapping_sub(v.get())
+            };
+        }
+        for (cq, px) in self.q.iter_mut().zip(row.chunks_exact(cpp)) {
+            let a: u64 = prep.act.iter().map(|&j| px[j].get() * px[j].get()).sum();
+            *cq = if add { cq.wrapping_add(a) } else { cq.wrapping_sub(a) };
+        }
+    }
+
+    fn slide<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
+        let cpp = prep.cpp;
+        let cw = self.q.len();
+        self.add_row::<S>(&S::row(img, top + prep.h)[xs * cpp..(xs + cw) * cpp], prep, true);
+        self.add_row::<S>(&S::row(img, top)[xs * cpp..(xs + cw) * cpp], prep, false);
+    }
+
+    fn horizontal(&self, prep: &Prepared, tw: usize, s: &mut [u64], q: &mut [u64]) {
+        let (w, cpp) = (prep.w, prep.cpp);
+        for (k, &slot) in prep.act.iter().enumerate() {
+            let out = &mut s[k * tw..(k + 1) * tw];
+            let mut r: u64 = (0..w).map(|i| self.s[i * cpp + slot]).sum();
+            out[0] = r;
+            for x in 1..tw {
+                r = r
+                    .wrapping_add(self.s[(x + w - 1) * cpp + slot])
+                    .wrapping_sub(self.s[(x - 1) * cpp + slot]);
+                out[x] = r;
+            }
+        }
+        let mut r: u64 = self.q[..w].iter().sum();
+        q[0] = r;
+        for x in 1..tw {
+            r = r.wrapping_add(self.q[x + w - 1]).wrapping_sub(self.q[x - 1]);
+            q[x] = r;
         }
     }
 }
@@ -174,23 +222,54 @@ impl<A: Acc> Cols<A> {
 /// タイルの窓の和を、出力の行を 1 つずつ進めながら求める。
 #[derive(Default)]
 pub(crate) struct RowSums {
-    /// 現在の行の和。`s[k * tw + x]` はチャネル k、位置 `xs + x`。
-    pub s: Vec<u64>,
-    /// 現在の行の二乗和 (並びは `s` と同じ)。
-    pub q: Vec<u64>,
     tw: usize,
     xs: usize,
     /// 次に求める出力の行。
     next: usize,
     /// 列の和が表す窓の先頭の行。
     top: usize,
-    /// 列の和を `u32` で数えるか。
+    /// 狭い経路 (`u32`) か。
     narrow: bool,
-    n32: Cols<u32>,
-    n64: Cols<u64>,
-    /// マスクありのときの、画像の行の累積和。
+    /// 狭い経路の現在の行の和 (`s32[k * tw + x]`) と二乗和 (`q32[x]`)。
+    s32: Vec<u32>,
+    q32: Vec<u32>,
+    /// 広い経路の現在の行の和と二乗和。
+    s64: Vec<u64>,
+    q64: Vec<u64>,
+    ncols: NarrowCols,
+    wcols: WideCols,
+    /// マスクありのときの、画像の行の累積和 (チャネルごと) と二乗和の累積和。
     pre_s: Vec<u64>,
     pre_q: Vec<u64>,
+    acc_s: Vec<u64>,
+    acc_q: Vec<u64>,
+}
+
+/// 画素の並び (`cpp`) と照合するチャネルの数 (`c`) を定数にして呼び分ける。
+macro_rules! dispatch_layout {
+    ($cpp:expr, $c:expr, $f:ident ( $($arg:expr),* )) => {
+        match ($cpp, $c) {
+            (1, 1) => $f::<1, 1>($($arg),*),
+            (2, 1) => $f::<2, 1>($($arg),*),
+            (3, 3) => $f::<3, 3>($($arg),*),
+            (4, 3) => $f::<4, 3>($($arg),*),
+            (4, 4) => $f::<4, 4>($($arg),*),
+            (cpp, c) => unreachable!("unsupported layout: {cpp} samples, {c} matched"),
+        }
+    };
+}
+
+fn narrow_init<const CPP: usize, const C: usize>(r: &mut RowSums, img: &Image, prep: &Prepared, ys: usize) {
+    r.ncols.init::<CPP>(img, prep, r.xs, r.tw, ys);
+}
+
+fn narrow_row<const CPP: usize, const C: usize>(r: &mut RowSums, img: &Image, prep: &Prepared, y: usize) {
+    while r.top < y {
+        r.ncols.slide::<CPP>(img, prep, r.xs, r.top);
+        r.top += 1;
+    }
+    r.ncols
+        .horizontal::<CPP, C>(prep, r.tw, &mut r.s32, &mut r.q32);
 }
 
 impl RowSums {
@@ -208,22 +287,29 @@ impl RowSums {
         self.xs = xs;
         self.next = ys;
         self.top = ys;
-        self.s.clear();
-        self.s.resize(c * tw, 0);
-        self.q.clear();
-        self.q.resize(c * tw, 0);
+        self.narrow = prep.sample == SampleType::U8 && prep.w * prep.h <= NARROW_MAX;
+        if self.narrow {
+            self.s32.clear();
+            self.s32.resize(c * tw, 0);
+            self.q32.clear();
+            self.q32.resize(tw, 0);
+        } else {
+            self.s64.clear();
+            self.s64.resize(c * tw, 0);
+            self.q64.clear();
+            self.q64.resize(tw, 0);
+        }
         if prep.masked {
             return;
         }
-        self.narrow = prep.sample == SampleType::U8 && prep.w * prep.h <= NARROW_MAX;
         if self.narrow {
-            self.n32.init::<S>(img, prep, xs, tw, ys);
+            dispatch_layout!(prep.cpp, c, narrow_init(self, img, prep, ys));
         } else {
-            self.n64.init::<S>(img, prep, xs, tw, ys);
+            self.wcols.init::<S>(img, prep, xs, tw, ys);
         }
     }
 
-    /// 出力の行 `y` の和を `s` と `q` に入れる。`y` は [`RowSums::start`] の `ys` から 1 ずつ増やして渡す。
+    /// 出力の行 `y` の和を求める。`y` は [`RowSums::start`] の `ys` から 1 ずつ増やして渡す。
     pub(crate) fn row<S: IntSample>(&mut self, img: &Image, prep: &Prepared, y: usize) {
         debug_assert_eq!(y, self.next, "rows must be visited in order");
         self.next = y + 1;
@@ -231,42 +317,52 @@ impl RowSums {
             self.masked_row::<S>(img, prep, y);
             return;
         }
-        while self.top < y {
-            if self.narrow {
-                self.n32.slide::<S>(img, prep, self.xs, self.top);
-            } else {
-                self.n64.slide::<S>(img, prep, self.xs, self.top);
-            }
-            self.top += 1;
-        }
         if self.narrow {
-            self.n32.horizontal(prep, self.tw, &mut self.s, &mut self.q);
+            dispatch_layout!(prep.cpp, prep.c(), narrow_row(self, img, prep, y));
         } else {
-            self.n64.horizontal(prep, self.tw, &mut self.s, &mut self.q);
+            while self.top < y {
+                self.wcols.slide::<S>(img, prep, self.xs, self.top);
+                self.top += 1;
+            }
+            self.wcols
+                .horizontal(prep, self.tw, &mut self.s64, &mut self.q64);
         }
     }
 
-    /// 現在の行の位置 `x` (タイルの左端からの位置) のチャネルごとの和と二乗和。
+    /// 現在の行の位置 `x` (タイルの左端からの位置) のチャネルごとの和と、二乗和の合計。
     #[inline]
-    pub(crate) fn at(&self, c: usize, x: usize) -> ([u64; MAX_C], [u64; MAX_C]) {
+    pub(crate) fn at(&self, c: usize, x: usize) -> ([u64; MAX_C], u64) {
         let mut s = [0u64; MAX_C];
-        let mut q = [0u64; MAX_C];
-        for k in 0..c {
-            s[k] = self.s[k * self.tw + x];
-            q[k] = self.q[k * self.tw + x];
+        if self.narrow {
+            for (k, v) in s.iter_mut().enumerate().take(c) {
+                *v = self.s32[k * self.tw + x] as u64;
+            }
+            (s, self.q32[x] as u64)
+        } else {
+            for (k, v) in s.iter_mut().enumerate().take(c) {
+                *v = self.s64[k * self.tw + x];
+            }
+            (s, self.q64[x])
         }
-        (s, q)
+    }
+
+    /// 狭い経路の現在の行 (チャネルごとの和 `[k * tw + x]`、二乗和の合計 `[x]`)。
+    pub(crate) fn narrow_row(&self) -> Option<(&[u32], &[u32])> {
+        self.narrow.then_some((&self.s32[..], &self.q32[..]))
     }
 
     fn masked_row<S: IntSample>(&mut self, img: &Image, prep: &Prepared, y: usize) {
         let (w, cpp) = (prep.w, prep.cpp);
+        let c = prep.c();
         let tw = self.tw;
         let cw = tw + w - 1;
-        self.s.fill(0);
-        self.q.fill(0);
+        self.acc_s.clear();
+        self.acc_s.resize(c * tw, 0);
+        self.acc_q.clear();
+        self.acc_q.resize(tw, 0);
         // 累積和の行 (先頭は 0)
         self.pre_s.clear();
-        self.pre_s.resize(cw + 1, 0);
+        self.pre_s.resize(c * (cw + 1), 0);
         self.pre_q.clear();
         self.pre_q.resize(cw + 1, 0);
         for (ty, runs) in prep.runs.iter().enumerate() {
@@ -274,22 +370,40 @@ impl RowSums {
                 continue;
             }
             let row = S::row(img, y + ty);
-            for (k, &slot) in prep.act.iter().enumerate() {
-                let (ps, pq) = (&mut self.pre_s, &mut self.pre_q);
-                for i in 0..cw {
-                    let v = row[(self.xs + i) * cpp + slot].get();
-                    ps[i + 1] = ps[i] + v;
-                    pq[i + 1] = pq[i] + v * v;
+            for i in 0..cw {
+                let px = &row[(self.xs + i) * cpp..(self.xs + i + 1) * cpp];
+                let mut sq = 0u64;
+                for (k, &slot) in prep.act.iter().enumerate() {
+                    let v = px[slot].get();
+                    let base = k * (cw + 1);
+                    self.pre_s[base + i + 1] = self.pre_s[base + i] + v;
+                    sq += v * v;
                 }
-                let out_s = &mut self.s[k * tw..(k + 1) * tw];
-                let out_q = &mut self.q[k * tw..(k + 1) * tw];
-                for &(a, b) in runs {
+                self.pre_q[i + 1] = self.pre_q[i] + sq;
+            }
+            for &(a, b) in runs {
+                for k in 0..c {
+                    let ps = &self.pre_s[k * (cw + 1)..(k + 1) * (cw + 1)];
+                    let out = &mut self.acc_s[k * tw..(k + 1) * tw];
                     for x in 0..tw {
-                        out_s[x] += ps[x + b] - ps[x + a];
-                        out_q[x] += pq[x + b] - pq[x + a];
+                        out[x] += ps[x + b] - ps[x + a];
                     }
                 }
+                for x in 0..tw {
+                    self.acc_q[x] += self.pre_q[x + b] - self.pre_q[x + a];
+                }
             }
+        }
+        if self.narrow {
+            for (d, &v) in self.s32.iter_mut().zip(&self.acc_s) {
+                *d = v as u32;
+            }
+            for (d, &v) in self.q32.iter_mut().zip(&self.acc_q) {
+                *d = v as u32;
+            }
+        } else {
+            self.s64.copy_from_slice(&self.acc_s);
+            self.q64.copy_from_slice(&self.acc_q);
         }
     }
 }

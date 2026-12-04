@@ -469,6 +469,7 @@ fn search(
         cancel: opts.cancel.as_ref(),
         deadline,
         tpl,
+        lead: None,
     };
     let mut out = engine::run(&job)?;
     for c in &mut out.cands {

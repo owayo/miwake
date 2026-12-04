@@ -84,7 +84,6 @@ fn levels_curve(p: &Levels) -> Result<impl Fn(f64) -> f64 + Sync + Send + Copy +
     }
     let range = white - black;
     let exponent = 1.0 / gamma;
-    let span = out_white - out_black;
     Ok(move |v: f64| {
         let t = ((v - black) / range).clamp(0.0, 1.0);
         let t = if gamma == 1.0 {
@@ -92,7 +91,8 @@ fn levels_curve(p: &Levels) -> Result<impl Fn(f64) -> f64 + Sync + Send + Copy +
         } else {
             libm::pow(t, exponent)
         };
-        t * span + out_black
+        // 両端 (t = 0, 1) でちょうど out_black、out_white になる形で補間する
+        out_black * (1.0 - t) + out_white * t
     })
 }
 

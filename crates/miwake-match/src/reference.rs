@@ -38,7 +38,7 @@ fn tpl_value(prep: &Prepared, px: usize, slot: usize) -> u64 {
 fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usize) -> f64 {
     let mut p = 0u64;
     let mut s = [0u64; MAX_C];
-    let mut q = [0u64; MAX_C];
+    let mut q = 0u64;
     let mut sad = 0u64;
     let mut max_abs = 0u64;
     for ty in 0..prep.h {
@@ -52,7 +52,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
                 let tv = tpl_value(prep, px, slot);
                 p += iv * tv;
                 s[k] += iv;
-                q[k] += iv * iv;
+                q += iv * iv;
                 let d = iv.abs_diff(tv);
                 sad += d;
                 max_abs = max_abs.max(d);
@@ -68,7 +68,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
                 0.0
             }
         }
-        _ => corr_score(metric, p, &s, &q, &prep.ts),
+        _ => corr_score(metric, p, &s, q, &prep.ts),
     }
 }
 

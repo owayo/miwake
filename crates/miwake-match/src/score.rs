@@ -87,15 +87,11 @@ pub(crate) fn ncc_from(p: u64, qi: u64, qt: u64) -> f64 {
     (p as f64 / den).clamp(0.0, 1.0)
 }
 
-/// 積和の指標のスコア (整数の画像)。
+/// 積和の指標のスコア (整数の画像)。`s` はチャネルごとの窓の和、`q` は全チャネルの二乗和の合計。
+///
+/// zncc の分母の窓の側は `m·Q − Σ_c S_c²` (チャネルごとの `m·Q_c − S_c²` の和と同じ整数)。
 #[inline]
-pub(crate) fn corr_score(
-    metric: Metric,
-    p: u64,
-    s: &[u64; MAX_C],
-    q: &[u64; MAX_C],
-    t: &TStats,
-) -> f64 {
+pub(crate) fn corr_score(metric: Metric, p: u64, s: &[u64; MAX_C], q: u64, t: &TStats) -> f64 {
     let c = t.c;
     match metric {
         Metric::Zncc | Metric::Ccoeff => {
@@ -103,21 +99,21 @@ pub(crate) fn corr_score(
             let (a, di_pos, di) = if t.fits64 {
                 let m = t.m as i64;
                 let mut a = m * p as i64;
-                let mut di = 0i64;
+                let mut di = m * q as i64;
                 for k in 0..c {
                     let sk = s[k] as i64;
                     a -= sk * t.s[k] as i64;
-                    di += m * q[k] as i64 - sk * sk;
+                    di -= sk * sk;
                 }
                 (a as f64, di > 0, di as f64)
             } else {
                 let m = t.m as i128;
                 let mut a = m * p as i128;
-                let mut di = 0i128;
+                let mut di = m * q as i128;
                 for k in 0..c {
                     let sk = s[k] as i128;
                     a -= sk * t.s[k] as i128;
-                    di += m * q[k] as i128 - sk * sk;
+                    di -= sk * sk;
                 }
                 (a as f64, di > 0, di as f64)
             };
@@ -131,12 +127,9 @@ pub(crate) fn corr_score(
                 a / t.m as f64
             }
         }
-        Metric::Ncc => ncc_from(p, q[..c].iter().sum(), t.q_total),
-        Metric::Ssd => ssd_from(p, q[..c].iter().sum(), t.q_total) as f64,
-        Metric::SsdNormed => {
-            let qi: u64 = q[..c].iter().sum();
-            ssd_normed_from(ssd_from(p, qi, t.q_total), qi, t.q_total)
-        }
+        Metric::Ncc => ncc_from(p, q, t.q_total),
+        Metric::Ssd => ssd_from(p, q, t.q_total) as f64,
+        Metric::SsdNormed => ssd_normed_from(ssd_from(p, q, t.q_total), q, t.q_total),
         Metric::Ccorr => p as f64,
         Metric::Sad | Metric::SadNormed | Metric::Exact => {
             unreachable!("not a correlation metric")
@@ -350,9 +343,10 @@ mod tests {
                 di += mi * q[k] as i128 - (s[k] as i128) * (s[k] as i128);
             }
             let want = zncc_from(a, di, t.dt);
-            let got = corr_score(Metric::Zncc, p, &s, &q, &t);
+            let qt: u64 = q.iter().sum();
+            let got = corr_score(Metric::Zncc, p, &s, qt, &t);
             assert_eq!(got.to_bits(), want.to_bits(), "c={c} m={m} p={p}");
-            let got = corr_score(Metric::Ccoeff, p, &s, &q, &t);
+            let got = corr_score(Metric::Ccoeff, p, &s, qt, &t);
             assert_eq!(got.to_bits(), (a as f64 / m as f64).to_bits());
         }
     }

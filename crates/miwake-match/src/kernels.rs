@@ -75,8 +75,16 @@ impl Kernels {
                 dot_win: x86::dot_win,
                 sad_win: x86::sad_win,
                 within_win: x86::within_win,
-                taps: if fma { bound::x86::taps } else { bound::taps_scalar },
-                keys: if fma { bound::x86::keys } else { bound::keys_scalar },
+                taps: if fma {
+                    bound::x86::taps
+                } else {
+                    bound::taps_scalar
+                },
+                keys: if fma {
+                    bound::x86::keys
+                } else {
+                    bound::keys_scalar
+                },
                 level: SimdLevel::Avx2,
             };
         }
@@ -123,7 +131,9 @@ fn within_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) -> bool {
 }
 
 fn dot_win_scalar(w: &Win) -> u64 {
-    (0..w.h).map(|ty| dot_u8_scalar(w.row(ty), w.trow(ty))).sum()
+    (0..w.h)
+        .map(|ty| dot_u8_scalar(w.row(ty), w.trow(ty)))
+        .sum()
 }
 
 fn sad_win_scalar(w: &Win, limit: u64) -> Option<u64> {
@@ -362,7 +372,9 @@ mod tests {
     use super::*;
 
     fn lcg(seed: &mut u64) -> u8 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
     }
 
@@ -371,7 +383,9 @@ mod tests {
         let k = Kernels::select();
         let s = Kernels::scalar();
         let mut seed = 7u64;
-        for rl in [1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 257] {
+        for rl in [
+            1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 257,
+        ] {
             for h in [1usize, 2, 5] {
                 for pattern in 0..4 {
                     let stride = rl + (seed as usize % 7);
@@ -393,7 +407,9 @@ mod tests {
                     };
                     let img = gen_vec((h - 1) * stride + rl);
                     let tpl = gen_vec(h * rl);
-                    let mask: Vec<u8> = (0..h * rl).map(|i| if i % 3 == 0 { 0 } else { 0xFF }).collect();
+                    let mask: Vec<u8> = (0..h * rl)
+                        .map(|i| if i % 3 == 0 { 0 } else { 0xFF })
+                        .collect();
                     for m in [None, Some(&mask[..])] {
                         let w = Win {
                             img: &img,
@@ -405,7 +421,11 @@ mod tests {
                         };
                         assert_eq!((k.dot_win)(&w), (s.dot_win)(&w), "dot rl={rl} h={h}");
                         for limit in [0u64, 1000, u64::MAX] {
-                            assert_eq!((k.sad_win)(&w, limit), (s.sad_win)(&w, limit), "sad rl={rl} h={h}");
+                            assert_eq!(
+                                (k.sad_win)(&w, limit),
+                                (s.sad_win)(&w, limit),
+                                "sad rl={rl} h={h}"
+                            );
                         }
                         for tol in [0u8, 1, 128, 255] {
                             assert_eq!((k.within_win)(&w, tol), (s.within_win)(&w, tol));
@@ -425,7 +445,12 @@ mod tests {
     fn dot_folds_before_lane_overflow() {
         // 8,192 回 (262,144 要素) を超える長さで、全 255 の積和を確かめる
         let k = Kernels::select();
-        for (rl, h) in [(262_144usize, 1usize), (262_176, 1), (300_000, 2), (40, 20_000)] {
+        for (rl, h) in [
+            (262_144usize, 1usize),
+            (262_176, 1),
+            (300_000, 2),
+            (40, 20_000),
+        ] {
             let a = vec![255u8; rl * h];
             let w = Win {
                 img: &a,
