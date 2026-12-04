@@ -1,0 +1,1694 @@
+{
+  "version": 1,
+  "results": {
+    "decode/rgb": {
+      "image": {
+        "crc32": "0befd0e9",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "decode/rgba": {
+      "image": {
+        "crc32": "83c3f50e",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "decode/gray": {
+      "image": {
+        "crc32": "0bba39fb",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "decode/graya": {
+      "image": {
+        "crc32": "8c5d5839",
+        "height": 16,
+        "layout": "graya",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 24
+      }
+    },
+    "decode/gray16": {
+      "image": {
+        "crc32": "eb5440d3",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "decode/rgb16": {
+      "image": {
+        "crc32": "14b401c3",
+        "height": 12,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 16
+      }
+    },
+    "crop": {
+      "image": {
+        "crc32": "1be0af15",
+        "height": 11,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 20
+      }
+    },
+    "crop/outside": {
+      "error": "invalid_argument"
+    },
+    "crop/empty": {
+      "error": "invalid_argument"
+    },
+    "pad/constant": {
+      "image": {
+        "crc32": "cd334584",
+        "height": 54,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 68
+      }
+    },
+    "pad/default-fill": {
+      "image": {
+        "crc32": "69abca5e",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 36
+      }
+    },
+    "pad/edge": {
+      "image": {
+        "crc32": "d5a28e94",
+        "height": 38,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 54
+      }
+    },
+    "pad/reflect": {
+      "image": {
+        "crc32": "e62c19bd",
+        "height": 20,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 24
+      }
+    },
+    "pad/nothing": {
+      "image": {
+        "crc32": "0befd0e9",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "flip_vertical": {
+      "image": {
+        "crc32": "59912ceb",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "flip_horizontal": {
+      "image": {
+        "crc32": "dda4da80",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "rotate90": {
+      "image": {
+        "crc32": "6135133e",
+        "height": 64,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "rotate90/counterclockwise": {
+      "image": {
+        "crc32": "97de2ab0",
+        "height": 64,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "rotate90/half": {
+      "image": {
+        "crc32": "a8a8edb8",
+        "height": 16,
+        "layout": "graya",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 24
+      }
+    },
+    "rotate90/full": {
+      "image": {
+        "crc32": "0bba39fb",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "resize/width": {
+      "image": {
+        "crc32": "a08be2e5",
+        "height": 24,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "resize/height": {
+      "image": {
+        "crc32": "1ff84560",
+        "height": 20,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 27
+      }
+    },
+    "resize/stretch": {
+      "image": {
+        "crc32": "d2c4abe1",
+        "height": 10,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 40
+      }
+    },
+    "resize/contain": {
+      "image": {
+        "crc32": "31f10d67",
+        "height": 30,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 40
+      }
+    },
+    "resize/cover": {
+      "image": {
+        "crc32": "fa138cf5",
+        "height": 40,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 40
+      }
+    },
+    "resize/nearest": {
+      "image": {
+        "crc32": "4c95fcb1",
+        "height": 75,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 100
+      }
+    },
+    "resize/box": {
+      "image": {
+        "crc32": "846fdff9",
+        "height": 16,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 21
+      }
+    },
+    "resize/bilinear": {
+      "image": {
+        "crc32": "e7c9e606",
+        "height": 47,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 70
+      }
+    },
+    "resize/bicubic": {
+      "image": {
+        "crc32": "fded26f4",
+        "height": 20,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 30
+      }
+    },
+    "resize/mitchell": {
+      "image": {
+        "crc32": "f8d3fe08",
+        "height": 30,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 50
+      }
+    },
+    "resize/linear": {
+      "image": {
+        "crc32": "920df22a",
+        "height": 24,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "resize/alpha": {
+      "image": {
+        "crc32": "cd977dbd",
+        "height": 38,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 50
+      }
+    },
+    "resize/gray16": {
+      "image": {
+        "crc32": "ac138998",
+        "height": 15,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 20
+      }
+    },
+    "resize/f32": {
+      "image": {
+        "height": 4,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [0.0047406373, 0.004977214, 0.69803476, 0.02949046, 0.004977214, 0.4176784, 0.054901965, 0.004977214, 0.48545098, 0.08031347, 0.004977214, 0.44979978, 0.10506329, 0.004977214, 0.41642585, 0.0047406373, 0.03389614, 0.486849, 0.02949046, 0.03389614, 0.4502511, 0.054901965, 0.03389614, 0.7572832, 0.08031347, 0.03389614, 0.5482084, 0.10506329, 0.03389614, 0.686108, 0.0047406373, 0.06785662, 0.9326721, 0.02949046, 0.06785662, 0.60769683, 0.054901965, 0.06785662, 0.68224674, 0.08031347, 0.06785662, 0.46313617, 0.10506329, 0.06785662, 0.69402254, 0.0047406373, 0.099580124, 0.3768337, 0.02949046, 0.099580124, 0.5305836, 0.054901965, 0.099580124, 0.54024947, 0.08031347, 0.099580124, 0.5330698, 0.10506329, 0.099580124, 0.23424335],
+        "width": 5
+      }
+    },
+    "resize/zero-width": {
+      "error": "invalid_argument"
+    },
+    "resize/no-size": {
+      "error": "invalid_argument"
+    },
+    "trim": {
+      "trim": {
+        "image": {
+          "crc32": "be79a81f",
+          "height": 23,
+          "layout": "rgb",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 28
+        },
+        "rect": {
+          "height": 23,
+          "width": 28,
+          "x": 5,
+          "y": 3
+        }
+      }
+    },
+    "trim/fuzz-and-background": {
+      "trim": {
+        "image": {
+          "crc32": "be79a81f",
+          "height": 23,
+          "layout": "rgb",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 28
+        },
+        "rect": {
+          "height": 23,
+          "width": 28,
+          "x": 5,
+          "y": 3
+        }
+      }
+    },
+    "trim/uniform": {
+      "trim": {
+        "image": {
+          "crc32": "c84fd9f9",
+          "height": 1,
+          "layout": "rgb",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 1
+        },
+        "rect": {
+          "height": 1,
+          "width": 1,
+          "x": 0,
+          "y": 0
+        }
+      }
+    },
+    "gray": {
+      "image": {
+        "crc32": "af84de67",
+        "height": 48,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "gray/bt709": {
+      "image": {
+        "crc32": "587b84c9",
+        "height": 48,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "gray/average": {
+      "image": {
+        "crc32": "cd273825",
+        "height": 12,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 16
+      }
+    },
+    "gray/alpha": {
+      "image": {
+        "crc32": "8098a546",
+        "height": 24,
+        "layout": "graya",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "gray/already-gray": {
+      "image": {
+        "crc32": "0bba39fb",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "to/bgr": {
+      "image": {
+        "crc32": "5c93b468",
+        "height": 48,
+        "layout": "bgr",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "to/rgba": {
+      "image": {
+        "crc32": "8673adf4",
+        "height": 48,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "to/gray": {
+      "image": {
+        "crc32": "cd1941a8",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "to/rgb-from-graya": {
+      "image": {
+        "crc32": "fd854e6f",
+        "height": 16,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 24
+      }
+    },
+    "to/bgra-from-gray16": {
+      "image": {
+        "crc32": "f83dc506",
+        "height": 24,
+        "layout": "bgra",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "premultiply": {
+      "image": {
+        "crc32": "629a322e",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": true,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "premultiply/no-alpha": {
+      "image": {
+        "crc32": "0befd0e9",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "unpremultiply": {
+      "image": {
+        "crc32": "d86dbf66",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "depth/u16": {
+      "image": {
+        "crc32": "da689c2e",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 64
+      }
+    },
+    "depth/u8": {
+      "image": {
+        "crc32": "061cf71e",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "depth/f32": {
+      "image": {
+        "height": 4,
+        "layout": "graya",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [0.11764706, 0.18431373, 0.15686275, 0.18431373, 0.19607843, 0.18431373, 0.23529412, 0.18431373, 0.27450982, 0.18431373, 0.3137255, 0.18431373, 0.11764706, 0.24705882, 0.15686275, 0.24705882, 0.19607843, 0.24705882, 0.23529412, 0.24705882, 0.27450982, 0.24705882, 0.3137255, 0.24705882, 0.11764706, 0.30980393, 0.15686275, 0.30980393, 0.19607843, 0.30980393, 0.23529412, 0.30980393, 0.27450982, 0.30980393, 0.3137255, 0.30980393, 0.11764706, 0.37254903, 0.15686275, 0.37254903, 0.19607843, 0.37254903, 0.23529412, 0.37254903, 0.27450982, 0.37254903, 0.3137255, 0.37254903],
+        "width": 6
+      }
+    },
+    "depth/f32-to-u8": {
+      "image": {
+        "crc32": "2772d8c2",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "channel": {
+      "image": {
+        "crc32": "706e0c78",
+        "height": 48,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "channel/alpha": {
+      "image": {
+        "crc32": "a90caba1",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "channel/out-of-range": {
+      "error": "invalid_argument"
+    },
+    "split": {
+      "images": [
+        {
+          "crc32": "4cb21873",
+          "height": 24,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 32
+        },
+        {
+          "crc32": "b2ba4dc9",
+          "height": 24,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 32
+        },
+        {
+          "crc32": "5e8cf7d5",
+          "height": 24,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 32
+        },
+        {
+          "crc32": "a90caba1",
+          "height": 24,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 32
+        }
+      ]
+    },
+    "split/rgb16": {
+      "images": [
+        {
+          "crc32": "ab1c6375",
+          "height": 12,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u16",
+          "width": 16
+        },
+        {
+          "crc32": "846d6c98",
+          "height": 12,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u16",
+          "width": 16
+        },
+        {
+          "crc32": "f47d35a5",
+          "height": 12,
+          "layout": "gray",
+          "premultiplied": false,
+          "sample_type": "u16",
+          "width": 16
+        }
+      ]
+    },
+    "levels": {
+      "image": {
+        "crc32": "f7e74faa",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "levels/output": {
+      "image": {
+        "crc32": "85bc78a1",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "levels/inverted-output": {
+      "image": {
+        "crc32": "4db8d2d1",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "levels/channel-letter": {
+      "image": {
+        "crc32": "cc90a687",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "levels/channel-mask": {
+      "image": {
+        "crc32": "43a7a51e",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "levels/u16": {
+      "image": {
+        "crc32": "75a17293",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "levels/f32": {
+      "image": {
+        "height": 3,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [0.127451, 0.0, 0.6294118, 0.16666669, 0.0, 0.0, 0.19803923, 0.0, 0.8568628, 0.22941178, 0.0, 0.22941178, 0.127451, 0.0, 0.0, 0.16666669, 0.0, 0.51176476, 0.19803923, 0.0, 0.017647088, 0.22941178, 0.0, 0.6058824, 0.127451, 0.009803951, 1.0, 0.16666669, 0.009803951, 0.0, 0.19803923, 0.009803951, 1.0, 0.22941178, 0.009803951, 1.0],
+        "width": 4
+      }
+    },
+    "levels/white-below-black": {
+      "error": "invalid_argument"
+    },
+    "levels/missing-channel": {
+      "error": "invalid_argument"
+    },
+    "gamma": {
+      "image": {
+        "crc32": "8399040c",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "gamma/u16": {
+      "image": {
+        "crc32": "806177ad",
+        "height": 12,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 16
+      }
+    },
+    "gamma/all-channels": {
+      "image": {
+        "crc32": "855a25dd",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "brightness_contrast": {
+      "image": {
+        "crc32": "e278f82e",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "brightness_contrast/negative": {
+      "image": {
+        "crc32": "fc3aed21",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "curves": {
+      "image": {
+        "crc32": "8c38b0cb",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "curves/unsorted": {
+      "image": {
+        "crc32": "b31648c4",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "curves/one-point": {
+      "error": "invalid_argument"
+    },
+    "auto_level": {
+      "image": {
+        "crc32": "01a4dee8",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "auto_level/rgb": {
+      "image": {
+        "crc32": "3778c734",
+        "height": 20,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 20
+      }
+    },
+    "contrast_stretch": {
+      "image": {
+        "crc32": "abbb2053",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "normalize": {
+      "image": {
+        "crc32": "f61983a2",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "normalize/u16": {
+      "image": {
+        "crc32": "7d3088f8",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "invert": {
+      "image": {
+        "crc32": "f89d6768",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "invert/all": {
+      "image": {
+        "crc32": "59a0045c",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "invert/gray16": {
+      "image": {
+        "crc32": "ad56abf9",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "threshold": {
+      "image": {
+        "crc32": "b1eb9634",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "threshold/rgb": {
+      "image": {
+        "crc32": "2edbb3c1",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "posterize": {
+      "image": {
+        "crc32": "6e8aa84a",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "posterize/one-level": {
+      "error": "invalid_argument"
+    },
+    "lut": {
+      "image": {
+        "crc32": "d807274f",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "lut/u16": {
+      "image": {
+        "crc32": "ea05e5cd",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "draw_rect": {
+      "image": {
+        "crc32": "be524d94",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "draw_rect/filled": {
+      "image": {
+        "crc32": "6e77f543",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "draw_rect/clipped": {
+      "image": {
+        "crc32": "22ec47cc",
+        "height": 32,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 48
+      }
+    },
+    "draw_rect/empty": {
+      "error": "invalid_argument"
+    },
+    "example/preprocess": {
+      "image": {
+        "crc32": "d7deb4db",
+        "height": 20,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "histogram": {
+      "histogram": {
+        "bins": 16,
+        "counts": [
+          [192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192],
+          [192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192, 192],
+          [204, 213, 174, 184, 178, 173, 210, 194, 160, 195, 211, 207, 192, 206, 185, 186]
+        ]
+      }
+    },
+    "histogram/256-bins": {
+      "histogram": {
+        "bins": 256,
+        "counts": [
+          [3, 1, 4, 2, 3, 1, 2, 3, 3, 1, 1, 3, 1, 1, 5, 3, 3, 4, 0, 0, 2, 0, 3, 1, 1, 4, 2, 1, 0, 3, 0, 5, 7, 5, 6, 9, 10, 12, 4, 9, 3, 9, 3, 3, 7, 6, 14, 4, 3, 5, 5, 4, 6, 8, 5, 4, 4, 6, 1, 7, 2, 5, 9, 2, 10, 6, 6, 3, 10, 10, 13, 7, 10, 8, 12, 10, 12, 6, 9, 4, 7, 6, 9, 8, 7, 6, 11, 14, 13, 8, 8, 13, 5, 8, 8, 8, 8, 14, 12, 9, 6, 11, 13, 12, 8, 11, 11, 11, 7, 11, 13, 8, 16, 16, 9, 13, 6, 14, 5, 9, 17, 12, 17, 12, 19, 9, 7, 6, 5, 12, 6, 10, 8, 16, 6, 12, 7, 10, 13, 14, 6, 6, 11, 8, 11, 6, 14, 9, 22, 10, 8, 9, 7, 14, 11, 13, 13, 10, 13, 11, 3, 2, 7, 7, 3, 6, 6, 4, 9, 6, 4, 6, 7, 5, 10, 9, 3, 7, 6, 8, 6, 7, 6, 10, 10, 7, 5, 11, 4, 8, 4, 9, 2, 3, 4, 3, 5, 2, 4, 5, 4, 4, 2, 3, 1, 6, 2, 5, 6, 4, 0, 5, 2, 3, 4, 3, 1, 4, 4, 4, 5, 2, 5, 3, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0]
+        ]
+      }
+    },
+    "histogram/u16": {
+      "histogram": {
+        "bins": 8,
+        "counts": [
+          [100, 100, 100, 100, 100, 100, 96, 72]
+        ]
+      }
+    },
+    "histogram/f32": {
+      "histogram": {
+        "bins": 8,
+        "counts": [
+          [720, 432, 384, 336, 336, 288, 288, 288],
+          [768, 384, 384, 320, 320, 320, 256, 320],
+          [730, 403, 405, 311, 346, 309, 293, 275]
+        ]
+      }
+    },
+    "histogram/zero-bins": {
+      "error": "invalid_argument"
+    },
+    "stats": {
+      "stats": [
+        {
+          "max": 1.0,
+          "mean": 0.49816176470588236,
+          "median": 0.4980392156862745,
+          "min": 0.0,
+          "stddev": 0.29290843645790104
+        },
+        {
+          "max": 1.0,
+          "mean": 0.49812091503267975,
+          "median": 0.4980392156862745,
+          "min": 0.0,
+          "stddev": 0.29486450879827625
+        },
+        {
+          "max": 1.0,
+          "mean": 0.500750612745098,
+          "median": 0.5019607843137255,
+          "min": 0.0,
+          "stddev": 0.29115954785393816
+        }
+      ]
+    },
+    "stats/gray16": {
+      "stats": [
+        {
+          "max": 0.9645838101777676,
+          "mean": 0.48180760996032657,
+          "median": 0.4824292362859541,
+          "min": 0.000015259021896696422,
+          "stddev": 0.2818604995540281
+        }
+      ]
+    },
+    "stats/graya": {
+      "stats": [
+        {
+          "max": 0.9019607843137255,
+          "mean": 0.45098039215686275,
+          "median": 0.45098039215686275,
+          "min": 0.0,
+          "stddev": 0.2714582961737933
+        },
+        {
+          "max": 1.0,
+          "mean": 0.5294117647058824,
+          "median": 0.5294117647058824,
+          "min": 0.058823529411764705,
+          "stddev": 0.28924061042487487
+        }
+      ]
+    },
+    "stats/f32": {
+      "stats": [
+        {
+          "max": 1.0,
+          "mean": 0.5860906934831291,
+          "median": 0.7156862914562225,
+          "min": 0.0,
+          "stddev": 0.41972446608556413
+        },
+        {
+          "max": 1.0,
+          "mean": 0.5539215800041953,
+          "median": 0.6274509727954865,
+          "min": 0.0,
+          "stddev": 0.4199123924573954
+        },
+        {
+          "max": 1.0,
+          "mean": 0.5912990314342702,
+          "median": 0.7205882370471954,
+          "min": 0.0,
+          "stddev": 0.4154166243464812
+        },
+        {
+          "max": 1.0,
+          "mean": 0.497058831410565,
+          "median": 0.4960784316062927,
+          "min": 0.0,
+          "stddev": 0.3439807576339108
+        }
+      ]
+    },
+    "find": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/second-icon": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 1.0,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "find/threshold": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/not-found": {
+      "match": null
+    },
+    "find/no-threshold": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 0.30892172404765034,
+        "width": 12,
+        "x": 6,
+        "y": 8
+      }
+    },
+    "find/roi": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 60,
+        "y": 40
+      }
+    },
+    "find/roi-outside": {
+      "error": "invalid_argument"
+    },
+    "find/ssd": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 0.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/ssd-needs-threshold": {
+      "error": "invalid_argument"
+    },
+    "find/ssd_normed": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 0.0,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "find/ncc": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/ccorr": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 5965484.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/ccoeff": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 1525929.87654321,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "find/sad": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 0.0,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "find/sad_normed": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/exact": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/exact-with-tolerance": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/exact-without-tolerance": {
+      "match": null
+    },
+    "find/opencv-name": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/unknown-metric": {
+      "error": "invalid_argument"
+    },
+    "find/mask-alpha": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/mask-off": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 0.7878046740888607,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/mask-image": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/gray": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 1.0,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "find/u16": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/f32": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/channel-mismatch": {
+      "error": "invalid_argument"
+    },
+    "find/template-too-large": {
+      "error": "invalid_argument"
+    },
+    "find/deadline": {
+      "match": {
+        "height": 10,
+        "index": 0,
+        "score": 1.0,
+        "width": 12,
+        "x": 10,
+        "y": 8
+      }
+    },
+    "find/deadline-passed": {
+      "error": "time_limit"
+    },
+    "find_all": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "find_all/limit": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        }
+      ]
+    },
+    "find_all/overlapping": {
+      "matches": [
+        {
+          "height": 9,
+          "index": 0,
+          "score": 1.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.47438366758206474,
+          "width": 9,
+          "x": 41,
+          "y": 20
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.44094861886062253,
+          "width": 9,
+          "x": 39,
+          "y": 20
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.4314234229750953,
+          "width": 9,
+          "x": 40,
+          "y": 21
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.40601635845015754,
+          "width": 9,
+          "x": 40,
+          "y": 19
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.3399346124033317,
+          "width": 9,
+          "x": 38,
+          "y": 20
+        }
+      ]
+    },
+    "find_all/roi": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        }
+      ]
+    },
+    "find_all/ssd": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 0.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 0.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "find_all/no-threshold": {
+      "matches": [
+        {
+          "height": 9,
+          "index": 0,
+          "score": 1.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.24613522557575318,
+          "width": 9,
+          "x": 6,
+          "y": 30
+        },
+        {
+          "height": 9,
+          "index": 0,
+          "score": 0.21804993828846142,
+          "width": 9,
+          "x": 58,
+          "y": 46
+        }
+      ]
+    },
+    "find_all/mask-alpha": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "score_map": {
+      "image": {
+        "height": 7,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [-0.10746224, -0.13165966, -0.109188624, -0.0039174603, 0.0114022875, 0.11044052, 0.044399064, 0.025387758, -0.04439451, -0.06966927, -0.057049338, -0.004428094, 0.105375685, 0.12667195, 0.2680276, 0.18238056, 0.05992001, 0.008764357, -0.0031826254, 0.063338734, 0.13952142, 0.2274825, 0.21412742, 0.43019947, 0.22591671, 0.19969495, 0.08732086, 0.05625167, 0.12160298, 0.20742181, 0.23598126, 0.3819918, 0.5672937, 0.41541007, 0.27926505, 0.23933005, 0.10308967, 0.2283681, 0.37482822, 0.47606972, 0.57989985, 1.0, 0.58205193, 0.47417262, 0.37602687, -0.02895827, 0.098594196, 0.28428733, 0.33535096, 0.4665881, 0.5760881, 0.38609552, 0.23629293, 0.22597536, -0.051004, 0.09153777, 0.13322248, 0.23772041, 0.2675775, 0.44672346, 0.24713786, 0.24853806, 0.24449822],
+        "width": 9
+      }
+    },
+    "score_map/ssd": {
+      "image": {
+        "height": 5,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [4541888.0, 4615971.0, 4310434.0, 4149188.0, 4051650.0, 3486834.0, 3656412.0, 4180911.0, 4048878.0, 3953997.0, 3530245.0, 3501021.0, 2791493.0, 3069095.0, 3832734.0, 3699323.0, 3377183.0, 3031925.0, 3055340.0, 2236316.0, 2892803.0, 3869770.0, 3322875.0, 3272333.0, 3067097.0, 2567186.0, 1717475.0, 2075647.0, 3308587.0, 3023335.0, 2740161.0, 2176485.0, 1708299.0, 0.0, 1483055.0],
+        "width": 7
+      }
+    },
+    "score_map/exact": {
+      "image": {
+        "height": 5,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "width": 5
+      }
+    },
+    "score_map/mask": {
+      "image": {
+        "height": 5,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "f32",
+        "values": [0.7314238, 0.7425734, 0.8001794, 0.7460592, 0.7248494, 0.74455976, 0.78861976, 0.83863896, 0.79213125, 0.7513521, 0.80925286, 0.85226196, 1.0, 0.85321033, 0.8082276, 0.75678587, 0.7972575, 0.8328976, 0.7892221, 0.746213, 0.72596437, 0.7507369, 0.7957837, 0.7468794, 0.73287195],
+        "width": 5
+      }
+    },
+    "matcher/find_all": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 9,
+          "index": 1,
+          "score": 1.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "matcher/find": {
+      "match": {
+        "height": 9,
+        "index": 0,
+        "score": 1.0,
+        "width": 9,
+        "x": 40,
+        "y": 20
+      }
+    },
+    "matcher/unnamed": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 9,
+          "index": 1,
+          "score": 1.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
+        }
+      ]
+    },
+    "matcher/masks": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 1,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        },
+        {
+          "height": 10,
+          "index": 1,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "matcher/ssd": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 0.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 9,
+          "index": 1,
+          "score": 0.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 0.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "matcher/exact-with-tolerance": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
+    "matcher/no-templates": {
+      "error": "invalid_argument"
+    },
+    "matcher/deadline-passed": {
+      "error": "time_limit"
+    }
+  }
+}
