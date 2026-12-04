@@ -22,7 +22,7 @@ pub enum Error {
     /// ファイルが開けない、書けない。
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// `deadline` を超えた。
+    /// 期限 ([`crate::Execution`] の `deadline`) になった。
     #[error("time limit exceeded")]
     TimeLimit,
     /// 呼び出し側から中断された (Python の KeyboardInterrupt、Ruby の Thread#raise など)。
@@ -31,6 +31,19 @@ pub enum Error {
     /// 内部の不具合。言語の境界で捕まえたパニックもこれになる。
     #[error("internal error: {0}")]
     Internal(String),
+    /// 別のエラーに、起きた場所 (Pipeline の `ops[2].resize` など) を添えたもの。
+    /// [`Error::with_context`] で作る。
+    ///
+    /// 種類 ([`Error::kind`]) は元のエラーのまま。文は `場所: 元のエラーの文` で、元のエラーの文を
+    /// 含むので、[`std::error::Error::source`] には元のエラーを返さない (原因の連なりを表示する
+    /// ときに、同じ文が 2 度出ないように)。元のエラーは `error` で取り出せる。
+    #[error("{context}: {error}")]
+    Context {
+        /// 起きた場所。
+        context: String,
+        /// 元のエラー。
+        error: Box<Error>,
+    },
 }
 
 /// [`Error`] の種類。言語ごとの例外のクラスを選ぶのに使う。
@@ -60,6 +73,23 @@ impl Error {
             Error::TimeLimit => ErrorKind::TimeLimit,
             Error::Cancelled => ErrorKind::Cancelled,
             Error::Internal(_) => ErrorKind::Internal,
+            Error::Context { error, .. } => error.kind(),
+        }
+    }
+
+    /// 起きた場所 `context` を添えたエラーにする。種類は変えない。
+    ///
+    /// ```
+    /// use miwake_core::{Error, ErrorKind};
+    ///
+    /// let e = Error::invalid("width must be positive").with_context("ops[2].resize");
+    /// assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+    /// assert_eq!(e.to_string(), "ops[2].resize: width must be positive");
+    /// ```
+    pub fn with_context(self, context: impl Into<String>) -> Error {
+        Error::Context {
+            context: context.into(),
+            error: Box::new(self),
         }
     }
 
@@ -91,3 +121,29 @@ impl Error {
 
 /// miwake の `Result`。
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn context_keeps_the_kind_and_the_inner_error() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "a.png: not found");
+        let e = Error::from(io).with_context("ops[0].open");
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(e.to_string(), "ops[0].open: a.png: not found");
+        // 文に元のエラーを含むので、原因としては返さない
+        assert!(e.source().is_none());
+        let Error::Context { context, error } = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(context, "ops[0].open");
+        assert!(matches!(**error, Error::Io(_)));
+
+        let nested = Error::TimeLimit.with_context("b").with_context("a");
+        assert_eq!(nested.kind(), ErrorKind::TimeLimit);
+        assert_eq!(nested.to_string(), "a: b: time limit exceeded");
+    }
+}

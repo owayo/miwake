@@ -60,11 +60,14 @@ unsafe_op_in_unsafe_fn = "deny"
 needless_range_loop = "allow"
 too_many_arguments = "allow"
 
-# 試験は全探索の基準実装を何度も回すので、最適化を効かせる。あふれの検査は残す
+# 試験は全探索の基準実装を何度も回すので、最適化を効かせる。あふれの検査は残す。
+# 最適化したコードはデバッガで追いにくいので、デバッグ情報はバックトレースに要る行番号だけにして、
+# ビルドの中間物 (PDB やオブジェクト) を小さくする
 [profile.test]
 opt-level = 3
 debug-assertions = true
 overflow-checks = true
+debug = "line-tables-only"
 
 [profile.release]
 codegen-units = 1

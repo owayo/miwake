@@ -2,7 +2,14 @@ use std::sync::Arc;
 
 use crate::buffer::{AlignedBytes, ForeignBuffer};
 use crate::format::{ColorSpace, Layout, PixelFormat, SampleType};
-use crate::{Error, Rect, Result, limits};
+use crate::typed::{TypedRows, TypedRowsMut, check_row, check_sample};
+use crate::{Error, Rect, Result, Sample, limits};
+
+/// 1 枚の画像の画素のバイト数の上限 (行を詰めて並べたとき)。
+///
+/// すべての [`Image`] はこれに収まるので、同じ大きさの [`ImageBuf`] は必ず確保できる
+/// ([`ImageBuf::new_like`] などが失敗しない根拠)。
+const MAX_BUFFER_BYTES: usize = isize::MAX as usize / 2;
 
 enum Storage {
     Owned(AlignedBytes),
@@ -52,6 +59,20 @@ fn row_bytes_of(width: u32, format: &PixelFormat) -> Result<usize> {
         .ok_or_else(|| Error::LimitExceeded(format!("row of {width} pixels is too large")))
 }
 
+/// 行を詰めて並べたときのバイト数。[`MAX_BUFFER_BYTES`] を超えればエラー。
+fn packed_len(width: u32, height: u32, format: &PixelFormat) -> Result<usize> {
+    row_bytes_of(width, format)?
+        .checked_mul(height as usize)
+        .filter(|&v| v <= MAX_BUFFER_BYTES)
+        .ok_or_else(|| {
+            Error::LimitExceeded(format!(
+                "a {width}x{height} {} {} image needs too large a buffer",
+                format.sample.name(),
+                format.layout.name()
+            ))
+        })
+}
+
 fn check_layout_in(
     len: usize,
     ptr: *const u8,
@@ -62,6 +83,8 @@ fn check_layout_in(
     stride: usize,
 ) -> Result<()> {
     limits::check_dimensions(width, height)?;
+    // 所有のバッファに写せる大きさであること (複製などが失敗しないように)
+    packed_len(width, height, format)?;
     let row_bytes = row_bytes_of(width, format)?;
     let size = format.sample.size();
     if stride < row_bytes {
@@ -166,24 +189,39 @@ impl Image {
         &self.storage.bytes()[start..start + self.row_bytes()]
     }
 
-    /// `y` 行目を `u16` の列として返す。
+    /// `y` 行目を、サンプルの型 `T` の列として返す (要素の数は `幅 × チャネル数`)。
+    ///
+    /// サンプルの型が `T` でないとき、`y` が高さ以上のときはエラー。多くの行を読むときは
+    /// [`Image::typed`] で型の確認を 1 回にまとめられる。
+    pub fn row_as<T: Sample>(&self, y: u32) -> Result<&[T]> {
+        let view = self.typed::<T>()?;
+        check_row(y, self.height)?;
+        Ok(view.row(y))
+    }
+
+    /// サンプルの型が `T` であることを確かめて、行を型付きで読むビューを返す。
+    /// 型が違えばエラー。
+    pub fn typed<T: Sample>(&self) -> Result<TypedRows<'_, T>> {
+        check_sample::<T>(self.format.sample)?;
+        Ok(TypedRows::new(self))
+    }
+
+    /// `y` 行目を `u16` の列として返す ([`Image::row_as`] の `u16` 版)。
     ///
     /// # Panics
     ///
     /// サンプルの型が `u16` でないとき、`y` が範囲外のとき。
     pub fn row_u16(&self, y: u32) -> &[u16] {
-        assert_eq!(self.format.sample, SampleType::U16, "image is not u16");
-        bytemuck::cast_slice(self.row(y))
+        self.row_as(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// `y` 行目を `f32` の列として返す。
+    /// `y` 行目を `f32` の列として返す ([`Image::row_as`] の `f32` 版)。
     ///
     /// # Panics
     ///
     /// サンプルの型が `f32` でないとき、`y` が範囲外のとき。
     pub fn row_f32(&self, y: u32) -> &[f32] {
-        assert_eq!(self.format.sample, SampleType::F32, "image is not f32");
-        bytemuck::cast_slice(self.row(y))
+        self.row_as(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// 全行を上から順に返す。
@@ -252,10 +290,10 @@ impl Image {
 
     /// 画素を、詰めて並べた新しいバッファにコピーする。
     ///
-    /// 小さな切り出しが大きな元画像を抱え続けないようにするときに使う。
+    /// 小さな切り出しが大きな元画像を抱え続けないようにするときに使う。画素数の上限
+    /// ([`limits::set_max_pixels`]) を後から下げても失敗しない。
     pub fn copy(&self) -> Image {
-        let mut buf = ImageBuf::new(self.width, self.height, self.format)
-            .expect("dimensions were already validated");
+        let mut buf = ImageBuf::new_like(self);
         for y in 0..self.height {
             buf.row_mut(y).copy_from_slice(self.row(y));
         }
@@ -438,13 +476,19 @@ impl std::fmt::Debug for ImageBuf {
 
 impl ImageBuf {
     /// 0 で埋めた画像を作る。
+    ///
+    /// 大きさを外から受け取る入口 (デコード、利用者が指定する出力の大きさなど) のためのもので、
+    /// 画素数の上限 ([`limits::max_pixels`]) を確かめる。すでにある画像から大きさが決まる出力は、
+    /// [`ImageBuf::new_like`] などを使う。
     pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<ImageBuf> {
         limits::check_dimensions(width, height)?;
+        ImageBuf::alloc(width, height, format)
+    }
+
+    /// 画素数の上限を確かめずに確保する。バイト数が上限を超えればエラー。
+    fn alloc(width: u32, height: u32, format: PixelFormat) -> Result<ImageBuf> {
+        let len = packed_len(width, height, &format)?;
         let stride = row_bytes_of(width, &format)?;
-        let len = stride
-            .checked_mul(height as usize)
-            .filter(|&v| v <= isize::MAX as usize / 2)
-            .ok_or_else(|| Error::LimitExceeded("image buffer is too large".into()))?;
         Ok(ImageBuf {
             bytes: AlignedBytes::zeroed(len),
             width,
@@ -452,6 +496,39 @@ impl ImageBuf {
             stride,
             format,
         })
+    }
+
+    /// 画像 `like` と同じ大きさと形式の、0 で埋めた画像を作る。
+    ///
+    /// 大きさはすでに受け入れた画像のものなので、画素数の上限は確かめない (上限を後から下げても
+    /// 失敗しない)。上限は、外から新しく受け取る大きさにだけ効く。
+    pub fn new_like(like: &Image) -> ImageBuf {
+        ImageBuf::alloc(like.width, like.height, like.format)
+            .expect("every image fits in an owned buffer")
+    }
+
+    /// 画像 `like` の幅と高さを入れ替えた大きさで、同じ形式の画像を作る (90 度の回転や転置の出力)。
+    /// [`ImageBuf::new_like`] と同じく、失敗しない。
+    pub fn new_like_transposed(like: &Image) -> ImageBuf {
+        ImageBuf::alloc(like.height, like.width, like.format)
+            .expect("every image fits in an owned buffer")
+    }
+
+    /// 画像 `like` と同じ大きさの、1 チャネル (`Gray`) の画像を作る (チャネルの取り出しの出力)。
+    /// サンプルの型と色空間の印は `like` と同じ。[`ImageBuf::new_like`] と同じく、失敗しない。
+    pub fn new_like_plane(like: &Image) -> ImageBuf {
+        let mut format = PixelFormat::new(like.sample_type(), Layout::Gray);
+        format.color_space = like.format.color_space;
+        ImageBuf::alloc(like.width, like.height, format)
+            .expect("a single plane is no larger than the image")
+    }
+
+    /// 画像 `like` と同じ大きさで、形式が `format` の画像を作る (並びやサンプルの型の変換の出力)。
+    ///
+    /// 画素数の上限は確かめない。1 画素のバイト数が増える形式で、バイト数が確保できる大きさを
+    /// 超えるときだけエラー。
+    pub fn new_like_format(like: &Image, format: PixelFormat) -> Result<ImageBuf> {
+        ImageBuf::alloc(like.width, like.height, format)
     }
 
     /// 幅。
@@ -502,28 +579,62 @@ impl ImageBuf {
         &mut self.bytes.as_mut_slice()[start..start + stride]
     }
 
-    /// `y` 行目を `u16` の列として返す。
+    /// `y` 行目を、サンプルの型 `T` の列として返す。型が違うとき、`y` が高さ以上のときはエラー。
+    pub fn row_as<T: Sample>(&self, y: u32) -> Result<&[T]> {
+        check_sample::<T>(self.format.sample)?;
+        check_row(y, self.height)?;
+        Ok(bytemuck::cast_slice(self.row(y)))
+    }
+
+    /// `y` 行目を、サンプルの型 `T` の列として返す (書き込み用)。型が違うとき、`y` が高さ以上の
+    /// ときはエラー。
+    pub fn row_as_mut<T: Sample>(&mut self, y: u32) -> Result<&mut [T]> {
+        check_sample::<T>(self.format.sample)?;
+        check_row(y, self.height)?;
+        Ok(bytemuck::cast_slice_mut(self.row_mut(y)))
+    }
+
+    /// サンプルの型が `T` であることを確かめて、行を型付きで読み書きするビューを返す。
+    /// 型が違えばエラー。
+    pub fn typed_mut<T: Sample>(&mut self) -> Result<TypedRowsMut<'_, T>> {
+        check_sample::<T>(self.format.sample)?;
+        Ok(TypedRowsMut::new(self))
+    }
+
+    /// `y` 行目を `u16` の列として返す ([`ImageBuf::row_as`] の `u16` 版)。
+    ///
+    /// # Panics
+    ///
+    /// サンプルの型が `u16` でないとき、`y` が範囲外のとき。
     pub fn row_u16(&self, y: u32) -> &[u16] {
-        assert_eq!(self.format.sample, SampleType::U16, "image is not u16");
-        bytemuck::cast_slice(self.row(y))
+        self.row_as(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `y` 行目を `u16` の列として返す (書き込み用)。
+    ///
+    /// # Panics
+    ///
+    /// サンプルの型が `u16` でないとき、`y` が範囲外のとき。
     pub fn row_u16_mut(&mut self, y: u32) -> &mut [u16] {
-        assert_eq!(self.format.sample, SampleType::U16, "image is not u16");
-        bytemuck::cast_slice_mut(self.row_mut(y))
+        self.row_as_mut(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// `y` 行目を `f32` の列として返す。
+    /// `y` 行目を `f32` の列として返す ([`ImageBuf::row_as`] の `f32` 版)。
+    ///
+    /// # Panics
+    ///
+    /// サンプルの型が `f32` でないとき、`y` が範囲外のとき。
     pub fn row_f32(&self, y: u32) -> &[f32] {
-        assert_eq!(self.format.sample, SampleType::F32, "image is not f32");
-        bytemuck::cast_slice(self.row(y))
+        self.row_as(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `y` 行目を `f32` の列として返す (書き込み用)。
+    ///
+    /// # Panics
+    ///
+    /// サンプルの型が `f32` でないとき、`y` が範囲外のとき。
     pub fn row_f32_mut(&mut self, y: u32) -> &mut [f32] {
-        assert_eq!(self.format.sample, SampleType::F32, "image is not f32");
-        bytemuck::cast_slice_mut(self.row_mut(y))
+        self.row_as_mut(y).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// 全画素のバイト列。
@@ -606,5 +717,81 @@ mod tests {
         let img = b.into_image();
         assert_eq!(img.row_u16(1), &[1, 2, 65535]);
         assert_eq!(img.row_u16(0), &[0, 0, 0]);
+        assert_eq!(img.row_as::<u16>(1).unwrap(), &[1, 2, 65535]);
+        // 型の違いと範囲外はエラー
+        let e = img.row_as::<f32>(0).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::InvalidArgument);
+        assert!(e.to_string().contains("u16, not f32"), "{e}");
+        assert!(img.row_as::<u16>(2).is_err());
+        assert!(img.typed::<u8>().is_err());
+        let view = img.typed::<u16>().unwrap();
+        assert_eq!(view.row_len(), 3);
+        assert_eq!(
+            view.rows().collect::<Vec<_>>(),
+            [&[0u16, 0, 0][..], &[1, 2, 65535][..]]
+        );
+    }
+
+    #[test]
+    fn typed_rows_follow_crops() {
+        let mut b = ImageBuf::new(4, 3, PixelFormat::new(SampleType::F32, Layout::GrayA)).unwrap();
+        {
+            let mut t = b.typed_mut::<f32>().unwrap();
+            assert_eq!(t.row_len(), 8);
+            for (i, v) in t.samples_mut().iter_mut().enumerate() {
+                *v = i as f32;
+            }
+            t.row_mut(2)[0] = -1.0;
+        }
+        assert!(b.typed_mut::<u16>().is_err());
+        assert_eq!(b.row_as::<f32>(1).unwrap()[0], 8.0);
+        let img = b.into_image();
+        let c = img.crop(Rect::new(1, 1, 2, 2)).unwrap();
+        let rows: Vec<&[f32]> = c.typed::<f32>().unwrap().rows().collect();
+        assert_eq!(
+            rows,
+            [&[10.0, 11.0, 12.0, 13.0][..], &[18.0, 19.0, 20.0, 21.0][..]]
+        );
+        assert_eq!(c.row_as::<f32>(1).unwrap(), &[18.0, 19.0, 20.0, 21.0]);
+    }
+
+    #[test]
+    fn bands_do_not_overlap_and_cover_all_rows() {
+        let mut b = ImageBuf::new(3, 7, PixelFormat::new(SampleType::U16, Layout::Rgb)).unwrap();
+        let mut t = b.typed_mut::<u16>().unwrap();
+        let rows = std::num::NonZeroUsize::new(3).unwrap();
+        let bands: Vec<(u32, usize)> = t.bands_mut(rows).map(|(y, s)| (y, s.len())).collect();
+        assert_eq!(bands, [(0, 27), (3, 27), (6, 9)]);
+        for (y0, band) in t.bands_mut(rows) {
+            for (i, row) in band.as_chunks_mut::<9>().0.iter_mut().enumerate() {
+                row.fill(y0 as u16 + i as u16);
+            }
+        }
+        let big = std::num::NonZeroUsize::new(usize::MAX).unwrap();
+        assert_eq!(t.bands_mut(big).len(), 1);
+        let img = b.into_image();
+        for y in 0..7 {
+            assert_eq!(img.row_u16(y), &[y as u16; 9]);
+        }
+    }
+
+    #[test]
+    fn like_buffers_keep_the_shape_of_the_image() {
+        let mut fmt = PixelFormat::new(SampleType::U16, Layout::Bgra);
+        fmt.color_space = ColorSpace::Linear;
+        fmt.premultiplied = true;
+        let img = ImageBuf::new(5, 3, fmt).unwrap().into_image();
+        let same = ImageBuf::new_like(&img);
+        assert_eq!((same.width(), same.height(), same.format()), (5, 3, fmt));
+        let t = ImageBuf::new_like_transposed(&img);
+        assert_eq!((t.width(), t.height(), t.stride()), (3, 5, 3 * 8));
+        let p = ImageBuf::new_like_plane(&img);
+        assert_eq!((p.width(), p.height()), (5, 3));
+        assert_eq!(p.format().layout, Layout::Gray);
+        assert_eq!(p.format().sample, SampleType::U16);
+        assert_eq!(p.format().color_space, ColorSpace::Linear);
+        assert!(!p.format().premultiplied);
+        let f = ImageBuf::new_like_format(&img, PixelFormat::new(SampleType::F32, Layout::Rgb));
+        assert_eq!(f.unwrap().row_bytes(), 5 * 12);
     }
 }

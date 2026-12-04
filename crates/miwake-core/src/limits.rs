@@ -1,4 +1,12 @@
 //! 画像の大きさの上限。
+//!
+//! 上限は、外から新しく受け取る大きさに効く。デコードする画像、外のバッファ、利用者が指定する
+//! 出力の大きさ (拡大縮小、余白の追加など) は、そのときの上限で確かめる ([`ImageBuf::new`])。
+//! すでにある画像から大きさが決まる出力 (複製、反転、回転、チャネルの分解、階調の変換など) は
+//! 確かめない ([`ImageBuf::new_like`] など) ので、上限を後から下げても失敗しない。
+//!
+//! [`ImageBuf::new`]: crate::ImageBuf::new
+//! [`ImageBuf::new_like`]: crate::ImageBuf::new_like
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
