@@ -34,6 +34,10 @@ pub(crate) struct Prepared {
     pub masked: bool,
     /// 画素ごとのマスク (1 = 照合する)。長さ w*h。
     pub mask: Vec<u8>,
+    /// 行ごとの、マスクの内側の連続区間 `[a, b)` (画素の位置)。
+    pub runs: Vec<Vec<(usize, usize)>>,
+    /// 要素ごとのマスク (照合する要素は 0xFF、ほかは 0)。長さ h*w*cpp。すべて照合するなら `None`。
+    pub bmask: Option<Vec<u8>>,
     /// テンプレートの値。画像と同じインターリーブで、照合しない位置 (アルファ、マスクの外) は 0。長さ h*w*cpp。
     pub t8: Vec<u8>,
     pub t16: Vec<u16>,
@@ -120,7 +124,7 @@ impl Prepared {
                 sample.name()
             )));
         }
-        if !(tolerance >= 0.0) {
+        if tolerance.is_nan() || tolerance < 0.0 {
             return Err(Error::invalid("tolerance must be non-negative"));
         }
         let map = slot_map(image.layout(), template.layout())?;
@@ -174,6 +178,39 @@ impl Prepared {
         }
         let masked = m != (w * h) as u64;
 
+        let runs = (0..h)
+            .map(|y| {
+                let row = &mask[y * w..(y + 1) * w];
+                let mut out = Vec::new();
+                let mut x = 0;
+                while x < w {
+                    if row[x] == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    let a = x;
+                    while x < w && row[x] != 0 {
+                        x += 1;
+                    }
+                    out.push((a, x));
+                }
+                out
+            })
+            .collect();
+        let bmask = if masked || c != cpp {
+            let mut bm = vec![0u8; h * w * cpp];
+            for p in 0..w * h {
+                if mask[p] != 0 {
+                    for &slot in &act {
+                        bm[p * cpp + slot] = 0xFF;
+                    }
+                }
+            }
+            Some(bm)
+        } else {
+            None
+        };
+
         let mut prep = Prepared {
             w,
             h,
@@ -182,6 +219,8 @@ impl Prepared {
             sample,
             masked,
             mask,
+            runs,
+            bmask,
             t8: Vec::new(),
             t16: Vec::new(),
             tf: Vec::new(),
@@ -219,7 +258,9 @@ impl Prepared {
                     }
                 }
                 prep.ts = TStats::new(c, m, s, q, sample_max(sample));
-                prep.tol_int = (tolerance * sample_max(sample) as f64).round().min(u64::MAX as f64) as u64;
+                prep.tol_int = (tolerance * sample_max(sample) as f64)
+                    .round()
+                    .min(u64::MAX as f64) as u64;
                 if sample == SampleType::U8 {
                     prep.t8 = vals.iter().map(|&v| v as u8).collect();
                 } else {
@@ -268,7 +309,7 @@ impl Prepared {
                     q_total,
                 };
                 prep.tf = vals;
-                if metric == Metric::Zncc && !(var_sum > 0.0) {
+                if metric == Metric::Zncc && (var_sum.is_nan() || var_sum <= 0.0) {
                     return Err(zero_variance());
                 }
             }

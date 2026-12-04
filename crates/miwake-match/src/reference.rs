@@ -12,7 +12,12 @@ use crate::score::{MAX_C, WStatsF, corr_score, float_score, sad_score};
 pub(crate) fn score_at(img: &Image, prep: &Prepared, metric: Metric, x: usize, y: usize) -> f64 {
     match prep.sample {
         SampleType::U8 | SampleType::U16 => int_score_at(img, prep, metric, x, y),
-        SampleType::F32 => float_score(metric, &float_stats_at(img, prep, x, y), &prep.tsf, prep.tol_f),
+        SampleType::F32 => float_score(
+            metric,
+            &float_stats_at(img, prep, x, y),
+            &prep.tsf,
+            prep.tol_f,
+        ),
     }
 }
 
@@ -112,7 +117,8 @@ pub(crate) fn float_stats_at(img: &Image, prep: &Prepared, x0: usize, y0: usize)
     w
 }
 
-/// 全位置のスコア (行優先、幅は `img.width() - w + 1`)。
+/// 全位置のスコア (行優先、幅は `img.width() - w + 1`)。試験の正解に使う。
+#[cfg(test)]
 pub(crate) fn score_map(img: &Image, prep: &Prepared, metric: Metric) -> Vec<f64> {
     let nx = img.width() as usize - prep.w + 1;
     let ny = img.height() as usize - prep.h + 1;

@@ -10,10 +10,6 @@ repository.workspace = true
 [dependencies]
 miwake-core.workspace = true
 rayon.workspace = true
-rustfft.workspace = true
-
-[dev-dependencies]
-proptest.workspace = true
 
 [lints]
 workspace = true

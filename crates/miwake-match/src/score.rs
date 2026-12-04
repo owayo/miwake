@@ -19,8 +19,6 @@ pub(crate) struct TStats {
     pub m: u64,
     /// チャネルごとの和。
     pub s: [u64; MAX_C],
-    /// チャネルごとの二乗和。
-    pub q: [u64; MAX_C],
     /// 二乗和の全チャネルの合計。
     pub q_total: u64,
     /// zncc の分母のテンプレート側 `Σ_c (m Q_c - S_c²)`。
@@ -42,7 +40,6 @@ impl TStats {
             c,
             m,
             s,
-            q,
             q_total,
             dt,
             max,
@@ -182,7 +179,11 @@ pub(crate) fn float_score(metric: Metric, w: &WStatsF, t: &TStatsF, tolerance: f
         }
         Metric::Ncc => {
             let den = (w.q_total * t.q_total).sqrt();
-            if den > 0.0 { (w.p / den).clamp(0.0, 1.0) } else { 0.0 }
+            if den > 0.0 {
+                (w.p / den).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         }
         Metric::Ssd => w.ssd,
         Metric::SsdNormed => {
