@@ -29,6 +29,7 @@ mod prep;
 mod reference;
 mod score;
 mod select;
+mod stop;
 mod window;
 
 #[cfg(test)]
@@ -36,7 +37,7 @@ mod tests;
 
 use std::time::{Duration, Instant};
 
-use miwake_core::{Cancel, Error, Image, ImageBuf, Layout, PixelFormat, Rect, Result, SampleType};
+use miwake_core::{Cancel, Error, Image, Rect, Result};
 
 use crate::bound::BlockPlan;
 use crate::engine::{Job, Mode, Outcome, Route};
@@ -44,6 +45,7 @@ use crate::kernels::Kernels;
 use crate::prep::Prepared;
 use crate::score::key_of;
 use crate::select::{Cand, nms};
+use crate::stop::Stop;
 
 pub use crate::metric::{Metric, Threshold};
 pub use crate::prep::MaskMode;
@@ -94,7 +96,9 @@ pub struct MatchOptions {
     pub metric: Metric,
     /// しきい値。既定は指標の既定値。
     pub threshold: Threshold,
-    /// `exact` の許容差 (`u8`・`u16` では最大値に対する比、`f32` では値そのもの)。既定は 0。
+    /// `exact` の許容差。要素の差 d が `d / 最大値 ≤ tolerance` なら一致とみなす。最大値は `u8` が 255、
+    /// `u16` が 65535、`f32` が 1 (差をそのまま比べる)。整数の画像では、この不等式を満たす最大の差まで
+    /// 許す (`tolerance × 最大値` を丸めた値ではない)。0 以上。既定は 0 (完全に一致)。
     pub tolerance: f64,
     /// 探す範囲。結果の座標は元の画像が基準。
     pub roi: Option<Rect>,
@@ -106,9 +110,12 @@ pub struct MatchOptions {
     pub limit: Option<usize>,
     /// 経路。
     pub path: Path,
-    /// 中止の合図。
+    /// 中止の合図。立っていれば、準備・探索・後処理のどの段階でも止めて [`Error::Cancelled`] を返す
+    /// (途中までの結果は返さない)。
     pub cancel: Option<Cancel>,
-    /// 制限時間。超えたら [`Error::TimeLimit`]。
+    /// 制限時間 (呼び出した時点から数える)。超えたら、どの段階でも止めて [`Error::TimeLimit`] を返す。
+    /// 中止の合図も立っていれば [`Error::Cancelled`] が先。時計で表せないほど長い時間
+    /// ([`Duration::MAX`] など) は、制限なしと同じ。
     pub deadline: Option<Duration>,
     /// ブロックの一辺 (枝刈り)。調整と試験用。
     #[doc(hidden)]
@@ -176,7 +183,11 @@ pub struct MatchReport {
     pub pruned: u64,
     /// 厳密に評価した位置の数。
     pub evaluated: u64,
-    /// しきい値を満たした候補の数 (NMS の前)。
+    /// 探索が返した候補の数。数え方は入口で違う。
+    ///
+    /// - `find`: 最良の 1 件を選んだ後の数で、0 か 1 (しきい値を満たした位置の総数ではない)。
+    /// - `find_all`: しきい値を満たした位置の数 (NMS と `limit` の前)。
+    /// - [`Matcher`]: テンプレートごとの上の数の合計 (`find` ならテンプレートの数以下)。
     pub candidates: u64,
     /// 所要時間。
     pub elapsed: Duration,
@@ -253,19 +264,11 @@ impl Matcher {
         opts: &MatchOptions,
     ) -> Result<(Option<Match>, MatchReport)> {
         let start = Instant::now();
-        let deadline = opts.deadline.map(|d| start + d);
+        let stop = stop_of(opts, start);
         let mut best: Option<(Cand, (u32, u32))> = None;
         let mut report = MatchReport::default();
         for (i, t) in self.templates.iter().enumerate() {
-            let (out, rep) = search(
-                image,
-                &t.image,
-                &t.mask,
-                opts,
-                Mode::Best,
-                i as u32,
-                deadline,
-            )?;
+            let (out, rep) = search(image, &t.image, &t.mask, opts, Mode::Best, i as u32, stop)?;
             report.absorb(&rep);
             report.path = rep.path;
             report.block = rep.block;
@@ -276,6 +279,7 @@ impl Matcher {
                 }
             }
         }
+        stop.check()?;
         report.elapsed = start.elapsed();
         Ok((best.map(|(c, (w, h))| to_match(&c, w, h)), report))
     }
@@ -291,7 +295,7 @@ impl Matcher {
         opts: &MatchOptions,
     ) -> Result<(Vec<Match>, MatchReport)> {
         let start = Instant::now();
-        let deadline = opts.deadline.map(|d| start + d);
+        let stop = stop_of(opts, start);
         let mut cands = Vec::new();
         let mut report = MatchReport::default();
         let dims: Vec<(u32, u32)> = self
@@ -300,29 +304,21 @@ impl Matcher {
             .map(|t| (t.image.width(), t.image.height()))
             .collect();
         for (i, t) in self.templates.iter().enumerate() {
-            let (out, rep) = search(
-                image,
-                &t.image,
-                &t.mask,
-                opts,
-                Mode::All,
-                i as u32,
-                deadline,
-            )?;
+            let (out, rep) = search(image, &t.image, &t.mask, opts, Mode::All, i as u32, stop)?;
             report.absorb(&rep);
             report.path = rep.path;
             report.block = rep.block;
             report.simd = rep.simd;
             cands.extend(out.cands);
         }
-        let kept = nms(cands, &dims, opts.max_overlap, opts.limit);
+        let kept = nms(cands, &dims, opts.max_overlap, opts.limit, stop)?;
+        let matches = kept
+            .iter()
+            .map(|c| to_match(c, dims[c.tpl as usize].0, dims[c.tpl as usize].1))
+            .collect();
+        stop.check()?;
         report.elapsed = start.elapsed();
-        Ok((
-            kept.iter()
-                .map(|c| to_match(c, dims[c.tpl as usize].0, dims[c.tpl as usize].1))
-                .collect(),
-            report,
-        ))
+        Ok((matches, report))
     }
 }
 
@@ -338,13 +334,14 @@ pub fn find_with_report(
     opts: &MatchOptions,
 ) -> Result<(Option<Match>, MatchReport)> {
     let start = Instant::now();
-    let deadline = opts.deadline.map(|d| start + d);
-    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::Best, 0, deadline)?;
-    report.elapsed = start.elapsed();
+    let stop = stop_of(opts, start);
+    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::Best, 0, stop)?;
     let m = out
         .cands
         .first()
         .map(|c| to_match(c, template.width(), template.height()));
+    stop.check()?;
+    report.elapsed = start.elapsed();
     Ok((m, report))
 }
 
@@ -360,34 +357,41 @@ pub fn find_all_with_report(
     opts: &MatchOptions,
 ) -> Result<(Vec<Match>, MatchReport)> {
     let start = Instant::now();
-    let deadline = opts.deadline.map(|d| start + d);
-    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::All, 0, deadline)?;
+    let stop = stop_of(opts, start);
+    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::All, 0, stop)?;
     let dims = [(template.width(), template.height())];
-    let kept = nms(out.cands, &dims, opts.max_overlap, opts.limit);
+    let kept = nms(out.cands, &dims, opts.max_overlap, opts.limit, stop)?;
+    let matches = kept
+        .iter()
+        .map(|c| to_match(c, dims[0].0, dims[0].1))
+        .collect();
+    stop.check()?;
     report.elapsed = start.elapsed();
-    Ok((
-        kept.iter()
-            .map(|c| to_match(c, dims[0].0, dims[0].1))
-            .collect(),
-        report,
-    ))
+    Ok((matches, report))
 }
 
 /// 全位置のスコア。大きさ `(W-w+1)×(H-h+1)` の `f32` のグレーの画像 (ROI があれば ROI の中)。
+///
+/// スコアは出力の画像に直接書く (画像全体の大きさの一時の領域は使わない)。
 pub fn score_map(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Image> {
     let start = Instant::now();
-    let deadline = opts.deadline.map(|d| start + d);
-    let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, deadline)?;
-    let mut buf = ImageBuf::new(
-        out.nx as u32,
-        out.ny as u32,
-        PixelFormat::new(SampleType::F32, Layout::Gray),
-    )?;
-    for y in 0..out.ny {
-        buf.row_f32_mut(y as u32)
-            .copy_from_slice(&out.map[y * out.nx..(y + 1) * out.nx]);
+    let stop = stop_of(opts, start);
+    let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, stop)?;
+    let map = out
+        .map
+        .expect("the map mode returns a score map")
+        .into_image();
+    stop.check()?;
+    Ok(map)
+}
+
+/// 呼び出しの中断の合図と期限 (`start` から `opts.deadline` 後)。単調時計で表せないほど先の期限は
+/// 来ることがないので、期限なしとする (`start + d` は表せないと panic する)。
+fn stop_of(opts: &MatchOptions, start: Instant) -> Stop<'_> {
+    Stop {
+        cancel: opts.cancel.as_ref(),
+        deadline: opts.deadline.and_then(|d| start.checked_add(d)),
     }
-    Ok(buf.into_image())
 }
 
 fn to_match(c: &Cand, w: u32, h: u32) -> Match {
@@ -401,6 +405,8 @@ fn to_match(c: &Cand, w: u32, h: u32) -> Match {
     }
 }
 
+/// 1 つのテンプレートの探索。中断と期限は、入口、テンプレートの準備の中 (行ごと)、枝刈りの準備の前、
+/// 探索の中 (タイルの行ごと、後回しにした評価ごと) で確かめる。
 fn search(
     image: &Image,
     template: &Image,
@@ -408,8 +414,9 @@ fn search(
     opts: &MatchOptions,
     mode: Mode,
     tpl: u32,
-    deadline: Option<Instant>,
+    stop: Stop<'_>,
 ) -> Result<(Outcome, MatchReport)> {
+    stop.check()?;
     if opts.max_overlap.is_nan() || opts.max_overlap < 0.0 {
         return Err(Error::invalid(
             "max_overlap must be a number from 0 (no overlap) upward",
@@ -420,7 +427,7 @@ fn search(
         None => image.clone(),
     };
     let (ox, oy) = opts.roi.map_or((0, 0), |r| (r.x, r.y));
-    let prep = Prepared::new(&area, template, mask, opts.metric, opts.tolerance)?;
+    let prep = Prepared::new(&area, template, mask, opts.metric, opts.tolerance, stop)?;
     let thr_key = if mode == Mode::Map {
         None
     } else {
@@ -452,6 +459,8 @@ fn search(
             }
             None => BlockPlan::default_block(&prep),
         };
+        // 枝刈りの準備はテンプレートの画素数 (上限 `bound::MAX_PIXELS`) に比例するだけなので、前で確かめれば足りる
+        stop.check()?;
         Some(BlockPlan::new(&prep, mb))
     } else {
         None
@@ -466,8 +475,7 @@ fn search(
         route,
         plan: plan.as_ref(),
         kernels,
-        cancel: opts.cancel.as_ref(),
-        deadline,
+        stop,
         tpl,
         lead: None,
     };

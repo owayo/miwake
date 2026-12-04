@@ -77,7 +77,9 @@ fn zncc_parts(a: f64, di: f64, dt: f64) -> f64 {
     (a / den).clamp(-1.0, 1.0)
 }
 
-/// ncc を積和と二乗和から出す。分母が 0 なら 0。
+/// ncc を積和と二乗和から出す (整数の画像)。分母が 0 なら 0。
+///
+/// 整数の画像では積和が負にならないので 0〜1。上のクランプは丸めの誤差で 1 を超えた分を切るだけ。
 #[inline]
 pub(crate) fn ncc_from(p: u64, qi: u64, qt: u64) -> f64 {
     let den = ((qi as f64) * (qt as f64)).sqrt();
@@ -207,9 +209,11 @@ pub(crate) fn float_score(metric: Metric, w: &WStatsF, t: &TStatsF, tolerance: f
             }
         }
         Metric::Ncc => {
+            // 負の値を持つ画像では積和が負になりうる。符号はそのまま残し、丸めの誤差で
+            // 理論上の範囲 (コーシー・シュワルツの不等式で -1〜1) を超えた分だけ切る
             let den = (w.q_total * t.q_total).sqrt();
             if den > 0.0 {
-                (w.p / den).clamp(0.0, 1.0)
+                (w.p / den).clamp(-1.0, 1.0)
             } else {
                 0.0
             }

@@ -3,10 +3,12 @@
 //!
 //! タイルの列の範囲 `[xs, xs+tw)` を決め、出力の行を上から 1 つずつ進める。
 //!
-//! マスクが無ければ、列の和 (和は要素ごと、二乗和は画素ごと) を 1 行ずつ下へ滑らせ、それを横に
-//! 滑らせる。`u8` で窓の画素が [`NARROW_MAX`] 以下なら二乗和まで `u32` に収まるので、`u32` で数える
-//! (狭い経路)。途中の値が桁あふれしても、最後の値が収まれば剰余の計算で正しい。
-//! 横に滑らせるときは、チャネルごとの足し引きを 1 つのループに並べ、依存の鎖を並行に進める。
+//! マスクが無ければ、列の和を 1 行ずつ下へ滑らせ、それを横に滑らせる。`u8` の画像で、二乗和の合計が
+//! 取りうる最大値 (有効な画素の数 × 照合するチャネルの数 × 255²) が `u32` に収まるなら ([`fits_u32`])、
+//! `u32` で数える (狭い経路)。グレーなら有効な画素が 66,051 まで、RGB なら 22,017 まで。途中の値が
+//! 桁あふれしても、最後の値が収まれば剰余の計算で正しい。狭い経路の列の和は和も二乗和も要素ごとに持ち、
+//! 縦に滑らせるループを連続した要素の足し引きにする。横に滑らせるときは、チャネルごとの足し引きを
+//! 1 つのループに並べ、依存の鎖を並行に進める。収まらなければ `u64` で数える (広い経路)。
 //!
 //! マスクがあれば、テンプレートの行ごとの連続区間について、画像の行の累積和の差を足す。
 
@@ -15,8 +17,44 @@ use miwake_core::{Image, SampleType};
 use crate::prep::Prepared;
 use crate::score::MAX_C;
 
-/// `u32` で数えられる窓の画素数の上限 (`255² · m < 2^32`)。
-pub(crate) const NARROW_MAX: usize = 66051;
+/// 窓の和と二乗和を `u32` で数えられるか (狭い経路を使うか)。
+///
+/// `u8` の画像で、二乗和の合計が取りうる最大値 [`Prepared::q_max`] (有効な画素の数 × 照合する
+/// チャネルの数 × 255²) が `u32` に収まるとき。チャネルごとの和 (有効な画素の数 × 255) は
+/// それより小さいので、同じ条件で収まる。画素の数だけで決めると、複数のチャネルの合計があふれる。
+pub(crate) fn fits_u32(prep: &Prepared) -> bool {
+    prep.sample == SampleType::U8 && prep.q_max() <= u32::MAX as u128
+}
+
+/// 窓の和の要素 (狭い経路の `u32` か、広い経路の `u64`)。枝刈りの上界 ([`crate::bound`]) で使う。
+pub(crate) trait SumElem: Copy + Send + Sync + 'static {
+    /// `f64` にした値。枝刈りで使う窓の和 (`u8` の画像、窓の画素が [`crate::bound::MAX_PIXELS`] 以下)
+    /// は 2^53 未満なので厳密 (`u16` の画像や大きい窓の広い経路の和は、この限りでない)。
+    fn to_f64(self) -> f64;
+}
+
+impl SumElem for u32 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+impl SumElem for u64 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+/// 出力の 1 行の窓の和。チャネルごとの和は `s[k * tw + x]`、二乗和の合計は `q[x]`。
+#[derive(Clone, Copy)]
+pub(crate) enum SumsRow<'a> {
+    /// 狭い経路 (`u32`)。
+    Narrow { s: &'a [u32], q: &'a [u32] },
+    /// 広い経路 (`u64`)。
+    Wide { s: &'a [u64], q: &'a [u64] },
+}
 
 /// 整数のサンプル (`u8` か `u16`)。
 pub(crate) trait IntSample: Copy + Send + Sync + 'static {
@@ -48,12 +86,12 @@ impl IntSample for u16 {
     }
 }
 
-/// 狭い経路の列の和 (`u8` の画像、`u32`)。
+/// 狭い経路の列の和 (`u8` の画像、`u32`)。和も二乗和も要素ごと (画素のチャネルを並べたまま、
+/// `cw * cpp` 要素) に持つ。縦に滑らせるループが連続した要素の足し引きになり、ベクトル化できる。
+/// 照合しないチャネル (アルファ) の要素も数えるが、横に足すときに使わない。
 #[derive(Default)]
 struct NarrowCols {
-    /// 要素ごとの列の和 (画素のチャネルを並べたまま、`cw * cpp` 要素)。
     s: Vec<u32>,
-    /// 画素ごとの、照合するチャネルの二乗の和の列の和 (`cw` 要素)。
     q: Vec<u32>,
 }
 
@@ -64,78 +102,60 @@ struct WideCols {
     q: Vec<u64>,
 }
 
-/// 照合するチャネルなら 1、そうでなければ 0 (画素の中の位置ごと)。
-fn weights<const CPP: usize>(prep: &Prepared) -> [u32; CPP] {
-    let mut wt = [0u32; CPP];
-    for &slot in &prep.act {
-        wt[slot] = 1;
-    }
-    wt
-}
-
 impl NarrowCols {
-    fn init<const CPP: usize>(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
-        let cw = tw + prep.w - 1;
+    fn init(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
+        let n = (tw + prep.w - 1) * prep.cpp;
+        let x0 = xs * prep.cpp;
         self.s.clear();
-        self.s.resize(cw * CPP, 0);
+        self.s.resize(n, 0);
         self.q.clear();
-        self.q.resize(cw, 0);
-        let wt = weights::<CPP>(prep);
+        self.q.resize(n, 0);
         for r in top..top + prep.h {
-            let row = &img.row(r as u32)[xs * CPP..(xs + cw) * CPP];
-            for (cs, &v) in self.s.iter_mut().zip(row) {
-                *cs = cs.wrapping_add(v as u32);
-            }
-            for (cq, px) in self.q.iter_mut().zip(row.chunks_exact(CPP)) {
-                let mut a = 0u32;
-                for j in 0..CPP {
-                    a += wt[j] * (px[j] as u32 * px[j] as u32);
-                }
-                *cq = cq.wrapping_add(a);
+            let row = &img.row(r as u32)[x0..x0 + n];
+            for ((cs, cq), &v) in self.s.iter_mut().zip(self.q.iter_mut()).zip(row) {
+                let v = v as u32;
+                *cs = cs.wrapping_add(v);
+                *cq = cq.wrapping_add(v * v);
             }
         }
     }
 
     /// 行 `top` を外し、行 `top + h` を足す。
-    fn slide<const CPP: usize>(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
-        let cw = self.q.len();
-        let wt = weights::<CPP>(prep);
-        let add = &img.row((top + prep.h) as u32)[xs * CPP..(xs + cw) * CPP];
-        let sub = &img.row(top as u32)[xs * CPP..(xs + cw) * CPP];
-        for ((cs, &a), &d) in self.s.iter_mut().zip(add).zip(sub) {
-            *cs = cs.wrapping_add(a as u32).wrapping_sub(d as u32);
-        }
-        for ((cq, pa), pd) in self
-            .q
-            .iter_mut()
-            .zip(add.chunks_exact(CPP))
-            .zip(sub.chunks_exact(CPP))
-        {
-            let (mut a, mut d) = (0u32, 0u32);
-            for j in 0..CPP {
-                a += wt[j] * (pa[j] as u32 * pa[j] as u32);
-                d += wt[j] * (pd[j] as u32 * pd[j] as u32);
-            }
-            *cq = cq.wrapping_add(a).wrapping_sub(d);
+    fn slide(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
+        let n = self.s.len();
+        let x0 = xs * prep.cpp;
+        let add = &img.row((top + prep.h) as u32)[x0..x0 + n];
+        let sub = &img.row(top as u32)[x0..x0 + n];
+        for (((cs, cq), &a), &d) in self.s.iter_mut().zip(self.q.iter_mut()).zip(add).zip(sub) {
+            let (a, d) = (a as u32, d as u32);
+            *cs = cs.wrapping_add(a).wrapping_sub(d);
+            *cq = cq.wrapping_add(a * a).wrapping_sub(d * d);
         }
     }
 
-    /// 列の和を横に `w` 列ずつ足す。`s[k * tw + x]` と `q[x]` に書く。
-    fn horizontal<const CPP: usize, const C: usize>(&self, prep: &Prepared, tw: usize, s: &mut [u32], q: &mut [u32]) {
+    /// 列の和を横に `w` 列ずつ足す。`s[k * tw + x]` (チャネルごと) と `q[x]` (照合するチャネルの合計) に書く。
+    fn horizontal<const CPP: usize, const C: usize>(
+        &self,
+        prep: &Prepared,
+        tw: usize,
+        s: &mut [u32],
+        q: &mut [u32],
+    ) {
         let w = prep.w;
         let mut slots = [0usize; C];
         slots.copy_from_slice(&prep.act[..C]);
         assert!(slots.iter().all(|&j| j < CPP));
-        assert!(self.s.len() >= (tw + w - 1) * CPP && self.q.len() >= tw + w - 1);
+        let n = (tw + w - 1) * CPP;
+        assert!(self.s.len() >= n && self.q.len() >= n);
         assert!(s.len() >= C * tw && q.len() >= tw);
-        let (cs, cq) = (&self.s[..], &self.q[..]);
+        let (cs, cq) = (&self.s[..n], &self.q[..n]);
         let mut rs = [0u32; C];
         let mut rq = 0u32;
         for i in 0..w {
             for k in 0..C {
                 rs[k] = rs[k].wrapping_add(cs[i * CPP + slots[k]]);
+                rq = rq.wrapping_add(cq[i * CPP + slots[k]]);
             }
-            rq = rq.wrapping_add(cq[i]);
         }
         for k in 0..C {
             s[k * tw] = rs[k];
@@ -143,19 +163,21 @@ impl NarrowCols {
         q[0] = rq;
         for x in 1..tw {
             let (ia, id) = ((x + w - 1) * CPP, (x - 1) * CPP);
-            // SAFETY: 添字は上の assert で確かめた範囲に入る (ia + j < (tw + w - 1) * CPP、
-            // x + w - 1 < tw + w - 1、k * tw + x < C * tw)。
+            // SAFETY: 添字は上の assert で確かめた範囲に入る (ia + j < (tw + w - 1) * CPP = n、
+            // k * tw + x < C * tw)。
             unsafe {
+                let mut dq = 0u32;
                 for k in 0..C {
                     let j = slots[k];
                     rs[k] = rs[k]
                         .wrapping_add(*cs.get_unchecked(ia + j))
                         .wrapping_sub(*cs.get_unchecked(id + j));
                     *s.get_unchecked_mut(k * tw + x) = rs[k];
+                    dq = dq
+                        .wrapping_add(*cq.get_unchecked(ia + j))
+                        .wrapping_sub(*cq.get_unchecked(id + j));
                 }
-                rq = rq
-                    .wrapping_add(*cq.get_unchecked(x + w - 1))
-                    .wrapping_sub(*cq.get_unchecked(x - 1));
+                rq = rq.wrapping_add(dq);
                 *q.get_unchecked_mut(x) = rq;
             }
         }
@@ -163,7 +185,14 @@ impl NarrowCols {
 }
 
 impl WideCols {
-    fn init<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, tw: usize, top: usize) {
+    fn init<S: IntSample>(
+        &mut self,
+        img: &Image,
+        prep: &Prepared,
+        xs: usize,
+        tw: usize,
+        top: usize,
+    ) {
         let cpp = prep.cpp;
         let cw = tw + prep.w - 1;
         self.s.clear();
@@ -186,14 +215,22 @@ impl WideCols {
         }
         for (cq, px) in self.q.iter_mut().zip(row.chunks_exact(cpp)) {
             let a: u64 = prep.act.iter().map(|&j| px[j].get() * px[j].get()).sum();
-            *cq = if add { cq.wrapping_add(a) } else { cq.wrapping_sub(a) };
+            *cq = if add {
+                cq.wrapping_add(a)
+            } else {
+                cq.wrapping_sub(a)
+            };
         }
     }
 
     fn slide<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
         let cpp = prep.cpp;
         let cw = self.q.len();
-        self.add_row::<S>(&S::row(img, top + prep.h)[xs * cpp..(xs + cw) * cpp], prep, true);
+        self.add_row::<S>(
+            &S::row(img, top + prep.h)[xs * cpp..(xs + cw) * cpp],
+            prep,
+            true,
+        );
         self.add_row::<S>(&S::row(img, top)[xs * cpp..(xs + cw) * cpp], prep, false);
     }
 
@@ -213,7 +250,9 @@ impl WideCols {
         let mut r: u64 = self.q[..w].iter().sum();
         q[0] = r;
         for x in 1..tw {
-            r = r.wrapping_add(self.q[x + w - 1]).wrapping_sub(self.q[x - 1]);
+            r = r
+                .wrapping_add(self.q[x + w - 1])
+                .wrapping_sub(self.q[x - 1]);
             q[x] = r;
         }
     }
@@ -258,16 +297,9 @@ macro_rules! dispatch_layout {
         }
     };
 }
+pub(crate) use dispatch_layout;
 
-fn narrow_init<const CPP: usize, const C: usize>(r: &mut RowSums, img: &Image, prep: &Prepared, ys: usize) {
-    r.ncols.init::<CPP>(img, prep, r.xs, r.tw, ys);
-}
-
-fn narrow_row<const CPP: usize, const C: usize>(r: &mut RowSums, img: &Image, prep: &Prepared, y: usize) {
-    while r.top < y {
-        r.ncols.slide::<CPP>(img, prep, r.xs, r.top);
-        r.top += 1;
-    }
+fn narrow_horizontal<const CPP: usize, const C: usize>(r: &mut RowSums, prep: &Prepared) {
     r.ncols
         .horizontal::<CPP, C>(prep, r.tw, &mut r.s32, &mut r.q32);
 }
@@ -287,7 +319,7 @@ impl RowSums {
         self.xs = xs;
         self.next = ys;
         self.top = ys;
-        self.narrow = prep.sample == SampleType::U8 && prep.w * prep.h <= NARROW_MAX;
+        self.narrow = fits_u32(prep);
         if self.narrow {
             self.s32.clear();
             self.s32.resize(c * tw, 0);
@@ -303,7 +335,7 @@ impl RowSums {
             return;
         }
         if self.narrow {
-            dispatch_layout!(prep.cpp, c, narrow_init(self, img, prep, ys));
+            self.ncols.init(img, prep, xs, tw, ys);
         } else {
             self.wcols.init::<S>(img, prep, xs, tw, ys);
         }
@@ -318,7 +350,11 @@ impl RowSums {
             return;
         }
         if self.narrow {
-            dispatch_layout!(prep.cpp, prep.c(), narrow_row(self, img, prep, y));
+            while self.top < y {
+                self.ncols.slide(img, prep, self.xs, self.top);
+                self.top += 1;
+            }
+            dispatch_layout!(prep.cpp, prep.c(), narrow_horizontal(self, prep));
         } else {
             while self.top < y {
                 self.wcols.slide::<S>(img, prep, self.xs, self.top);
@@ -346,9 +382,19 @@ impl RowSums {
         }
     }
 
-    /// 狭い経路の現在の行 (チャネルごとの和 `[k * tw + x]`、二乗和の合計 `[x]`)。
-    pub(crate) fn narrow_row(&self) -> Option<(&[u32], &[u32])> {
-        self.narrow.then_some((&self.s32[..], &self.q32[..]))
+    /// 現在の行の窓の和 (チャネルごとの和 `[k * tw + x]`、二乗和の合計 `[x]`)。
+    pub(crate) fn row_sums(&self) -> SumsRow<'_> {
+        if self.narrow {
+            SumsRow::Narrow {
+                s: &self.s32,
+                q: &self.q32,
+            }
+        } else {
+            SumsRow::Wide {
+                s: &self.s64,
+                q: &self.q64,
+            }
+        }
     }
 
     fn masked_row<S: IntSample>(&mut self, img: &Image, prep: &Prepared, y: usize) {
@@ -395,6 +441,9 @@ impl RowSums {
             }
         }
         if self.narrow {
+            // fits_u32 の条件 (有効な画素の数 × 照合するチャネルの数 × 255² が u32 に収まる) で、
+            // 和も二乗和の合計も u32 に収まるので、変換で値は変わらない
+            debug_assert!(self.acc_q.iter().all(|&v| v <= u32::MAX as u64));
             for (d, &v) in self.s32.iter_mut().zip(&self.acc_s) {
                 *d = v as u32;
             }

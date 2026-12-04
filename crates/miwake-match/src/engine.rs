@@ -2,10 +2,9 @@
 //!
 //! どの経路も、スコアは [`crate::score`] の関数で出し、採否は同じ規則で決める。
 //! 枝刈りで捨てるのは、上界のキーが暫定の最良 (またはしきい値) を下回る位置だけ。
+//! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
-use std::time::Instant;
-
-use miwake_core::{Cancel, Error, Image, Result, SampleType, parallel};
+use miwake_core::{Image, ImageBuf, Layout, PixelFormat, Result, SampleType, parallel};
 use rayon::prelude::*;
 
 use crate::bound::{BlockPlan, BoundScratch};
@@ -15,6 +14,7 @@ use crate::prep::Prepared;
 use crate::reference;
 use crate::score::{AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, sad_score};
 use crate::select::{Cand, better};
+use crate::stop::Stop;
 use crate::window::{IntSample, RowSums};
 
 /// タイルの幅。
@@ -54,8 +54,8 @@ pub(crate) struct Job<'a> {
     pub route: Route,
     pub plan: Option<&'a BlockPlan>,
     pub kernels: Kernels,
-    pub cancel: Option<&'a Cancel>,
-    pub deadline: Option<Instant>,
+    /// 中断と制限時間。
+    pub stop: Stop<'a>,
     pub tpl: u32,
     /// `Best` の枝刈りの 3 段目で使う、2 段目までの最良 (キー、y、x)。上界がこのキーと同じで、
     /// 位置がこれより後ろの候補は、同点でも負けるので評価しない。
@@ -64,16 +64,9 @@ pub(crate) struct Job<'a> {
 
 impl Job<'_> {
     /// 中断と制限時間を確かめる。
+    #[inline]
     fn check(&self) -> Result<()> {
-        if let Some(c) = self.cancel {
-            c.check()?;
-        }
-        if let Some(d) = self.deadline
-            && Instant::now() >= d
-        {
-            return Err(Error::TimeLimit);
-        }
-        Ok(())
+        self.stop.check()
     }
 }
 
@@ -98,10 +91,8 @@ impl Counts {
 pub(crate) struct Outcome {
     /// `Best` では最良の 1 件 (無ければ空)、`All` では条件を満たす全件 (順不同)。
     pub cands: Vec<Cand>,
-    /// `Map` のスコア (行優先、幅 nx)。
-    pub map: Vec<f32>,
-    pub nx: usize,
-    pub ny: usize,
+    /// `Map` のスコア (`f32` のグレーの画像、幅 nx・高さ ny)。ほかの取り出し方では `None`。
+    pub map: Option<ImageBuf>,
     pub counts: Counts,
 }
 
@@ -113,10 +104,19 @@ struct Tile {
     th: usize,
 }
 
+/// `Map` の出力のうち、1 枚のタイルが書く部分。
+enum MapPart<'m> {
+    /// `Map` でない (書かない)。
+    Off,
+    /// 横に分けていない帯のタイル。タイルの行が隙間なく並ぶ (長さはタイルの高さ × 幅)。
+    Band(&'m mut [f32]),
+    /// 横に分けた帯のタイル。`rows[yy]` がタイルの `yy` 行目 (長さはタイルの幅)。
+    Rows(Vec<&'m mut [f32]>),
+}
+
 struct TileOut {
     tile: Tile,
     cands: Vec<Cand>,
-    map: Vec<f32>,
     counts: Counts,
     /// `Best` の枝刈りの 1 段目で残した、上界の大きい候補。
     top: Vec<Surv>,
@@ -131,7 +131,8 @@ struct Surv {
     x: u32,
     y: u32,
     s: [u64; MAX_C],
-    q: [u64; MAX_C],
+    /// 二乗和の全チャネルの合計。
+    q: u64,
 }
 
 #[derive(Default)]
@@ -163,15 +164,68 @@ fn make_tiles(nx: usize, ny: usize, threads: usize) -> Vec<Tile> {
     tiles
 }
 
+/// `Map` の出力 (行優先、幅 `nx`) を、タイルごとの部分に分ける。`parts[i]` がタイル `i` の分。
+/// タイルどうしは重ならないので、別々のスレッドで書ける。
+///
+/// 帯 (同じ ys のタイルの並び) が 1 枚だけなら、帯をそのまま渡す。行の切れ端に分けるのは横に分けた
+/// 帯だけ (切れ端の参照は 1 本 16 バイトなので、幅の狭い出力を行ごとに分けると出力より大きくなる)。
+fn split_map<'m>(map: &'m mut [f32], nx: usize, tiles: &[Tile]) -> Vec<MapPart<'m>> {
+    let mut parts = Vec::with_capacity(tiles.len());
+    let mut rest = map;
+    // タイルは帯ごとに、左から隙間なく並ぶ ([`make_tiles`])
+    let mut i = 0;
+    while i < tiles.len() {
+        let band = &tiles[i..];
+        let n = band.iter().take_while(|t| t.ys == band[0].ys).count();
+        let th = band[0].th;
+        let (lines, tail) = std::mem::take(&mut rest).split_at_mut(th * nx);
+        rest = tail;
+        if n == 1 {
+            debug_assert_eq!(band[0].tw, nx);
+            parts.push(MapPart::Band(lines));
+        } else {
+            let mut rows: Vec<Vec<&'m mut [f32]>> =
+                (0..n).map(|_| Vec::with_capacity(th)).collect();
+            for mut line in lines.chunks_exact_mut(nx) {
+                for (k, t) in band[..n].iter().enumerate() {
+                    debug_assert_eq!(t.xs + line.len(), nx);
+                    let (seg, r) = std::mem::take(&mut line).split_at_mut(t.tw);
+                    rows[k].push(seg);
+                    line = r;
+                }
+                debug_assert!(line.is_empty());
+            }
+            parts.extend(rows.into_iter().map(MapPart::Rows));
+        }
+        i += n;
+    }
+    debug_assert!(rest.is_empty());
+    parts
+}
+
 /// タイルを並列に処理する。`collect` は `Best` の枝刈りの 1 段目 (上界を求めて候補を残すだけ)。
-fn run_tiles(job: &Job, bar: &AtomicKey, tiles: &[Tile], collect: bool) -> Result<Vec<TileOut>> {
-    let results: Vec<Result<TileOut>> = parallel::install(|| {
-        tiles
+/// `maps` は `Map` のときの、タイルごとの出力の部分 ([`split_map`])。
+fn run_tiles(
+    job: &Job,
+    bar: &AtomicKey,
+    tiles: &[Tile],
+    collect: bool,
+    maps: Option<Vec<MapPart<'_>>>,
+) -> Result<Vec<TileOut>> {
+    let results: Vec<Result<TileOut>> = parallel::install(|| match maps {
+        Some(maps) => tiles
+            .par_iter()
+            .zip(maps)
+            .map_init(Scratch::default, |scr, (&t, part)| {
+                process(job, bar, scr, t, collect, part)
+            })
+            .collect(),
+        None => tiles
             .par_iter()
             .map_init(Scratch::default, |scr, &t| {
-                process(job, bar, scr, t, collect)
+                process(job, bar, scr, t, collect, MapPart::Off)
             })
-            .collect()
+            .collect(),
     });
     results.into_iter().collect()
 }
@@ -182,7 +236,7 @@ fn run_tiles(job: &Job, bar: &AtomicKey, tiles: &[Tile], collect: bool) -> Resul
 /// 上界の大きい順に評価して暫定の最良を上げる。3 段目で、残さなかった位置の上界が暫定の最良に届くタイルだけを、
 /// 上げた暫定の最良で処理し直す。一致する箇所があれば、2 段目のはじめの数件で暫定の最良が上がりきる。
 fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option<Cand>, Counts)> {
-    let first = run_tiles(job, bar, tiles, true)?;
+    let first = run_tiles(job, bar, tiles, true, None)?;
     let mut counts = Counts::default();
     let mut top: Vec<Surv> = Vec::new();
     for t in &first {
@@ -202,7 +256,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
         job.check()?;
         let (x, y) = (v.x as usize, v.y as usize);
         counts.evaluated += 1;
-        if let Some(score) = eval_int::<u8>(job, x, y, &v.s, &v.q, u64::MAX) {
+        if let Some(score) = eval_int::<u8>(job, x, y, &v.s, v.q, u64::MAX) {
             let key = key_of(job.metric, score);
             if job.thr_key.is_none_or(|t| key >= t) {
                 let c = Cand {
@@ -235,7 +289,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
         .map(|t| t.tile)
         .collect();
     let job3 = Job { lead, ..*job };
-    for t in run_tiles(&job3, bar, &again, false)? {
+    for t in run_tiles(&job3, bar, &again, false, None)? {
         counts.bounded += t.counts.bounded;
         counts.evaluated += t.counts.evaluated;
         for c in t.cands {
@@ -255,15 +309,23 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
     let tiles = parallel::install(|| make_tiles(nx, ny, rayon::current_num_threads()));
     let mut out = Outcome {
         cands: Vec::new(),
-        map: if job.mode == Mode::Map {
-            vec![0f32; nx * ny]
-        } else {
-            Vec::new()
-        },
-        nx,
-        ny,
+        map: None,
         counts: Counts::default(),
     };
+    if job.mode == Mode::Map {
+        let mut buf = ImageBuf::new(
+            nx as u32,
+            ny as u32,
+            PixelFormat::new(SampleType::F32, Layout::Gray),
+        )?;
+        let mut view = buf.typed_mut::<f32>()?;
+        let maps = split_map(view.samples_mut(), nx, &tiles);
+        for t in run_tiles(job, &bar, &tiles, false, Some(maps))? {
+            out.counts.add(&t.counts);
+        }
+        out.map = Some(buf);
+        return Ok(out);
+    }
     if job.mode == Mode::Best && job.route == Route::Pruned {
         let (best, counts) = run_best_pruned(job, &bar, &tiles)?;
         out.cands = best.into_iter().collect();
@@ -271,24 +333,16 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         return Ok(out);
     }
     let mut best: Option<Cand> = None;
-    for t in run_tiles(job, &bar, &tiles, false)? {
+    for t in run_tiles(job, &bar, &tiles, false, None)? {
         out.counts.add(&t.counts);
-        match job.mode {
-            Mode::Best => {
-                for c in t.cands {
-                    if best.is_none_or(|b| better(&c, &b)) {
-                        best = Some(c);
-                    }
+        if job.mode == Mode::Best {
+            for c in t.cands {
+                if best.is_none_or(|b| better(&c, &b)) {
+                    best = Some(c);
                 }
             }
-            Mode::All => out.cands.extend(t.cands),
-            Mode::Map => {
-                let Tile { xs, ys, tw, th } = t.tile;
-                for yy in 0..th {
-                    let dst = (ys + yy) * nx + xs;
-                    out.map[dst..dst + tw].copy_from_slice(&t.map[yy * tw..(yy + 1) * tw]);
-                }
-            }
+        } else {
+            out.cands.extend(t.cands);
         }
     }
     if job.mode == Mode::Best {
@@ -303,12 +357,13 @@ fn process(
     scr: &mut Scratch,
     t: Tile,
     collect: bool,
+    part: MapPart<'_>,
 ) -> Result<TileOut> {
     job.check()?;
     match job.prep.sample {
-        SampleType::U8 => tile_int::<u8>(job, bar, scr, t, collect),
-        SampleType::U16 => tile_int::<u16>(job, bar, scr, t, collect),
-        SampleType::F32 => tile_float(job, bar, t),
+        SampleType::U8 => tile_int::<u8>(job, bar, scr, t, collect, part),
+        SampleType::U16 => tile_int::<u16>(job, bar, scr, t, collect, part),
+        SampleType::F32 => tile_float(job, bar, t, part),
     }
 }
 
@@ -332,36 +387,50 @@ fn keep_top(surv: &mut Vec<Surv>, k: usize, rest: &mut f64) {
     surv.truncate(k);
 }
 
-/// 採否を決めて結果に入れる。
-struct Sink<'a> {
+/// 採否を決めて結果に入れる。`Map` では出力の画像のタイルの部分に直接書く。
+struct Sink<'a, 'm> {
     job: &'a Job<'a>,
     bar: &'a AtomicKey,
     best: Option<Cand>,
     cands: Vec<Cand>,
-    map: Vec<f32>,
+    part: MapPart<'m>,
+    xs: usize,
+    ys: usize,
     tw: usize,
 }
 
-impl<'a> Sink<'a> {
-    fn new(job: &'a Job<'a>, bar: &'a AtomicKey, t: Tile) -> Sink<'a> {
+impl<'a, 'm> Sink<'a, 'm> {
+    fn new(job: &'a Job<'a>, bar: &'a AtomicKey, t: Tile, part: MapPart<'m>) -> Sink<'a, 'm> {
+        debug_assert!(match &part {
+            MapPart::Off => job.mode != Mode::Map,
+            MapPart::Band(b) => job.mode == Mode::Map && b.len() == t.th * t.tw,
+            MapPart::Rows(r) => {
+                job.mode == Mode::Map && r.len() == t.th && r.iter().all(|s| s.len() == t.tw)
+            }
+        });
         Sink {
             job,
             bar,
             best: None,
             cands: Vec::new(),
-            map: if job.mode == Mode::Map {
-                vec![0f32; t.tw * t.th]
-            } else {
-                Vec::new()
-            },
+            part,
+            xs: t.xs,
+            ys: t.ys,
             tw: t.tw,
         }
     }
 
     #[inline]
-    fn put(&mut self, x: usize, y: usize, i: usize, score: f64) {
+    fn put(&mut self, x: usize, y: usize, score: f64) {
         match self.job.mode {
-            Mode::Map => self.map[i] = score as f32,
+            Mode::Map => {
+                let (xx, yy) = (x - self.xs, y - self.ys);
+                match &mut self.part {
+                    MapPart::Band(b) => b[yy * self.tw + xx] = score as f32,
+                    MapPart::Rows(r) => r[yy][xx] = score as f32,
+                    MapPart::Off => unreachable!("a map tile always has its part of the map"),
+                }
+            }
             Mode::Best | Mode::All => {
                 let key = key_of(self.job.metric, score);
                 if !self.job.thr_key.is_none_or(|t| key >= t) {
@@ -387,14 +456,12 @@ impl<'a> Sink<'a> {
     }
 
     fn finish(mut self, tile: Tile, counts: Counts) -> TileOut {
-        debug_assert_eq!(self.tw, tile.tw);
         if let Some(b) = self.best.take() {
             self.cands.push(b);
         }
         TileOut {
             tile,
             cands: self.cands,
-            map: self.map,
             counts,
             top: Vec::new(),
             rest: f64::NEG_INFINITY,
@@ -491,14 +558,29 @@ impl Elem for u16 {
     }
 }
 
-/// 位置 (x, y) を厳密に評価する。`sad` が `sad_limit` を超えた時点で打ち切ったら `None`。
+/// 値の最大 (空なら負の無限大)。8 個の独立な最大を並べて、ベクトル化しやすくする。
+fn max_of(v: &[f64]) -> f64 {
+    let mut acc = [f64::NEG_INFINITY; 8];
+    let (chunks, tail) = v.as_chunks::<8>();
+    for c in chunks {
+        for i in 0..8 {
+            acc[i] = acc[i].max(c[i]);
+        }
+    }
+    tail.iter()
+        .chain(&acc)
+        .fold(f64::NEG_INFINITY, |m, &x| m.max(x))
+}
+
+/// 位置 (x, y) を厳密に評価する。`s` はチャネルごとの窓の和、`q` は二乗和の全チャネルの合計
+/// (積和の指標のときだけ使う)。`sad` が `sad_limit` を超えた時点で打ち切ったら `None`。
 #[inline]
 fn eval_int<S: Elem>(
     job: &Job,
     x: usize,
     y: usize,
     s: &[u64; MAX_C],
-    q: &[u64; MAX_C],
+    q: u64,
     sad_limit: u64,
 ) -> Option<f64> {
     let prep = job.prep;
@@ -550,6 +632,7 @@ fn tile_int<S: Elem>(
     scr: &mut Scratch,
     t: Tile,
     collect: bool,
+    part: MapPart<'_>,
 ) -> Result<TileOut> {
     let prep = job.prep;
     let Tile { xs, ys, tw, th } = t;
@@ -560,7 +643,7 @@ fn tile_int<S: Elem>(
         positions: (tw * th) as u64,
         ..Counts::default()
     };
-    let mut sink = Sink::new(job, bar, t);
+    let mut sink = Sink::new(job, bar, t, part);
     let plan = match job.route {
         Route::Pruned => Some(job.plan.expect("pruned route needs a block plan")),
         _ => None,
@@ -588,22 +671,13 @@ fn tile_int<S: Elem>(
                 for xx in 0..tw {
                     let x = xs + xx;
                     counts.evaluated += 1;
-                    sink.put(
-                        x,
-                        y,
-                        yy * tw + xx,
-                        reference::score_at(job.img, prep, job.metric, x, y),
-                    );
+                    sink.put(x, y, reference::score_at(job.img, prep, job.metric, x, y));
                 }
             }
             Route::Direct => {
                 for xx in 0..tw {
                     let x = xs + xx;
-                    let (s, q) = if corr {
-                        scr.sums.at(c, xx)
-                    } else {
-                        (zero, zero)
-                    };
+                    let (s, q) = if corr { scr.sums.at(c, xx) } else { (zero, 0) };
                     let limit = if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
                         Some(u64::MAX)
                     } else {
@@ -622,8 +696,8 @@ fn tile_int<S: Elem>(
                         continue;
                     };
                     counts.evaluated += 1;
-                    match eval_int::<S>(job, x, y, &s, &q, limit) {
-                        Some(score) => sink.put(x, y, yy * tw + xx, score),
+                    match eval_int::<S>(job, x, y, &s, q, limit) {
+                        Some(score) => sink.put(x, y, score),
                         None => counts.pruned += 1,
                     }
                 }
@@ -641,6 +715,15 @@ fn tile_int<S: Elem>(
                     job.kernels.keys,
                 );
                 let b0 = bar.load();
+                // 行の上界の最大が届かなければ、行ごと飛ばす (位置ごとに見たときと同じ結果になる)
+                let row_max = max_of(&scr.bound.work.key[..tw]);
+                if row_max < b0 {
+                    continue;
+                }
+                if collect && row_max < kth && job.lead.is_none() {
+                    rest = rest.max(row_max);
+                    continue;
+                }
                 for xx in 0..tw {
                     let key_hi = scr.bound.work.key[xx];
                     if key_hi < b0 {
@@ -681,8 +764,8 @@ fn tile_int<S: Elem>(
                         });
                     } else {
                         counts.evaluated += 1;
-                        if let Some(score) = eval_int::<S>(job, x, y, &s, &q, u64::MAX) {
-                            sink.put(x, y, yy * tw + xx, score);
+                        if let Some(score) = eval_int::<S>(job, x, y, &s, q, u64::MAX) {
+                            sink.put(x, y, score);
                         }
                     }
                 }
@@ -698,15 +781,19 @@ fn tile_int<S: Elem>(
     }
     if plan.is_some() {
         if job.mode == Mode::Best {
+            // 並べ替えそのものは止めない (タイルの位置の数で抑えられる)。前後で確かめる
+            job.check()?;
             scr.surv.sort_unstable_by(surv_order);
+            job.check()?;
             for v in &scr.surv {
                 if v.key < bar.load() {
                     break;
                 }
+                job.check()?;
                 let (x, y) = (v.x as usize, v.y as usize);
                 counts.evaluated += 1;
-                if let Some(score) = eval_int::<S>(job, x, y, &v.s, &v.q, u64::MAX) {
-                    sink.put(x, y, (y - ys) * tw + (x - xs), score);
+                if let Some(score) = eval_int::<S>(job, x, y, &v.s, v.q, u64::MAX) {
+                    sink.put(x, y, score);
                 }
             }
         }
@@ -715,22 +802,17 @@ fn tile_int<S: Elem>(
     Ok(sink.finish(t, counts))
 }
 
-fn tile_float(job: &Job, bar: &AtomicKey, t: Tile) -> Result<TileOut> {
+fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<TileOut> {
     let prep = job.prep;
     let Tile { xs, ys, tw, th } = t;
-    let mut sink = Sink::new(job, bar, t);
+    let mut sink = Sink::new(job, bar, t, part);
     for yy in 0..th {
         job.check()?;
         let y = ys + yy;
         for xx in 0..tw {
             let x = xs + xx;
             let w = reference::float_stats_at(job.img, prep, x, y);
-            sink.put(
-                x,
-                y,
-                yy * tw + xx,
-                float_score(job.metric, &w, &prep.tsf, prep.tol_f),
-            );
+            sink.put(x, y, float_score(job.metric, &w, &prep.tsf, prep.tol_f));
         }
     }
     let n = (tw * th) as u64;

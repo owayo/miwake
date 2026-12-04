@@ -4,6 +4,7 @@ use miwake_core::{Error, Image, Layout, Result, SampleType};
 
 use crate::metric::Metric;
 use crate::score::{MAX_C, TStats, TStatsF};
+use crate::stop::Stop;
 
 /// テンプレートの画素数の上限。整数の和と積和が `u64` に収まる範囲。
 pub(crate) const MAX_TEMPLATE_PIXELS: u64 = 1 << 26;
@@ -66,6 +67,14 @@ impl Prepared {
     pub(crate) fn row_len(&self) -> usize {
         self.w * self.cpp
     }
+
+    /// 整数の画像で、窓の二乗和の合計 (照合する全チャネル、マスクの内側) が取りうる最大値。
+    /// `有効な画素の数 × 照合するチャネルの数 × 最大値²`。窓とテンプレートの積和の最大値も同じ。
+    /// 整数で数える幅 (`u32` か `u64`) は、これで決める。
+    pub(crate) fn q_max(&self) -> u128 {
+        let max = self.ts.max as u128;
+        self.m() as u128 * self.c() as u128 * max * max
+    }
 }
 
 /// 画像のチャネルの位置と、対応するテンプレートのチャネルの位置の組 (画像の位置の昇順)。
@@ -93,13 +102,39 @@ fn sample_max(sample: SampleType) -> u64 {
     }
 }
 
+/// `exact` の許容差を、整数の画像のサンプルの単位に直す。
+///
+/// 定義は「要素の差 d について `d / max ≤ tolerance`」なので、`(d as f64) / (max as f64) <= tolerance`
+/// を満たす最大の整数 d (0〜`max`) を返す。掛けて丸めると、境界が定義からずれる (`u8` で
+/// `tolerance = 0.6 / 255` なら差 1 が通ってしまう)。左辺は d について単調に増えるので、
+/// 満たす d は 0 から続く。`tolerance` は 0 以上であること。
+fn int_tolerance(tolerance: f64, max: u64) -> u64 {
+    let within = |d: u64| d as f64 / max as f64 <= tolerance;
+    if within(max) {
+        return max;
+    }
+    // 掛けた値は答えの 1 つ前後にある。そこから条件の境目まで動かす (d = 0 はいつも満たす)
+    let mut d = ((tolerance * max as f64).floor() as u64).min(max);
+    while d > 0 && !within(d) {
+        d -= 1;
+    }
+    while within(d + 1) {
+        d += 1;
+    }
+    d
+}
+
 impl Prepared {
+    /// テンプレートを準備する。テンプレートは大きい (画素数の上限は [`MAX_TEMPLATE_PIXELS`]) ことがあるので、
+    /// 中断と期限は、引数を確かめた後、テンプレートをなめる処理の行ごとに確かめる。テンプレートの中身による
+    /// 誤り (マスクが空、`zncc` で分散が 0) を返す前にも確かめる。
     pub(crate) fn new(
         image: &Image,
         template: &Image,
         mask_mode: &MaskMode,
         metric: Metric,
         tolerance: f64,
+        stop: Stop<'_>,
     ) -> Result<Prepared> {
         let (w, h) = (template.width() as usize, template.height() as usize);
         if template.width() > image.width() || template.height() > image.height() {
@@ -134,12 +169,14 @@ impl Prepared {
         let tcpp = template.channels();
 
         // マスク
+        stop.check()?;
         let mut mask = vec![1u8; w * h];
         match mask_mode {
             MaskMode::Off => {}
             MaskMode::Alpha => {
                 if let Some(ai) = template.layout().alpha_index() {
                     for y in 0..h {
+                        stop.check()?;
                         for x in 0..w {
                             let on = match sample {
                                 SampleType::U8 => template.row(y as u32)[x * tcpp + ai] != 0,
@@ -161,6 +198,7 @@ impl Prepared {
                 }
                 let mc = mimg.channels();
                 for y in 0..h {
+                    stop.check()?;
                     for x in 0..w {
                         let on = match mimg.sample_type() {
                             SampleType::U8 => mimg.row(y as u32)[x * mc] != 0,
@@ -172,37 +210,43 @@ impl Prepared {
                 }
             }
         }
-        let m = mask.iter().filter(|&&v| v != 0).count() as u64;
+        // 内側の連なりと、内側の画素の数
+        let mut runs = Vec::with_capacity(h);
+        let mut m = 0u64;
+        for y in 0..h {
+            stop.check()?;
+            let row = &mask[y * w..(y + 1) * w];
+            let mut out = Vec::new();
+            let mut x = 0;
+            while x < w {
+                if row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let a = x;
+                while x < w && row[x] != 0 {
+                    x += 1;
+                }
+                out.push((a, x));
+                m += (x - a) as u64;
+            }
+            runs.push(out);
+        }
+        // 中断と期限は、テンプレートの中身による誤りよりも先 (入口と同じ順)
+        stop.check()?;
         if m == 0 {
             return Err(Error::invalid("the template mask excludes every pixel"));
         }
         let masked = m != (w * h) as u64;
-
-        let runs = (0..h)
-            .map(|y| {
-                let row = &mask[y * w..(y + 1) * w];
-                let mut out = Vec::new();
-                let mut x = 0;
-                while x < w {
-                    if row[x] == 0 {
-                        x += 1;
-                        continue;
-                    }
-                    let a = x;
-                    while x < w && row[x] != 0 {
-                        x += 1;
-                    }
-                    out.push((a, x));
-                }
-                out
-            })
-            .collect();
         let bmask = if masked || c != cpp {
             let mut bm = vec![0u8; h * w * cpp];
-            for p in 0..w * h {
-                if mask[p] != 0 {
-                    for &slot in &act {
-                        bm[p * cpp + slot] = 0xFF;
+            for y in 0..h {
+                stop.check()?;
+                for p in y * w..(y + 1) * w {
+                    if mask[p] != 0 {
+                        for &slot in &act {
+                            bm[p * cpp + slot] = 0xFF;
+                        }
                     }
                 }
             }
@@ -242,6 +286,7 @@ impl Prepared {
                 let mut q = [0u64; MAX_C];
                 let mut vals = vec![0u16; h * w * cpp];
                 for y in 0..h {
+                    stop.check()?;
                     for x in 0..w {
                         if prep.mask[y * w + x] == 0 {
                             continue;
@@ -258,22 +303,28 @@ impl Prepared {
                     }
                 }
                 prep.ts = TStats::new(c, m, s, q, sample_max(sample));
-                prep.tol_int = (tolerance * sample_max(sample) as f64)
-                    .round()
-                    .min(u64::MAX as f64) as u64;
-                if sample == SampleType::U8 {
-                    prep.t8 = vals.iter().map(|&v| v as u8).collect();
-                } else {
-                    prep.t16 = vals;
-                }
+                prep.tol_int = int_tolerance(tolerance, sample_max(sample));
+                stop.check()?;
                 if metric == Metric::Zncc && prep.ts.dt == 0 {
                     return Err(zero_variance());
+                }
+                if sample == SampleType::U8 {
+                    let rl = w * cpp;
+                    let mut t8 = Vec::with_capacity(vals.len());
+                    for y in 0..h {
+                        stop.check()?;
+                        t8.extend(vals[y * rl..(y + 1) * rl].iter().map(|&v| v as u8));
+                    }
+                    prep.t8 = t8;
+                } else {
+                    prep.t16 = vals;
                 }
             }
             SampleType::F32 => {
                 let mut vals = vec![0f32; h * w * cpp];
                 let mut sum = [0f64; MAX_C];
                 for y in 0..h {
+                    stop.check()?;
                     let row = template.row_f32(y as u32);
                     for x in 0..w {
                         if prep.mask[y * w + x] == 0 {
@@ -291,14 +342,17 @@ impl Prepared {
                     mean[k] = sum[k] / m as f64;
                 }
                 let (mut var_sum, mut q_total) = (0f64, 0f64);
-                for p in 0..w * h {
-                    if prep.mask[p] == 0 {
-                        continue;
-                    }
-                    for (k, &islot) in act.iter().enumerate() {
-                        let v = vals[p * cpp + islot] as f64;
-                        var_sum += (v - mean[k]) * (v - mean[k]);
-                        q_total += v * v;
+                for y in 0..h {
+                    stop.check()?;
+                    for p in y * w..(y + 1) * w {
+                        if prep.mask[p] == 0 {
+                            continue;
+                        }
+                        for (k, &islot) in act.iter().enumerate() {
+                            let v = vals[p * cpp + islot] as f64;
+                            var_sum += (v - mean[k]) * (v - mean[k]);
+                            q_total += v * v;
+                        }
                     }
                 }
                 prep.tsf = TStatsF {
@@ -309,6 +363,7 @@ impl Prepared {
                     q_total,
                 };
                 prep.tf = vals;
+                stop.check()?;
                 if metric == Metric::Zncc && (var_sum.is_nan() || var_sum <= 0.0) {
                     return Err(zero_variance());
                 }
@@ -322,4 +377,29 @@ fn zero_variance() -> Error {
     Error::invalid(
         "the template has zero variance, so zncc is undefined; use ssd, sad or exact for a flat template",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 許容差の整数への換算は、`d / max ≤ tolerance` を満たす最大の d。ちょうど `d / max` なら d、
+    /// そのすぐ下なら d - 1、すぐ上なら d。
+    #[test]
+    fn int_tolerance_is_the_largest_difference_within() {
+        for max in [255u64, 65535] {
+            assert_eq!(int_tolerance(0.0, max), 0);
+            for d in 1..=max {
+                let t = d as f64 / max as f64;
+                assert_eq!(int_tolerance(t, max), d, "max={max} d={d}");
+                assert_eq!(int_tolerance(t.next_down(), max), d - 1, "max={max} d={d}");
+                assert_eq!(int_tolerance(t.next_up(), max), d, "max={max} d={d}");
+            }
+            assert_eq!(int_tolerance(0.6 / max as f64, max), 0);
+            assert_eq!(int_tolerance(1.5 / max as f64, max), 1);
+            assert_eq!(int_tolerance(1.0, max), max);
+            assert_eq!(int_tolerance(7.0, max), max);
+            assert_eq!(int_tolerance(f64::INFINITY, max), max);
+        }
+    }
 }
