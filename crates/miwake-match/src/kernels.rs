@@ -1,23 +1,59 @@
-//! 厳密な評価のカーネル。窓の 1 行とテンプレートの 1 行の積和、差の絶対値の和、許容差の判定。
+//! 厳密な評価のカーネル。窓とテンプレートの積和、差の絶対値の和、許容差の判定。
 //!
 //! テンプレートの行は、照合しない要素 (アルファ、マスクの外) が 0 になっている。積和はそのまま足せる。
 //! 差の絶対値と許容差の判定は、要素ごとのマスク (照合する要素は 0xFF) で画像の側を 0 にしてから比べる。
+//!
+//! `u8` のカーネルは窓全体を 1 回の呼び出しで計算する。行ごとに呼ぶと、呼び出しとレーンの集計の
+//! 手間が計算そのものより大きくなるため。
 
 use miwake_core::simd::{self, SimdLevel};
 
-/// `Σ a[i] * b[i]`
-pub(crate) type DotFn = fn(&[u8], &[u8]) -> u64;
-/// `Σ |(a[i] & m[i]) - b[i]|`。`m` が無ければ全要素。
-pub(crate) type SadFn = fn(&[u8], &[u8], Option<&[u8]>) -> u64;
-/// すべての要素で `|(a[i] & m[i]) - b[i]| <= tol` かどうか。
-pub(crate) type WithinFn = fn(&[u8], &[u8], Option<&[u8]>, u8) -> bool;
+/// 窓とテンプレート (`u8`)。
+#[derive(Clone, Copy)]
+pub(crate) struct Win<'a> {
+    /// 画像のバッファ。窓の左上の要素から、最後の行の窓の末尾までを含む。
+    pub img: &'a [u8],
+    /// 画像の行の間隔 (バイト)。
+    pub stride: usize,
+    /// テンプレート (`rl` 要素 × `h` 行を詰めて並べたもの)。
+    pub tpl: &'a [u8],
+    /// 要素ごとのマスク (テンプレートと同じ並び)。すべて照合するなら `None`。
+    pub mask: Option<&'a [u8]>,
+    /// 1 行の要素数。
+    pub rl: usize,
+    pub h: usize,
+}
+
+impl<'a> Win<'a> {
+    #[inline]
+    fn row(&self, ty: usize) -> &'a [u8] {
+        &self.img[ty * self.stride..ty * self.stride + self.rl]
+    }
+
+    #[inline]
+    fn trow(&self, ty: usize) -> &'a [u8] {
+        &self.tpl[ty * self.rl..(ty + 1) * self.rl]
+    }
+
+    #[inline]
+    fn mrow(&self, ty: usize) -> Option<&'a [u8]> {
+        self.mask.map(|m| &m[ty * self.rl..(ty + 1) * self.rl])
+    }
+}
+
+/// 積和 `Σ I·T`。
+pub(crate) type DotWinFn = fn(&Win) -> u64;
+/// 差の絶対値の和。途中で `limit` を超えたら `None`。
+pub(crate) type SadWinFn = fn(&Win, u64) -> Option<u64>;
+/// すべての要素で差が `tol` 以内か。
+pub(crate) type WithinWinFn = fn(&Win, u8) -> bool;
 
 /// 選んだカーネルの組。探索の開始時に 1 回だけ選ぶ。
 #[derive(Clone, Copy)]
 pub(crate) struct Kernels {
-    pub dot_u8: DotFn,
-    pub sad_u8: SadFn,
-    pub within_u8: WithinFn,
+    pub dot_win: DotWinFn,
+    pub sad_win: SadWinFn,
+    pub within_win: WithinWinFn,
     pub level: SimdLevel,
 }
 
@@ -25,13 +61,11 @@ impl Kernels {
     pub(crate) fn select() -> Kernels {
         let level = simd::level();
         #[cfg(target_arch = "x86_64")]
-        if matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512)
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
+        if matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512) && std::arch::is_x86_feature_detected!("avx2") {
             return Kernels {
-                dot_u8: x86::dot_u8,
-                sad_u8: x86::sad_u8,
-                within_u8: x86::within_u8,
+                dot_win: x86::dot_win,
+                sad_win: x86::sad_win,
+                within_win: x86::within_win,
                 level: SimdLevel::Avx2,
             };
         }
@@ -40,19 +74,19 @@ impl Kernels {
 
     pub(crate) fn scalar() -> Kernels {
         Kernels {
-            dot_u8: dot_u8_scalar,
-            sad_u8: sad_u8_scalar,
-            within_u8: within_u8_scalar,
+            dot_win: dot_win_scalar,
+            sad_win: sad_win_scalar,
+            within_win: within_win_scalar,
             level: SimdLevel::Scalar,
         }
     }
 }
 
-pub(crate) fn dot_u8_scalar(a: &[u8], b: &[u8]) -> u64 {
+fn dot_u8_scalar(a: &[u8], b: &[u8]) -> u64 {
     a.iter().zip(b).map(|(&x, &y)| x as u64 * y as u64).sum()
 }
 
-pub(crate) fn sad_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
+fn sad_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
     match m {
         None => a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum(),
         Some(m) => a
@@ -64,7 +98,7 @@ pub(crate) fn sad_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
     }
 }
 
-pub(crate) fn within_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) -> bool {
+fn within_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) -> bool {
     match m {
         None => a.iter().zip(b).all(|(&x, &y)| x.abs_diff(y) <= tol),
         Some(m) => a
@@ -73,6 +107,25 @@ pub(crate) fn within_u8_scalar(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) ->
             .zip(m)
             .all(|((&x, &y), &k)| (x & k).abs_diff(y) <= tol),
     }
+}
+
+fn dot_win_scalar(w: &Win) -> u64 {
+    (0..w.h).map(|ty| dot_u8_scalar(w.row(ty), w.trow(ty))).sum()
+}
+
+fn sad_win_scalar(w: &Win, limit: u64) -> Option<u64> {
+    let mut sad = 0u64;
+    for ty in 0..w.h {
+        sad += sad_u8_scalar(w.row(ty), w.trow(ty), w.mrow(ty));
+        if sad > limit {
+            return None;
+        }
+    }
+    Some(sad)
+}
+
+fn within_win_scalar(w: &Win, tol: u8) -> bool {
+    (0..w.h).all(|ty| within_u8_scalar(w.row(ty), w.trow(ty), w.mrow(ty), tol))
 }
 
 pub(crate) fn dot_u16(a: &[u16], b: &[u16]) -> u64 {
@@ -106,21 +159,23 @@ pub(crate) fn within_u16(a: &[u16], b: &[u16], m: Option<&[u8]>, tol: u64) -> bo
 mod x86 {
     use std::arch::x86_64::*;
 
+    use super::Win;
+
     // 以下の安全な入口は、`Kernels::select` が AVX2 を確かめたときだけ選ばれる。
 
-    pub(super) fn dot_u8(a: &[u8], b: &[u8]) -> u64 {
+    pub(super) fn dot_win(w: &Win) -> u64 {
         // SAFETY: select() が AVX2 の存在を確かめてから選ぶ。
-        unsafe { dot_u8_avx2(a, b) }
+        unsafe { dot_win_avx2(w) }
     }
 
-    pub(super) fn sad_u8(a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
+    pub(super) fn sad_win(w: &Win, limit: u64) -> Option<u64> {
         // SAFETY: 同上。
-        unsafe { sad_u8_avx2(a, b, m) }
+        unsafe { sad_win_avx2(w, limit) }
     }
 
-    pub(super) fn within_u8(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) -> bool {
+    pub(super) fn within_win(w: &Win, tol: u8) -> bool {
         // SAFETY: 同上。
-        unsafe { within_u8_avx2(a, b, m, tol) }
+        unsafe { within_win_avx2(w, tol) }
     }
 
     #[inline]
@@ -141,21 +196,23 @@ mod x86 {
         lanes.iter().sum()
     }
 
-    /// 32 要素ずつ 16bit に広げて VPMADDWD で積和を取る。
+    /// 積和を 1 つの 32bit レーンの累積で取る。
     ///
-    /// 1 回の反復で各 32bit レーンに最大 4 × 255² = 260,100 を足すので、8,192 回ごとに 64bit へ畳む。
+    /// 1 回の加算で各レーンに足すのは最大 4 × 255² = 260,100 なので、8,192 回ごとに 64bit へ畳む
+    /// (8,192 × 260,100 = 2,130,739,200 < 2^31)。
     #[target_feature(enable = "avx2")]
-    unsafe fn dot_u8_avx2(a: &[u8], b: &[u8]) -> u64 {
+    unsafe fn dot_win_avx2(w: &Win) -> u64 {
         const FOLD: usize = 8192;
-        let n = a.len().min(b.len());
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
-        let mut i = 0usize;
+        let rl = w.rl;
         let mut total = 0u64;
-        while n - i >= 32 {
-            let iters = ((n - i) / 32).min(FOLD);
-            let mut acc = _mm256_setzero_si256();
-            for _ in 0..iters {
-                // SAFETY: i + 32 <= n なので範囲内。
+        let mut acc = _mm256_setzero_si256();
+        let mut adds = 0usize;
+        for ty in 0..w.h {
+            let (a, b) = (w.row(ty), w.trow(ty));
+            let (pa, pb) = (a.as_ptr(), b.as_ptr());
+            let mut i = 0usize;
+            while rl - i >= 32 {
+                // SAFETY: i + 32 <= rl で、a と b の長さは rl。
                 let (va, vb) = unsafe {
                     (
                         _mm256_loadu_si256(pa.add(i) as *const __m256i),
@@ -168,110 +225,122 @@ mod x86 {
                 let b_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(vb));
                 acc = _mm256_add_epi32(acc, _mm256_madd_epi16(a_lo, b_lo));
                 acc = _mm256_add_epi32(acc, _mm256_madd_epi16(a_hi, b_hi));
+                adds += 1;
+                if adds == FOLD {
+                    total += hsum_epi32(acc);
+                    acc = _mm256_setzero_si256();
+                    adds = 0;
+                }
                 i += 32;
             }
-            total += hsum_epi32(acc);
-        }
-        if n - i >= 16 {
-            // SAFETY: i + 16 <= n。
-            let (va, vb) = unsafe {
-                (
-                    _mm_loadu_si128(pa.add(i) as *const __m128i),
-                    _mm_loadu_si128(pb.add(i) as *const __m128i),
-                )
-            };
-            let p = _mm256_madd_epi16(_mm256_cvtepu8_epi16(va), _mm256_cvtepu8_epi16(vb));
-            total += hsum_epi32(p);
-            i += 16;
-        }
-        if n - i >= 8 {
-            // SAFETY: i + 8 <= n。8 バイトだけ読む。
-            let (va, vb) = unsafe {
-                (
-                    _mm_loadl_epi64(pa.add(i) as *const __m128i),
-                    _mm_loadl_epi64(pb.add(i) as *const __m128i),
-                )
-            };
-            let p = _mm_madd_epi16(_mm_cvtepu8_epi16(va), _mm_cvtepu8_epi16(vb));
-            let mut lanes = [0i32; 4];
-            // SAFETY: 16 バイトの配列への書き込み。
-            unsafe { _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, p) };
-            total += lanes.iter().map(|&x| x as u32 as u64).sum::<u64>();
-            i += 8;
-        }
-        total + super::dot_u8_scalar(&a[i..n], &b[i..n])
-    }
-
-    /// 32 要素ずつ VPSADBW で差の絶対値の和を取る。64bit のレーンに足すので、あふれない。
-    #[target_feature(enable = "avx2")]
-    unsafe fn sad_u8_avx2(a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
-        let n = a.len().min(b.len());
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
-        let mut i = 0usize;
-        let mut acc = _mm256_setzero_si256();
-        match m {
-            None => {
-                while n - i >= 32 {
-                    // SAFETY: i + 32 <= n。
-                    let (va, vb) = unsafe {
-                        (
-                            _mm256_loadu_si256(pa.add(i) as *const __m256i),
-                            _mm256_loadu_si256(pb.add(i) as *const __m256i),
-                        )
-                    };
-                    acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
-                    i += 32;
-                }
-                hsum_epi64(acc) + super::sad_u8_scalar(&a[i..n], &b[i..n], None)
+            if rl - i >= 16 {
+                // SAFETY: i + 16 <= rl。
+                let (va, vb) = unsafe {
+                    (
+                        _mm_loadu_si128(pa.add(i) as *const __m128i),
+                        _mm_loadu_si128(pb.add(i) as *const __m128i),
+                    )
+                };
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(_mm256_cvtepu8_epi16(va), _mm256_cvtepu8_epi16(vb)),
+                );
+                adds += 1;
+                i += 16;
             }
-            Some(m) => {
-                let n = n.min(m.len());
-                let pm = m.as_ptr();
-                while n - i >= 32 {
-                    // SAFETY: i + 32 <= n。
-                    let (va, vb, vm) = unsafe {
-                        (
-                            _mm256_loadu_si256(pa.add(i) as *const __m256i),
-                            _mm256_loadu_si256(pb.add(i) as *const __m256i),
-                            _mm256_loadu_si256(pm.add(i) as *const __m256i),
-                        )
-                    };
-                    acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_and_si256(va, vm), vb));
-                    i += 32;
-                }
-                hsum_epi64(acc) + super::sad_u8_scalar(&a[i..n], &b[i..n], Some(&m[i..n]))
+            if rl - i >= 8 {
+                // SAFETY: i + 8 <= rl。8 バイトだけ読む。
+                let (va, vb) = unsafe {
+                    (
+                        _mm_loadl_epi64(pa.add(i) as *const __m128i),
+                        _mm_loadl_epi64(pb.add(i) as *const __m128i),
+                    )
+                };
+                let p = _mm_madd_epi16(_mm_cvtepu8_epi16(va), _mm_cvtepu8_epi16(vb));
+                acc = _mm256_add_epi32(acc, _mm256_zextsi128_si256(p));
+                adds += 1;
+                i += 8;
+            }
+            if adds >= FOLD {
+                total += hsum_epi32(acc);
+                acc = _mm256_setzero_si256();
+                adds = 0;
+            }
+            if i < rl {
+                total += super::dot_u8_scalar(&a[i..], &b[i..]);
             }
         }
+        total + hsum_epi32(acc)
     }
 
-    /// 32 要素ずつ、飽和減算で差の絶対値を作り、許容差を引いて 0 でない要素があれば不一致。
+    /// 差の絶対値の和を VPSADBW で取る。64bit のレーンに足すので、あふれない。行ごとに打ち切りを判定する。
     #[target_feature(enable = "avx2")]
-    unsafe fn within_u8_avx2(a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u8) -> bool {
-        let n = a.len().min(b.len());
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    unsafe fn sad_win_avx2(w: &Win, limit: u64) -> Option<u64> {
+        let rl = w.rl;
+        let mut total = 0u64;
+        for ty in 0..w.h {
+            let (a, b, m) = (w.row(ty), w.trow(ty), w.mrow(ty));
+            let (pa, pb) = (a.as_ptr(), b.as_ptr());
+            let mut acc = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while rl - i >= 32 {
+                // SAFETY: i + 32 <= rl。
+                let (mut va, vb) = unsafe {
+                    (
+                        _mm256_loadu_si256(pa.add(i) as *const __m256i),
+                        _mm256_loadu_si256(pb.add(i) as *const __m256i),
+                    )
+                };
+                if let Some(m) = m {
+                    // SAFETY: m の長さは rl。
+                    let vm = unsafe { _mm256_loadu_si256(m.as_ptr().add(i) as *const __m256i) };
+                    va = _mm256_and_si256(va, vm);
+                }
+                acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+                i += 32;
+            }
+            total += hsum_epi64(acc) + super::sad_u8_scalar(&a[i..], &b[i..], m.map(|m| &m[i..]));
+            if total > limit {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// 飽和減算で差の絶対値を作り、許容差を引いて 0 でない要素があれば不一致。
+    #[target_feature(enable = "avx2")]
+    unsafe fn within_win_avx2(w: &Win, tol: u8) -> bool {
+        let rl = w.rl;
         let vt = _mm256_set1_epi8(tol as i8);
-        let mut i = 0usize;
-        while n - i >= 32 {
-            // SAFETY: i + 32 <= n。
-            let (mut va, vb) = unsafe {
-                (
-                    _mm256_loadu_si256(pa.add(i) as *const __m256i),
-                    _mm256_loadu_si256(pb.add(i) as *const __m256i),
-                )
-            };
-            if let Some(m) = m {
-                // SAFETY: m は a と同じ長さ。
-                let vm = unsafe { _mm256_loadu_si256(m.as_ptr().add(i) as *const __m256i) };
-                va = _mm256_and_si256(va, vm);
+        for ty in 0..w.h {
+            let (a, b, m) = (w.row(ty), w.trow(ty), w.mrow(ty));
+            let (pa, pb) = (a.as_ptr(), b.as_ptr());
+            let mut i = 0usize;
+            while rl - i >= 32 {
+                // SAFETY: i + 32 <= rl。
+                let (mut va, vb) = unsafe {
+                    (
+                        _mm256_loadu_si256(pa.add(i) as *const __m256i),
+                        _mm256_loadu_si256(pb.add(i) as *const __m256i),
+                    )
+                };
+                if let Some(m) = m {
+                    // SAFETY: m の長さは rl。
+                    let vm = unsafe { _mm256_loadu_si256(m.as_ptr().add(i) as *const __m256i) };
+                    va = _mm256_and_si256(va, vm);
+                }
+                let d = _mm256_or_si256(_mm256_subs_epu8(va, vb), _mm256_subs_epu8(vb, va));
+                let over = _mm256_subs_epu8(d, vt);
+                if _mm256_testz_si256(over, over) == 0 {
+                    return false;
+                }
+                i += 32;
             }
-            let d = _mm256_or_si256(_mm256_subs_epu8(va, vb), _mm256_subs_epu8(vb, va));
-            let over = _mm256_subs_epu8(d, vt);
-            if _mm256_testz_si256(over, over) == 0 {
+            if !super::within_u8_scalar(&a[i..], &b[i..], m.map(|m| &m[i..]), tol) {
                 return false;
             }
-            i += 32;
         }
-        super::within_u8_scalar(&a[i..n], &b[i..n], m.map(|m| &m[i..n]), tol)
+        true
     }
 }
 
@@ -280,9 +349,7 @@ mod tests {
     use super::*;
 
     fn lcg(seed: &mut u64) -> u8 {
-        *seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
     }
 
@@ -291,51 +358,51 @@ mod tests {
         let k = Kernels::select();
         let s = Kernels::scalar();
         let mut seed = 7u64;
-        for len in [
-            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 257, 1000,
-        ] {
-            for pattern in 0..4 {
-                let mut gen_vec = |p: u32| -> Vec<u8> {
-                    (0..len)
-                        .map(|_| match p {
-                            0 => lcg(&mut seed),
-                            1 => 255,
-                            2 => lcg(&mut seed) & 1,
-                            _ => {
-                                if lcg(&mut seed) < 128 {
-                                    0
-                                } else {
-                                    255
+        for rl in [1usize, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 257] {
+            for h in [1usize, 2, 5] {
+                for pattern in 0..4 {
+                    let stride = rl + (seed as usize % 7);
+                    let mut gen_vec = |len: usize| -> Vec<u8> {
+                        (0..len)
+                            .map(|_| match pattern {
+                                0 => lcg(&mut seed),
+                                1 => 255,
+                                2 => lcg(&mut seed) & 1,
+                                _ => {
+                                    if lcg(&mut seed) < 128 {
+                                        0
+                                    } else {
+                                        255
+                                    }
                                 }
-                            }
-                        })
-                        .collect()
-                };
-                let a = gen_vec(pattern);
-                let b = gen_vec(pattern);
-                let m: Vec<u8> = (0..len)
-                    .map(|i| if i % 3 == 0 { 0 } else { 0xFF })
-                    .collect();
-                assert_eq!((k.dot_u8)(&a, &b), (s.dot_u8)(&a, &b), "dot len={len}");
-                assert_eq!(
-                    (k.sad_u8)(&a, &b, None),
-                    (s.sad_u8)(&a, &b, None),
-                    "sad len={len}"
-                );
-                assert_eq!(
-                    (k.sad_u8)(&a, &b, Some(&m)),
-                    (s.sad_u8)(&a, &b, Some(&m)),
-                    "sad mask len={len}"
-                );
-                for tol in [0u8, 1, 128, 255] {
-                    assert_eq!(
-                        (k.within_u8)(&a, &b, None, tol),
-                        (s.within_u8)(&a, &b, None, tol)
-                    );
-                    assert_eq!(
-                        (k.within_u8)(&a, &a, Some(&m), tol),
-                        (s.within_u8)(&a, &a, Some(&m), tol)
-                    );
+                            })
+                            .collect()
+                    };
+                    let img = gen_vec((h - 1) * stride + rl);
+                    let tpl = gen_vec(h * rl);
+                    let mask: Vec<u8> = (0..h * rl).map(|i| if i % 3 == 0 { 0 } else { 0xFF }).collect();
+                    for m in [None, Some(&mask[..])] {
+                        let w = Win {
+                            img: &img,
+                            stride,
+                            tpl: &tpl,
+                            mask: m,
+                            rl,
+                            h,
+                        };
+                        assert_eq!((k.dot_win)(&w), (s.dot_win)(&w), "dot rl={rl} h={h}");
+                        for limit in [0u64, 1000, u64::MAX] {
+                            assert_eq!((k.sad_win)(&w, limit), (s.sad_win)(&w, limit), "sad rl={rl} h={h}");
+                        }
+                        for tol in [0u8, 1, 128, 255] {
+                            assert_eq!((k.within_win)(&w, tol), (s.within_win)(&w, tol));
+                        }
+                        let same = Win { tpl: &img[..], ..w };
+                        if stride == rl {
+                            // 窓とテンプレートが同じなら、許容差 0 で一致する (マスクの外は 0 にそろえる)
+                            assert!((k.within_win)(&Win { mask: None, ..same }, 0));
+                        }
+                    }
                 }
             }
         }
@@ -345,9 +412,17 @@ mod tests {
     fn dot_folds_before_lane_overflow() {
         // 8,192 回 (262,144 要素) を超える長さで、全 255 の積和を確かめる
         let k = Kernels::select();
-        for len in [262_144usize, 262_144 + 32, 600_000] {
-            let a = vec![255u8; len];
-            assert_eq!((k.dot_u8)(&a, &a), 65_025 * len as u64);
+        for (rl, h) in [(262_144usize, 1usize), (262_176, 1), (300_000, 2), (40, 20_000)] {
+            let a = vec![255u8; rl * h];
+            let w = Win {
+                img: &a,
+                stride: rl,
+                tpl: &a,
+                mask: None,
+                rl,
+                h,
+            };
+            assert_eq!((k.dot_win)(&w), 65_025 * (rl * h) as u64);
         }
     }
 }

@@ -352,9 +352,9 @@ fn float_median(img: &Image, c: usize) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
-    let k = values.len() / 2;
-    let (below, &mut upper, _) = values.select_nth_unstable_by(k, f32::total_cmp);
-    if !values.len().is_multiple_of(2) {
+    let len = values.len();
+    let (below, &mut upper, _) = values.select_nth_unstable_by(len / 2, f32::total_cmp);
+    if !len.is_multiple_of(2) {
         return upper as f64;
     }
     let lower = below.iter().copied().max_by(f32::total_cmp).unwrap_or(upper);

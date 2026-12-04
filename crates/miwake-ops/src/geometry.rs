@@ -6,7 +6,7 @@
 use miwake_core::{Error, Image, ImageBuf, Rect, Result, SampleType};
 use rayon::prelude::*;
 
-use crate::pixel::{self, IntSample, Sample};
+use crate::pixel::{self, IntSample};
 
 /// [`pad`] の余白の埋め方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -326,8 +326,9 @@ fn rotate_half(img: &Image) -> Image {
 /// 画素の順を逆にして写す。
 fn reverse_pixels(src: &[u8], out: &mut [u8], bpp: usize) {
     fn go<const N: usize>(src: &[u8], out: &mut [u8]) {
-        for (o, s) in out.chunks_exact_mut(N).zip(src.chunks_exact(N).rev()) {
-            o.copy_from_slice(s);
+        let (src, _) = src.as_chunks::<N>();
+        for (o, s) in out.as_chunks_mut::<N>().0.iter_mut().zip(src.iter().rev()) {
+            *o = *s;
         }
     }
     match bpp {

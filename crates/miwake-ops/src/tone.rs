@@ -56,7 +56,7 @@ pub fn levels(img: &Image, p: &Levels, ch: Channels) -> Result<Image> {
 }
 
 /// レベル補正の式を作る。
-fn levels_curve(p: &Levels) -> Result<impl Fn(f64) -> f64 + Sync + Send + Copy> {
+fn levels_curve(p: &Levels) -> Result<impl Fn(f64) -> f64 + Sync + Send + Copy + use<>> {
     let Levels {
         black,
         white,

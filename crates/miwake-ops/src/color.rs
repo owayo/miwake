@@ -533,7 +533,8 @@ mod tests {
             // 素朴な式と比べる
             let src = bytes(&rgb);
             let got = bytes(&a);
-            for (p, g) in src.chunks_exact(4).zip(got.chunks_exact(2)) {
+            let pairs = src.as_chunks::<4>().0.iter().zip(got.as_chunks::<2>().0);
+            for (p, g) in pairs {
                 let (r, gg, b) = (p[0] as u32, p[1] as u32, p[2] as u32);
                 let want = match w {
                     GrayWeights::Bt601 => (r * 4899 + gg * 9617 + b * 1868 + 8192) >> 14,

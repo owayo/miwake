@@ -1,0 +1,370 @@
+//! JPEG (zune-jpeg で読み、jpeg-encoder で書く)。
+
+use std::sync::Arc;
+
+use jpeg_encoder::{Encoder, EncodingError, ImageBuffer, JpegColorType, rgb_to_ycbcr};
+use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::errors::DecodeErrors;
+
+use crate::{DecodeOptions, EncodeOptions, FileFormat, ImageInfo, check_limits, exif};
+
+/// JPEG の幅と高さの最大。
+const MAX_SIDE: usize = u16::MAX as usize;
+
+/// 書き出しの品質の既定。
+const DEFAULT_QUALITY: u8 = 90;
+
+/// zune-jpeg の復号器を作る。壊れたデータはエラーにする (strict)。
+fn decoder(
+    bytes: &[u8],
+    out: ColorSpace,
+    max_width: usize,
+    max_height: usize,
+) -> JpegDecoder<ZCursor<&[u8]>> {
+    let options = DecoderOptions::default()
+        .set_max_width(max_width)
+        .set_max_height(max_height)
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(out);
+    JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+}
+
+/// ヘッダ (最初の SOS まで) から読んだ情報。
+struct Head {
+    width: u32,
+    height: u32,
+    input: ColorSpace,
+    icc: Option<Vec<u8>>,
+    orientation: u8,
+}
+
+/// ヘッダを読む。大きさの上限は JPEG の最大 (65535) にしておき、miwake の上限は呼び出し側で確かめる。
+fn read_head(bytes: &[u8]) -> Result<Head> {
+    let mut d = decoder(bytes, ColorSpace::RGB, MAX_SIDE, MAX_SIDE);
+    d.decode_headers().map_err(decode_error)?;
+    let info = d
+        .info()
+        .ok_or_else(|| Error::decode("JPEG has no frame header"))?;
+    let input = d
+        .input_colorspace()
+        .ok_or_else(|| Error::decode("JPEG has no frame header"))?;
+    Ok(Head {
+        width: u32::from(info.width),
+        height: u32::from(info.height),
+        input,
+        icc: d.icc_profile(),
+        orientation: d.exif().map_or(1, |e| exif::orientation(e)),
+    })
+}
+
+/// 復号の段取り。
+struct Plan {
+    /// zune-jpeg に出させる色空間。
+    output: ColorSpace,
+    /// 返す画像の並び。
+    layout: Layout,
+    /// RGB で復号してから輝度にするかどうか (RGB・CMYK・YCCK をグレーで読むとき)。
+    to_gray: bool,
+    /// ICC プロファイルを残すかどうか。色を変換したとき (CMYK から RGB、色からグレー) は、
+    /// 元のプロファイルが画素を表さなくなるので捨てる。
+    keep_icc: bool,
+}
+
+/// 入力の色空間と `gray` の指定から段取りを決める。
+fn plan(input: ColorSpace, gray: bool) -> Result<Plan> {
+    let layout = if gray { Layout::Gray } else { Layout::Rgb };
+    match input {
+        ColorSpace::Luma => Ok(Plan {
+            output: ColorSpace::Luma,
+            layout: Layout::Gray,
+            to_gray: false,
+            keep_icc: true,
+        }),
+        // 輝度だけを復号する (色差は捨てる)
+        ColorSpace::YCbCr if gray => Ok(Plan {
+            output: ColorSpace::Luma,
+            layout: Layout::Gray,
+            to_gray: false,
+            keep_icc: false,
+        }),
+        ColorSpace::YCbCr | ColorSpace::RGB => Ok(Plan {
+            output: ColorSpace::RGB,
+            layout,
+            to_gray: gray,
+            keep_icc: !gray,
+        }),
+        ColorSpace::CMYK | ColorSpace::YCCK => Ok(Plan {
+            output: ColorSpace::RGB,
+            layout,
+            to_gray: gray,
+            keep_icc: false,
+        }),
+        other => Err(Error::unsupported(format!(
+            "JPEG color space {other:?} is not supported"
+        ))),
+    }
+}
+
+/// ヘッダを読む。
+pub(crate) fn probe(bytes: &[u8]) -> Result<ImageInfo> {
+    let head = read_head(bytes)?;
+    let plan = plan(head.input, false)?;
+    Ok(ImageInfo {
+        width: head.width,
+        height: head.height,
+        format: FileFormat::Jpeg,
+        sample: SampleType::U8,
+        layout: plan.layout,
+        orientation: head.orientation,
+        has_icc: plan.keep_icc && head.icc.is_some(),
+    })
+}
+
+/// 読み込む。
+pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<(Image, u8)> {
+    let head = read_head(bytes)?;
+    let (width, height) = (head.width, head.height);
+    check_limits(width, height, opts)?;
+    if !has_eoi(bytes) {
+        return Err(Error::decode("JPEG is truncated (no EOI marker)"));
+    }
+    let plan = plan(head.input, opts.gray)?;
+    // 2 度目は大きさの上限をこの画像の大きさにする
+    let mut d = decoder(bytes, plan.output, width as usize, height as usize);
+    d.decode_headers().map_err(decode_error)?;
+    let size = d
+        .output_buffer_size()
+        .ok_or_else(|| Error::decode("JPEG has no frame header"))?;
+    let image = if plan.to_gray {
+        let mut rgb = vec![0u8; size];
+        d.decode_into(&mut rgb).map_err(decode_error)?;
+        let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::U8, Layout::Gray))?;
+        if buf.data().len() * 3 != size {
+            return Err(Error::internal("JPEG output buffer size mismatch"));
+        }
+        for (g, p) in buf.data_mut().iter_mut().zip(rgb.chunks_exact(3)) {
+            *g = luma(p[0], p[1], p[2]);
+        }
+        buf.into_image()
+    } else {
+        let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::U8, plan.layout))?;
+        if buf.data().len() != size {
+            return Err(Error::internal("JPEG output buffer size mismatch"));
+        }
+        d.decode_into(buf.data_mut()).map_err(decode_error)?;
+        buf.into_image()
+    };
+    let icc = if plan.keep_icc {
+        head.icc.map(Arc::from)
+    } else {
+        None
+    };
+    Ok((image.with_icc_profile(icc), head.orientation))
+}
+
+/// BT.601 の輝度 (JPEG の Y と同じ係数)。
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((19595 * r as u32 + 38470 * g as u32 + 7471 * b as u32 + 32768) >> 16) as u8
+}
+
+/// マーカーをたどり、EOI (FFD9) まであるかを確かめる。
+///
+/// セグメントは長さで飛ばし (EXIF のサムネイルの中の EOI を拾わないため)、
+/// SOS の後ろの符号化されたデータは、FF00 と RSTn 以外のマーカーまで読み進める。
+fn has_eoi(bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    // SOI の後ろから
+    let mut i = 2;
+    while i < n {
+        if bytes[i] != 0xFF {
+            // セグメントの間の余分なバイト
+            i += 1;
+            continue;
+        }
+        // 詰め物の FF を飛ばす
+        while i < n && bytes[i] == 0xFF {
+            i += 1;
+        }
+        let Some(&marker) = bytes.get(i) else {
+            return false;
+        };
+        i += 1;
+        match marker {
+            0xD9 => return true,
+            // 長さを持たないマーカー
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+        let Some(len) = bytes.get(i..i + 2) else {
+            return false;
+        };
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        if len < 2 || i + len > n {
+            return false;
+        }
+        i += len;
+        if marker == 0xDA {
+            // 符号化されたデータ。次のマーカーの FF の位置まで進める
+            loop {
+                let Some(p) = bytes[i..].iter().position(|&b| b == 0xFF) else {
+                    return false;
+                };
+                let mut k = i + p + 1;
+                while k < n && bytes[k] == 0xFF {
+                    k += 1;
+                }
+                match bytes.get(k) {
+                    None => return false,
+                    Some(0x00 | 0xD0..=0xD7) => i = k + 1,
+                    Some(_) => {
+                        i = k - 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 書き出す。
+pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
+    if img.sample_type() != SampleType::U8 {
+        return Err(Error::unsupported(format!(
+            "JPEG can only store u8 samples (got {}); convert with depth() first",
+            img.sample_type().name()
+        )));
+    }
+    let quality = opts.quality.unwrap_or(DEFAULT_QUALITY);
+    if !(1..=100).contains(&quality) {
+        return Err(Error::invalid(format!(
+            "JPEG quality must be 1 to 100 (got {quality})"
+        )));
+    }
+    let (w, h) = (img.width(), img.height());
+    let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
+        return Err(Error::encode(format!(
+            "JPEG is limited to 65535x65535 pixels (got {w}x{h})"
+        )));
+    };
+    let layout = img.layout();
+    let rows = Rows {
+        img,
+        rgb: layout.rgb_indices(),
+        alpha: crate::convert::premultiplied_alpha(img),
+        width,
+        height,
+    };
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, quality);
+    if let Some(icc) = img.icc_profile() {
+        encoder.add_icc_profile(icc).map_err(encode_error)?;
+    }
+    encoder.encode_image(rows).map_err(encode_error)?;
+    Ok(out)
+}
+
+/// jpeg-encoder に 1 行ずつ渡すための包み。アルファは捨てる (乗算済みなら戻してから捨てる)。
+struct Rows<'a> {
+    img: &'a Image,
+    /// R、G、B の位置。グレーでは `None`。
+    rgb: Option<[usize; 3]>,
+    /// 乗算済みを戻すときのアルファの位置。
+    alpha: Option<usize>,
+    width: u16,
+    height: u16,
+}
+
+impl Rows<'_> {
+    /// 乗算済みなら非乗算に戻した値。
+    fn value(&self, px: &[u8], i: usize) -> u8 {
+        match self.alpha {
+            Some(a) => crate::convert::Sample::unpremultiply(px[i], px[a]),
+            None => px[i],
+        }
+    }
+}
+
+impl ImageBuffer for Rows<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        if self.rgb.is_some() {
+            JpegColorType::Ycbcr
+        } else {
+            JpegColorType::Luma
+        }
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row = self.img.row(u32::from(y));
+        let channels = self.img.channels();
+        match self.rgb {
+            None => {
+                for px in row.chunks_exact(channels) {
+                    buffers[0].push(self.value(px, 0));
+                }
+            }
+            Some([r, g, b]) => {
+                for px in row.chunks_exact(channels) {
+                    let (yy, cb, cr) =
+                        rgb_to_ycbcr(self.value(px, r), self.value(px, g), self.value(px, b));
+                    buffers[0].push(yy);
+                    buffers[1].push(cb);
+                    buffers[2].push(cr);
+                }
+            }
+        }
+    }
+}
+
+/// zune-jpeg のエラーを変換する。
+fn decode_error(e: DecodeErrors) -> Error {
+    match e {
+        DecodeErrors::Unsupported(_) => Error::unsupported(format!("unsupported JPEG: {e}")),
+        DecodeErrors::TooSmallOutput(..) => Error::internal(format!("JPEG decoder: {e}")),
+        _ => Error::decode(format!("invalid JPEG: {e}")),
+    }
+}
+
+/// jpeg-encoder のエラーを変換する。
+fn encode_error(e: EncodingError) -> Error {
+    Error::encode(format!("JPEG: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eoi_walk_skips_segments_and_scan_data() {
+        // APP1 の中の FFD9 は EOI ではない
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD9, 0x00, 0x00];
+        assert!(!has_eoi(&v));
+        // SOS と、FF00・RST を含む符号化されたデータ
+        v.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD3, 0x56]);
+        assert!(!has_eoi(&v));
+        v.extend_from_slice(&[0xFF, 0xFF, 0xD9]);
+        assert!(has_eoi(&v));
+        for n in 0..v.len() {
+            assert!(!has_eoi(&v[..n]));
+        }
+    }
+
+    #[test]
+    fn luma_matches_ycbcr() {
+        for &(r, g, b) in &[(0, 0, 0), (255, 255, 255), (255, 0, 0), (12, 200, 99)] {
+            assert_eq!(luma(r, g, b), rgb_to_ycbcr(r, g, b).0);
+        }
+    }
+}

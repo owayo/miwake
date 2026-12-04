@@ -185,6 +185,7 @@ impl BlockPlan {
         let kb = self.blocks.len();
         let (bw, bh) = (tw + self.span_x, th + self.span_y);
         let plane = bw * bh;
+        let tb = std::time::Instant::now();
         if kb > 0 {
             scr.bs.clear();
             scr.bs.resize(c * plane, 0.0);
@@ -203,6 +204,7 @@ impl BlockPlan {
                 );
             }
         }
+        crate::engine::PROF[3].fetch_add(tb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         out.clear();
         out.resize(tw * th, 0);
         scr.u.resize(tw, 0.0);

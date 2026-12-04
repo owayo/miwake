@@ -23,6 +23,10 @@ pub(crate) struct TStats {
     pub q_total: u64,
     /// zncc の分母のテンプレート側 `Σ_c (m Q_c - S_c²)`。
     pub dt: i128,
+    /// `dt` を `f64` にしたもの (毎回の変換を省く。値は `dt as f64` と同じ)。
+    dt_f: f64,
+    /// zncc と ccoeff の整数の計算が `i64` に収まるか。収まれば `i64` で計算する (結果は `i128` と同じ)。
+    fits64: bool,
     /// サンプルの最大値 (255 か 65535)。
     pub max: u64,
 }
@@ -36,12 +40,19 @@ impl TStats {
             dt += mi * q[k] as i128 - (s[k] as i128) * (s[k] as i128);
             q_total += q[k];
         }
+        // |A| ≤ 2·c·m²·max²、D_I ≤ c·m²·max² (窓の側は任意の値を取りうるものとして見積もる)
+        let bound = (2 * c as u128)
+            .checked_mul(m as u128 * m as u128)
+            .and_then(|v| v.checked_mul(max as u128 * max as u128));
+        let fits64 = bound.is_some_and(|b| b < (1u128 << 62));
         TStats {
             c,
             m,
             s,
             q_total,
             dt,
+            dt_f: dt as f64,
+            fits64,
             max,
         }
     }
@@ -50,13 +61,20 @@ impl TStats {
 /// zncc を整数の分子 `a` と分母の 2 つの因子から出す。窓の分散が 0 なら 0。
 ///
 /// `di` と `dt` を固定すると `a` について単調なので、`a` の上限を渡せばスコアの上限になる。
-#[inline]
+/// [`corr_score`] はこれと同じ値を返す (試験で確かめる)。
+#[cfg(test)]
 pub(crate) fn zncc_from(a: i128, di: i128, dt: i128) -> f64 {
     if di <= 0 || dt <= 0 {
         return 0.0;
     }
-    let den = ((di as f64) * (dt as f64)).sqrt();
-    (a as f64 / den).clamp(-1.0, 1.0)
+    zncc_parts(a as f64, di as f64, dt as f64)
+}
+
+/// zncc の浮動小数の部分。演算の順は固定 (掛け算 → 平方根 → 割り算 → クランプ)。
+#[inline]
+fn zncc_parts(a: f64, di: f64, dt: f64) -> f64 {
+    let den = (di * dt).sqrt();
+    (a / den).clamp(-1.0, 1.0)
 }
 
 /// ncc を積和と二乗和から出す。分母が 0 なら 0。
@@ -81,18 +99,36 @@ pub(crate) fn corr_score(
     let c = t.c;
     match metric {
         Metric::Zncc | Metric::Ccoeff => {
-            let m = t.m as i128;
-            let mut a = m * p as i128;
-            let mut di = 0i128;
-            for k in 0..c {
-                let sk = s[k] as i128;
-                a -= sk * t.s[k] as i128;
-                di += m * q[k] as i128 - sk * sk;
-            }
-            if metric == Metric::Zncc {
-                zncc_from(a, di, t.dt)
+            // 整数の値は i64 でも i128 でも同じで、f64 への変換も同じ値になる
+            let (a, di_pos, di) = if t.fits64 {
+                let m = t.m as i64;
+                let mut a = m * p as i64;
+                let mut di = 0i64;
+                for k in 0..c {
+                    let sk = s[k] as i64;
+                    a -= sk * t.s[k] as i64;
+                    di += m * q[k] as i64 - sk * sk;
+                }
+                (a as f64, di > 0, di as f64)
             } else {
-                a as f64 / t.m as f64
+                let m = t.m as i128;
+                let mut a = m * p as i128;
+                let mut di = 0i128;
+                for k in 0..c {
+                    let sk = s[k] as i128;
+                    a -= sk * t.s[k] as i128;
+                    di += m * q[k] as i128 - sk * sk;
+                }
+                (a as f64, di > 0, di as f64)
+            };
+            if metric == Metric::Zncc {
+                if !di_pos || t.dt <= 0 {
+                    0.0
+                } else {
+                    zncc_parts(a, di, t.dt_f)
+                }
+            } else {
+                a / t.m as f64
             }
         }
         Metric::Ncc => ncc_from(p, q[..c].iter().sum(), t.q_total),
@@ -277,6 +313,47 @@ mod tests {
             let s = zncc_from(a, di, dt);
             assert!(s >= prev);
             prev = s;
+        }
+    }
+
+    /// i64 の速い経路が、i128 の定義 (`zncc_from`) と同じビット列を返す。
+    #[test]
+    fn fast_path_matches_i128_definition() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..20_000 {
+            let c = 1 + next(3) as usize;
+            let m = 1 + next(5000);
+            let max = if next(2) == 0 { 255 } else { 65_535 };
+            let mut ts = [0u64; MAX_C];
+            let mut tq = [0u64; MAX_C];
+            let mut s = [0u64; MAX_C];
+            let mut q = [0u64; MAX_C];
+            for k in 0..c {
+                // 和と二乗和が実際に取りうる組 (二乗和 ≥ 和² / m) を作る
+                ts[k] = next(max * m + 1);
+                tq[k] = ts[k] * ts[k] / m + next(max * ts[k] + 1);
+                s[k] = next(max * m + 1);
+                q[k] = s[k] * s[k] / m + next(max * s[k] + 1);
+            }
+            let t = TStats::new(c, m, ts, tq, max);
+            let p = next(max * max * m * c as u64 + 1);
+            let (mi, mut a, mut di) = (m as i128, 0i128, 0i128);
+            a += mi * p as i128;
+            for k in 0..c {
+                a -= s[k] as i128 * ts[k] as i128;
+                di += mi * q[k] as i128 - (s[k] as i128) * (s[k] as i128);
+            }
+            let want = zncc_from(a, di, t.dt);
+            let got = corr_score(Metric::Zncc, p, &s, &q, &t);
+            assert_eq!(got.to_bits(), want.to_bits(), "c={c} m={m} p={p}");
+            let got = corr_score(Metric::Ccoeff, p, &s, &q, &t);
+            assert_eq!(got.to_bits(), (a as f64 / m as f64).to_bits());
         }
     }
 }

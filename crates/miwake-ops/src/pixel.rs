@@ -1,5 +1,7 @@
 //! 操作が共通に使う下回り。サンプルの型ごとの読み書き、丸め、色の解釈、行の束ごとの並列化。
 
+use std::sync::OnceLock;
+
 use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
 use rayon::prelude::*;
 
@@ -107,6 +109,28 @@ pub(crate) trait Sample: bytemuck::Pod + Send + Sync {
     fn from_unit(v: f64) -> Self;
     /// 正規化した値 `v` を書いたとき 0 になるかどうか。
     fn stores_zero(v: f64) -> bool;
+    /// sRGB で符号化した値として読み、リニアにする (整数は表を引く)。
+    fn to_linear(self) -> f64;
+}
+
+/// `u8` の値ごとの、sRGB からリニアにした値。
+fn linear_table_u8() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=255u32)
+            .map(|v| srgb_to_linear(v as f64 / 255.0) as f32)
+            .collect()
+    })
+}
+
+/// `u16` の値ごとの、sRGB からリニアにした値。
+fn linear_table_u16() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=65535u32)
+            .map(|v| srgb_to_linear(v as f64 / 65535.0) as f32)
+            .collect()
+    })
 }
 
 /// 整数のサンプルの型 (`u8`/`u16`)。
@@ -131,6 +155,10 @@ impl Sample for u8 {
     #[inline]
     fn stores_zero(v: f64) -> bool {
         quantize(v, 255) == 0
+    }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        linear_table_u8()[self as usize] as f64
     }
 }
 
@@ -159,6 +187,10 @@ impl Sample for u16 {
     fn stores_zero(v: f64) -> bool {
         quantize(v, 65535) == 0
     }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        linear_table_u16()[self as usize] as f64
+    }
 }
 
 impl IntSample for u16 {
@@ -186,6 +218,10 @@ impl Sample for f32 {
     fn stores_zero(v: f64) -> bool {
         // 負のアルファは 0 とみなす
         v.is_nan() || v <= 0.0
+    }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        srgb_to_linear(self as f64)
     }
 }
 
@@ -232,12 +268,16 @@ pub(crate) fn decode_pixel(bytes: &[u8], sample: SampleType) -> Vec<f64> {
     match sample {
         SampleType::U8 => bytes.iter().map(|&v| v.unit()).collect(),
         SampleType::U16 => bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_ne_bytes([b[0], b[1]]).unit())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_ne_bytes(b).unit())
             .collect(),
         SampleType::F32 => bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]).unit())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_ne_bytes(b).unit())
             .collect(),
     }
 }

@@ -9,7 +9,7 @@ use miwake_core::{Cancel, Error, Image, Result, SampleType, parallel};
 use rayon::prelude::*;
 
 use crate::bound::{BlockPlan, BoundScratch};
-use crate::kernels::{self, Kernels};
+use crate::kernels::{self, Kernels, Win};
 use crate::metric::Metric;
 use crate::prep::Prepared;
 use crate::reference;
@@ -19,6 +19,9 @@ use crate::window::{IntSample, WindowSums};
 
 const TILE_W: usize = 256;
 const TILE_H: usize = 32;
+
+#[doc(hidden)]
+pub static PROF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// 取り出し方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,49 +255,83 @@ impl<'a> Sink<'a> {
     }
 }
 
-/// 整数のサンプルに対するカーネルの呼び分け。
+/// 整数のサンプルに対する、窓全体のカーネルの呼び分け。`x0` は窓の左上の要素の位置。
 trait Elem: IntSample {
-    fn tpl(prep: &Prepared) -> &[Self];
-    fn dot(k: &Kernels, a: &[Self], b: &[Self]) -> u64;
-    fn sad(k: &Kernels, a: &[Self], b: &[Self], m: Option<&[u8]>) -> u64;
-    fn within(k: &Kernels, a: &[Self], b: &[Self], m: Option<&[u8]>, tol: u64) -> bool;
+    /// 積和 `Σ I·T`。
+    fn dot_win(job: &Job, x0: usize, y: usize) -> u64;
+    /// 差の絶対値の和。途中で `limit` を超えたら `None`。
+    fn sad_win(job: &Job, x0: usize, y: usize, limit: u64) -> Option<u64>;
+    /// すべての要素で差が許容差以内か。
+    fn within_win(job: &Job, x0: usize, y: usize) -> bool;
+}
+
+/// `u8` の画像の窓。
+#[inline]
+fn win_u8<'a>(job: &'a Job<'_>, x0: usize, y: usize) -> Win<'a> {
+    let prep = job.prep;
+    let (buf, off, stride) = job.img.raw();
+    let rl = prep.row_len();
+    let start = off + y * stride + x0;
+    Win {
+        img: &buf[start..start + (prep.h - 1) * stride + rl],
+        stride,
+        tpl: &prep.t8,
+        mask: prep.bmask.as_deref(),
+        rl,
+        h: prep.h,
+    }
 }
 
 impl Elem for u8 {
     #[inline]
-    fn tpl(prep: &Prepared) -> &[u8] {
-        &prep.t8
+    fn dot_win(job: &Job, x0: usize, y: usize) -> u64 {
+        (job.kernels.dot_win)(&win_u8(job, x0, y))
     }
     #[inline]
-    fn dot(k: &Kernels, a: &[u8], b: &[u8]) -> u64 {
-        (k.dot_u8)(a, b)
+    fn sad_win(job: &Job, x0: usize, y: usize, limit: u64) -> Option<u64> {
+        (job.kernels.sad_win)(&win_u8(job, x0, y), limit)
     }
     #[inline]
-    fn sad(k: &Kernels, a: &[u8], b: &[u8], m: Option<&[u8]>) -> u64 {
-        (k.sad_u8)(a, b, m)
-    }
-    #[inline]
-    fn within(k: &Kernels, a: &[u8], b: &[u8], m: Option<&[u8]>, tol: u64) -> bool {
-        (k.within_u8)(a, b, m, tol.min(255) as u8)
+    fn within_win(job: &Job, x0: usize, y: usize) -> bool {
+        (job.kernels.within_win)(&win_u8(job, x0, y), job.prep.tol_int.min(255) as u8)
     }
 }
 
 impl Elem for u16 {
-    #[inline]
-    fn tpl(prep: &Prepared) -> &[u16] {
-        &prep.t16
+    fn dot_win(job: &Job, x0: usize, y: usize) -> u64 {
+        let p = job.prep;
+        let rl = p.row_len();
+        (0..p.h)
+            .map(|ty| kernels::dot_u16(&job.img.row_u16((y + ty) as u32)[x0..x0 + rl], &p.t16[ty * rl..(ty + 1) * rl]))
+            .sum()
     }
-    #[inline]
-    fn dot(_: &Kernels, a: &[u16], b: &[u16]) -> u64 {
-        kernels::dot_u16(a, b)
+
+    fn sad_win(job: &Job, x0: usize, y: usize, limit: u64) -> Option<u64> {
+        let p = job.prep;
+        let rl = p.row_len();
+        let mut sad = 0u64;
+        for ty in 0..p.h {
+            let m = p.bmask.as_deref().map(|m| &m[ty * rl..(ty + 1) * rl]);
+            sad += kernels::sad_u16(&job.img.row_u16((y + ty) as u32)[x0..x0 + rl], &p.t16[ty * rl..(ty + 1) * rl], m);
+            if sad > limit {
+                return None;
+            }
+        }
+        Some(sad)
     }
-    #[inline]
-    fn sad(_: &Kernels, a: &[u16], b: &[u16], m: Option<&[u8]>) -> u64 {
-        kernels::sad_u16(a, b, m)
-    }
-    #[inline]
-    fn within(_: &Kernels, a: &[u16], b: &[u16], m: Option<&[u8]>, tol: u64) -> bool {
-        kernels::within_u16(a, b, m, tol)
+
+    fn within_win(job: &Job, x0: usize, y: usize) -> bool {
+        let p = job.prep;
+        let rl = p.row_len();
+        (0..p.h).all(|ty| {
+            let m = p.bmask.as_deref().map(|m| &m[ty * rl..(ty + 1) * rl]);
+            kernels::within_u16(
+                &job.img.row_u16((y + ty) as u32)[x0..x0 + rl],
+                &p.t16[ty * rl..(ty + 1) * rl],
+                m,
+                p.tol_int,
+            )
+        })
     }
 }
 
@@ -309,45 +346,13 @@ fn eval_int<S: Elem>(
     sad_limit: u64,
 ) -> Option<f64> {
     let prep = job.prep;
-    let rl = prep.row_len();
-    let tpl = S::tpl(prep);
     let x0 = x * prep.cpp;
-    let mask_row = |ty: usize| prep.bmask.as_deref().map(|m| &m[ty * rl..(ty + 1) * rl]);
     match job.metric {
         Metric::Sad | Metric::SadNormed => {
-            let mut sad = 0u64;
-            for ty in 0..prep.h {
-                let a = &S::row(job.img, y + ty)[x0..x0 + rl];
-                sad += S::sad(&job.kernels, a, &tpl[ty * rl..(ty + 1) * rl], mask_row(ty));
-                if sad > sad_limit {
-                    return None;
-                }
-            }
-            Some(sad_score(job.metric, sad, &prep.ts))
+            S::sad_win(job, x0, y, sad_limit).map(|sad| sad_score(job.metric, sad, &prep.ts))
         }
-        Metric::Exact => {
-            for ty in 0..prep.h {
-                let a = &S::row(job.img, y + ty)[x0..x0 + rl];
-                if !S::within(
-                    &job.kernels,
-                    a,
-                    &tpl[ty * rl..(ty + 1) * rl],
-                    mask_row(ty),
-                    prep.tol_int,
-                ) {
-                    return Some(0.0);
-                }
-            }
-            Some(1.0)
-        }
-        _ => {
-            let mut p = 0u64;
-            for ty in 0..prep.h {
-                let a = &S::row(job.img, y + ty)[x0..x0 + rl];
-                p += S::dot(&job.kernels, a, &tpl[ty * rl..(ty + 1) * rl]);
-            }
-            Some(corr_score(job.metric, p, s, q, &prep.ts))
-        }
+        Metric::Exact => Some(if S::within_win(job, x0, y) { 1.0 } else { 0.0 }),
+        _ => Some(corr_score(job.metric, S::dot_win(job, x0, y), s, q, &prep.ts)),
     }
 }
 
@@ -388,9 +393,11 @@ fn tile_int<S: Elem>(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> 
         ..Counts::default()
     };
     let mut sink = Sink::new(job, bar, t);
+    let t0 = Instant::now();
     if corr && job.route != Route::Reference {
         scr.sums.compute::<S>(job.img, prep, xs, ys, tw, th);
     }
+    PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let zero = [0u64; MAX_C];
     match job.route {
         Route::Reference => {
@@ -439,6 +446,7 @@ fn tile_int<S: Elem>(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> 
         }
         Route::Pruned => {
             let plan = job.plan.expect("pruned route needs a block plan");
+            let t1 = Instant::now();
             plan.tile_p_hi(
                 job.img,
                 prep,
@@ -450,6 +458,8 @@ fn tile_int<S: Elem>(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> 
                 &mut scr.bound,
                 &mut scr.p_hi,
             );
+            PROF[1].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let t2 = Instant::now();
             counts.bounded = n as u64;
             scr.surv.clear();
             let b0 = bar.load();
@@ -463,6 +473,7 @@ fn tile_int<S: Elem>(job: &Job, bar: &AtomicKey, scr: &mut Scratch, t: Tile) -> 
                     scr.surv.push((key_hi, i as u32));
                 }
             }
+            PROF[2].fetch_add(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if job.mode == Mode::Best {
                 // 上界の大きい順に評価すると、暫定の最良が早く上がる
                 scr.surv

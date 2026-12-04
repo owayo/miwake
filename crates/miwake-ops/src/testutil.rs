@@ -106,6 +106,13 @@ pub(crate) fn values_f32(img: &Image) -> Vec<f32> {
         .collect()
 }
 
+/// 全画素 (行を詰めた並び) `values` が、どれも `px` と等しいかどうか。
+pub(crate) fn every_pixel_is<T: PartialEq>(values: &[T], px: &[T]) -> bool {
+    !px.is_empty()
+        && values.len().is_multiple_of(px.len())
+        && values.chunks_exact(px.len()).all(|p| p == px)
+}
+
 /// 試験用の、値がよく散らばった `u8` の画像。
 pub(crate) fn noise_u8(width: u32, height: u32, layout: Layout, seed: u32) -> Image {
     Image::from_fn_u8(width, height, layout, |x, y, c| {
