@@ -111,6 +111,90 @@ fn cut(img: &Image, rect: Rect, rng: &mut Rng, noise: usize) -> Image {
     Image::from_packed(t.width(), t.height(), t.format(), &bytes).unwrap()
 }
 
+#[test]
+fn score_map_with_color_runs_matches_direct_in_every_pixel() {
+    for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Bgra] {
+        // Vary alpha independently. Compare both signed changes in each channel
+        // across nonzero ROI origins, tile boundaries, and short right-hand tails.
+        let image = Image::from_fn_u8(350, 44, layout, |x, y, c| {
+            if Some(c) == layout.alpha_index() {
+                return (x ^ y) as u8;
+            }
+            ((x / 17 * 73 + y % 9 * 131 + c as u32 * 191) % 256) as u8
+        })
+        .unwrap();
+        let template = image.crop(Rect::new(21, 3, 32, 12)).unwrap();
+        for width in [288, 302, 319] {
+            let opts = MatchOptions {
+                roi: Some(Rect::new(5, 4, width, 32)),
+                mask: MaskMode::Off,
+                ..MatchOptions::default()
+            };
+            let prepared = Prepared::new(
+                &image,
+                &template,
+                &opts.mask,
+                opts.metric,
+                0.0,
+                Stop::default(),
+            )
+            .unwrap();
+            let edges = edge_map::TemplateEdges::new(&prepared, Stop::default())
+                .unwrap()
+                .expect("sparse template");
+            assert!(
+                edge_map::TileEdges::new(&edges, &image, 5, 4, 256, 8, Stop::default())
+                    .unwrap()
+                    .is_some()
+            );
+            for metric in Metric::ALL.into_iter().filter(|m| m.is_correlation()) {
+                let auto = MatchOptions {
+                    metric,
+                    ..opts.clone()
+                };
+                let direct = MatchOptions {
+                    path: Path::Direct,
+                    ..auto.clone()
+                };
+                let expected = score_map(&image, &template, &direct).unwrap();
+                let actual = score_map(&image, &template, &auto).unwrap();
+                assert_eq!(
+                    actual.to_packed_vec(),
+                    expected.to_packed_vec(),
+                    "{layout:?} {width} {metric:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn score_map_recovers_large_unsigned_dot_products() {
+    // Even the darkest window has a dot product above i32::MAX.
+    let image = Image::from_fn_u8(156, 131, Layout::Rgb, |x, y, c| {
+        224 + ((x / 20 + y + c as u32) % 32) as u8
+    })
+    .unwrap();
+    let template = image.crop(Rect::new(13, 2, 128, 128)).unwrap();
+    let opts = MatchOptions {
+        metric: Metric::Zncc,
+        ..MatchOptions::default()
+    };
+    let expected = score_map(
+        &image,
+        &template,
+        &MatchOptions {
+            path: Path::Direct,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        score_map(&image, &template, &opts).unwrap().to_packed_vec(),
+        expected.to_packed_vec()
+    );
+}
+
 type Hit = (u32, u32, u64, u32);
 
 fn hits(ms: &[Match]) -> Vec<Hit> {
@@ -1448,6 +1532,7 @@ fn every_stage_checks_for_a_stop() {
             }
             for (s, kind) in [(stop, ErrorKind::Cancelled), (late, ErrorKind::TimeLimit)] {
                 let job = Job {
+                    map_edges: None,
                     img: &img,
                     prep: &prep,
                     metric: Metric::Zncc,

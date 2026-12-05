@@ -8,6 +8,7 @@ use miwake_core::{Image, ImageBuf, Layout, PixelFormat, Result, SampleType, para
 use rayon::prelude::*;
 
 use crate::bound::{BlockPlan, BoundScratch};
+use crate::edge_map::{TemplateEdges, TileEdges};
 use crate::kernels::{self, Kernels, Win};
 use crate::metric::Metric;
 use crate::prep::Prepared;
@@ -45,6 +46,7 @@ pub(crate) enum Route {
 }
 
 pub(crate) struct Job<'a> {
+    pub map_edges: Option<&'a TemplateEdges>,
     pub img: &'a Image,
     pub prep: &'a Prepared,
     pub metric: Metric,
@@ -644,6 +646,10 @@ fn tile_int<S: Elem>(
         ..Counts::default()
     };
     let mut sink = Sink::new(job, bar, t, part);
+    let mut edges = match job.map_edges {
+        Some(template) => TileEdges::new(template, job.img, xs, ys, tw, th, job.stop)?,
+        None => None,
+    };
     let plan = match job.route {
         Route::Pruned => Some(job.plan.expect("pruned route needs a block plan")),
         _ => None,
@@ -665,6 +671,20 @@ fn tile_int<S: Elem>(
         job.check()?;
         if need_sums {
             scr.sums.row::<S>(job.img, prep, y);
+        }
+        if let Some(tile) = &mut edges {
+            let first = S::dot_win(job, xs * prep.cpp, y) as u32;
+            let next = S::dot_win(job, (xs + 1) * prep.cpp, y) as u32;
+            for (xx, &p) in tile.dots(yy, tw, first, next).iter().enumerate() {
+                let (s, q) = scr.sums.at(c, xx);
+                sink.put(
+                    xs + xx,
+                    y,
+                    corr_score(job.metric, u64::from(p), &s, q, &prep.ts),
+                );
+            }
+            counts.evaluated += tw as u64;
+            continue;
         }
         match job.route {
             Route::Reference => {

@@ -23,6 +23,7 @@
 
 mod bound;
 mod cache;
+mod edge_map;
 mod engine;
 mod kernels;
 mod metric;
@@ -512,7 +513,13 @@ fn search(
         None
     };
     let kernels = Kernels::select();
+    let edges = if mode == Mode::Map && opts.path == Path::Auto && opts.metric.is_correlation() {
+        edge_map::TemplateEdges::new(prep, stop)?
+    } else {
+        None
+    };
     let job = Job {
+        map_edges: edges.as_ref(),
         img: &area,
         prep,
         metric: opts.metric,
