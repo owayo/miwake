@@ -4,12 +4,8 @@ use crate::diagnostics::{Binarization, BinarizeMethod, Inversion};
 use crate::plane::Plane;
 
 /// Otsu のしきい値。この値以下が暗い側。
-pub(crate) fn otsu_threshold(gray: &Plane) -> u8 {
-    let mut histogram = [0u64; 256];
-    for &v in &gray.data {
-        histogram[v as usize] += 1;
-    }
-    let total = gray.data.len() as f64;
+fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
+    let total = pixels as f64;
     let mut sum_total = 0.0;
     for (i, &count) in histogram.iter().enumerate() {
         sum_total += i as f64 * count as f64;
@@ -44,10 +40,8 @@ pub(crate) fn otsu_threshold(gray: &Plane) -> u8 {
 /// 画像の大半 (6 割以上) と縁 (4 分の 3 以上) が Otsu の暗い側にあり、明るい画素が左右に広がって
 /// いない (左右の余白が高さの 2 倍より広い) か、明るい文字の行が複数あるときに反転する。灰色の紙の
 /// 暗い文字や、白い紙を囲む黒い枠は反転しない。
-pub(crate) fn invert_padded_dark_background(gray: &mut Plane) -> Inversion {
+fn invert_padded_dark_background(gray: &mut Plane, threshold: u8, dark: usize) -> Inversion {
     let (h, w) = (gray.height, gray.width);
-    let threshold = otsu_threshold(gray);
-    let dark = gray.data.iter().filter(|&&v| v <= threshold).count();
     let mut inversion = Inversion {
         threshold,
         dark_fraction: if gray.data.is_empty() {
@@ -57,7 +51,7 @@ pub(crate) fn invert_padded_dark_background(gray: &mut Plane) -> Inversion {
         },
         inverted: false,
     };
-    if (dark as f64) < gray.data.len() as f64 * 0.6 {
+    if dark == gray.data.len() || (dark as f64) < gray.data.len() as f64 * 0.6 {
         return inversion;
     }
     let mut left = w;
@@ -205,13 +199,27 @@ fn sauvola(gray: &Plane, window: usize, k: f32) -> Plane {
     Plane::from_vec(w, h, out)
 }
 
-/// 二値化する。Otsu の前景の割合が 1% 以上 60% 未満ならその結果を、それ以外は Sauvola (窓 15、
-/// k = 0.2) を使う。
-pub(crate) fn binarize_adaptive(gray: &Plane) -> (Plane, Binarization) {
-    let threshold = otsu_threshold(gray);
-    let otsu = binarize_at(gray, threshold);
-    let foreground = otsu.data.iter().filter(|&&v| v == 0).count();
-    let foreground_ratio = foreground as f32 / otsu.data.len() as f32;
+/// 暗い背景の反転判定と二値化で、画素のヒストグラムを共用する。
+pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization) {
+    let mut histogram = [0usize; 256];
+    for &v in &gray.data {
+        histogram[v as usize] += 1;
+    }
+    let pixels = gray.data.len();
+    let split = |bins: &[usize; 256]| {
+        let threshold = otsu_threshold(bins, pixels);
+        (
+            threshold,
+            bins[..=usize::from(threshold)].iter().sum::<usize>(),
+        )
+    };
+    let (mut threshold, mut foreground) = split(&histogram);
+    let inversion = invert_padded_dark_background(gray, threshold, foreground);
+    if inversion.inverted {
+        histogram.reverse();
+        (threshold, foreground) = split(&histogram);
+    }
+    let foreground_ratio = foreground as f32 / pixels as f32;
     let sauvola_needed = !(0.01..0.60).contains(&foreground_ratio);
     let binarization = Binarization {
         threshold,
@@ -222,11 +230,19 @@ pub(crate) fn binarize_adaptive(gray: &Plane) -> (Plane, Binarization) {
             BinarizeMethod::Otsu
         },
     };
-    if sauvola_needed {
-        (sauvola(gray, 15, 0.2), binarization)
+    let binary = if !sauvola_needed {
+        binarize_at(gray, threshold)
+    } else if gray
+        .data
+        .first()
+        .is_some_and(|&v| histogram[v as usize] == pixels)
+    {
+        // 単色なら局所窓の分散は 0。どの画素も Sauvola のしきい値 (平均 × 0.8) を下回らない。
+        Plane::from_vec(gray.width, gray.height, vec![255; pixels])
     } else {
-        (otsu, binarization)
-    }
+        sauvola(gray, 15, 0.2)
+    };
+    (inversion, binary, binarization)
 }
 
 #[cfg(test)]
@@ -246,10 +262,21 @@ mod tests {
 
     #[test]
     fn otsu_splits_two_levels_at_the_darker_one() {
-        let p = plane(10, 4, |x, _| if x < 3 { 40 } else { 200 });
-        assert_eq!(otsu_threshold(&p), 40);
-        // 1 色だけなら 0
-        assert_eq!(otsu_threshold(&plane(3, 3, |_, _| 77)), 0);
+        let mut p = plane(10, 4, |x, _| if x < 3 { 40 } else { 200 });
+        assert_eq!(binarize_page(&mut p).0.threshold, 40);
+    }
+
+    #[test]
+    fn uniform_pages_match_sauvola_at_every_intensity() {
+        for value in 0..=255 {
+            let mut p = plane(17, 16, |_, _| value);
+            let reference = sauvola(&p, 15, 0.2);
+            let (inversion, binary, b) = binarize_page(&mut p);
+            assert_eq!(inversion.threshold, 0);
+            assert!(!inversion.inverted);
+            assert_eq!(b.method, BinarizeMethod::Sauvola);
+            assert_eq!(binary, reference);
+        }
     }
 
     #[test]
@@ -261,11 +288,11 @@ mod tests {
                 24
             }
         });
-        let inversion = invert_padded_dark_background(&mut gray);
+        let (inversion, binary, b) = binarize_page(&mut gray);
         assert!(inversion.inverted);
         assert_eq!(gray.at(0, 0), 231);
         assert_eq!(gray.at(12, 10), 25);
-        let (binary, b) = binarize_adaptive(&gray);
+        assert_eq!((inversion.threshold, b.threshold), (24, 25));
         assert_eq!(b.method, BinarizeMethod::Otsu);
         assert_eq!(binary.at(0, 0), 255);
         assert_eq!(binary.at(12, 10), 0);
@@ -281,7 +308,7 @@ mod tests {
             }
         });
         let original = gray.clone();
-        assert!(!invert_padded_dark_background(&mut gray).inverted);
+        assert!(!binarize_page(&mut gray).0.inverted);
         assert_eq!(gray, original);
     }
 
@@ -301,8 +328,8 @@ mod tests {
 
     #[test]
     fn sparse_ink_falls_back_to_sauvola() {
-        let p = plane(200, 100, |x, y| if x == 50 && y == 50 { 0 } else { 255 });
-        let (binary, b) = binarize_adaptive(&p);
+        let mut p = plane(200, 100, |x, y| if x == 50 && y == 50 { 0 } else { 255 });
+        let (_, binary, b) = binarize_page(&mut p);
         assert_eq!(b.method, BinarizeMethod::Sauvola);
         assert!(b.foreground_ratio < 0.01);
         assert_eq!(binary.at(50, 50), 0);

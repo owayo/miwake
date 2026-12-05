@@ -6,7 +6,7 @@ use std::path::Path;
 use miwake_core::{Error, Execution, Image, Result, parallel};
 use miwake_nn::{ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor};
 
-use crate::binarize::{binarize_adaptive, invert_padded_dark_background};
+use crate::binarize::binarize_page;
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
@@ -408,8 +408,7 @@ struct Page {
 fn analyze(image: &Image, ruby_separation: bool, record: bool) -> Result<Page> {
     let mut gray = to_gray(image);
     let original = record.then(|| gray.clone());
-    let inversion = invert_padded_dark_background(&mut gray);
-    let (binary, binarization) = binarize_adaptive(&gray);
+    let (inversion, binary, binarization) = binarize_page(&mut gray);
     let mut lines = layout::detect_lines(&binary, ruby_separation)?;
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
     lines.candidates.retain(|c| {
