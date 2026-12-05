@@ -475,7 +475,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 |---|---|
 | `path` | 指定したファイル名 (標準入力は `-`)。 |
 | `format` | `png`、`jpeg`、`webp`、`bmp`。中身で判定する。 |
-| `width`、`height` | ファイルに書かれた大きさで、EXIF の向きを反映する前のもの。向きが 5〜8 なら、`convert` と `find` が読む画像は高さ × 幅になる。 |
+| `width`、`height` | ファイルに書かれた大きさで、EXIF の向きを反映する前のもの。向きが 5〜8 なら、`convert`・`find`・`recognize` が読む画像は高さ × 幅になる。 |
 | `layout`、`sample` | 読み込んだときのチャネルの並びとサンプルの型。 |
 | `orientation` | EXIF の向き (1〜8。無ければ 1)。 |
 | `icc` | ICC プロファイルを持つかどうか。 |
@@ -486,7 +486,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `rec.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。
+画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `rec.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。
 
 ## エラー
 

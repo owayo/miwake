@@ -475,7 +475,7 @@ With `--json`, one list with an object for each file that could be read, in the 
 |---|---|
 | `path` | The file name as given (`-` for standard input). |
 | `format` | `png`, `jpeg`, `webp` or `bmp`, decided by the contents. |
-| `width`, `height` | The size stored in the file, before the EXIF orientation is applied. With orientation 5 to 8, `convert` and `find` see an image of height × width. |
+| `width`, `height` | The size stored in the file, before the EXIF orientation is applied. With orientation 5 to 8, `convert`, `find` and `recognize` see an image of height × width. |
 | `layout`, `sample` | The channel layout and the sample type that reading the file gives. |
 | `orientation` | The EXIF orientation, 1 to 8 (1 when the file has none). |
 | `icc` | Whether the file has an ICC profile. |
@@ -486,7 +486,7 @@ A file that cannot be read is reported on standard error and the other files are
 
 `miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-Read a file or standard input (`-`). The model directory contains `rec.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes.
+Read a file or standard input (`-`). The model directory contains `rec.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. Page dimensions and line coordinates are measured after applying EXIF orientation.
 
 ## Errors
 
