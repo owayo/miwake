@@ -70,6 +70,17 @@ fn invert_padded_dark_background(gray: &mut Plane, threshold: u8, dark: usize) -
     if w - (right - left) <= h.saturating_mul(2) && !has_multiple_text_rows(gray, threshold, true) {
         return inversion;
     }
+    if has_dark_border(gray, threshold) {
+        for v in &mut gray.data {
+            *v = 255 - *v;
+        }
+        inversion.inverted = true;
+    }
+    inversion
+}
+
+fn has_dark_border(gray: &Plane, threshold: u8) -> bool {
+    let (h, w) = (gray.height, gray.width);
     let mut border = 0usize;
     let mut dark_border = 0usize;
     for x in 0..w {
@@ -88,13 +99,7 @@ fn invert_padded_dark_background(gray: &mut Plane, threshold: u8, dark: usize) -
             dark_border += usize::from(gray.at(w - 1, y) <= threshold);
         }
     }
-    if (dark_border as f64) >= border as f64 * 0.75 {
-        for v in &mut gray.data {
-            *v = 255 - *v;
-        }
-        inversion.inverted = true;
-    }
-    inversion
+    (dark_border as f64) >= border as f64 * 0.75
 }
 
 /// 文字の行が複数あるか。前景の帯 (前景が幅の 1% 以上ある行の連なり) の多くに、左右に離れた
@@ -148,6 +153,14 @@ pub(crate) fn has_multiple_text_rows(gray: &Plane, threshold: u8, bright: bool) 
 /// しきい値以下を前景 (0)、それより明るい画素を背景 (255) にする。
 fn binarize_at(gray: &Plane, threshold: u8) -> Plane {
     gray.map(|v| if v <= threshold { 0 } else { 255 })
+}
+
+/// 全画素が明るい側にあり、丸め誤差だけでは説明できない輝度差があるか。
+fn has_pale_contrast(histogram: &[usize; 256]) -> bool {
+    histogram
+        .iter()
+        .position(|&n| n != 0)
+        .is_some_and(|low| low >= 128 && histogram.iter().skip(low + 8).any(|&n| n != 0))
 }
 
 /// Sauvola の局所的な二値化。`window` は窓の一辺、`k` は感度。窓は画像の端で切り詰める。
@@ -214,7 +227,7 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
         )
     };
     let (mut threshold, mut foreground) = split(&histogram);
-    let inversion = invert_padded_dark_background(gray, threshold, foreground);
+    let mut inversion = invert_padded_dark_background(gray, threshold, foreground);
     if inversion.inverted {
         histogram.reverse();
         (threshold, foreground) = split(&histogram);
@@ -242,6 +255,28 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
     } else {
         sauvola(gray, 15, 0.2)
     };
+    // 明るい地の白文字は余白の狭い1行だと通常の反転条件から外れ、Sauvola で紙だけが残る。
+    // 輝度の下半分が空で、縁と面積の大半を地が占めるときだけ反対の極性で文字を探す。
+    if !inversion.inverted
+        && (0.60..=0.99).contains(&foreground_ratio)
+        && threshold >= 128
+        && !binary.data.contains(&0)
+        && has_pale_contrast(&histogram)
+        && has_dark_border(gray, threshold)
+    {
+        for v in &mut gray.data {
+            *v = 255 - *v;
+        }
+        inversion.inverted = true;
+        histogram.reverse();
+        let (threshold, foreground) = split(&histogram);
+        let recovered = Binarization {
+            threshold,
+            foreground_ratio: foreground as f32 / pixels as f32,
+            method: BinarizeMethod::Otsu,
+        };
+        return (inversion, binarize_at(gray, threshold), recovered);
+    }
     (inversion, binary, binarization)
 }
 
@@ -296,6 +331,19 @@ mod tests {
         assert_eq!(b.method, BinarizeMethod::Otsu);
         assert_eq!(binary.at(0, 0), 255);
         assert_eq!(binary.at(12, 10), 0);
+    }
+
+    #[test]
+    fn pale_single_line_is_recovered_only_when_the_background_has_contrast() {
+        // 1 行で左右の余白の合計が高さの 2 倍に満たない。背景も文字も明るい。
+        let block = |x, y| (5..18).contains(&y) && (8..86).contains(&x) && x % 13 < 3;
+        for (paper, ink, expected) in [(185, 250, true), (185, 187, false), (185, 185, false)] {
+            let mut gray = plane(96, 24, |x, y| if block(x, y) { ink } else { paper });
+            let (inversion, binary, _) = binarize_page(&mut gray);
+            assert_eq!(inversion.inverted, expected);
+            assert_eq!(binary.at(0, 0), 255);
+            assert_eq!(binary.at(14, 8), if expected { 0 } else { 255 });
+        }
     }
 
     #[test]
