@@ -1,0 +1,648 @@
+//! 専用のスレッドプールと、直列と並列を切り替える補助関数。
+//!
+//! プールは最初に必要になったときに作る。スレッドの数は既定で論理コア数。`MIWAKE_THREADS` か
+//! [`set_threads`] で変えられる。`fork` の後の子プロセスでは、プールを作り直す (Ruby の Puma や
+//! Python の multiprocessing)。
+//!
+//! 補助関数 ([`for_each_chunk_mut`] など) は、呼び出しごとの [`Parallelism`] に従う。
+//! [`Parallelism::Auto`] ならプールの中で並列に (Rayon のプールのスレッドの上から呼んだときは
+//! そのプールで) 処理し、[`Parallelism::Serial`] なら呼んだスレッドだけで番号の順に処理する。
+//! `Serial` はプールを作らず、プールにも入らず、Rayon の並列のイテレータも使わない。
+//! 仕事が 1 つ以下なら、`Auto` でもプールに入らずに呼んだスレッドで処理する。
+//!
+//! 仕事の切り方 (切れ端の長さ、番号や項目の数) は呼び出し側が決め、`Parallelism` では変わらない。
+//! 各部分の結果が切り方だけで決まるようにすれば、成功したときの結果はどちらでも同じになる。
+//! 中断と期限は補助関数では確かめないので、`f` の中で [`crate::Execution::check`] を呼ぶ。
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rayon::ThreadPool;
+use rayon::prelude::*;
+
+use crate::{Error, Parallelism, Result};
+
+struct State {
+    pool: Option<Arc<ThreadPool>>,
+    pid: u32,
+    threads: usize,
+}
+
+/// スレッドの数の上限。[`set_threads`] はこれを超える数をエラーにし、`MIWAKE_THREADS` の値が
+/// これを超えるときは既定の数を使う。
+pub const MAX_THREADS: usize = 4096;
+
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+fn state() -> &'static Mutex<State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(State {
+            pool: None,
+            pid: 0,
+            threads: 0,
+        })
+    })
+}
+
+fn default_threads() -> usize {
+    static DEFAULT: OnceLock<usize> = OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        std::env::var("MIWAKE_THREADS")
+            .ok()
+            .and_then(|v| parse_threads(&v))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(MAX_THREADS)
+            })
+    })
+}
+
+/// `MIWAKE_THREADS` の値を読む。1〜[`MAX_THREADS`] の整数でなければ `None` (既定の数を使う)。
+fn parse_threads(v: &str) -> Option<usize> {
+    v.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_THREADS).contains(n))
+}
+
+/// 使うスレッドの数。
+pub fn threads() -> usize {
+    match REQUESTED.load(Ordering::Relaxed) {
+        0 => default_threads(),
+        n => n,
+    }
+}
+
+/// スレッドの数を変える。0 で既定に戻す。次の処理から効く。[`MAX_THREADS`] を超える数はエラー。
+///
+/// プロセス全体の設定なので、同時に走るほかの呼び出しにも効く。1 つの呼び出しだけを直列にするには
+/// [`Parallelism::Serial`] を使う。
+pub fn set_threads(n: usize) -> Result<()> {
+    if n > MAX_THREADS {
+        return Err(Error::invalid(format!(
+            "too many threads: {n} (the limit is {MAX_THREADS})"
+        )));
+    }
+    REQUESTED.store(n, Ordering::Relaxed);
+    Ok(())
+}
+
+/// プールを返す。スレッドの数が変わったときと、fork の後は作り直す。
+pub fn pool() -> Arc<ThreadPool> {
+    let want = threads();
+    let pid = std::process::id();
+    let mut st = match state().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(p) = &st.pool
+        && st.pid == pid
+        && st.threads == want
+    {
+        return Arc::clone(p);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(want)
+        .thread_name(|i| format!("miwake-{i}"))
+        .build()
+        .map(Arc::new)
+        .unwrap_or_else(|_| {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("failed to build a single-thread pool"),
+            )
+        });
+    // fork の後は、親のプールのスレッドが子に無い。古い Arc は解放せずに捨てる
+    // (Drop がいないスレッドを待たないように)
+    if st.pid != pid
+        && let Some(old) = st.pool.take()
+    {
+        std::mem::forget(old);
+    }
+    st.pool = Some(Arc::clone(&pool));
+    st.pid = pid;
+    st.threads = want;
+    pool
+}
+
+/// `op` をプールの中で実行する。すでに Rayon のプール (miwake のものでも、呼び出し側のものでも) の
+/// スレッドの上なら、そのまま実行する。
+///
+/// [`install_with`] に [`Parallelism::Auto`] を渡したものと同じ。
+pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    // 試験では、プールの上かどうかを見る前に数える (誤ってここを通ったことを見逃さないように)
+    #[cfg(test)]
+    tests::count_install();
+    if rayon::current_thread_index().is_some() {
+        return op();
+    }
+    pool().install(op)
+}
+
+/// `op` を `parallelism` に従って実行する。
+///
+/// `Auto` なら [`install`] と同じくプールの中で、`Serial` なら呼んだスレッドでそのまま実行する。
+/// 補助関数をいくつも続けて呼ぶ処理を包むと、プールへ仕事を渡すのが 1 回で済む。
+pub fn install_with<R: Send>(parallelism: Parallelism, op: impl FnOnce() -> R + Send) -> R {
+    match parallelism {
+        Parallelism::Auto => install(op),
+        Parallelism::Serial => op(),
+    }
+}
+
+/// ここで `parallelism` を渡して補助関数を呼んだときに、仕事を分けるスレッドの数の目安。
+///
+/// `Serial` は 1。`Auto` は、Rayon のプールのスレッドの上ならそのプールのスレッドの数、そうでなければ
+/// [`threads`] (プールは作らない。プールを作れずに 1 スレッドにしたときは実際の数とずれる)。
+/// 仕事の分け方を決めるのにだけ使い、分け方で結果が変わらないようにすること。
+pub fn thread_count_hint(parallelism: Parallelism) -> usize {
+    match parallelism {
+        Parallelism::Serial => 1,
+        Parallelism::Auto if rayon::current_thread_index().is_some() => {
+            rayon::current_num_threads()
+        }
+        Parallelism::Auto => threads(),
+    }
+}
+
+/// `data` を先頭から `chunk_len` 要素ずつの切れ端に分け (最後の切れ端は短くてよい)、
+/// `f(切れ端の番号, 切れ端)` を呼ぶ。
+///
+/// `Serial` か、切れ端が 1 つ以下なら、呼んだスレッドで番号の順に呼ぶ。`data` が空なら呼ばない。
+///
+/// # Panics
+///
+/// `chunk_len` が 0 のとき (`data` が空でも)。
+pub fn for_each_chunk_mut<T: Send>(
+    parallelism: Parallelism,
+    data: &mut [T],
+    chunk_len: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    assert!(chunk_len > 0, "chunk_len must be positive");
+    if parallelism == Parallelism::Serial || data.len() <= chunk_len {
+        for (i, chunk) in data.chunks_mut(chunk_len).enumerate() {
+            f(i, chunk);
+        }
+    } else {
+        install(|| {
+            data.par_chunks_mut(chunk_len)
+                .enumerate()
+                .for_each(|(i, chunk)| f(i, chunk));
+        });
+    }
+}
+
+/// [`for_each_chunk_mut`] の、`f` が失敗しうる形。
+///
+/// `Serial` では最初に失敗した切れ端のエラーを返し、残りは呼ばない。並列では、失敗を見たら
+/// まだ始めていない切れ端を呼ばずに、どれかのエラーを返す (どれを返すかは決まっていない)。
+///
+/// # Panics
+///
+/// `chunk_len` が 0 のとき (`data` が空でも)。
+pub fn try_for_each_chunk_mut<T: Send>(
+    parallelism: Parallelism,
+    data: &mut [T],
+    chunk_len: usize,
+    f: impl Fn(usize, &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    assert!(chunk_len > 0, "chunk_len must be positive");
+    if parallelism == Parallelism::Serial || data.len() <= chunk_len {
+        data.chunks_mut(chunk_len)
+            .enumerate()
+            .try_for_each(|(i, chunk)| f(i, chunk))
+    } else {
+        install(|| {
+            data.par_chunks_mut(chunk_len)
+                .enumerate()
+                .try_for_each(|(i, chunk)| f(i, chunk))
+        })
+    }
+}
+
+/// `0..n` の各番号で `f` を呼ぶ。失敗の扱いは [`try_for_each_chunk_mut`] と同じ。
+///
+/// `Serial` か、`n` が 1 以下なら、呼んだスレッドで番号の順に呼ぶ。
+pub fn try_for_each_index(
+    parallelism: Parallelism,
+    n: usize,
+    f: impl Fn(usize) -> Result<()> + Sync,
+) -> Result<()> {
+    if parallelism == Parallelism::Serial || n <= 1 {
+        (0..n).try_for_each(f)
+    } else {
+        install(|| (0..n).into_par_iter().try_for_each(&f))
+    }
+}
+
+/// `items` の各項目で `f(作業領域, 項目)` を呼び、結果を項目の順に並べて返す。失敗の扱いは
+/// [`try_for_each_chunk_mut`] と同じで、失敗したときはそれまでの結果を捨てる。
+///
+/// 項目は値で渡すので、番号 (`0..n`) のほか、項目ごとの可変の領域 (`slice.iter_mut()` や、それを
+/// `zip` した列) も渡せる。`Serial` なら、呼んだスレッドで項目を 1 つずつ取り出して順に呼び、
+/// 失敗したら残りは取り出さない。`Auto` なら、呼んだスレッドで項目をすべて取り出して集めてから、
+/// 2 つ以上あれば並列に呼ぶ (1 つ以下なら呼んだスレッドで)。項目の取り出し方が `f` の進み方に
+/// よらないようにすること。
+///
+/// 作業領域は `init` で作り、続けて処理する項目の間で使い回す。いくつ作るか、どの項目の間で
+/// 使い回すかは決まっていないので、結果が作業領域の前の中身によらないようにすること。呼んだ
+/// スレッドで処理するときは作業領域を 1 つだけ作る (項目が無ければ作らず、空の列を返す)。
+pub fn try_map_collect<T: Send, S, A: Send>(
+    parallelism: Parallelism,
+    items: impl IntoIterator<Item = T>,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, T) -> Result<A> + Sync,
+) -> Result<Vec<A>> {
+    match parallelism {
+        Parallelism::Serial => map_in_order(items.into_iter(), &init, &f),
+        Parallelism::Auto => {
+            let items: Vec<T> = items.into_iter().collect();
+            if items.len() <= 1 {
+                map_in_order(items.into_iter(), &init, &f)
+            } else {
+                install(|| {
+                    items
+                        .into_par_iter()
+                        .map_init(&init, |scratch, item| f(scratch, item))
+                        .collect()
+                })
+            }
+        }
+    }
+}
+
+/// [`try_map_collect`] を呼んだスレッドで順に行う。作業領域は最初の項目で 1 つだけ作る。
+fn map_in_order<T, S, A>(
+    items: impl Iterator<Item = T>,
+    init: impl Fn() -> S,
+    f: impl Fn(&mut S, T) -> Result<A>,
+) -> Result<Vec<A>> {
+    let mut scratch = None;
+    items
+        .map(|item| f(scratch.get_or_insert_with(&init), item))
+        .collect()
+}
+
+/// `0..n` の番号を `step(途中の値, 番号)` で畳み込む。失敗の扱いは [`try_for_each_chunk_mut`] と同じ。
+///
+/// `Serial` か、`n` が 1 以下なら、`init()` の値に番号の順に畳み込む (`n` が 0 なら `init()` を返す)。
+/// 並列では、番号の列を連続した区間に分けて区間ごとに `init()` の値へ畳み込み、隣り合う区間の値を
+/// 入力の順に `merge(前, 後)` でまとめる。区間の区切り方と、まとめる順の括弧の付け方は決まっていない。
+/// 結果を `Serial` と同じにするには、隣り合う区間 `x`、`y` について「`x` に続けて `y` を畳み込んだ
+/// 値」と「`merge(x を畳み込んだ値, y を畳み込んだ値)`」が同じになり、空の区間の値が `init()` で
+/// あること (度数を数えて足す、最小・最大を取るなど)。
+pub fn try_fold_reduce<A: Send>(
+    parallelism: Parallelism,
+    n: usize,
+    init: impl Fn() -> A + Sync,
+    step: impl Fn(&mut A, usize) -> Result<()> + Sync,
+    merge: impl Fn(A, A) -> A + Sync,
+) -> Result<A> {
+    if parallelism == Parallelism::Serial || n <= 1 {
+        let mut acc = init();
+        for i in 0..n {
+            step(&mut acc, i)?;
+        }
+        Ok(acc)
+    } else {
+        install(|| {
+            (0..n)
+                .into_par_iter()
+                .try_fold(&init, |mut acc, i| {
+                    step(&mut acc, i)?;
+                    Ok(acc)
+                })
+                .try_reduce(&init, |a, b| Ok(merge(a, b)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Barrier, Mutex};
+    use std::thread::{self, ThreadId};
+
+    use super::*;
+    use crate::ErrorKind;
+
+    thread_local! {
+        /// このスレッドから [`install`] に入った回数 (試験用)。
+        static INSTALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_install() {
+        INSTALLS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// `f` の間に、このスレッドから [`install`] に入った回数。
+    fn installs_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = INSTALLS.with(Cell::get);
+        let r = f();
+        (r, INSTALLS.with(Cell::get) - before)
+    }
+
+    #[test]
+    fn thread_counts_are_bounded() {
+        assert_eq!(parse_threads("8"), Some(8));
+        assert_eq!(parse_threads(" 1 "), Some(1));
+        assert_eq!(parse_threads("4096"), Some(MAX_THREADS));
+        for bad in ["4097", "0", "-3", "", "many", "1e3"] {
+            assert_eq!(parse_threads(bad), None, "{bad:?}");
+        }
+        assert!(set_threads(MAX_THREADS + 1).is_err());
+    }
+
+    /// 畳み込みの試験の値。
+    fn spread(i: usize) -> u64 {
+        (i as u64 * 7919) % 1009
+    }
+
+    /// すべての補助関数を `parallelism` で呼び、結果を 1 列にまとめる。`f` を呼んだスレッドを
+    /// `seen` に残す。
+    fn run_every_helper(parallelism: Parallelism, seen: &Mutex<Vec<ThreadId>>) -> Vec<u64> {
+        let note = || seen.lock().unwrap().push(thread::current().id());
+        let mut out = Vec::new();
+
+        out.push(install_with(parallelism, || {
+            note();
+            7
+        }));
+
+        let mut data: Vec<u64> = (0..1000).collect();
+        for_each_chunk_mut(parallelism, &mut data, 7, |i, chunk| {
+            note();
+            for v in chunk {
+                *v = *v * 3 + i as u64;
+            }
+        });
+        out.extend_from_slice(&data);
+
+        try_for_each_chunk_mut(parallelism, &mut data, 13, |i, chunk| {
+            note();
+            for v in chunk {
+                *v ^= i as u64;
+            }
+            Ok(())
+        })
+        .unwrap();
+        out.extend_from_slice(&data);
+
+        let sum = AtomicU64::new(0);
+        try_for_each_index(parallelism, 100, |i| {
+            note();
+            sum.fetch_add(i as u64 * i as u64, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        out.push(sum.into_inner());
+
+        let mapped = try_map_collect(
+            parallelism,
+            0..300,
+            || vec![0u64; 4],
+            |scratch, i: usize| {
+                note();
+                scratch.fill(i as u64);
+                Ok(scratch.iter().sum::<u64>() + 1)
+            },
+        )
+        .unwrap();
+        out.extend(mapped);
+
+        // 項目ごとの可変の領域を値で渡す (照合のタイルごとの出力の行のように)
+        let mut rows = vec![0u64; 90];
+        let sums = try_map_collect(
+            parallelism,
+            rows.chunks_mut(9).enumerate(),
+            Vec::new,
+            |scratch: &mut Vec<u64>, (i, row)| {
+                note();
+                scratch.clear();
+                scratch.extend((0..row.len() as u64).map(|v| v * i as u64));
+                row.copy_from_slice(scratch);
+                Ok(scratch.iter().sum::<u64>())
+            },
+        )
+        .unwrap();
+        out.extend(sums);
+        out.extend_from_slice(&rows);
+
+        let (lo, hi, count) = try_fold_reduce(
+            parallelism,
+            500,
+            || (u64::MAX, 0u64, 0u64),
+            |acc, i| {
+                note();
+                let v = spread(i);
+                *acc = (acc.0.min(v), acc.1.max(v), acc.2 + 1);
+                Ok(())
+            },
+            |a, b| (a.0.min(b.0), a.1.max(b.1), a.2 + b.2),
+        )
+        .unwrap();
+        out.extend([lo, hi, count]);
+        out
+    }
+
+    #[test]
+    fn serial_and_auto_give_the_same_results() {
+        let seen = Mutex::new(Vec::new());
+        let serial = run_every_helper(Parallelism::Serial, &seen);
+        let auto = run_every_helper(Parallelism::Auto, &seen);
+        assert_eq!(serial, auto);
+
+        // 直列の素朴な計算と同じ
+        let mut want = vec![7];
+        let mut data: Vec<u64> = (0..1000).map(|v| v * 3 + v / 7).collect();
+        want.extend_from_slice(&data);
+        for (i, v) in data.iter_mut().enumerate() {
+            *v ^= (i / 13) as u64;
+        }
+        want.extend_from_slice(&data);
+        want.push((0..100u64).map(|i| i * i).sum());
+        want.extend((0..300u64).map(|i| 4 * i + 1));
+        want.extend((0..10u64).map(|i| 36 * i));
+        want.extend((0..90u64).map(|j| j % 9 * (j / 9)));
+        let values = || (0..500).map(spread);
+        want.extend([
+            values().min().unwrap(),
+            values().max().unwrap(),
+            values().count() as u64,
+        ]);
+        assert_eq!(serial, want);
+    }
+
+    /// 呼ばれてはいけない処理。
+    fn never<T>(i: usize) -> T {
+        panic!("called for {i}")
+    }
+
+    #[test]
+    fn empty_work_calls_nothing() {
+        for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+            let ((), installs) = installs_during(|| {
+                for_each_chunk_mut(parallelism, &mut [0u8; 0], 3, |i, _| never(i));
+                try_for_each_chunk_mut(parallelism, &mut [0u8; 0], 3, |i, _| never(i)).unwrap();
+                try_for_each_index(parallelism, 0, never).unwrap();
+                let mapped: Vec<u8> = try_map_collect(
+                    parallelism,
+                    0..0,
+                    || -> u8 { panic!("the scratch was made") },
+                    |_, i| never(i),
+                )
+                .unwrap();
+                assert!(mapped.is_empty());
+                let folded =
+                    try_fold_reduce(parallelism, 0, || 5u8, |_, i| never(i), |_, _| 0).unwrap();
+                assert_eq!(folded, 5);
+            });
+            // 仕事が無ければプールに入らない
+            assert_eq!(installs, 0);
+        }
+    }
+
+    #[test]
+    fn a_failure_stops_the_work_and_is_returned() {
+        for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+            let fail = |i: usize| -> Result<()> {
+                if i == 3 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            };
+            let mut data = vec![0u8; 100];
+            let e = try_for_each_chunk_mut(parallelism, &mut data, 10, |i, _| fail(i));
+            assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+            let e = try_for_each_index(parallelism, 10, fail);
+            assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+            let e = try_map_collect(parallelism, 0..10, || (), |_, i| fail(i));
+            assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+            let e = try_fold_reduce(parallelism, 10, || (), |_, i| fail(i), |_, _| ());
+            assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+        }
+        // 直列なら、失敗した後の番号は呼ばない
+        let calls = AtomicU64::new(0);
+        let e = try_for_each_index(Parallelism::Serial, 10, |i| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if i == 3 {
+                Err(Error::TimeLimit)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::TimeLimit);
+        assert_eq!(calls.into_inner(), 4);
+        // 直列なら、失敗した後の項目は取り出さない
+        let mut pulled = 0;
+        let e = try_map_collect(
+            Parallelism::Serial,
+            (0..10).inspect(|_| pulled += 1),
+            || (),
+            |_, i| {
+                if i == 3 { Err(Error::Cancelled) } else { Ok(i) }
+            },
+        );
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+        assert_eq!(pulled, 4);
+    }
+
+    #[test]
+    fn serial_never_enters_a_pool_even_on_an_outside_pool() {
+        let outside = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        outside.install(|| {
+            let me = thread::current().id();
+            let seen = Mutex::new(Vec::new());
+            let (hint, installs) = installs_during(|| {
+                run_every_helper(Parallelism::Serial, &seen);
+                thread_count_hint(Parallelism::Serial)
+            });
+            // プールに入らず、すべて呼んだスレッドで処理した
+            assert_eq!(installs, 0);
+            assert_eq!(hint, 1);
+            let seen = seen.into_inner().unwrap();
+            assert!(seen.len() > 100);
+            assert!(seen.iter().all(|&t| t == me));
+
+            // 比べるため: Auto は呼び出し側のプールの上で並列にする (計数が働いていることも確かめる)
+            let members = Mutex::new(Vec::new());
+            let mut data = vec![0u8; 64];
+            let ((), installs) = installs_during(|| {
+                for_each_chunk_mut(Parallelism::Auto, &mut data, 4, |_, _| {
+                    members
+                        .lock()
+                        .unwrap()
+                        .push(outside.current_thread_index().is_some());
+                });
+            });
+            assert_eq!(installs, 1);
+            assert_eq!(thread_count_hint(Parallelism::Auto), 3);
+            let members = members.into_inner().unwrap();
+            assert_eq!(members.len(), 16);
+            assert!(members.iter().all(|&m| m));
+        });
+    }
+
+    #[test]
+    fn serial_does_not_leak_into_a_concurrent_call() {
+        let threads_before = threads();
+        let miwake = pool();
+        // 2 つの呼び出しは、どちらも最初の切れ端を処理している間に出会う (同時に走っている)
+        let meet = Barrier::new(2);
+        let run = |parallelism: Parallelism| {
+            let workers = Mutex::new(Vec::new());
+            let mut data = vec![0u32; 256];
+            let ((), installs) = installs_during(|| {
+                for_each_chunk_mut(parallelism, &mut data, 8, |i, chunk| {
+                    if i == 0 {
+                        meet.wait();
+                        // 直列の呼び出しは、プロセス全体の設定を変えない
+                        assert_eq!(threads(), threads_before);
+                    }
+                    workers.lock().unwrap().push((
+                        thread::current().id(),
+                        miwake.current_thread_index().is_some(),
+                    ));
+                    chunk.fill(i as u32);
+                });
+            });
+            (data, installs, workers.into_inner().unwrap())
+        };
+        thread::scope(|s| {
+            let serial = s.spawn(|| {
+                let me = thread::current().id();
+                let (data, installs, workers) = run(Parallelism::Serial);
+                assert_eq!(installs, 0);
+                assert!(workers.iter().all(|&(t, in_pool)| t == me && !in_pool));
+                data
+            });
+            let auto = s.spawn(|| {
+                let (data, installs, workers) = run(Parallelism::Auto);
+                assert_eq!(installs, 1);
+                // すべて miwake のプールのスレッドで処理した
+                assert_eq!(workers.len(), 32);
+                assert!(workers.iter().all(|&(_, in_pool)| in_pool));
+                data
+            });
+            let (serial, auto) = (serial.join().unwrap(), auto.join().unwrap());
+            assert_eq!(serial, auto);
+            assert_eq!(serial[255], 31);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "chunk_len must be positive")]
+    fn an_empty_chunk_length_panics_even_for_empty_data() {
+        for_each_chunk_mut(Parallelism::Serial, &mut [0u8; 0], 0, |_, _| {});
+    }
+}

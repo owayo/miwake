@@ -1,0 +1,1646 @@
+//! 経路の同値性の試験。
+//!
+//! 全位置のスコアを基準実装で計算し、ここで素朴に選んだ結果 (しきい値 → 並べ替え → 素朴な NMS → limit) と、
+//! 各経路の `find`・`find_all`・`score_map` の結果が、座標・順序・スコアのビット列まで一致することを確かめる。
+
+use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType, simd};
+
+use crate::bound::{BlockPlan, BoundScratch};
+use crate::kernels::Kernels;
+use crate::prep::Prepared;
+use crate::reference;
+use crate::score::{corr_score, key_of};
+use crate::stop::Stop;
+use crate::window::{RowSums, SumsRow, fits_u32};
+use crate::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// 画像の種類。
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// 一様な乱数。
+    Noise,
+    /// 0・1・255 の 3 値。
+    Ternary,
+    /// 滑らかな模様と小さな雑音。
+    Smooth,
+    /// 平坦な領域が多い (UI 風)。
+    Flat,
+}
+
+fn value(rng: &mut Rng, kind: Kind, x: u32, y: u32, c: usize) -> u8 {
+    match kind {
+        Kind::Noise => rng.below(256) as u8,
+        Kind::Ternary => [0u8, 1, 255][rng.below(3) as usize],
+        Kind::Smooth => {
+            let v =
+                (x as f64 * 0.37 + c as f64).sin() * 60.0 + (y as f64 * 0.23).cos() * 50.0 + 128.0;
+            (v as i64 + rng.below(9) as i64 - 4).clamp(0, 255) as u8
+        }
+        Kind::Flat => {
+            if (x / 7 + y / 5).is_multiple_of(3) {
+                (rng.below(256)) as u8
+            } else {
+                [255u8, 240, 30][((x / 11 + y / 9) % 3) as usize]
+            }
+        }
+    }
+}
+
+fn make_u8(rng: &mut Rng, w: u32, h: u32, layout: Layout, kind: Kind) -> Image {
+    let cpp = layout.channels();
+    let mut bytes = vec![0u8; (w * h) as usize * cpp];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..cpp {
+                bytes[((y * w + x) as usize) * cpp + c] = value(rng, kind, x, y, c);
+            }
+        }
+    }
+    Image::from_packed(w, h, PixelFormat::new(SampleType::U8, layout), &bytes).unwrap()
+}
+
+fn to_u16(img: &Image, rng: &mut Rng) -> Image {
+    let (w, h) = (img.width(), img.height());
+    let mut out = Vec::new();
+    for y in 0..h {
+        for &v in img.row(y) {
+            let v = ((v as u16) * 257).saturating_add(rng.below(3) as u16);
+            out.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    Image::from_packed(w, h, img.format().with_sample(SampleType::U16), &out).unwrap()
+}
+
+fn to_f32(img: &Image) -> Image {
+    let (w, h) = (img.width(), img.height());
+    let mut out = Vec::new();
+    for y in 0..h {
+        for &v in img.row(y) {
+            out.extend_from_slice(&(v as f32 / 255.0).to_ne_bytes());
+        }
+    }
+    Image::from_packed(w, h, img.format().with_sample(SampleType::F32), &out).unwrap()
+}
+
+/// 画像の一部を切り出してテンプレートにする。`noise` 個の要素を少し変える。
+fn cut(img: &Image, rect: Rect, rng: &mut Rng, noise: usize) -> Image {
+    let t = img.crop(rect).unwrap().copy();
+    if noise == 0 || t.sample_type() != SampleType::U8 {
+        return t;
+    }
+    let mut bytes = t.to_packed_vec();
+    for _ in 0..noise {
+        let i = rng.below(bytes.len() as u64) as usize;
+        bytes[i] = bytes[i].wrapping_add(1 + rng.below(20) as u8);
+    }
+    Image::from_packed(t.width(), t.height(), t.format(), &bytes).unwrap()
+}
+
+#[test]
+fn score_map_with_color_runs_matches_direct_in_every_pixel() {
+    for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Bgra] {
+        // Vary alpha independently. Compare both signed changes in each channel
+        // across nonzero ROI origins, tile boundaries, and short right-hand tails.
+        let image = Image::from_fn_u8(350, 44, layout, |x, y, c| {
+            if Some(c) == layout.alpha_index() {
+                return (x ^ y) as u8;
+            }
+            ((x / 17 * 73 + y % 9 * 131 + c as u32 * 191) % 256) as u8
+        })
+        .unwrap();
+        let template = image.crop(Rect::new(21, 3, 32, 12)).unwrap();
+        for width in [288, 302, 319] {
+            let opts = MatchOptions {
+                roi: Some(Rect::new(5, 4, width, 32)),
+                mask: MaskMode::Off,
+                ..MatchOptions::default()
+            };
+            let prepared = Prepared::new(
+                &image,
+                &template,
+                &opts.mask,
+                opts.metric,
+                0.0,
+                Stop::default(),
+            )
+            .unwrap();
+            let edges = edge_map::TemplateEdges::new(&prepared, Stop::default())
+                .unwrap()
+                .expect("sparse template");
+            assert!(
+                edge_map::TileEdges::new(&edges, &image, 5, 4, 256, 8, Stop::default())
+                    .unwrap()
+                    .is_some()
+            );
+            for metric in Metric::ALL.into_iter().filter(|m| m.is_correlation()) {
+                let auto = MatchOptions {
+                    metric,
+                    ..opts.clone()
+                };
+                let direct = MatchOptions {
+                    path: Path::Direct,
+                    ..auto.clone()
+                };
+                let expected = score_map(&image, &template, &direct).unwrap();
+                let actual = score_map(&image, &template, &auto).unwrap();
+                assert_eq!(
+                    actual.to_packed_vec(),
+                    expected.to_packed_vec(),
+                    "{layout:?} {width} {metric:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn score_map_recovers_large_unsigned_dot_products() {
+    // Even the darkest window has a dot product above i32::MAX.
+    let image = Image::from_fn_u8(156, 131, Layout::Rgb, |x, y, c| {
+        224 + ((x / 20 + y + c as u32) % 32) as u8
+    })
+    .unwrap();
+    let template = image.crop(Rect::new(13, 2, 128, 128)).unwrap();
+    let opts = MatchOptions {
+        metric: Metric::Zncc,
+        ..MatchOptions::default()
+    };
+    let expected = score_map(
+        &image,
+        &template,
+        &MatchOptions {
+            path: Path::Direct,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        score_map(&image, &template, &opts).unwrap().to_packed_vec(),
+        expected.to_packed_vec()
+    );
+}
+
+type Hit = (u32, u32, u64, u32);
+
+fn hits(ms: &[Match]) -> Vec<Hit> {
+    ms.iter()
+        .map(|m| (m.x, m.y, m.score.to_bits(), m.template))
+        .collect()
+}
+
+/// 基準実装の全スコア (`opts.roi` の中、行優先) と、その幅。しきい値と経路には依らない。
+fn reference_scores(image: &Image, template: &Image, opts: &MatchOptions) -> (Vec<f64>, usize) {
+    let area = match opts.roi {
+        Some(r) => image.crop(r).unwrap(),
+        None => image.clone(),
+    };
+    let prep = Prepared::new(
+        &area,
+        template,
+        &opts.mask,
+        opts.metric,
+        opts.tolerance,
+        Stop::default(),
+    )
+    .unwrap();
+    let nx = area.width() as usize - prep.w + 1;
+    (reference::score_map(&area, &prep, opts.metric), nx)
+}
+
+/// 基準実装の全スコア ([`reference_scores`]) から、素朴に選んだ結果。
+fn naive(scores: &[f64], nx: usize, template: &Image, opts: &MatchOptions, best: bool) -> Vec<Hit> {
+    let (ox, oy) = opts.roi.map_or((0, 0), |r| (r.x, r.y));
+    let thr = opts
+        .threshold
+        .resolve(opts.metric)
+        .unwrap()
+        .map(|t| key_of(opts.metric, t));
+    let mut c: Vec<(f64, f64, u32, u32)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            (
+                key_of(opts.metric, s),
+                s,
+                (i % nx) as u32 + ox,
+                (i / nx) as u32 + oy,
+            )
+        })
+        .filter(|&(k, ..)| thr.is_none_or(|t| k >= t))
+        .collect();
+    c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.3.cmp(&b.3)).then(a.2.cmp(&b.2)));
+    if best {
+        return c
+            .first()
+            .map(|&(_, s, x, y)| (x, y, s.to_bits(), 0))
+            .into_iter()
+            .collect();
+    }
+    let (w, h) = (template.width(), template.height());
+    let mut kept: Vec<(f64, f64, u32, u32)> = Vec::new();
+    for cand in c {
+        let r = Rect::new(cand.2, cand.3, w, h);
+        if opts.max_overlap < 1.0
+            && kept
+                .iter()
+                .any(|k| r.iou(&Rect::new(k.2, k.3, w, h)) > opts.max_overlap)
+        {
+            continue;
+        }
+        kept.push(cand);
+        if opts.limit.is_some_and(|l| kept.len() >= l) {
+            break;
+        }
+    }
+    if opts.limit == Some(0) {
+        kept.clear();
+    }
+    kept.iter()
+        .map(|&(_, s, x, y)| (x, y, s.to_bits(), 0))
+        .collect()
+}
+
+/// 基準のスコアの上位から、しきい値の候補を選ぶ。
+fn thresholds(scores: &[f64], metric: Metric) -> Vec<f64> {
+    let mut s = scores.to_vec();
+    s.retain(|v| !v.is_nan());
+    s.sort_by(|a, b| key_of(metric, *b).total_cmp(&key_of(metric, *a)));
+    let mut out = Vec::new();
+    for &i in &[0usize, 3, 12] {
+        if let Some(&v) = s.get(i.min(s.len() - 1)) {
+            out.extend([v, v.next_up(), v.next_down()]);
+        }
+    }
+    out
+}
+
+/// 全経路で find と find_all が素朴な結果と一致することを確かめる。
+fn check_all_paths(image: &Image, template: &Image, base: &MatchOptions, blocks: &[Option<u32>]) {
+    let mut paths: Vec<(Path, Option<u32>)> = vec![
+        (Path::Reference, None),
+        (Path::Direct, None),
+        (Path::Auto, None),
+    ];
+    for &b in blocks {
+        paths.push((Path::Pruned, b));
+    }
+    let (scores, nx) = reference_scores(image, template, base);
+    let ths = thresholds(&scores, base.metric);
+    let mut threshold_set: Vec<Threshold> = ths.iter().map(|&t| Threshold::Value(t)).collect();
+    threshold_set.push(Threshold::Off);
+    for th in threshold_set {
+        let opts = MatchOptions {
+            threshold: th,
+            ..base.clone()
+        };
+        let want_best = naive(&scores, nx, template, &opts, true);
+        let want_all = if th == Threshold::Off {
+            None
+        } else {
+            Some(naive(&scores, nx, template, &opts, false))
+        };
+        for &(path, block) in &paths {
+            let o = MatchOptions {
+                path,
+                block,
+                ..opts.clone()
+            };
+            let got = find(image, template, &o).unwrap();
+            assert_eq!(
+                hits(&got.into_iter().collect::<Vec<_>>()),
+                want_best,
+                "find: path={path:?} block={block:?} metric={:?} th={th:?}",
+                o.metric
+            );
+            if let Some(want) = &want_all {
+                let got = find_all(image, template, &o).unwrap();
+                assert_eq!(
+                    &hits(&got),
+                    want,
+                    "find_all: path={path:?} block={block:?} metric={:?} th={th:?}",
+                    o.metric
+                );
+            }
+        }
+    }
+}
+
+const BLOCKS: [Option<u32>; 5] = [None, Some(1), Some(2), Some(3), Some(4)];
+
+#[test]
+fn gray_all_metrics_all_paths() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for kind in [Kind::Noise, Kind::Ternary, Kind::Smooth, Kind::Flat] {
+        let img = make_u8(&mut rng, 37, 29, Layout::Gray, kind);
+        for (tw, th) in [(7u32, 5u32), (9, 9), (12, 4), (1, 1)] {
+            let tx = rng.below((37 - tw + 1) as u64) as u32;
+            let ty = rng.below((29 - th + 1) as u64) as u32;
+            let t = cut(&img, Rect::new(tx, ty, tw, th), &mut rng, 2);
+            for metric in Metric::ALL {
+                if metric == Metric::Zncc && tw * th == 1 {
+                    continue; // 1 画素のテンプレートは分散が 0
+                }
+                let base = MatchOptions {
+                    metric,
+                    max_overlap: 0.3,
+                    limit: Some(5),
+                    ..MatchOptions::default()
+                };
+                if Prepared::new(&img, &t, &base.mask, metric, 0.0, Stop::default()).is_err() {
+                    continue; // 平坦なテンプレートと zncc
+                }
+                check_all_paths(&img, &t, &base, &BLOCKS);
+            }
+        }
+    }
+}
+
+#[test]
+fn color_layouts_and_alpha_mask() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    for (il, tl) in [
+        (Layout::Rgb, Layout::Rgb),
+        (Layout::Bgra, Layout::Rgb),
+        (Layout::Rgba, Layout::Bgra),
+        (Layout::Bgr, Layout::Rgba),
+        (Layout::GrayA, Layout::Gray),
+        (Layout::Gray, Layout::GrayA),
+    ] {
+        for kind in [Kind::Noise, Kind::Smooth, Kind::Flat] {
+            let img = make_u8(&mut rng, 33, 26, il, kind);
+            // テンプレートは別の並びで、画像の一部を写したもの (アルファには穴をあける)
+            let (tw, th) = (8u32, 7u32);
+            let (tx, ty) = (rng.below(26) as u32, rng.below(20) as u32);
+            let src = img.crop(Rect::new(tx, ty, tw, th)).unwrap();
+            let tcpp = tl.channels();
+            let mut bytes = vec![0u8; (tw * th) as usize * tcpp];
+            for y in 0..th {
+                for x in 0..tw {
+                    let p =
+                        &src.row(y)[(x as usize) * il.channels()..(x as usize + 1) * il.channels()];
+                    let rgb: [u8; 3] = match il.rgb_indices() {
+                        Some(ix) => [p[ix[0]], p[ix[1]], p[ix[2]]],
+                        None => [p[0]; 3],
+                    };
+                    let o = &mut bytes
+                        [((y * tw + x) as usize) * tcpp..((y * tw + x) as usize + 1) * tcpp];
+                    match tl.rgb_indices() {
+                        Some(ix) => {
+                            for k in 0..3 {
+                                o[ix[k]] = rgb[k];
+                            }
+                        }
+                        None => o[0] = rgb[0],
+                    }
+                    if let Some(a) = tl.alpha_index() {
+                        o[a] = if (x + y) % 4 == 0 { 0 } else { 200 };
+                    }
+                }
+            }
+            let t =
+                Image::from_packed(tw, th, PixelFormat::new(SampleType::U8, tl), &bytes).unwrap();
+            for metric in Metric::ALL {
+                for mask in [MaskMode::Alpha, MaskMode::Off] {
+                    let base = MatchOptions {
+                        metric,
+                        mask,
+                        limit: Some(4),
+                        ..MatchOptions::default()
+                    };
+                    if Prepared::new(&img, &t, &base.mask, metric, 0.0, Stop::default()).is_err() {
+                        continue;
+                    }
+                    check_all_paths(&img, &t, &base, &[None, Some(2), Some(3)]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn image_mask_and_roi() {
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let img = make_u8(&mut rng, 40, 31, Layout::Rgb, Kind::Smooth);
+    let t = cut(&img, Rect::new(11, 9, 10, 8), &mut rng, 0);
+    // 穴のあいたマスク (外周の画素と中央の 1 画素を除く)
+    let mask = Image::from_fn_u8(10, 8, Layout::Gray, |x, y, _| {
+        if x == 0 || y == 7 || (x == 5 && y == 4) {
+            0
+        } else {
+            1
+        }
+    })
+    .unwrap();
+    for metric in Metric::ALL {
+        for roi in [None, Some(Rect::new(3, 2, 30, 25))] {
+            let base = MatchOptions {
+                metric,
+                mask: MaskMode::Image(mask.clone()),
+                roi,
+                limit: Some(6),
+                max_overlap: 0.5,
+                ..MatchOptions::default()
+            };
+            check_all_paths(&img, &t, &base, &[None, Some(2), Some(4)]);
+        }
+    }
+}
+
+#[test]
+fn exact_with_tolerance() {
+    let mut rng = Rng(42);
+    let img = make_u8(&mut rng, 30, 22, Layout::Bgra, Kind::Flat);
+    let t = cut(&img, Rect::new(4, 6, 9, 6), &mut rng, 3);
+    for tol in [0.0, 1.0 / 255.0, 20.0 / 255.0, 1.0] {
+        let base = MatchOptions {
+            metric: Metric::Exact,
+            tolerance: tol,
+            limit: Some(3),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &[None]);
+    }
+}
+
+/// 1 行のグレーの `u16` の画像。
+fn gray_u16(v: &[u16]) -> Image {
+    let bytes: Vec<u8> = v.iter().flat_map(|s| s.to_ne_bytes()).collect();
+    Image::from_packed(
+        v.len() as u32,
+        1,
+        PixelFormat::new(SampleType::U16, Layout::Gray),
+        &bytes,
+    )
+    .unwrap()
+}
+
+/// 1 行のグレーの `f32` の画像。
+fn gray_f32(v: &[f32]) -> Image {
+    let bytes: Vec<u8> = v.iter().flat_map(|s| s.to_ne_bytes()).collect();
+    Image::from_packed(
+        v.len() as u32,
+        1,
+        PixelFormat::new(SampleType::F32, Layout::Gray),
+        &bytes,
+    )
+    .unwrap()
+}
+
+/// `exact` の許容差の境界は定義どおり。要素の差 d について `d / 最大値 ≤ tolerance` なら一致
+/// (`u8` は 255、`u16` は 65535 で割る。掛けて四捨五入しない)。`f32` は差をそのまま比べる。
+#[test]
+fn exact_tolerance_boundary_follows_the_definition() {
+    // 1×1 のテンプレートに対して、差が 0・1・2 の 3 つの位置
+    let u8img = Image::from_fn_u8(3, 1, Layout::Gray, |x, _, _| 100 + x as u8).unwrap();
+    let u8t = u8img.crop(Rect::new(0, 0, 1, 1)).unwrap().copy();
+    let u16img = gray_u16(&[1000, 1001, 1002]);
+    let u16t = u16img.crop(Rect::new(0, 0, 1, 1)).unwrap().copy();
+    let step = 2f32.powi(-10);
+    let f32img = gray_f32(&[0.5, 0.5 + step, 0.5 + 2.0 * step]);
+    let f32t = f32img.crop(Rect::new(0, 0, 1, 1)).unwrap().copy();
+    // 一致した位置の x (どの経路でも同じ)
+    let found = |img: &Image, t: &Image, tolerance: f64| -> Vec<u32> {
+        let per_path: Vec<Vec<u32>> = [Path::Reference, Path::Direct, Path::Auto]
+            .into_iter()
+            .map(|path| {
+                let o = MatchOptions {
+                    metric: Metric::Exact,
+                    tolerance,
+                    path,
+                    ..MatchOptions::default()
+                };
+                find_all(img, t, &o).unwrap().iter().map(|m| m.x).collect()
+            })
+            .collect();
+        assert!(per_path.windows(2).all(|w| w[0] == w[1]), "{per_path:?}");
+        per_path[0].clone()
+    };
+    for (img, t, max) in [(&u8img, &u8t, 255.0), (&u16img, &u16t, 65535.0)] {
+        let one = 1.0 / max;
+        assert_eq!(found(img, t, 0.0), [0], "{max}");
+        assert_eq!(found(img, t, one), [0, 1], "{max}");
+        assert_eq!(found(img, t, one.next_down()), [0], "{max}");
+        assert_eq!(found(img, t, one.next_up()), [0, 1], "{max}");
+        // 掛けて丸めると、0.6 段で差 1 が、1.5 段で差 2 が通っていた
+        assert_eq!(found(img, t, 0.6 / max), [0], "{max}");
+        assert_eq!(found(img, t, 1.5 / max), [0, 1], "{max}");
+        assert_eq!(found(img, t, 2.0 / max), [0, 1, 2], "{max}");
+    }
+    let step = step as f64;
+    assert_eq!(found(&f32img, &f32t, 0.0), [0]);
+    assert_eq!(found(&f32img, &f32t, step), [0, 1]);
+    assert_eq!(found(&f32img, &f32t, step.next_down()), [0]);
+    assert_eq!(found(&f32img, &f32t, 2.0 * step), [0, 1, 2]);
+}
+
+/// `f32` の画像は負の値や 1 を超える値も持てる。有限の値なら、どの指標も定義の式どおりの値を返す。
+/// `ncc` は符号つき (-1〜1) で、負の相関を 0 に丸めない。`ccorr` は負に、`sad_normed` は 0 より
+/// 小さくなりうる。`zncc` は -1〜1 のまま。
+#[test]
+fn f32_scores_outside_the_nominal_range_follow_the_definitions() {
+    // テンプレート [1, 2] と、窓 [1, 2] (x=0)、[2, -1] (x=1)、[-1, -2] (x=2)
+    let img = gray_f32(&[1.0, 2.0, -1.0, -2.0]);
+    let t = img.crop(Rect::new(0, 0, 2, 1)).unwrap().copy();
+    let map = |metric: Metric| -> Vec<f32> {
+        let per_path: Vec<Vec<f32>> = [Path::Reference, Path::Direct]
+            .into_iter()
+            .map(|path| {
+                let o = MatchOptions {
+                    metric,
+                    path,
+                    ..MatchOptions::default()
+                };
+                score_map(&img, &t, &o).unwrap().row_f32(0).to_vec()
+            })
+            .collect();
+        assert_eq!(per_path[0], per_path[1], "{metric:?}");
+        per_path[0].clone()
+    };
+    assert_eq!(map(Metric::Ncc), [1.0, 0.0, -1.0]);
+    assert_eq!(map(Metric::Zncc), [1.0, -1.0, -1.0]);
+    assert_eq!(map(Metric::Ccorr), [5.0, 0.0, -5.0]);
+    // 1 - SAD / (1 × 要素数 2): SAD は 0、1 + 3、2 + 4
+    assert_eq!(map(Metric::SadNormed), [1.0, -1.0, -2.0]);
+    // 検出も符号つきのスコアで決まる (重なる位置も残すため NMS はかけない)
+    let found = |threshold: f64| -> Vec<(u32, f64)> {
+        let o = MatchOptions {
+            metric: Metric::Ncc,
+            threshold: Threshold::Value(threshold),
+            max_overlap: 1.0,
+            ..MatchOptions::default()
+        };
+        find_all(&img, &t, &o)
+            .unwrap()
+            .iter()
+            .map(|m| (m.x, m.score))
+            .collect()
+    };
+    assert_eq!(found(-0.5), [(0, 1.0), (1, 0.0)]);
+    assert_eq!(found(-1.0), [(0, 1.0), (1, 0.0), (2, -1.0)]);
+}
+
+#[test]
+fn u16_and_f32_match_reference() {
+    let mut rng = Rng(77);
+    let base8 = make_u8(&mut rng, 26, 21, Layout::Rgb, Kind::Smooth);
+    let t8 = cut(&base8, Rect::new(5, 7, 7, 6), &mut rng, 0);
+    for (img, t) in [
+        (to_u16(&base8, &mut rng), to_u16(&t8, &mut rng)),
+        (to_f32(&base8), to_f32(&t8)),
+    ] {
+        for metric in Metric::ALL {
+            let base = MatchOptions {
+                metric,
+                limit: Some(3),
+                tolerance: 0.01,
+                ..MatchOptions::default()
+            };
+            check_all_paths(&img, &t, &base, &[None]);
+            // スコアマップのビット列も基準と同じ
+            let a = score_map(
+                &img,
+                &t,
+                &MatchOptions {
+                    path: Path::Direct,
+                    ..base.clone()
+                },
+            )
+            .unwrap();
+            let b = score_map(
+                &img,
+                &t,
+                &MatchOptions {
+                    path: Path::Reference,
+                    ..base.clone()
+                },
+            )
+            .unwrap();
+            assert!(
+                a.same_pixels(&b),
+                "score_map {metric:?} {:?}",
+                img.sample_type()
+            );
+        }
+    }
+}
+
+#[test]
+fn multiple_tiles() {
+    // タイルの幅 (256) をまたぎ、行も複数のタイルに分かれる大きさ
+    let mut rng = Rng(5);
+    let img = make_u8(&mut rng, 300, 80, Layout::Gray, Kind::Smooth);
+    let t = cut(&img, Rect::new(270, 50, 16, 16), &mut rng, 1);
+    for metric in [Metric::Zncc, Metric::Ssd, Metric::Sad, Metric::Exact] {
+        let base = MatchOptions {
+            metric,
+            limit: Some(10),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &[None, Some(4)]);
+    }
+}
+
+/// 同じスコアの一致が多数あるとき、どの経路も最初の位置 (y → x) を返し、同じ件数を返す
+/// (枝刈りの 2 段目・3 段目の同点の扱い)。
+#[test]
+fn many_ties_keep_raster_order() {
+    let mut rng = Rng(77);
+    let cell = make_u8(&mut rng, 8, 6, Layout::Rgb, Kind::Noise);
+    let img = Image::from_fn_u8(600, 90, Layout::Rgb, |x, y, c| {
+        cell.row(y % 6)[(x % 8) as usize * 3 + c]
+    })
+    .unwrap();
+    let t = img.crop(Rect::new(37, 20, 24, 18)).unwrap().copy();
+    for metric in [Metric::Zncc, Metric::Ncc, Metric::Ssd] {
+        let base = MatchOptions {
+            metric,
+            limit: Some(5),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &[None, Some(2), Some(4)]);
+    }
+}
+
+#[test]
+fn score_map_matches_reference_bits() {
+    let mut rng = Rng(99);
+    let img = make_u8(&mut rng, 31, 24, Layout::Rgba, Kind::Noise);
+    let t = cut(&img, Rect::new(3, 4, 6, 5), &mut rng, 0);
+    for metric in Metric::ALL {
+        let o = MatchOptions {
+            metric,
+            ..MatchOptions::default()
+        };
+        let a = score_map(
+            &img,
+            &t,
+            &MatchOptions {
+                path: Path::Direct,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+        let b = score_map(
+            &img,
+            &t,
+            &MatchOptions {
+                path: Path::Reference,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!((a.width(), a.height()), (26, 20));
+        assert!(a.same_pixels(&b), "{metric:?}");
+    }
+}
+
+/// スコアマップは、タイルが直接書く。タイルの切れ目 (幅 256 ごとの列と、複数の行の帯) をまたいでも、
+/// 各位置に基準実装の値 (`f32` に丸めたもの) が入る。ROI があれば ROI の中の大きさになる。
+/// 出力の幅は、帯を横に分けない 1・2・256 と、分ける 257・580・595 (端のタイルの幅が 1 のものを含む)。
+#[test]
+fn score_map_puts_every_tile_at_its_position() {
+    let mut rng = Rng(21);
+    for (layout, sample) in [
+        (Layout::Gray, SampleType::U8),
+        (Layout::Rgb, SampleType::U8),
+        (Layout::Gray, SampleType::U16),
+        (Layout::Rgb, SampleType::F32),
+    ] {
+        // 出力の幅は 595・580、257・256、1、2
+        for (width, rois) in [
+            (600, vec![None, Some(Rect::new(7, 3, 585, 60))]),
+            (262, vec![None, Some(Rect::new(1, 2, 261, 66))]),
+            (6, vec![None]),
+            (9, vec![Some(Rect::new(2, 0, 7, 70))]),
+        ] {
+            let img8 = make_u8(&mut rng, width, 70, layout, Kind::Smooth);
+            let t8 = cut(&img8, Rect::new((width - 6) / 2, 20, 6, 5), &mut rng, 0);
+            let (img, t) = match sample {
+                SampleType::U8 => (img8, t8),
+                SampleType::U16 => (to_u16(&img8, &mut rng), to_u16(&t8, &mut rng)),
+                SampleType::F32 => (to_f32(&img8), to_f32(&t8)),
+            };
+            for metric in [Metric::Zncc, Metric::Sad] {
+                for &roi in &rois {
+                    check_score_map_tiles(&img, &t, metric, roi);
+                }
+            }
+        }
+    }
+}
+
+/// [`score_map_puts_every_tile_at_its_position`] の 1 件。どの経路のスコアマップも、各位置が基準実装の
+/// 値を `f32` に丸めたものとビット単位で同じ。
+fn check_score_map_tiles(img: &Image, t: &Image, metric: Metric, roi: Option<Rect>) {
+    let o = MatchOptions {
+        metric,
+        roi,
+        ..MatchOptions::default()
+    };
+    let (scores, nx) = reference_scores(img, t, &o);
+    let ny = scores.len() / nx;
+    for path in [Path::Reference, Path::Direct, Path::Auto] {
+        let map = score_map(img, t, &MatchOptions { path, ..o.clone() }).unwrap();
+        assert_eq!((map.width() as usize, map.height() as usize), (nx, ny));
+        for y in 0..ny {
+            let got: Vec<u32> = map.row_f32(y as u32).iter().map(|v| v.to_bits()).collect();
+            let want: Vec<u32> = scores[y * nx..(y + 1) * nx]
+                .iter()
+                .map(|&v| (v as f32).to_bits())
+                .collect();
+            assert_eq!(
+                got,
+                want,
+                "{:?} {:?} {metric:?} {roi:?} {path:?} y={y}",
+                img.layout(),
+                img.sample_type()
+            );
+        }
+    }
+}
+
+/// 和が大きくなる値の画像。ほとんどの値が 255 で、チャネルごとにずらした疎な位置だけ 254。
+/// 窓の二乗和は `照合するチャネルの数 × 窓の画素数 × 255²` に近くなる (乱数では近づかない)。
+fn near_max(w: u32, h: u32, layout: Layout) -> Image {
+    Image::from_fn_u8(w, h, layout, |x, y, c| {
+        if (x * 7 + y * 13 + c as u32 * 5).is_multiple_of(251) {
+            254
+        } else {
+            255
+        }
+    })
+    .unwrap()
+}
+
+/// 254 と 255 の市松模様 (全チャネルが同じ値)。
+fn checker(w: u32, h: u32, layout: Layout) -> Image {
+    Image::from_fn_u8(w, h, layout, |x, y, _| {
+        if (x + y).is_multiple_of(2) { 254 } else { 255 }
+    })
+    .unwrap()
+}
+
+/// RGB の 160×160 で全色が 254 と 255 の市松模様を、同じ画像から探す。照合する 3 チャネルの
+/// 二乗和は 4,974,374,400 で `u32` を超える (`u32` で数えると 679,407,104 に折り返り、窓の分散が
+/// 負に見えて zncc が 0 になる)。どの経路でも (0, 0) にスコア 1 で一致する。
+#[test]
+fn rgb_square_sum_beyond_u32_finds_itself() {
+    let img = checker(160, 160, Layout::Rgb);
+    let got: Vec<(Path, Option<Match>)> = [Path::Auto, Path::Reference, Path::Direct, Path::Pruned]
+        .into_iter()
+        .map(|path| {
+            let o = MatchOptions {
+                path,
+                ..MatchOptions::default()
+            };
+            (path, find(&img, &img, &o).unwrap())
+        })
+        .collect();
+    for (path, m) in &got {
+        assert_eq!(
+            m.map(|m| (m.x, m.y, m.score)),
+            Some((0, 0, 1.0)),
+            "{path:?}: {got:?}"
+        );
+    }
+}
+
+/// 窓の二乗和が `u32` の境目にある入力で、どの経路も基準と同じ検出の列を返す。RGB の有効な画素
+/// 22,017 (`3 × 22,017 × 255² < 2^32`) と 22,018 (超える)、アルファを照合しない RGBA と BGRA、
+/// マスク (アルファとマスクの画像) で有効な画素を減らしたテンプレート、上の市松模様を見る。
+#[test]
+fn square_sums_near_u32_limit_match_reference() {
+    let corr: Vec<Metric> = Metric::ALL
+        .into_iter()
+        .filter(|m| m.is_correlation())
+        .collect();
+    let blocks = [None, Some(4)];
+    // 有効な画素が 22,017 (123×179) と 22,018 (202×109) のテンプレート
+    for (layout, tw, th) in [
+        (Layout::Rgb, 123u32, 179u32),
+        (Layout::Rgb, 202, 109),
+        (Layout::Rgba, 202, 109),
+        (Layout::Bgra, 123, 179),
+    ] {
+        let img = near_max(tw + 1, th + 1, layout);
+        let t = img.crop(Rect::new(1, 1, tw, th)).unwrap().copy();
+        for &metric in &corr {
+            let base = MatchOptions {
+                metric,
+                limit: Some(3),
+                ..MatchOptions::default()
+            };
+            check_all_paths(&img, &t, &base, &blocks);
+        }
+    }
+    // 150×150 = 22,500 画素から n 画素を除き、有効な画素を 22,018 と 22,017 にする
+    for n in [482u32, 483] {
+        let img = near_max(151, 151, Layout::Rgb);
+        let src = img.crop(Rect::new(1, 1, 150, 150)).unwrap();
+        let off = move |x: u32, y: u32| {
+            let i = y * 150 + x;
+            i.is_multiple_of(46) && i / 46 < n
+        };
+        let t = Image::from_fn_u8(150, 150, Layout::Rgba, |x, y, c| match c {
+            3 => {
+                if off(x, y) {
+                    0
+                } else {
+                    255
+                }
+            }
+            _ => src.row(y)[x as usize * 3 + c],
+        })
+        .unwrap();
+        let mask = Image::from_fn_u8(150, 150, Layout::Gray, |x, y, _| (!off(x, y)) as u8).unwrap();
+        for &metric in &corr {
+            for mask in [MaskMode::Alpha, MaskMode::Image(mask.clone())] {
+                let base = MatchOptions {
+                    metric,
+                    mask,
+                    limit: Some(3),
+                    ..MatchOptions::default()
+                };
+                check_all_paths(&img, &t, &base, &blocks);
+            }
+        }
+    }
+    // 市松模様 (二乗和は 22,104 画素あたりから u32 を超える)
+    let img = checker(161, 161, Layout::Rgb);
+    let t = img.crop(Rect::new(1, 1, 160, 160)).unwrap().copy();
+    for &metric in &corr {
+        let base = MatchOptions {
+            metric,
+            limit: Some(3),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &blocks);
+    }
+}
+
+/// 位置 `(xs.., ys..)` のタイルで、全位置の `P ≤ P_hi` と、上界のキーが `corr_score` と同じ
+/// ビット列になることを確かめる。
+fn assert_bound_in_tile(
+    img: &Image,
+    prep: &Prepared,
+    plan: &BlockPlan,
+    metric: Metric,
+    ks: &Kernels,
+    (xs, ys, tw, th): (usize, usize, usize, usize),
+    label: &str,
+) {
+    let mut sums = RowSums::default();
+    let mut scr = BoundScratch::default();
+    sums.start::<u8>(img, prep, xs, ys, tw);
+    plan.start(img, prep, &mut scr, xs, ys, tw);
+    for y in ys..ys + th {
+        sums.row::<u8>(img, prep, y);
+        plan.row(img, prep, metric, &mut scr, y, &sums, ks.taps, ks.keys);
+        for xx in 0..tw {
+            let x = xs + xx;
+            let mut p = 0u64;
+            for ty in 0..prep.h {
+                let row = img.row((y + ty) as u32);
+                for i in 0..prep.row_len() {
+                    p += row[x * prep.cpp + i] as u64 * prep.t8[ty * prep.row_len() + i] as u64;
+                }
+            }
+            let p_hi = scr.work.p_hi[xx];
+            assert!(p as f64 <= p_hi, "{label} ({x},{y}) p={p} hi={p_hi}");
+            let (s, q) = sums.at(prep.c(), xx);
+            let want = key_of(metric, corr_score(metric, p_hi as u64, &s, q, &prep.ts));
+            assert_eq!(
+                scr.work.key[xx].to_bits(),
+                want.to_bits(),
+                "{label} {metric:?} ({x},{y}) {} vs {want}",
+                scr.work.key[xx]
+            );
+        }
+    }
+}
+
+/// 窓の二乗和が `u32` を超える入力 (RGB と BGRA の有効な画素 22,018、マスクつき) でも、上界は積和を
+/// 下回らず、上界のキーは `corr_score` と同じビット列になる。境目の 22,017 も見る。
+#[test]
+fn bound_holds_when_square_sums_exceed_u32() {
+    let corr: Vec<Metric> = Metric::ALL
+        .into_iter()
+        .filter(|m| m.is_correlation())
+        .collect();
+    let kernel_sets = [Kernels::select(), Kernels::scalar()];
+    let mut cases: Vec<(Image, Image, MaskMode)> = Vec::new();
+    for (layout, tw, th) in [
+        (Layout::Rgb, 202u32, 109u32),
+        (Layout::Bgra, 202, 109),
+        (Layout::Rgb, 123, 179),
+    ] {
+        let img = near_max(tw + 3, th + 2, layout);
+        let t = img.crop(Rect::new(2, 1, tw, th)).unwrap().copy();
+        cases.push((img, t, MaskMode::Off));
+    }
+    // 150×150 から 482 画素を除いたマスク (有効な画素 22,018)
+    let img = near_max(153, 152, Layout::Rgb);
+    let t = img.crop(Rect::new(1, 2, 150, 150)).unwrap().copy();
+    let mask = Image::from_fn_u8(150, 150, Layout::Gray, |x, y, _| {
+        let i = y * 150 + x;
+        !(i % 46 == 0 && i / 46 < 482) as u8
+    })
+    .unwrap();
+    cases.push((img, t, MaskMode::Image(mask)));
+    for (ci, (img, t, mask)) in cases.iter().enumerate() {
+        let prep = Prepared::new(img, t, mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+        let (nx, ny) = (
+            (img.width() - t.width() + 1) as usize,
+            (img.height() - t.height() + 1) as usize,
+        );
+        for mb in [1usize, 4, 16] {
+            let plan = BlockPlan::new(&prep, mb);
+            for (ki, ks) in kernel_sets.iter().enumerate() {
+                let metric = corr[(ci + mb + ki) % corr.len()];
+                for tile in [(0, 0, nx, ny), (1, 1, nx - 1, ny - 1)] {
+                    assert_bound_in_tile(
+                        img,
+                        &prep,
+                        &plan,
+                        metric,
+                        ks,
+                        tile,
+                        &format!("case={ci} mb={mb}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 全位置で `P ≤ P_hi` を確かめ、上界のキーが `corr_score` と同じビット列になることを確かめる
+/// (0・1・255 の画像、いろいろなブロックとマスク、タイルの位置、両方のカーネル)。
+#[test]
+fn bound_is_an_upper_bound_everywhere() {
+    let mut rng = Rng(2024);
+    let corr: Vec<Metric> = Metric::ALL
+        .into_iter()
+        .filter(|m| m.is_correlation())
+        .collect();
+    let kernel_sets = [Kernels::select(), Kernels::scalar()];
+    for case in 0..60 {
+        let kind = [Kind::Ternary, Kind::Noise, Kind::Flat][case % 3];
+        let layout = [Layout::Gray, Layout::Rgb, Layout::Bgra][case % 3];
+        let (w, h) = (20 + rng.below(12) as u32, 16 + rng.below(10) as u32);
+        let img = make_u8(&mut rng, w, h, layout, kind);
+        let (tw, th) = (3 + rng.below(9) as u32, 3 + rng.below(9) as u32);
+        let t = make_u8(&mut rng, tw, th, layout, kind);
+        let mask = if case % 2 == 0 {
+            MaskMode::Off
+        } else {
+            MaskMode::Image(
+                Image::from_fn_u8(tw, th, Layout::Gray, |x, y, _| {
+                    ((x * 7 + y * 3) % 5 != 0) as u8
+                })
+                .unwrap(),
+            )
+        };
+        let Ok(prep) = Prepared::new(&img, &t, &mask, Metric::Ncc, 0.0, Stop::default()) else {
+            continue;
+        };
+        let (nx, ny) = ((w - tw + 1) as usize, (h - th + 1) as usize);
+        let tiles = [(0, 0, nx, ny), (nx / 3, ny / 3, nx - nx / 3, ny - ny / 3)];
+        for mb in 1..=6usize {
+            let plan = BlockPlan::new(&prep, mb);
+            for (ki, ks) in kernel_sets.iter().enumerate() {
+                let metric = corr[(case + mb + ki) % corr.len()];
+                for &tile in &tiles {
+                    assert_bound_in_tile(
+                        &img,
+                        &prep,
+                        &plan,
+                        metric,
+                        ks,
+                        tile,
+                        &format!("case={case} mb={mb}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 窓のチャネルごとの和と二乗和の合計を、直接の和と比べる。画素の並びごとに、狭い経路 (`u8`)、
+/// 広い経路 (`u16` と、画素の多い `u8` のテンプレート)、マスクの有無、タイルを位置の途中から始める場合を見る。
+#[test]
+fn window_sums_match_direct_sums() {
+    fn check<S: crate::window::IntSample>(img: &Image, t: &Image, label: &str) {
+        let cpp = img.channels();
+        for mask in [MaskMode::Off, MaskMode::Alpha] {
+            let prep = Prepared::new(img, t, &mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+            let c = prep.c();
+            let nx = (img.width() - t.width() + 1) as usize;
+            let ny = (img.height() - t.height() + 1) as usize;
+            let tiles = [(0, 0, nx, ny), (nx / 3, ny / 4, nx - nx / 3, ny - ny / 4)];
+            for &(xs, ys, tw, th) in &tiles {
+                let mut sums = RowSums::default();
+                sums.start::<S>(img, &prep, xs, ys, tw);
+                for y in ys..ys + th {
+                    sums.row::<S>(img, &prep, y);
+                    for xx in 0..tw {
+                        let (s, q) = sums.at(c, xx);
+                        let mut ws = [0u64; 4];
+                        let mut wq = 0u64;
+                        for ty in 0..prep.h {
+                            let row = S::row(img, y + ty);
+                            for tx in 0..prep.w {
+                                if prep.mask[ty * prep.w + tx] == 0 {
+                                    continue;
+                                }
+                                for (k, &slot) in prep.act.iter().enumerate() {
+                                    let v = row[(xs + xx + tx) * cpp + slot].get();
+                                    ws[k] += v;
+                                    wq += v * v;
+                                }
+                            }
+                        }
+                        let masked = matches!(mask, MaskMode::Alpha);
+                        let at = (label, masked, xs + xx, y);
+                        assert_eq!(&s[..c], &ws[..c], "{at:?}");
+                        assert_eq!(q, wq, "{at:?}");
+                    }
+                }
+            }
+        }
+    }
+    let mut rng = Rng(31337);
+    for layout in [
+        Layout::Gray,
+        Layout::GrayA,
+        Layout::Rgb,
+        Layout::Bgr,
+        Layout::Rgba,
+        Layout::Bgra,
+    ] {
+        // テンプレートはアルファを持つ並びにして、アルファのマスクも試す
+        let tl = if layout.color_channels() == 1 {
+            Layout::GrayA
+        } else {
+            Layout::Rgba
+        };
+        let img = make_u8(&mut rng, 23, 19, layout, Kind::Noise);
+        let t = make_u8(&mut rng, 6, 5, tl, Kind::Ternary);
+        check::<u8>(&img, &t, layout.name());
+        check::<u16>(
+            &to_u16(&img, &mut rng),
+            &to_u16(&t, &mut rng),
+            layout.name(),
+        );
+    }
+    // u8 でも二乗和の合計が u32 に収まらなければ広い経路で数える
+    let (tw, th) = (260u32, 255u32);
+    let img = make_u8(&mut rng, tw + 3, th + 2, Layout::Rgb, Kind::Noise);
+    let t = make_u8(&mut rng, tw, th, Layout::Rgba, Kind::Ternary);
+    let prep = Prepared::new(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0, Stop::default()).unwrap();
+    assert!(!fits_u32(&prep));
+    check::<u8>(&img, &t, "large");
+}
+
+/// 窓の和を `u32` で数える (狭い経路) かどうかは、有効な画素の数 × 照合するチャネルの数 × 255² が
+/// `u32` に収まるかで決まる。グレーは 66,051 画素まで、RGB はアルファの有無によらず 22,017 画素まで。
+/// マスクがあれば、マスクの内側の画素で数える。`u16` はいつも `u64` で数える。
+#[test]
+fn narrow_sums_switch_at_the_u32_limit() {
+    let narrow = |il: Layout, tl: Layout, w: u32, h: u32, excluded: u32| -> bool {
+        let img = Image::from_fn_u8(w, h, il, |_, _, _| 255).unwrap();
+        let t = Image::from_fn_u8(w, h, tl, |_, _, _| 255).unwrap();
+        let mask = if excluded == 0 {
+            MaskMode::Off
+        } else {
+            MaskMode::Image(
+                Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| (y * w + x >= excluded) as u8)
+                    .unwrap(),
+            )
+        };
+        let prep = Prepared::new(&img, &t, &mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+        // 窓の和の数え方も、同じ判定に従う
+        let mut sums = RowSums::default();
+        sums.start::<u8>(&img, &prep, 0, 0, 1);
+        sums.row::<u8>(&img, &prep, 0);
+        let used = matches!(sums.row_sums(), SumsRow::Narrow { .. });
+        assert_eq!(used, fits_u32(&prep), "{il:?} {tl:?} {w}x{h} -{excluded}");
+        // 全画素が 255 の窓の二乗和の合計は、ちょうど取りうる最大値
+        let (_, q) = sums.at(prep.c(), 0);
+        assert_eq!(q as u128, prep.q_max());
+        used
+    };
+    // グレー: 66,051 = 369×179、66,052 = 196×337
+    assert!(narrow(Layout::Gray, Layout::Gray, 369, 179, 0));
+    assert!(!narrow(Layout::Gray, Layout::Gray, 196, 337, 0));
+    assert!(narrow(Layout::GrayA, Layout::GrayA, 369, 179, 0));
+    // RGB: 22,017 = 123×179、22,018 = 202×109。RGBA の画像でもアルファは数えない
+    assert!(narrow(Layout::Rgb, Layout::Rgb, 123, 179, 0));
+    assert!(!narrow(Layout::Rgb, Layout::Rgb, 202, 109, 0));
+    assert!(narrow(Layout::Rgba, Layout::Bgr, 123, 179, 0));
+    assert!(!narrow(Layout::Bgra, Layout::Rgba, 202, 109, 0));
+    // マスクの内側で数える: 150×150 = 22,500 から 483 画素を除くと 22,017、482 画素なら 22,018
+    assert!(narrow(Layout::Rgb, Layout::Rgb, 150, 150, 483));
+    assert!(!narrow(Layout::Rgb, Layout::Rgb, 150, 150, 482));
+    // u16 は小さくても u64
+    let mut rng = Rng(1);
+    let img = to_u16(
+        &make_u8(&mut rng, 8, 8, Layout::Gray, Kind::Noise),
+        &mut rng,
+    );
+    let t = img.crop(Rect::new(0, 0, 2, 2)).unwrap().copy();
+    let prep = Prepared::new(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0, Stop::default()).unwrap();
+    assert!(!fits_u32(&prep));
+}
+
+#[test]
+fn special_values() {
+    // 全 0 の画像: ncc は 0、ssd_normed は 1、zncc は窓の分散 0 で 0
+    let img = Image::from_fn_u8(12, 10, Layout::Gray, |_, _, _| 0).unwrap();
+    let t = Image::from_fn_u8(4, 3, Layout::Gray, |x, y, _| (x * 40 + y * 10) as u8).unwrap();
+    let o = |metric| MatchOptions {
+        metric,
+        threshold: Threshold::Off,
+        ..MatchOptions::default()
+    };
+    assert_eq!(find(&img, &t, &o(Metric::Ncc)).unwrap().unwrap().score, 0.0);
+    assert_eq!(
+        find(&img, &t, &o(Metric::Zncc)).unwrap().unwrap().score,
+        0.0
+    );
+    let zero_t = Image::from_fn_u8(4, 3, Layout::Gray, |_, _, _| 0).unwrap();
+    assert_eq!(
+        find(&img, &zero_t, &o(Metric::SsdNormed))
+            .unwrap()
+            .unwrap()
+            .score,
+        1.0
+    );
+    // 平坦なテンプレートと zncc はエラー。ssd と exact は使える
+    let flat = Image::from_fn_u8(4, 3, Layout::Gray, |_, _, _| 9).unwrap();
+    assert!(find(&img, &flat, &o(Metric::Zncc)).is_err());
+    assert!(find(&img, &flat, &o(Metric::Ssd)).is_ok());
+    assert!(find(&img, &flat, &o(Metric::Exact)).is_ok());
+    // 既定のしきい値の無い指標は、しきい値の指定が必須
+    let e = find(
+        &img,
+        &t,
+        &MatchOptions {
+            metric: Metric::Ssd,
+            ..MatchOptions::default()
+        },
+    );
+    assert!(e.is_err());
+    // テンプレートが画像より大きい
+    assert!(find(&t, &img, &MatchOptions::default()).is_err());
+}
+
+#[test]
+fn exact_match_found_with_full_score() {
+    let mut rng = Rng(8);
+    let img = make_u8(&mut rng, 64, 48, Layout::Bgra, Kind::Smooth);
+    let t = cut(&img, Rect::new(21, 17, 14, 11), &mut rng, 0);
+    let m = find(&img, &t, &MatchOptions::default()).unwrap().unwrap();
+    assert_eq!((m.x, m.y), (21, 17));
+    assert_eq!(m.score, 1.0);
+    let m = find(
+        &img,
+        &t,
+        &MatchOptions {
+            metric: Metric::Exact,
+            ..MatchOptions::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((m.x, m.y, m.score), (21, 17, 1.0));
+    let roi = Rect::new(10, 10, 40, 30);
+    let m = find(
+        &img,
+        &t,
+        &MatchOptions {
+            roi: Some(roi),
+            ..MatchOptions::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((m.x, m.y), (21, 17));
+}
+
+#[test]
+fn matcher_reuses_preparation_and_still_checks_each_frame() {
+    let mut rng = Rng(17);
+    let image = make_u8(&mut rng, 48, 40, Layout::Rgb, Kind::Noise);
+    let template = image.crop(Rect::new(10, 8, 17, 16)).unwrap();
+    let opts = MatchOptions::default();
+    let matcher = Matcher::new([template.clone()]).unwrap();
+    let stop = Stop::default();
+    let prepared = |matcher: &Matcher, frame: &Image, opts: &MatchOptions| {
+        matcher.prepared[0]
+            .get(frame, &template, &MaskMode::Alpha, opts, stop)
+            .unwrap()
+    };
+    let first = prepared(&matcher, &image, &opts);
+    assert!(first.default_plan.get().is_none());
+    let other_frame = make_u8(&mut rng, 50, 35, Layout::Rgb, Kind::Noise);
+    assert_eq!(
+        matcher.find(&image, &opts).unwrap(),
+        find(&image, &template, &opts).unwrap()
+    );
+    assert!(first.default_plan.get().is_some());
+    assert_eq!(
+        matcher.find_all(&other_frame, &opts).unwrap(),
+        find_all(&other_frame, &template, &opts).unwrap()
+    );
+    assert!(Arc::ptr_eq(
+        &first,
+        &prepared(&matcher.clone(), &other_frame, &opts)
+    ));
+
+    let small = image.crop(Rect::new(0, 0, 3, 3)).unwrap();
+    assert!(matcher.find(&small, &opts).is_err());
+    let wrong_depth = Image::from_packed(
+        48,
+        40,
+        PixelFormat::new(SampleType::U16, Layout::Rgb),
+        &vec![0; 48 * 40 * 6],
+    )
+    .unwrap();
+    assert!(matcher.find(&wrong_depth, &opts).is_err());
+    let bgr = image.relabel(Layout::Bgr).unwrap();
+    assert_eq!(
+        matcher.find(&bgr, &opts).unwrap(),
+        find(&bgr, &template, &opts).unwrap()
+    );
+    assert!(!Arc::ptr_eq(&first, &prepared(&matcher, &bgr, &opts)));
+}
+
+#[test]
+fn matcher_orders_by_template_index_and_suppresses_across() {
+    let mut rng = Rng(3);
+    let img = make_u8(&mut rng, 40, 30, Layout::Gray, Kind::Noise);
+    let t = cut(&img, Rect::new(10, 8, 8, 8), &mut rng, 0);
+    let matcher = Matcher::new([t.clone(), t.clone()]).unwrap();
+    let m = matcher
+        .find(&img, &MatchOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!((m.x, m.y, m.template), (10, 8, 0));
+    let all = matcher
+        .find_all(
+            &img,
+            &MatchOptions {
+                threshold: Threshold::Value(0.99),
+                ..MatchOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].template, 0);
+}
+
+/// 探索の入口。結果の中身は捨て、成功か失敗かだけを返す。
+type Entry = fn(&Image, &Image, &MatchOptions) -> miwake_core::Result<()>;
+
+/// 9 つの入口すべて。`Matcher` は同じテンプレートを 2 つ持たせる (テンプレートをまたぐ処理も通す)。
+const ENTRIES: [(&str, Entry); 9] = [
+    ("find", |i, t, o| find(i, t, o).map(drop)),
+    ("find_with_report", |i, t, o| {
+        find_with_report(i, t, o).map(drop)
+    }),
+    ("find_all", |i, t, o| find_all(i, t, o).map(drop)),
+    ("find_all_with_report", |i, t, o| {
+        find_all_with_report(i, t, o).map(drop)
+    }),
+    ("score_map", |i, t, o| score_map(i, t, o).map(drop)),
+    ("Matcher::find", |i, t, o| {
+        Matcher::new([t.clone(), t.clone()])?.find(i, o).map(drop)
+    }),
+    ("Matcher::find_with_report", |i, t, o| {
+        Matcher::new([t.clone(), t.clone()])?
+            .find_with_report(i, o)
+            .map(drop)
+    }),
+    ("Matcher::find_all", |i, t, o| {
+        Matcher::new([t.clone(), t.clone()])?
+            .find_all(i, o)
+            .map(drop)
+    }),
+    ("Matcher::find_all_with_report", |i, t, o| {
+        Matcher::new([t.clone(), t.clone()])?
+            .find_all_with_report(i, o)
+            .map(drop)
+    }),
+];
+
+/// どの入口も、どの経路・サンプルの型・指標でも、事前に中止した合図なら [`ErrorKind::Cancelled`]、
+/// 過ぎた期限なら [`ErrorKind::TimeLimit`] を返す (両方なら中止が先)。途中までの結果を成功として返さない。
+#[test]
+fn every_entry_point_stops_when_cancelled_or_out_of_time() {
+    use miwake_core::{Cancel, ErrorKind};
+    use std::time::Duration;
+
+    let mut rng = Rng(4);
+    let gray = make_u8(&mut rng, 64, 48, Layout::Gray, Kind::Noise);
+    let gray_t = cut(&gray, Rect::new(1, 1, 8, 8), &mut rng, 0);
+    // 枝刈りが働く大きさ (Auto で Pruned になる) で、アルファで穴をあけたテンプレート
+    let rgba = make_u8(&mut rng, 90, 60, Layout::Rgba, Kind::Smooth);
+    let rgba_t = Image::from_fn_u8(24, 18, Layout::Rgba, |x, y, c| {
+        if c == 3 {
+            if (x + y) % 5 == 0 { 0 } else { 255 }
+        } else {
+            rgba.row(20 + y)[((30 + x) * 4) as usize + c]
+        }
+    })
+    .unwrap();
+    let base8 = make_u8(&mut rng, 40, 30, Layout::Rgb, Kind::Smooth);
+    let t8 = cut(&base8, Rect::new(5, 7, 9, 8), &mut rng, 0);
+    let cases = [
+        (gray.clone(), gray_t.clone()),
+        (rgba, rgba_t),
+        (to_u16(&base8, &mut rng), to_u16(&t8, &mut rng)),
+        (to_f32(&base8), to_f32(&t8)),
+    ];
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let stops = [
+        (Some(cancel.clone()), None, ErrorKind::Cancelled),
+        (None, Some(Duration::ZERO), ErrorKind::TimeLimit),
+        (Some(cancel), Some(Duration::ZERO), ErrorKind::Cancelled),
+    ];
+    for (img, t) in &cases {
+        for metric in [Metric::Zncc, Metric::Ncc, Metric::SadNormed] {
+            for path in [Path::Auto, Path::Reference, Path::Direct, Path::Pruned] {
+                for roi in [
+                    None,
+                    Some(Rect::new(1, 2, img.width() - 3, img.height() - 2)),
+                ] {
+                    let base = MatchOptions {
+                        metric,
+                        path,
+                        roi,
+                        threshold: Threshold::Value(0.5),
+                        ..MatchOptions::default()
+                    };
+                    for (name, entry) in ENTRIES {
+                        // 止めなければ成功する入力
+                        entry(img, t, &base).unwrap();
+                        for (cancel, deadline, kind) in &stops {
+                            let o = MatchOptions {
+                                cancel: cancel.clone(),
+                                deadline: *deadline,
+                                ..base.clone()
+                            };
+                            let e = entry(img, t, &o).expect_err(name);
+                            assert_eq!(
+                                e.kind(),
+                                *kind,
+                                "{name} {:?} {metric:?} {path:?} {roi:?}",
+                                img.sample_type()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 時計で表せないほど長い制限時間 (`Duration::MAX`) は制限なしと同じで、panic しない。
+/// 結果は制限なしのときと同じ。中止の合図が立っていれば [`ErrorKind::Cancelled`]。
+#[test]
+fn a_deadline_beyond_the_clock_never_comes() {
+    use miwake_core::{Cancel, ErrorKind};
+    use std::time::Duration;
+
+    let mut rng = Rng(6);
+    let img = make_u8(&mut rng, 64, 48, Layout::Rgb, Kind::Smooth);
+    let t = cut(&img, Rect::new(20, 11, 16, 16), &mut rng, 0);
+    let base = MatchOptions {
+        threshold: Threshold::Value(0.5),
+        ..MatchOptions::default()
+    };
+    for deadline in [Duration::MAX, Duration::from_secs(u64::MAX / 2)] {
+        let far = MatchOptions {
+            deadline: Some(deadline),
+            ..base.clone()
+        };
+        for (name, entry) in ENTRIES {
+            entry(&img, &t, &far).expect(name);
+        }
+        assert_eq!(
+            find(&img, &t, &far).unwrap(),
+            find(&img, &t, &base).unwrap()
+        );
+        assert_eq!(
+            hits(&find_all(&img, &t, &far).unwrap()),
+            hits(&find_all(&img, &t, &base).unwrap())
+        );
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let both = MatchOptions {
+            cancel: Some(cancel),
+            ..far
+        };
+        for (name, entry) in ENTRIES {
+            let e = entry(&img, &t, &both).expect_err(name);
+            assert_eq!(e.kind(), ErrorKind::Cancelled, "{name}");
+        }
+    }
+}
+
+/// 準備・探索・後処理の各段階が、それぞれ中断を確かめる。
+#[test]
+fn every_stage_checks_for_a_stop() {
+    use crate::engine::{self, Job, Mode, Route};
+    use crate::select::{Cand, nms};
+    use miwake_core::{Cancel, ErrorKind};
+
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let stop = Stop {
+        cancel: Some(&cancel),
+        deadline: None,
+    };
+    let late = Stop {
+        cancel: None,
+        deadline: Some(std::time::Instant::now()),
+    };
+    let mut rng = Rng(8);
+    let img = make_u8(&mut rng, 70, 50, Layout::Rgba, Kind::Smooth);
+    let t = cut(&img, Rect::new(9, 7, 20, 16), &mut rng, 0);
+    let hole = Image::from_fn_u8(20, 16, Layout::Gray, |x, y, _| ((x + y) % 7 != 0) as u8).unwrap();
+
+    // 準備 (マスクの作り方とサンプルの型のすべて)
+    let base8 = make_u8(&mut rng, 30, 20, Layout::Rgb, Kind::Smooth);
+    let t8 = cut(&base8, Rect::new(4, 3, 9, 8), &mut rng, 0);
+    let (img16, t16) = (to_u16(&base8, &mut rng), to_u16(&t8, &mut rng));
+    let (img32, t32) = (to_f32(&base8), to_f32(&t8));
+    for (i, tt, masks) in [
+        (
+            &img,
+            &t,
+            vec![
+                MaskMode::Alpha,
+                MaskMode::Off,
+                MaskMode::Image(hole.clone()),
+            ],
+        ),
+        (&img16, &t16, vec![MaskMode::Off]),
+        (&img32, &t32, vec![MaskMode::Off]),
+    ] {
+        for mask in &masks {
+            for (s, kind) in [(stop, ErrorKind::Cancelled), (late, ErrorKind::TimeLimit)] {
+                let e = Prepared::new(i, tt, mask, Metric::Zncc, 0.0, s)
+                    .err()
+                    .expect("prepare");
+                assert_eq!(e.kind(), kind);
+            }
+        }
+    }
+
+    // 探索 (経路と取り出し方のすべて)
+    let prep = Prepared::new(
+        &img,
+        &t,
+        &MaskMode::Alpha,
+        Metric::Zncc,
+        0.0,
+        Stop::default(),
+    )
+    .unwrap();
+    let plan = BlockPlan::new(&prep, 4);
+    for route in [Route::Reference, Route::Direct, Route::Pruned] {
+        for mode in [Mode::Best, Mode::All, Mode::Map] {
+            if route == Route::Pruned && mode == Mode::Map {
+                continue;
+            }
+            for (s, kind) in [(stop, ErrorKind::Cancelled), (late, ErrorKind::TimeLimit)] {
+                let job = Job {
+                    map_edges: None,
+                    img: &img,
+                    prep: &prep,
+                    metric: Metric::Zncc,
+                    thr_key: (mode != Mode::Map).then_some(0.5),
+                    mode,
+                    route,
+                    plan: (route == Route::Pruned).then_some(&plan),
+                    kernels: Kernels::select(),
+                    stop: s,
+                    tpl: 0,
+                    lead: None,
+                };
+                let e = engine::run(&job).err().expect("search");
+                assert_eq!(e.kind(), kind, "{route:?} {mode:?}");
+            }
+        }
+    }
+
+    // 後処理
+    let cands = vec![Cand {
+        key: 1.0,
+        score: 1.0,
+        x: 0,
+        y: 0,
+        tpl: 0,
+    }];
+    let e = nms(cands, &[(20, 16)], 0.3, None, stop).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+}
+
+/// 探索の途中で別のスレッドから中止しても、成功を返すなら止めなかったときと同じ結果になる
+/// (途中までの結果を成功として返さない)。止まったときは [`ErrorKind::Cancelled`]。
+#[test]
+fn a_cancel_during_the_search_never_gives_a_partial_result() {
+    use miwake_core::{Cancel, ErrorKind};
+    use std::time::Duration;
+
+    let mut rng = Rng(12);
+    let img = make_u8(&mut rng, 420, 300, Layout::Rgb, Kind::Smooth);
+    let t = cut(&img, Rect::new(100, 80, 24, 20), &mut rng, 0);
+    let base = MatchOptions {
+        threshold: Threshold::Value(0.3),
+        max_overlap: 0.9,
+        ..MatchOptions::default()
+    };
+    let want_all = hits(&find_all(&img, &t, &base).unwrap());
+    let want_best = find(&img, &t, &base).unwrap();
+    let want_map = score_map(&img, &t, &base).unwrap();
+    for delay in [0u64, 20, 100, 400, 1500, 6000] {
+        let cancel = Cancel::new();
+        let o = MatchOptions {
+            cancel: Some(cancel.clone()),
+            ..base.clone()
+        };
+        let (all, best, map) = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_micros(delay));
+                cancel.cancel();
+            });
+            (
+                find_all(&img, &t, &o),
+                find(&img, &t, &o),
+                score_map(&img, &t, &o),
+            )
+        });
+        let cancelled = |e: miwake_core::Error| assert_eq!(e.kind(), ErrorKind::Cancelled);
+        match all {
+            Ok(v) => assert_eq!(hits(&v), want_all, "{delay}"),
+            Err(e) => cancelled(e),
+        }
+        match best {
+            Ok(v) => assert_eq!(v, want_best, "{delay}"),
+            Err(e) => cancelled(e),
+        }
+        match map {
+            Ok(v) => assert!(v.same_pixels(&want_map), "{delay}"),
+            Err(e) => cancelled(e),
+        }
+    }
+}
+
+#[test]
+fn scalar_kernels_give_the_same_results() {
+    let mut rng = Rng(6);
+    let img = make_u8(&mut rng, 90, 40, Layout::Rgba, Kind::Smooth);
+    let t = cut(&img, Rect::new(30, 12, 20, 15), &mut rng, 4);
+    let opts = MatchOptions {
+        threshold: Threshold::Value(0.5),
+        limit: Some(5),
+        ..MatchOptions::default()
+    };
+    let fast = find_all(&img, &t, &opts).unwrap();
+    let prev = simd::set_level(Some(simd::SimdLevel::Scalar)).unwrap();
+    let slow = find_all(&img, &t, &opts);
+    simd::set_level(None).unwrap();
+    let _ = prev;
+    assert_eq!(hits(&fast), hits(&slow.unwrap()));
+}
+
+#[test]
+fn pruning_skips_positions() {
+    // 滑らかな画像と、はっきりした一致: 上界で大半の位置を捨てられる
+    let mut rng = Rng(10);
+    let img = make_u8(&mut rng, 200, 150, Layout::Gray, Kind::Flat);
+    let t = cut(&img, Rect::new(120, 90, 32, 32), &mut rng, 0);
+    let (m, rep) = find_with_report(&img, &t, &MatchOptions::default()).unwrap();
+    let m = m.unwrap();
+    assert_eq!((m.x, m.y), (120, 90));
+    assert_eq!(rep.path, Path::Pruned);
+    assert!(rep.evaluated < rep.positions, "{rep:?}");
+}

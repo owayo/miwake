@@ -1,0 +1,90 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/miwake-core",
+    "crates/miwake-ops",
+    "crates/miwake-codec",
+    "crates/miwake-match",
+    "crates/miwake-nn",
+    "crates/miwake-ocr",
+    "crates/miwake",
+    "crates/miwake-cli",
+    "bindings/python",
+    "bindings/ruby/ext/miwake",
+    "xtask",
+]
+# Python と Ruby の拡張は、それぞれ maturin と rb-sys がビルドする。
+# Ruby の拡張は Windows では x86_64-pc-windows-gnu 向けにしかリンクできないので、
+# 素の `cargo build` / `cargo test` の対象から外す。
+default-members = [
+    "crates/miwake-core",
+    "crates/miwake-ops",
+    "crates/miwake-codec",
+    "crates/miwake-match",
+    "crates/miwake-nn",
+    "crates/miwake-ocr",
+    "crates/miwake",
+    "crates/miwake-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "26.12.102"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/owayo/miwake"
+
+[workspace.dependencies]
+miwake-core = { path = "crates/miwake-core", version = "26.12.102" }
+miwake-ops = { path = "crates/miwake-ops", version = "26.12.102" }
+miwake-codec = { path = "crates/miwake-codec", version = "26.12.102" }
+miwake-match = { path = "crates/miwake-match", version = "26.12.102" }
+miwake-nn = { path = "crates/miwake-nn", version = "26.12.102" }
+miwake-ocr = { path = "crates/miwake-ocr", version = "26.12.102" }
+miwake = { path = "crates/miwake", version = "26.12.102" }
+
+bytemuck = "1.25.2"
+clap = { version = "4.6.10", features = ["derive"] }
+crc32fast = "1.5.6"
+daachorse = "5.1.0"
+image-webp = "0.2.5"
+jpeg-encoder = "0.7.1"
+libm = "0.2.16"
+magnus = "0.9.4"
+png = "0.18.1"
+proptest = "1.12.0"
+pyo3 = "0.30.1"
+rayon = "1.12.0"
+rb-sys = "0.9.130"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+zune-core = "0.5.3"
+zune-jpeg = "0.5.15"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+
+# 試験は全探索の基準実装を何度も回すので、最適化を効かせる。あふれの検査は残す。
+# 最適化したコードはデバッガで追いにくいので、デバッグ情報はバックトレースに要る行番号だけにして、
+# ビルドの中間物 (PDB やオブジェクト) を小さくする
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+# 言語の境界でパニックを捕まえて例外に変えるので、unwind のままにする
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"
+debug = true

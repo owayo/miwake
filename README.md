@@ -1,1 +1,206 @@
-# miwake
+<p align="center">
+  <img src="docs/images/app.png" alt="miwake logo" width="128" height="128">
+</p>
+
+<h1 align="center">miwake</h1>
+
+<p align="center">
+  Image processing, template matching and Japanese OCR in pure Rust.
+</p>
+
+<!-- standard:badges:start -->
+<h3 align="center">Supported platforms</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&amp;logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Windows-0078D6" alt="Windows">
+</p>
+
+<p align="center">
+  <a href="https://github.com/owayo/miwake/actions/workflows/ci.yml"><img src="https://github.com/owayo/miwake/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/owayo/miwake/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/miwake" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0"></a>
+</p>
+<!-- standard:badges:end -->
+
+---
+
+[日本語](README.ja.md)
+
+## Features
+
+- Locate templates in a screenshot, return the best match or its center pixel, and compute a score for every candidate position.
+- Crop, quantize colors, resize and convert images. Save a processing pipeline as JSON to reuse the same operations from the CLI or a binding.
+- Recognize text offline with a local recognition model. The CLI, Python package and Rust library share the inference engine.
+
+## Installation
+
+Download the CLI archive for your system and extract the `miwake` executable. Each release also provides CPython 3.11+ ABI3 wheels for the same targets. Linux wheels are built on Ubuntu 24.04 and require a compatible glibc system. Install a downloaded wheel with `python -m pip install <wheel-filename>`. [GitHub Releases](https://github.com/owayo/miwake/releases/latest)
+
+| System | CLI archive |
+|---|---|
+| Linux x86-64 / ARM64 | `miwake-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| macOS Intel / Apple silicon | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
+| Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
+
+On Windows, the default OCR model directory is `%LOCALAPPDATA%\miwake\models` (usually `C:\Users\<username>\AppData\Local\miwake\models`). Create the directory if needed and save `miwake-ocr-ja.mwk` from the same release there. The CLI then finds the model automatically. [Download the Japanese OCR model](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+
+```sh
+miwake recognize page.png --format json
+```
+
+The release contains one MWK v2 model. Update the CLI or Python wheel and install the v2 model from the same release. [Model format](docs/model-format.md)
+
+To use another directory, set `MIWAKE_MODEL_DIR` or pass `--model-dir` for a single command.
+
+The model installer downloads the latest release model and verifies its SHA-256. On Windows, run [install_ocr_model.bat](install_ocr_model.bat). On macOS, run `sh install_ocr_model.sh` from the checkout. The macOS default is `~/Library/Application Support/miwake/models`. Both installers honor `MIWAKE_MODEL_DIR`. [macOS installer](install_ocr_model.sh)
+
+## Usage
+
+```rust
+use miwake::prelude::*;
+use miwake::{Levels, ResizeOptions};
+
+fn main() -> miwake::Result<()> {
+    // The EXIF orientation is applied to the pixels.
+    let img = miwake::open("photo.jpg")?;
+    let levels = Levels { black: 0.1, white: 0.9, ..Levels::default() };
+    let out = img
+        .crop(Rect::new(0, 0, 640, 480))?
+        .gray()?
+        .levels(&levels)?
+        .resize(&ResizeOptions::width(320)?)?;
+    out.save("out.png")?;
+    Ok(())
+}
+```
+
+Every operation is a method of `miwake::ImageExt` (brought in by `use miwake::prelude::*`).
+`name(required arguments)` uses the defaults for the optional arguments, and
+`name_with(all arguments)` exists for operations that have optional arguments
+(`gray()` and `gray_with(weights)`). The methods call the implementing crates directly
+(`miwake-ops`, `miwake-codec`, `miwake-match`).
+
+See the [operation reference](docs/reference/operations.md)
+([日本語](docs/reference/operations.ja.md)) for every operation, its parameters and defaults.
+
+### Python
+
+```python
+import miwake as mw
+
+screen = mw.open("screen.png")
+hit = screen.find(mw.open("icon.png"), threshold=0.9)  # Match or None
+if hit:
+    print(hit.x, hit.y, hit.score)
+
+out = screen.crop(x=0, y=0, width=640, height=480).gray().resize(width=320)
+out.save("out.png")
+```
+
+The Python package (`bindings/python`, CPython 3.11 or later) has the same operations,
+parameters and defaults as keyword arguments, copies mutable NumPy input before processing, and raises
+one exception class per error kind. See the [Python guide](docs/python.md)
+([日本語](docs/python.ja.md)).
+
+## Pipelines
+
+A `Pipeline` stores operations that take one image and return one, runs them in order, and
+saves them as JSON.
+
+```rust
+use miwake::prelude::*;
+use miwake::ResizeOptions;
+
+fn main() -> miwake::Result<()> {
+    let img = miwake::open("photo.jpg")?;
+    let recipe = Pipeline::new().gray().resize(&ResizeOptions::width(320)?);
+    // {"version":1,"ops":[{"op":"gray","weights":"bt601"},
+    //   {"op":"resize","width":320,"fit":"stretch","filter":"lanczos3","linear":false}]}
+    let json = recipe.to_json()?;
+    let out = Pipeline::from_json(&json)?.run(&img)?;
+    assert!(out.same_pixels(&img.gray()?.resize(&ResizeOptions::width(320)?)?));
+    Ok(())
+}
+```
+
+- Running a pipeline calls the same functions as the methods, one operation at a time, so the
+  result is pixel-for-pixel the same as calling the methods in order.
+- Errors keep their kind and name the operation: `ops[2].resize: ...`.
+- In JSON version 1, omitted values take defaults that are fixed for version 1, so a saved
+  recipe keeps its meaning. Unknown versions, operations and keys are errors. The JSON Schema
+  is [`pipeline_v1.schema.json`](crates/miwake/src/generated/pipeline_v1.schema.json).
+
+## Command line
+
+The `miwake` command (`cargo install --path crates/miwake-cli`) converts images, finds
+templates and shows image information.
+
+```sh
+# Apply operations in the order given, and write the result
+miwake convert in.jpg out.png --crop 100,80,640,360 --levels 0.05,0.95,1.2 --resize 320x
+# Operations from a pipeline JSON file, mixed with options
+miwake convert in.jpg out.png --pipeline recipe.json --gray
+# The best match (exit code 0 when found, 1 when not), or every match as JSON
+miwake find screen.png icon.png --threshold 0.9
+miwake find screen.png icon.png --all --json
+# Format, size, channel layout and EXIF orientation
+miwake info photo.jpg
+```
+
+The operation options are generated from the same declarations as the methods, and the result
+is pixel-for-pixel the same as calling the methods in the same order. See the
+[command-line reference](docs/reference/cli.md) ([日本語](docs/reference/cli.ja.md)) for the
+value syntax, every option, the output formats and the errors.
+
+### Text recognition
+
+Once the model is installed, run `miwake recognize page.png` for plain text or add
+`--format json` for line positions and confidence scores. Rust callers can reuse
+a loaded model with `miwake::ocr::Engine::open(path)` and `engine.recognize(&image, &options)`.
+
+Build the OCR examples with `cargo build --release -p miwake-cli --examples`.
+`recognize_batch MODEL_DIR THREADS` reads a JSON array of image paths from standard input
+and returns an array of recognition results in the same order.
+`prepare_inputs PATHS.json OUTPUT_DIR` uses the default model (`MIWAKE_MODEL_DIR` can
+select its directory) and writes one little-endian float32 tensor per line. The new
+directory contains a manifest with each tensor's filename, NCHW shape and bounding box
+as `[left, top, right, bottom]`, with exclusive right and bottom coordinates.
+
+## Cargo features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `codec` | yes | Reading and writing files (`open`, `decode`, `save`, `encode`) |
+| `ocr` | no | Text recognition using a local .mwk model |
+| `match` | yes | Template matching (`find`, `find_all`, `score_map`) |
+| `json` | yes | Pipeline JSON (`Pipeline::from_json`, `Pipeline::to_json`) |
+
+## Development
+
+The operations are declared once, as data, in [`xtask/src/ops/`](xtask/src/ops). From the
+declarations, `cargo xtask codegen` generates the `ImageExt` methods, the pipeline operations,
+the JSON types and JSON Schema (all in `crates/miwake/src/generated/`), the options of the
+command (`crates/miwake-cli/src/generated/`), the methods and type stubs of the Python package
+(`bindings/python/src/generated/`, `bindings/python/python/miwake/_miwake.pyi`) and the
+operation and command-line references (`docs/reference/`). The generated files are committed;
+do not edit them by hand.
+
+The [conformance cases](conformance/README.md) in `conformance/` are shared by every language:
+`cargo test` and the Python tests run the same cases against the same expected results. The
+Python package is built and tested as described in the [Python guide](docs/python.md#development).
+
+```sh
+cargo xtask codegen          # regenerate after changing a declaration
+cargo xtask codegen --check  # fail if the generated files are out of date
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream weights and dictionary, restores the validated fine-tuned classifier from a pinned private delta, and checks the SHA-256 of the reconstructed weights. It builds a single MWK v2 model and verifies inference with ONNX Runtime and Rust. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
+
+## License
+
+miwake is available under either MIT or Apache-2.0. The distributed recognition model is licensed under Apache-2.0. [MIT](LICENSE) · [Apache-2.0](LICENSE-APACHE-2.0) · [Model attribution](MODEL-NOTICE.txt)

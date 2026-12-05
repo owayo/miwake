@@ -1,0 +1,149 @@
+"""コマンドライン (`miwake-model-convert convert | verify | inspect`)。"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import io
+import json
+import sys
+from pathlib import Path
+
+from miwake_model_convert import mwk
+from miwake_model_convert.charset import CharsetError
+from miwake_model_convert.convert import Options, convert
+from miwake_model_convert.golden import Tolerance
+from miwake_model_convert.graph import GraphError
+from miwake_model_convert.mwk import FormatError
+from miwake_model_convert.onnx_import import ConversionError
+from miwake_model_convert.verify import verify
+
+
+def _widths(text: str) -> list[int]:
+    return [int(w) for w in text.split(",") if w.strip()]
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="miwake-model-convert",
+        description="Convert ONNX models to the miwake .mwk format and verify them.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("convert", help="convert an OCR recognition model (CTC)")
+    c.add_argument("model", type=Path, help="the ONNX model")
+    c.add_argument("--charset", type=Path, required=True, help="one class per line")
+    c.add_argument("-o", "--output", type=Path, required=True, help="the .mwk to write")
+    c.add_argument("--dtype", choices=sorted(mwk.DTYPES), default="f16")
+    c.add_argument("--min-width", type=int, default=8)
+    c.add_argument("--max-width", type=int, default=2048)
+    c.add_argument("--width-multiple", type=int, default=8)
+    c.add_argument("--probe-widths", type=_widths, default=Options().probe_widths)
+    c.add_argument("--golden-widths", type=_widths, default=Options().golden_widths)
+    c.add_argument("--seed", type=int, default=12345)
+    c.add_argument("--seed-tries", type=int, default=64)
+    c.add_argument("--abs-tol", type=float, default=1e-4)
+    c.add_argument("--rel-tol", type=float, default=1e-3)
+    c.add_argument(
+        "--upstream-repo", help="public ID, e.g. huggingface:org/name (no local paths)"
+    )
+    c.add_argument("--upstream-revision", help="the upstream revision (commit)")
+    c.add_argument("--upstream-model-path", help="path of the model in the upstream")
+    c.add_argument(
+        "--upstream-charset-path", help="path of the charset in the upstream"
+    )
+    c.add_argument("--license", required=True, help="SPDX license identifier")
+
+    v = sub.add_parser("verify", help="check the golden records with ONNX Runtime")
+    v.add_argument("file", type=Path)
+    v.add_argument("--onnx", type=Path, help="also compare with the original ONNX")
+    v.add_argument("--charset", type=Path, help="also compare with the charset")
+
+    i = sub.add_parser("inspect", help="print a summary of a .mwk file")
+    i.add_argument("file", type=Path)
+    i.add_argument("--json", action="store_true", help="print the whole metadata")
+    return p
+
+
+def _inspect(path: Path, as_json: bool) -> None:
+    container = mwk.unpack(path.read_bytes())
+    meta = container.meta
+    if as_json:
+        # 端末やパイプの文字コードによらず正しい JSON になるように、ASCII で書く
+        print(json.dumps(meta, indent=1))
+        return
+    graph = mwk.read_graph(container)
+    print(f"format    {container.major}.{container.minor}")
+    print(f"kind      {meta['kind']}")
+    for s in graph.symbols:
+        print(f"symbol    {s.name} in {s.min}..={s.max}, multiple of {s.multiple_of}")
+    print(f"input     {[d.to_json() for d in graph.values[graph.input].dims]}")
+    print(f"output    {[d.to_json() for d in graph.values[graph.output].dims]}")
+    by_dtype = collections.Counter()
+    for t in graph.tensors:
+        by_dtype[str(t.array.dtype)] += t.array.size
+    print(f"tensors   {len(graph.tensors)} ({dict(by_dtype)} elements)")
+    ops = collections.Counter(n.op for n in graph.nodes)
+    print(f"operators {len(graph.nodes)}: {dict(sorted(ops.items()))}")
+    rec = meta.get("recognition")
+    if rec:
+        classes = rec["classes"]
+        print(f"input     {rec['input']}")
+        print(f"output    {rec['output']}")
+        print(f"classes   {len(classes)}: {classes[:8]} ... {classes[-3:]}")
+    gold = meta["golden"]
+    widths = [r["width"] for r in gold["records"]]
+    print(f"golden    widths {widths}, tolerance {gold['tolerance']}")
+    print(f"provenance {json.dumps(meta['provenance'], ensure_ascii=False)}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """コマンドラインの入口。
+
+    Args:
+        argv: 引数 (省略時は sys.argv)。
+
+    Returns:
+        終了コード。
+
+    """
+    # 端末の文字コードで表せない文字 (文字表の絵文字など) は、止まらずに \U0001f1ef の
+    # 形で書く
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "convert":
+            options = Options(
+                dtype=args.dtype,
+                min_width=args.min_width,
+                max_width=args.max_width,
+                width_multiple=args.width_multiple,
+                probe_widths=args.probe_widths,
+                golden_widths=args.golden_widths,
+                seed=args.seed,
+                seed_tries=args.seed_tries,
+                tolerance=Tolerance(args.abs_tol, args.rel_tol),
+                repository=args.upstream_repo,
+                revision=args.upstream_revision,
+                model_path=args.upstream_model_path,
+                charset_path=args.upstream_charset_path,
+                license=args.license,
+            )
+            result = convert(args.model, args.charset, options)
+            for note in result.notes:
+                print(f"note: {note}")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_bytes(result.data)
+            print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
+            return 0
+        if args.command == "verify":
+            ok = verify(args.file, args.onnx, args.charset)
+            print("verified" if ok else "verification failed")
+            return 0 if ok else 1
+        _inspect(args.file, args.json)
+        return 0
+    except (ConversionError, CharsetError, FormatError, GraphError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2

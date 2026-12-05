@@ -1,0 +1,22 @@
+[package]
+name = "miwake-ocr"
+description = "Text recognition (OCR) for miwake: line layout, line inputs and CTC decoding on top of miwake-nn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+daachorse.workspace = true
+miwake-core.workspace = true
+miwake-nn.workspace = true
+miwake-ops.workspace = true
+
+# 試験のモデルの meta を書き換えるのに使う
+[dev-dependencies]
+crc32fast.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

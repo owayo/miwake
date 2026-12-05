@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+description = "Development tasks for miwake: code generation from the operation definitions"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# 生成物が壊れていても動くよう、miwake のクレートには依存しない
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
