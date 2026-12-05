@@ -131,7 +131,7 @@ impl Engine {
 
     /// 画像の文字を読む。
     ///
-    /// 画像はどの形式でもよい (グレーにしてから読む。アルファは見ない)。切り出したビューを渡せば、
+    /// 画像はどの形式でもよい (グレーにし、透明な部分は白い背景に合成して読む)。切り出したビューを渡せば、
     /// その範囲だけを読み、矩形はビューの左上を原点にする。文字が見つからなければ行は空。
     ///
     /// 設定の誤りは [`Error::InvalidArgument`]。中断と期限は、入口、前処理の後、行ごとの認識の前と
@@ -599,6 +599,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn text_drawn_only_in_alpha_reads_as_on_white_paper() {
+        let engine = engine();
+        let paper = two_lines();
+        let ink = Image::from_fn_u8(paper.width(), paper.height(), Layout::Rgba, |x, y, c| {
+            if c == 3 {
+                255 - paper.row(y)[x as usize]
+            } else {
+                0
+            }
+        })
+        .unwrap();
+        let options = Options::default();
+        let expected = engine.recognize(&paper, &options).unwrap();
+        assert_eq!(expected.lines.len(), 2);
+        assert_eq!(engine.recognize(&ink, &options).unwrap(), expected);
     }
 
     #[test]

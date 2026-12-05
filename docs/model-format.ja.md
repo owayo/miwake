@@ -234,7 +234,7 @@ x を、`axis` から最後までの軸をまとめた `inner` 個 (それらの
 
 行画像 (幅 `crop_w`、高さ `crop_h` の切り出し。どちらも 1 以上) から作る。計算は `f32` で、積と和はそれぞれ丸める。`height`、`channels` などは `recognition.input` の値、`min_width`、`max_width`、`multiple` は幅の記号の値。
 
-1. **色** (`gray_bt601_q8`): 8 bit の RGB の値 (アルファは無視) から、整数で `p = (77 * R + 150 * G + 29 * B) >> 8`。グレーの画像はそのまま使う (`R = G = B` なら値が変わらない)。
+1. **色** (`gray_bt601_q8`): 8 bit の RGB の値から、整数で `p = (77 * R + 150 * G + 29 * B) >> 8`。グレーの画像はそのまま使う (`R = G = B` なら値が変わらない)。アルファ付きのページを読むときは、OCR エンジンがこの濃淡を白地に合成してから行を検出して切り出す。
 2. **内容の幅**: `cw = round(crop_w * (height / crop_h))` (ちょうど半分は 0 から遠い方へ丸める) を `1..=max_width` に収める。高さ 48 のモデルで、幅 100、高さ 32 の行は 150 になる。`InputSpec::content_width` がこれを求める。
 3. **入力の幅**: `W = max(min_width, ceil(cw / multiple) * multiple)`。`InputSpec::input_width` がこれを求め、結果はいつも受け付けられる。フレームを増やしたいときは `cw` より大きい幅を渡す (増えた列は埋め草)。
 4. **縮尺** (`bilinear_asymmetric`): 高さ `height`、幅 `cw` にする。行 `y`、列 `x` の画素は次のとおり。

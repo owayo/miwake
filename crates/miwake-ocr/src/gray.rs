@@ -2,38 +2,45 @@
 //!
 //! 色のチャネルをまず 8 bit にし、`gray = (77·R + 150·G + 29·B) >> 8` (整数、切り捨て) を計算する。
 //! グレーの画像は値をそのまま使う (係数の和が 256 なので、R = G = B なら式でも同じ値になる)。
-//! アルファは見ない (乗算済みでも、値をそのまま使う)。
+//! アルファがある画像は、グレー化した文字を白い背景に合成する。
 //!
 //! 8 bit への直し方は、`u16` は `(v + 128) / 257` (最近接)、`f32` は 1 以上 (NaN を含む) を 255、
 //! 0 以下を 0 として `v × 255` を最近接 (ちょうど半分は 0 から遠い方) に丸める。
 
-use miwake_core::{Image, Layout, SampleType};
+use miwake_core::{Image, PixelFormat, SampleType};
 
 use crate::plane::Plane;
 
 /// 画像をグレーにする。どの形式の画像も受け付ける。
 pub(crate) fn to_gray(image: &Image) -> Plane {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    let layout = image.layout();
+    let format = image.format();
     let mut data = Vec::with_capacity(w * h);
     for y in 0..image.height() {
         match image.sample_type() {
-            SampleType::U8 => push_row(image.row(y), layout, |v| v, &mut data),
-            SampleType::U16 => push_row(image.row_u16(y), layout, u16_to_u8, &mut data),
-            SampleType::F32 => push_row(image.row_f32(y), layout, f32_to_u8, &mut data),
+            SampleType::U8 => push_row(image.row(y), format, |v| v, &mut data),
+            SampleType::U16 => push_row(image.row_u16(y), format, u16_to_u8, &mut data),
+            SampleType::F32 => push_row(image.row_f32(y), format, f32_to_u8, &mut data),
         }
     }
     Plane::from_vec(w, h, data)
 }
 
-fn push_row<T: Copy>(row: &[T], layout: Layout, to_u8: impl Fn(T) -> u8, out: &mut Vec<u8>) {
-    let c = layout.channels();
-    match layout.rgb_indices() {
-        None => out.extend(row.chunks_exact(c).map(|p| to_u8(p[0]))),
-        Some([r, g, b]) => out.extend(
-            row.chunks_exact(c)
-                .map(|p| gray_q8(to_u8(p[r]), to_u8(p[g]), to_u8(p[b]))),
-        ),
+fn push_row<T: Copy>(row: &[T], format: PixelFormat, to_u8: impl Fn(T) -> u8, out: &mut Vec<u8>) {
+    let pixels = row.chunks_exact(format.layout.channels());
+    let gray = |p: &[T]| match format.layout.rgb_indices() {
+        None => to_u8(p[0]),
+        Some([r, g, b]) => gray_q8(to_u8(p[r]), to_u8(p[g]), to_u8(p[b])),
+    };
+    match format.layout.alpha_index() {
+        None => out.extend(pixels.map(gray)),
+        Some(a) if format.premultiplied => {
+            out.extend(pixels.map(|p| gray(p).saturating_add(255 - to_u8(p[a]))));
+        }
+        Some(a) => out.extend(pixels.map(|p| {
+            let alpha = u16::from(to_u8(p[a]));
+            ((u16::from(gray(p)) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+        })),
     }
 }
 
@@ -60,7 +67,7 @@ fn f32_to_u8(v: f32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use miwake_core::PixelFormat;
+    use miwake_core::Layout;
 
     use super::*;
 
@@ -91,16 +98,22 @@ mod tests {
     }
 
     #[test]
-    fn color_layouts_use_the_q8_weights_and_ignore_alpha() {
+    fn color_layouts_use_the_q8_weights_and_composite_over_white() {
         let rgb = u8s(2, Layout::Rgb, &[255, 0, 0, 10, 200, 30]);
         // 77 × 255 / 256 = 76.7 は切り捨てる
         assert_eq!(to_gray(&rgb).data, [76, gray_q8(10, 200, 30)]);
         let bgra = u8s(1, Layout::Bgra, &[30, 200, 10, 0]);
-        assert_eq!(to_gray(&bgra).data, [gray_q8(10, 200, 30)]);
+        assert_eq!(to_gray(&bgra).data, [255]);
         let rgba = u8s(1, Layout::Rgba, &[10, 200, 30, 7]);
-        assert_eq!(to_gray(&rgba).data, [gray_q8(10, 200, 30)]);
+        assert_eq!(to_gray(&rgba).data, [251]);
         let gray_alpha = u8s(2, Layout::GrayA, &[0, 0, 254, 255]);
-        assert_eq!(to_gray(&gray_alpha).data, [0, 254]);
+        assert_eq!(to_gray(&gray_alpha).data, [255, 254]);
+        let bgra = u8s(2, Layout::Bgra, &[0, 0, 128, 128, 30, 200, 10, 255]);
+        assert_eq!(
+            to_gray(&bgra.with_premultiplied(true)).data,
+            [165, gray_q8(10, 200, 30)]
+        );
+        assert_eq!(to_gray(&bgra).data, [146, gray_q8(10, 200, 30)]);
         // 係数の和は 256 なので、R = G = B の値は変わらない
         for v in 0..=255u8 {
             assert_eq!(gray_q8(v, v, v), v);
@@ -113,6 +126,8 @@ mod tests {
         assert_eq!(to_gray(&g16).data, [0, 0, 1, 255]);
         let rgb16 = u16s(1, Layout::Rgb, &[65535, 0, 0]);
         assert_eq!(to_gray(&rgb16).data, [76]);
+        assert_eq!(to_gray(&u16s(1, Layout::GrayA, &[0, 32896])).data, [127]);
+        assert_eq!(to_gray(&f32s(1, Layout::GrayA, &[0.0, 0.5])).data, [127]);
         let f = f32s(6, Layout::Gray, &[-1.0, 0.25, 0.75, 0.5, 2.0, f32::NAN]);
         assert_eq!(to_gray(&f).data, [0, 64, 191, 128, 255, 255]);
     }

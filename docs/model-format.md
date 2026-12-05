@@ -234,7 +234,7 @@ A model of kind `ocr.recognition.ctc` reads one line of text. Its input is `[1, 
 
 The input is made from a line image, a crop of `crop_w` by `crop_h` pixels (both at least 1). The arithmetic is `f32`, with products and sums rounded separately. `height`, `channels` and the other names are from `recognition.input`, and `min_width`, `max_width` and `multiple` are those of the width symbol.
 
-1. **Color** (`gray_bt601_q8`): from 8-bit RGB samples (alpha is ignored), `p = (77 * R + 150 * G + 29 * B) >> 8` in integers. A gray image is used as it is, since `R = G = B` gives the same value.
+1. **Color** (`gray_bt601_q8`): from 8-bit RGB samples, `p = (77 * R + 150 * G + 29 * B) >> 8` in integers. A gray image is used as it is, since `R = G = B` gives the same value. When reading a page with alpha, the OCR engine composites this intensity over white before detecting and cropping lines.
 2. **Content width**: `cw = round(crop_w * (height / crop_h))`, rounding halfway cases away from zero, limited to `1..=max_width`. A line of 100 by 32 pixels gives 150 for a height of 48. `InputSpec::content_width` computes this.
 3. **Input width**: `W = max(min_width, ceil(cw / multiple) * multiple)`. `InputSpec::input_width` computes this, and the result is always accepted. For more frames, pass a width larger than `cw`; the extra columns are padding.
 4. **Resize** (`bilinear_asymmetric`) to `height` by `cw`. For the pixel at row `y` and column `x`:
