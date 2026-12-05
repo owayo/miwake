@@ -154,7 +154,7 @@ impl Engine {
                 || (),
                 |_, candidate| {
                     execution.check()?;
-                    let (inputs, _) = self.inputs(&variants, candidate)?;
+                    let (inputs, _) = self.inputs(&variants, candidate, options.mode)?;
                     Ok(self
                         .read_line(
                             &inputs,
@@ -205,7 +205,7 @@ impl Engine {
             .iter()
             .map(|candidate| {
                 execution.check()?;
-                let (inputs, content_width) = self.inputs(&variants, candidate)?;
+                let (inputs, content_width) = self.inputs(&variants, candidate, options.mode)?;
                 Ok(PreparedLine {
                     rect: candidate.rect,
                     direction: candidate.direction,
@@ -251,6 +251,7 @@ impl Engine {
             rect: line.rect,
             direction: line.direction,
             ruby: line.ruby.clone(),
+            normalized: None,
         };
         let mask = self.decode_mask(options);
         let read = self.read_line(
@@ -286,12 +287,27 @@ impl Engine {
     }
 
     /// 行の入力 (読み方ごと) と内容の幅。
-    fn inputs(&self, variants: &[Plane], candidate: &Candidate) -> Result<(Vec<Tensor>, usize)> {
+    fn inputs(
+        &self,
+        page: &[Plane],
+        candidate: &Candidate,
+        mode: Mode,
+    ) -> Result<(Vec<Tensor>, usize)> {
+        let local;
+        let (planes, rect) = if let Some(gray) = &candidate.normalized {
+            local = variants(gray.clone(), mode);
+            (
+                local.as_slice(),
+                miwake_core::Rect::new(0, 0, gray.width as u32, gray.height as u32),
+            )
+        } else {
+            (page, candidate.rect)
+        };
         let vertical = candidate.direction == crate::Direction::Vertical;
-        let mut inputs = Vec::with_capacity(variants.len());
+        let mut inputs = Vec::with_capacity(planes.len());
         let mut content_width = 0;
-        for plane in variants {
-            let input = line_input(plane, &candidate.rect, vertical, &self.spec)
+        for plane in planes {
+            let input = line_input(plane, &rect, vertical, &self.spec)
                 .ok_or_else(|| Error::internal("a line rectangle has no pixels"))?;
             content_width = input.content_width;
             inputs.push(input.tensor);
@@ -447,6 +463,7 @@ fn analyze(image: &Image, ruby_separation: bool, record: bool) -> Result<Page> {
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
     let mut lines = layout::detect_lines(&binary, ruby_separation)?;
+    crate::panels::refine(image, &mut lines)?;
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
     lines.candidates.retain(|c| {
         let (x0, y0, x1, y1) = clip(&c.rect, gray.width, gray.height);

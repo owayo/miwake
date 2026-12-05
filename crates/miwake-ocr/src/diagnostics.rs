@@ -109,6 +109,8 @@ pub enum LineMethod {
     Components,
     /// 列ごとの射影 (縦書き)。
     Columns,
+    /// 射影が背景まで結んだ領域を、色面内のラベルに分けた。
+    ColorPanels,
 }
 
 /// 行の検出の各段の矩形。どれも読む順。

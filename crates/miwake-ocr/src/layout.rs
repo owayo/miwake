@@ -26,6 +26,8 @@ pub(crate) struct Candidate {
     pub rect: Rect,
     pub direction: Direction,
     pub ruby: Vec<Rect>,
+    /// A locally normalized line when the page grayscale does not separate its ink.
+    pub normalized: Option<Plane>,
 }
 
 /// 行の検出の結果。
@@ -124,6 +126,7 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
         .map(|(i, &rect)| Candidate {
             rect,
             direction,
+            normalized: None,
             ruby: ruby
                 .as_ref()
                 .and_then(|splits| splits.get(i))
