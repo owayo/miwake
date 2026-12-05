@@ -25,7 +25,9 @@ impl PyOcrEngine {
     }
 
     /// Read text lines from an image in reading order.
-    #[pyo3(signature = (image, *, mode="auto", charset="full", ruby_separation=false, beam_width=5, beam_threshold=0.5))]
+    ///
+    /// Set allowed_chars to restrict the decoder to the characters of a counter or label.
+    #[pyo3(signature = (image, *, mode="auto", charset="full", ruby_separation=false, beam_width=5, beam_threshold=0.5, allowed_chars=None))]
     fn recognize(
         &self,
         py: Python<'_>,
@@ -35,6 +37,7 @@ impl PyOcrEngine {
         ruby_separation: bool,
         beam_width: usize,
         beam_threshold: f32,
+        allowed_chars: Option<String>,
     ) -> PyResult<PyOcrResult> {
         let cancel = Cancel::new();
         let mut options = Options {
@@ -43,6 +46,7 @@ impl PyOcrEngine {
             ruby_separation,
             beam_width,
             beam_threshold,
+            allowed_chars,
             ..Options::default()
         };
         options.execution.cancel = Some(cancel.clone());

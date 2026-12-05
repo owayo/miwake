@@ -1,5 +1,6 @@
 //! 認識の入口。
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 
@@ -144,6 +145,7 @@ impl Engine {
         let page = analyze(image, options.ruby_separation, false)?;
         execution.check()?;
         let variants = variants(page.gray, options.mode);
+        let mask = self.decode_mask(options);
         let mut lines = Vec::with_capacity(page.lines.candidates.len());
         for chunk in page.lines.candidates.chunks(LINES_IN_FLIGHT) {
             let read = parallel::try_map_collect(
@@ -154,7 +156,14 @@ impl Engine {
                     execution.check()?;
                     let (inputs, _) = self.inputs(&variants, candidate)?;
                     Ok(self
-                        .read_line(&inputs, candidate, page.height, options, false)?
+                        .read_line(
+                            &inputs,
+                            candidate,
+                            page.height,
+                            options,
+                            mask.as_deref(),
+                            false,
+                        )?
                         .line)
                 },
             )?;
@@ -243,7 +252,15 @@ impl Engine {
             direction: line.direction,
             ruby: line.ruby.clone(),
         };
-        let read = self.read_line(&line.inputs, &candidate, preparation.height, options, true)?;
+        let mask = self.decode_mask(options);
+        let read = self.read_line(
+            &line.inputs,
+            &candidate,
+            preparation.height,
+            options,
+            mask.as_deref(),
+            true,
+        )?;
         Ok(LineTrace {
             outputs: read.outputs,
             decodes: read.decodes,
@@ -253,6 +270,19 @@ impl Engine {
             small_kana: read.small_kana,
             line: read.line,
         })
+    }
+
+    fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
+        if let Some(chars) = &options.allowed_chars {
+            return Some(Cow::Owned(
+                self.classes
+                    .character_mask(chars, options.charset == Charset::Jis),
+            ));
+        }
+        match options.charset {
+            Charset::Full => None,
+            Charset::Jis => Some(Cow::Borrowed(self.classes.jis_mask())),
+        }
     }
 
     /// 行の入力 (読み方ごと) と内容の幅。
@@ -276,14 +306,12 @@ impl Engine {
         candidate: &Candidate,
         page_height: u32,
         options: &Options,
+        mask: Option<&[bool]>,
         record: bool,
     ) -> Result<LineRead> {
         let run = run_options(&options.execution);
         let decode_options = DecodeOptions {
-            mask: match options.charset {
-                Charset::Full => None,
-                Charset::Jis => Some(self.classes.jis_mask()),
-            },
+            mask,
             beam_width: options.beam_width,
             beam_threshold: options.beam_threshold,
         };
@@ -303,11 +331,12 @@ impl Engine {
         // 英数字の単語の間の空白は、票で選んだ文字列と同じ文字列を貪欲な復号で出した最初の入力の、
         // 文字の位置から戻す
         let mut text = voted.text.clone();
-        let checked = text
-            .chars()
-            .filter(|&c| spacing::is_word_character(c))
-            .count()
-            >= 2;
+        let checked = options.allowed_chars.is_none()
+            && text
+                .chars()
+                .filter(|&c| spacing::is_word_character(c))
+                .count()
+                >= 2;
         let mut variant = None;
         if checked {
             for (i, (decode, input)) in decodes.iter().zip(inputs).enumerate() {
@@ -331,13 +360,21 @@ impl Engine {
             after: text.clone(),
         };
 
-        let corrected = kana::correct_small_kana(&text, &candidate.rect, page_height);
+        let corrected = options
+            .allowed_chars
+            .is_none()
+            .then(|| kana::correct_small_kana(&text, &candidate.rect, page_height))
+            .flatten();
         let small_kana = SmallKana {
             center: kana::line_center(&text, &candidate.rect, page_height),
             corrected: corrected.is_some(),
         };
         let text = corrected.unwrap_or(text);
-        let text = match &self.dictionary {
+        let text = match self
+            .dictionary
+            .as_ref()
+            .filter(|_| options.allowed_chars.is_none())
+        {
             Some(dictionary) => dictionary.correct(&text),
             None => text,
         };
@@ -596,6 +633,31 @@ mod tests {
                     engine.trace_line(&prep, 2, &options).unwrap_err().kind(),
                     ErrorKind::InvalidArgument
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn restricted_lines_and_traces_exclude_unlisted_characters() {
+        let engine = engine().with_dictionary(Dictionary::parse("a\tb\n").unwrap());
+        let image = two_lines();
+        for allowed in ["a", "123"] {
+            let options = Options {
+                allowed_chars: Some(allowed.into()),
+                mode: Mode::Accurate,
+                ..Options::default()
+            };
+            let prep = engine.prepare(&image, &options).unwrap();
+            let result = engine.recognize(&image, &options).unwrap();
+            assert_eq!(result.lines.len(), 2);
+            for (i, line) in result.lines.iter().enumerate() {
+                let trace = engine.trace_line(&prep, i, &options).unwrap();
+                assert_eq!(&trace.line, line);
+                assert!(!trace.spaces.checked);
+                assert!(line.text.chars().all(|c| allowed.contains(c)));
+                if allowed == "123" {
+                    assert!(line.text.is_empty());
+                }
             }
         }
     }

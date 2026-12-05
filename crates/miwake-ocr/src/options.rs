@@ -20,11 +20,13 @@ pub struct Options {
     pub mode: Mode,
     /// 出力してよい文字。既定は [`Charset::Full`]。
     pub charset: Charset,
+    /// 復号で選べる文字をさらに絞る。明示した場合は空白の復元や辞書置換も行わない。
+    pub allowed_chars: Option<String>,
     /// ビーム探索の幅。1 以下ならビーム探索をしない。既定は 5。
     pub beam_width: usize,
     /// 貪欲な復号の確信度がこの値より低い行だけ、ビーム探索を試す。有限の 0〜1。既定は 0.5。
     ///
-    /// ビーム探索は [`Charset::Jis`] では使わない。
+    /// [`Charset::Jis`] または `allowed_chars` で文字を制限したときはビーム探索を使わない。
     pub beam_threshold: f32,
     /// 行の上 (縦書きでは右) の小さな文字をルビとして本文から分けるか。既定は偽。
     pub ruby_separation: bool,
@@ -39,6 +41,7 @@ impl Default for Options {
         Options {
             mode: Mode::Auto,
             charset: Charset::Full,
+            allowed_chars: None,
             beam_width: 5,
             beam_threshold: 0.5,
             ruby_separation: false,
@@ -50,6 +53,11 @@ impl Default for Options {
 impl Options {
     /// 値を確かめる。誤りは [`Error::InvalidArgument`]。
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.allowed_chars.as_deref() == Some("") {
+            return Err(Error::invalid(
+                "allowed_chars must contain at least one character",
+            ));
+        }
         if !(self.beam_threshold.is_finite() && (0.0..=1.0).contains(&self.beam_threshold)) {
             return Err(Error::invalid(format!(
                 "beam_threshold must be a finite value in 0..=1 (got {})",

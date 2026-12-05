@@ -92,6 +92,19 @@ impl Classes {
     pub fn jis_mask(&self) -> &[bool] {
         &self.jis
     }
+
+    /// 指定した文字と元の文字集合との共通部分。CTC の blank は常に有効。
+    pub fn character_mask(&self, allowed: &str, jis: bool) -> Vec<bool> {
+        let allowed: std::collections::HashSet<char> = allowed.chars().collect();
+        self.chars
+            .iter()
+            .enumerate()
+            .map(|(id, ch)| {
+                id == self.blank
+                    || ((!jis || self.jis[id]) && ch.is_some_and(|c| allowed.contains(&c)))
+            })
+            .collect()
+    }
 }
 
 /// JIS の文字 (重複なし、昇順)。
@@ -105,6 +118,26 @@ fn jis_chars() -> Vec<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn character_masks_keep_blank_and_all_labels_for_each_allowed_character() {
+        let classes = Classes::from_labels(
+            [Some("1"), Some(""), None, Some("/"), Some("1"), Some("😀")],
+            2,
+        );
+        assert_eq!(
+            classes.character_mask("1😀", false),
+            [true, false, true, false, true, true]
+        );
+        assert_eq!(
+            classes.character_mask("1😀", true),
+            [true, false, true, false, true, false]
+        );
+        assert_eq!(
+            classes.character_mask("z", false),
+            [false, false, true, false, false, false]
+        );
+    }
 
     #[test]
     fn the_jis_list_is_sorted_unique_and_has_the_expected_scripts() {

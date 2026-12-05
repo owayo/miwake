@@ -129,6 +129,9 @@ for line in page.lines:
     print(line.text, line.bbox, line.confidence)
 ```
 
+For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
+keeps those characters and the CTC blank. It skips automatic spacing and dictionary corrections.
+
 ## Pipelines
 
 ```python

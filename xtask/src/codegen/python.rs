@@ -1570,8 +1570,12 @@ class OcrEngine:
         ruby_separation: bool = False,
         beam_width: int = 5,
         beam_threshold: float = 0.5,
+        allowed_chars: str | None = None,
     ) -> OcrResult:
-        """Read text lines from an image in reading order."""
+        """Read text lines from an image in reading order.
+
+        Set allowed_chars to restrict the decoder to the characters of a counter or label.
+        """
 
 @final
 class OcrResult:

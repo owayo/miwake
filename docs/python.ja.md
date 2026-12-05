@@ -128,6 +128,9 @@ for line in page.lines:
     print(line.text, line.bbox, line.confidence)
 ```
 
+数字やカウンターには `engine.recognize(image, allowed_chars="0123456789/")` を使う。
+指定した文字と CTC の blank だけを復号候補に残し、自動の空白挿入と辞書置換を省く。
+
 ## Pipeline
 
 ```python

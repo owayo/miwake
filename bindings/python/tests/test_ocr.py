@@ -22,5 +22,7 @@ def test_ocr_model_paths_and_shared_engine(tmp_path: Path, monkeypatch) -> None:
     )
     with pytest.raises(mw.InvalidArgumentError):
         engine.recognize(image, charset="unknown")
+    with pytest.raises(mw.InvalidArgumentError, match="allowed_chars"):
+        engine.recognize(image, allowed_chars="")
     with pytest.raises(mw.IoError):
         mw.OcrEngine(tmp_path / "missing.mwk")
