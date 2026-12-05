@@ -1,0 +1,14 @@
+name: Set up build tools
+description: Install the tools requested by the job at the versions in mise.toml.
+inputs:
+  tools:
+    description: Space-separated mise tool names
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@v5
+      with:
+        minimum_release_age: 14d
+        cache: false
+        install_args: ${{ inputs.tools }}

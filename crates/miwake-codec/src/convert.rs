@@ -1,0 +1,147 @@
+//! 書き出しのための画素の並べ替えと、乗算済みアルファの戻し。
+
+use std::borrow::Cow;
+
+use miwake_core::{Image, Layout};
+
+/// アルファの乗算を戻せるサンプル。
+pub(crate) trait Sample: Copy {
+    /// 乗算済みの値 `self` を、アルファ `alpha` で割って非乗算に戻す。アルファが 0 なら 0。
+    fn unpremultiply(self, alpha: Self) -> Self;
+}
+
+impl Sample for u8 {
+    fn unpremultiply(self, alpha: u8) -> u8 {
+        if alpha == 0 {
+            return 0;
+        }
+        let a = alpha as u32;
+        ((self as u32 * 255 + a / 2) / a).min(255) as u8
+    }
+}
+
+impl Sample for u16 {
+    fn unpremultiply(self, alpha: u16) -> u16 {
+        if alpha == 0 {
+            return 0;
+        }
+        let a = alpha as u64;
+        ((self as u64 * 65535 + a / 2) / a).min(65535) as u16
+    }
+}
+
+/// `Gray` / `GrayA` / `Rgb` / `Rgba` の順に並べるとき、出力の各チャネルに置く入力のチャネル。
+///
+/// `Bgr` と `Bgra` は R と B を入れ替える。
+pub(crate) fn canonical_order(layout: Layout) -> &'static [usize] {
+    match layout {
+        Layout::Gray => &[0],
+        Layout::GrayA => &[0, 1],
+        Layout::Rgb => &[0, 1, 2],
+        Layout::Rgba => &[0, 1, 2, 3],
+        Layout::Bgr => &[2, 1, 0],
+        Layout::Bgra => &[2, 1, 0, 3],
+    }
+}
+
+/// 乗算済みのアルファを戻すときの、アルファのチャネルの位置。戻さなくてよければ `None`。
+pub(crate) fn premultiplied_alpha(img: &Image) -> Option<usize> {
+    if img.format().premultiplied {
+        img.layout().alpha_index()
+    } else {
+        None
+    }
+}
+
+/// 1 行を並べ替える。`order[k]` は出力の k 番目のチャネルに置く入力のチャネル。
+///
+/// `alpha` が `Some` なら、その位置のアルファで色のチャネルを非乗算に戻す。
+pub(crate) fn map_row<T: Sample>(
+    src: &[T],
+    channels: usize,
+    order: &[usize],
+    alpha: Option<usize>,
+    dst: &mut [T],
+) {
+    let n = order.len();
+    match alpha {
+        None => {
+            for (s, d) in src.chunks_exact(channels).zip(dst.chunks_exact_mut(n)) {
+                for (o, &i) in d.iter_mut().zip(order) {
+                    *o = s[i];
+                }
+            }
+        }
+        Some(ai) => {
+            for (s, d) in src.chunks_exact(channels).zip(dst.chunks_exact_mut(n)) {
+                let a = s[ai];
+                for (o, &i) in d.iter_mut().zip(order) {
+                    *o = if i == ai { a } else { s[i].unpremultiply(a) };
+                }
+            }
+        }
+    }
+}
+
+/// `u8` の画像を、行を詰めて `order` の順に並べたバイト列にする。
+/// 並べ替えも乗算の戻しも要らず、行が詰まっていれば借りる。
+pub(crate) fn packed_u8<'a>(img: &'a Image, order: &[usize]) -> Cow<'a, [u8]> {
+    let alpha = premultiplied_alpha(img);
+    let identity = order.len() == img.channels() && order.iter().enumerate().all(|(k, &i)| k == i);
+    if identity
+        && alpha.is_none()
+        && let Some(bytes) = img.packed_bytes()
+    {
+        return Cow::Borrowed(bytes);
+    }
+    let row_len = img.width() as usize * order.len();
+    let mut out = vec![0u8; row_len * img.height() as usize];
+    for (y, dst) in out.chunks_exact_mut(row_len).enumerate() {
+        map_row(img.row(y as u32), img.channels(), order, alpha, dst);
+    }
+    Cow::Owned(out)
+}
+
+/// `u16` の画像を、行を詰めて `order` の順に並べた、ビッグエンディアンのバイト列にする。
+pub(crate) fn packed_u16_be(img: &Image, order: &[usize]) -> Vec<u8> {
+    let alpha = premultiplied_alpha(img);
+    let row_len = img.width() as usize * order.len();
+    let mut out = Vec::with_capacity(row_len * 2 * img.height() as usize);
+    let mut tmp = vec![0u16; row_len];
+    for y in 0..img.height() {
+        map_row(img.row_u16(y), img.channels(), order, alpha, &mut tmp);
+        for v in &tmp {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpremultiply_rounds_and_clamps() {
+        assert_eq!(128u8.unpremultiply(255), 128);
+        assert_eq!(64u8.unpremultiply(128), 128);
+        assert_eq!(200u8.unpremultiply(100), 255);
+        assert_eq!(10u8.unpremultiply(0), 0);
+        assert_eq!(32768u16.unpremultiply(65535), 32768);
+        assert_eq!(1000u16.unpremultiply(2000), 32768);
+        assert_eq!(5u16.unpremultiply(0), 0);
+    }
+
+    #[test]
+    fn map_row_reorders_and_unpremultiplies() {
+        let src = [10u8, 20, 30, 128, 1, 2, 3, 0];
+        let mut dst = [0u8; 8];
+        map_row(&src, 4, &[2, 1, 0, 3], None, &mut dst);
+        assert_eq!(dst, [30, 20, 10, 128, 3, 2, 1, 0]);
+        map_row(&src, 4, &[0, 1, 2, 3], Some(3), &mut dst);
+        assert_eq!(dst, [20, 40, 60, 128, 0, 0, 0, 0]);
+        let mut rgb = [0u8; 6];
+        map_row(&src, 4, &[0, 1, 2], None, &mut rgb);
+        assert_eq!(rgb, [10, 20, 30, 1, 2, 3]);
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "miwake-core"
+description = "Core image type, pixel formats, buffers, SIMD dispatch and thread pool for miwake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

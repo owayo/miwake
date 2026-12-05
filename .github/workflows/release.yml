@@ -1,0 +1,236 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_manifest_version:
+        description: Publish the version already committed in Cargo.toml
+        type: boolean
+        default: false
+      dry_run:
+        description: Build and verify all release assets without publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      model_revision: ${{ steps.version.outputs.model_revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select release and input versions
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          USE_MANIFEST_VERSION: ${{ inputs.use_manifest_version }}
+          MODEL_REVISION: ${{ vars.MODEL_INPUTS_REVISION }}
+        run: |
+          [[ "$MODEL_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          if [[ "$USE_MANIFEST_VERSION" == true ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          else
+            version=$(python3 .github/scripts/release_version.py --next-at "$created")
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "model_revision=$MODEL_REVISION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust python maturin
+      - name: Build the versioned CLI and Python wheel
+        run: |
+          python .github/scripts/release_version.py --apply "$VERSION"
+          rustup target add "$TARGET"
+          cargo build --locked --release -p miwake-cli --target "$TARGET"
+          mkdir dist
+          options=()
+          if [[ "$RUNNER_OS" == Linux ]]; then options+=(--compatibility linux); fi
+          maturin build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist "${options[@]}"
+      - name: Package CLI and check wheel
+        id: package
+        run: |
+          bin="target/$TARGET/release"
+          cp LICENSE LICENSE-APACHE-2.0 "$bin/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive="miwake-$TARGET.zip"
+            (cd "$bin" && 7z a "$GITHUB_WORKSPACE/dist/$archive" miwake.exe LICENSE LICENSE-APACHE-2.0)
+          else
+            archive="miwake-$TARGET.tar.gz"
+            tar czf "dist/$archive" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0
+          fi
+          wheels=(dist/miwake-"${VERSION}"-cp311-abi3-*.whl)
+          [[ ${#wheels[@]} == 1 && -s "${wheels[0]}" ]]
+          if [[ "$TARGET" == "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" ]]; then
+            "$bin/miwake" --version | tr -d '\r' | grep -Fx "miwake $VERSION"
+            python -m venv "$RUNNER_TEMP/check-wheel"
+            py="$RUNNER_TEMP/check-wheel/bin/python"
+            if [[ "$RUNNER_OS" == Windows ]]; then py="$RUNNER_TEMP/check-wheel/Scripts/python"; fi
+            "$py" -m pip install --no-index "${wheels[0]}"
+            "$py" -c 'import miwake, os; assert miwake.__version__ == os.environ["VERSION"]; miwake.OcrEngine("crates/miwake-nn/tests/data/tiny.mwk")'
+          fi
+          echo "archive=dist/$archive" >> "$GITHUB_OUTPUT"
+          echo "wheel=${wheels[0]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.wheel }}
+          archive: false
+          if-no-files-found: error
+
+  model:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust python uv
+      - name: Check out model recipe and character dictionary
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.MODEL_INPUTS_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.model_revision }}
+          ssh-key: ${{ secrets.MODEL_INPUTS_READ_KEY }}
+          path: model-inputs
+          persist-credentials: false
+          sparse-checkout: |
+            /release/source.json
+            /release/dict.txt
+          sparse-checkout-cone-mode: false
+      - name: Read pinned classifier revision
+        id: classifier
+        run: |
+          revision=$(jq -er '.adapter.revision | select(test("^[0-9a-f]{40}$"))' model-inputs/release/source.json)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.MODEL_ADAPTER_REPOSITORY }}
+          ref: ${{ steps.classifier.outputs.revision }}
+          ssh-key: ${{ secrets.MODEL_ADAPTER_READ_KEY }}
+          path: model-adapter
+          persist-credentials: false
+          sparse-checkout: /classifier.zst
+          sparse-checkout-cone-mode: false
+      - name: Restore and verify the fine-tuned recognition model
+        env:
+          MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
+        run: |
+          uv run --locked --project tools/model-convert python .github/scripts/build_model.py model-inputs/release "$MIWAKE_MODEL_DIR/miwake-ocr-ja.mwk" model-adapter/classifier.zst
+          cargo test --release --locked -p miwake-nn --test real_model -- --ignored
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/model/miwake-ocr-ja.mwk
+          archive: false
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build, model]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*'
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Verify asset set and create checksums
+        working-directory: dist
+        run: |
+          cp ../MODEL-NOTICE.txt ../LICENSE-APACHE-2.0 .
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            tar -tzf "miwake-$target.tar.gz" | grep -Fx miwake
+          done
+          unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
+          wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
+          [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && $(find . -maxdepth 1 -type f | wc -l) == 13 ]]
+          for wheel in "${wheels[@]}"; do unzip -tq "$wheel"; done
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: Commit version and tag atomically
+        if: ${{ !inputs.dry_run }}
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          tag="v$VERSION"
+          python3 .github/scripts/release_version.py --apply "$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            git fetch origin "refs/tags/$tag:refs/tags/$tag"
+            [[ "$(git rev-parse "$tag^{commit}")" == "$GITHUB_SHA" || "$(git rev-parse "$tag^")" == "$GITHUB_SHA" ]]
+            git diff --exit-code "$tag" --
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git diff --cached --quiet || git commit -m "chore(release): v$VERSION に更新する" -m 'ワークスペース内の全パッケージと内部依存の版を揃え、CLI と Python wheel のビルドで検証したロックファイルを記録する。'
+            git tag "$tag"
+            git push --atomic origin "HEAD:refs/heads/$BRANCH" "refs/tags/$tag"
+          fi
+      - name: Upload, verify and publish the release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tag="v$VERSION"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+          fi
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+          if [[ "$draft" == true ]]; then gh release upload "$tag" dist/* --clobber; fi
+          gh release view "$tag" --json assets --jq '.assets[] | [.name,.digest] | @tsv' | sort > "$RUNNER_TEMP/remote"
+          (cd dist && sha256sum -- * | awk '{print $2 "\tsha256:" $1}' | sort) > "$RUNNER_TEMP/local"
+          diff -u "$RUNNER_TEMP/local" "$RUNNER_TEMP/remote"
+          if [[ "$draft" == true ]]; then gh release edit "$tag" --draft=false --latest; fi

@@ -1,0 +1,19 @@
+# miwake の開発に使うツールの版。ローカルと CI の両方がここを正とする。
+# Python と Ruby のライブラリ (numpy、opencv-python、rake-compiler など) は
+# pyproject.toml と Gemfile の側で固定する。
+
+[tools]
+# profile と components を明示する。未指定だと rustup の既定の profile 次第で入るものが変わる。
+# x86_64-pc-windows-gnu は、Windows の Ruby (RubyInstaller、mingw-ucrt) 向けの拡張を作るために要る
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"], targets = ["x86_64-pc-windows-gnu"] }
+python = "3.14.10"
+uv = "0.13.12"
+# Python 拡張のビルドと開発用のインストール (maturin develop) に使う
+maturin = "1.16.0"
+ruby = "4.0.10"
+
+[env]
+# uv に mise の python を使わせる。未指定だと uv は自前で取得した python を優先し、
+# mise.toml の版を黙って無視する
+UV_PYTHON_PREFERENCE = "only-system"
+UV_PYTHON_DOWNLOADS = "never"

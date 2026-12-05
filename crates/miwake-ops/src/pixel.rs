@@ -1,0 +1,442 @@
+//! 操作が共通に使う下回り。サンプルの型ごとの読み書き、丸め、色の解釈、行の束ごとの並列化。
+
+use std::sync::OnceLock;
+
+use miwake_core::{Error, Image, ImageBuf, Layout, Result, Sample, SampleType};
+use rayon::prelude::*;
+
+/// この画素数以上の画像は、行の束ごとに並列に処理する。
+pub(crate) const PARALLEL_MIN_PIXELS: u64 = 250_000;
+
+/// 画素数 `pixels` の処理を並列にするかどうか。
+pub(crate) fn is_large(pixels: u64) -> bool {
+    pixels >= PARALLEL_MIN_PIXELS
+}
+
+/// 既定の束の行数。1 つの束がおよそ 64K 画素になるようにする。
+pub(crate) fn default_band_rows(width: u32) -> usize {
+    (65_536 / (width.max(1) as usize)).max(1)
+}
+
+/// 出力の行を `rows` 行ずつ束ねて、`f(束の最初の行, 束のバイト列)` を呼ぶ。
+///
+/// `parallel` なら miwake のスレッドプールの中で並列に呼ぶ。`f` は、各行の結果が束の切り方に
+/// よらない作りにすること (そうすれば結果はスレッドの数で変わらない)。
+pub(crate) fn for_each_band<F>(buf: &mut ImageBuf, rows: usize, parallel: bool, f: F)
+where
+    F: Fn(u32, &mut [u8]) + Send + Sync,
+{
+    // 高さで抑えてから掛ける (ストライド × 高さはバッファの大きさなので、あふれない)
+    let rows = rows.clamp(1, (buf.height() as usize).max(1));
+    let chunk = buf.stride() * rows;
+    let data = buf.data_mut();
+    if parallel {
+        miwake_core::parallel::install(|| {
+            data.par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, band)| f((i * rows) as u32, band));
+        });
+    } else {
+        for (i, band) in data.chunks_mut(chunk).enumerate() {
+            f((i * rows) as u32, band);
+        }
+    }
+}
+
+/// 出力の全行を、大きさに応じて直列か並列で処理する ([`for_each_band`] の既定の切り方)。
+pub(crate) fn for_each_band_auto<F>(buf: &mut ImageBuf, f: F)
+where
+    F: Fn(u32, &mut [u8]) + Send + Sync,
+{
+    let parallel = is_large(buf.width() as u64 * buf.height() as u64);
+    let rows = default_band_rows(buf.width());
+    for_each_band(buf, rows, parallel, f);
+}
+
+/// 入力の各行を、同じ大きさの出力の各行に写す。`f(入力の行, 出力の行)`。
+pub(crate) fn map_rows<S, D, F>(img: &Image, buf: &mut ImageBuf, f: F)
+where
+    S: Sample,
+    D: Sample,
+    F: Fn(&[S], &mut [D]) + Send + Sync,
+{
+    let stride = buf.stride();
+    for_each_band_auto(buf, |y0, band| {
+        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
+            f(cast(img.row(y0 + i as u32)), cast_mut(out));
+        }
+    });
+}
+
+/// バイト列をサンプルの列として読む。行の先頭はサンプルの大きさにそろっている。
+pub(crate) fn cast<T: bytemuck::Pod>(bytes: &[u8]) -> &[T] {
+    bytemuck::cast_slice(bytes)
+}
+
+/// バイト列をサンプルの列として書く。
+pub(crate) fn cast_mut<T: bytemuck::Pod>(bytes: &mut [u8]) -> &mut [T] {
+    bytemuck::cast_slice_mut(bytes)
+}
+
+/// 0〜1 に正規化した値を 0〜`max` の整数に丸める。最近接で、ちょうど半分は切り上げる
+/// (`floor(v * max + 0.5)` を 0〜`max` に収める)。NaN は 0。
+#[inline]
+pub(crate) fn quantize(v: f64, max: u32) -> u32 {
+    let m = max as f64;
+    let x = (v * m + 0.5).floor();
+    if x >= m {
+        max
+    } else if x >= 0.0 {
+        x as u32
+    } else {
+        0
+    }
+}
+
+/// サンプルの型ごとの、加工に要る計算 (正規化、丸め、アルファ、sRGB)。
+///
+/// サンプルの型そのもの (`u8`/`u16`/`f32`) は [`miwake_core::Sample`] が表す。
+pub(crate) trait SampleMath: Sample {
+    /// 正規化した値を返す (整数は最大値で割る。`f32` はそのまま)。
+    fn unit(self) -> f64;
+    /// 正規化した値から作る。整数は丸めて収め、`f32` はそのまま (範囲外も残す)。
+    fn from_unit(v: f64) -> Self;
+    /// 生の値を返す (整数は値そのもの、`f32` は値)。
+    fn raw(self) -> f64;
+    /// 生の値から作る。整数は最近接 (ちょうど半分は切り上げ) に丸めて 0〜最大値に収め
+    /// (NaN は 0)、`f32` はそのまま。
+    fn from_raw(v: f64) -> Self;
+    /// アルファとして透明かどうか (整数は 0、`f32` は 0 以下か NaN)。
+    fn is_clear(self) -> bool;
+    /// 非乗算の色 `s` (正規化した値) にアルファ `a` を掛けた、乗算済みの値。整数は丸めて
+    /// 0〜`a` に収め、`f32` はそのまま。
+    fn premultiplied(s: f64, a: Self) -> Self;
+    /// sRGB で符号化した値として読み、リニアにする (整数は表を引く)。
+    fn to_linear(self) -> f64;
+}
+
+/// 生の値 `v` を 0〜`max` の整数に丸める。最近接で、ちょうど半分は切り上げる。NaN は 0。
+#[inline]
+fn round_raw(v: f64, max: u32) -> u32 {
+    let x = (v + 0.5).floor();
+    if x >= max as f64 {
+        max
+    } else if x >= 0.0 {
+        x as u32
+    } else {
+        0
+    }
+}
+
+/// `u8` の値ごとの、sRGB からリニアにした値。
+fn linear_table_u8() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=255u32)
+            .map(|v| srgb_to_linear(v as f64 / 255.0) as f32)
+            .collect()
+    })
+}
+
+/// `u16` の値ごとの、sRGB からリニアにした値。
+fn linear_table_u16() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=65535u32)
+            .map(|v| srgb_to_linear(v as f64 / 65535.0) as f32)
+            .collect()
+    })
+}
+
+/// 整数のサンプルの型 (`u8`/`u16`)。
+pub(crate) trait IntSample: SampleMath {
+    /// 最大値。
+    const MAX: u32;
+    /// 値。
+    fn get(self) -> u32;
+    /// 値から作る。`v` は `MAX` 以下であること。
+    fn from_u32(v: u32) -> Self;
+}
+
+impl SampleMath for u8 {
+    #[inline]
+    fn unit(self) -> f64 {
+        self as f64 / 255.0
+    }
+    #[inline]
+    fn from_unit(v: f64) -> u8 {
+        quantize(v, 255) as u8
+    }
+    #[inline]
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> u8 {
+        round_raw(v, 255) as u8
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        self == 0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: u8) -> u8 {
+        u8::from_raw(s.clamp(0.0, 1.0) * a as f64)
+    }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        linear_table_u8()[self as usize] as f64
+    }
+}
+
+impl IntSample for u8 {
+    const MAX: u32 = 255;
+    #[inline]
+    fn get(self) -> u32 {
+        self as u32
+    }
+    #[inline]
+    fn from_u32(v: u32) -> u8 {
+        v as u8
+    }
+}
+
+impl SampleMath for u16 {
+    #[inline]
+    fn unit(self) -> f64 {
+        self as f64 / 65535.0
+    }
+    #[inline]
+    fn from_unit(v: f64) -> u16 {
+        quantize(v, 65535) as u16
+    }
+    #[inline]
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> u16 {
+        round_raw(v, 65535) as u16
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        self == 0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: u16) -> u16 {
+        u16::from_raw(s.clamp(0.0, 1.0) * a as f64)
+    }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        linear_table_u16()[self as usize] as f64
+    }
+}
+
+impl IntSample for u16 {
+    const MAX: u32 = 65535;
+    #[inline]
+    fn get(self) -> u32 {
+        self as u32
+    }
+    #[inline]
+    fn from_u32(v: u32) -> u16 {
+        v as u16
+    }
+}
+
+impl SampleMath for f32 {
+    #[inline]
+    fn unit(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_unit(v: f64) -> f32 {
+        v as f32
+    }
+    #[inline]
+    fn raw(self) -> f64 {
+        self as f64
+    }
+    #[inline]
+    fn from_raw(v: f64) -> f32 {
+        v as f32
+    }
+    #[inline]
+    fn is_clear(self) -> bool {
+        // 負のアルファも透明とみなす
+        self.is_nan() || self <= 0.0
+    }
+    #[inline]
+    fn premultiplied(s: f64, a: f32) -> f32 {
+        (s * a as f64) as f32
+    }
+    #[inline]
+    fn to_linear(self) -> f64 {
+        srgb_to_linear(self as f64)
+    }
+}
+
+/// 正規化した色を、並びのチャネル数に広げる (`pad` の `fill`、`draw_rect` の `color` の規則)。
+///
+/// 長さ 1 なら色のチャネルすべてに同じ値を置き、アルファは 1 にする。長さがチャネル数なら
+/// そのまま (メモリ上の順) 使う。それ以外の長さと、有限でない値はエラー。
+pub(crate) fn expand_color(values: &[f64], layout: Layout, what: &str) -> Result<Vec<f64>> {
+    if let Some(v) = values.iter().find(|v| !v.is_finite()) {
+        return Err(Error::invalid(format!(
+            "{what} values must be finite (got {v})"
+        )));
+    }
+    let n = layout.channels();
+    match values.len() {
+        1 => {
+            let mut out = vec![values[0]; n];
+            if let Some(a) = layout.alpha_index() {
+                out[a] = 1.0;
+            }
+            Ok(out)
+        }
+        len if len == n => Ok(values.to_vec()),
+        len => Err(Error::invalid(format!(
+            "{what} has {len} values; expected 1 or {n} for a {} image",
+            layout.name()
+        ))),
+    }
+}
+
+/// 正規化した値を 1 画素のバイト列にする。整数は丸めて収め、`f32` はそのまま。
+pub(crate) fn encode_pixel(values: &[f64], sample: SampleType) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * sample.size());
+    for &v in values {
+        match sample {
+            SampleType::U8 => out.push(u8::from_unit(v)),
+            SampleType::U16 => out.extend_from_slice(&u16::from_unit(v).to_ne_bytes()),
+            SampleType::F32 => out.extend_from_slice(&f32::from_unit(v).to_ne_bytes()),
+        }
+    }
+    out
+}
+
+/// 1 画素のバイト列を、正規化した値の列にする。
+pub(crate) fn decode_pixel(bytes: &[u8], sample: SampleType) -> Vec<f64> {
+    match sample {
+        SampleType::U8 => bytes.iter().map(|&v| v.unit()).collect(),
+        SampleType::U16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_ne_bytes(b).unit())
+            .collect(),
+        SampleType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_ne_bytes(b).unit())
+            .collect(),
+    }
+}
+
+/// `c × a / max` を最近接に丸める (`max` は奇数なので、ちょうど半分は起きない)。
+#[inline]
+pub(crate) fn premultiply_int(c: u32, a: u32, max: u32) -> u32 {
+    ((c as u64 * a as u64 + (max / 2) as u64) / max as u64) as u32
+}
+
+/// `c × max / a` を最近接 (ちょうど半分は切り上げ) に丸めて `max` に収める。`a = 0` なら 0。
+#[inline]
+pub(crate) fn unpremultiply_int(c: u32, a: u32, max: u32) -> u32 {
+    if a == 0 {
+        0
+    } else {
+        ((c as u64 * max as u64 + (a / 2) as u64) / a as u64).min(max as u64) as u32
+    }
+}
+
+/// sRGB で符号化した値 (0〜1) をリニアにする。範囲外もそのまま式に通す。
+pub(crate) fn srgb_to_linear(v: f64) -> f64 {
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        libm::pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// リニアの値を sRGB で符号化した値にする。範囲外もそのまま式に通す。
+pub(crate) fn linear_to_srgb(v: f64) -> f64 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * libm::pow(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// 並び `layout` のアルファのビット (無ければ 0)。
+pub(crate) fn alpha_bit(layout: Layout) -> u8 {
+    layout.alpha_index().map_or(0, |i| 1 << i)
+}
+
+/// 並び `layout` のすべてのチャネルのビット。
+pub(crate) fn all_bits(layout: Layout) -> u8 {
+    ((1u16 << layout.channels()) - 1) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_rounds_half_up_and_clamps() {
+        assert_eq!(quantize(0.5 / 255.0, 255), 1);
+        assert_eq!(quantize(0.499 / 255.0, 255), 0);
+        assert_eq!(quantize(-0.1, 255), 0);
+        assert_eq!(quantize(1.5, 255), 255);
+        assert_eq!(quantize(f64::NAN, 255), 0);
+        assert_eq!(quantize(f64::INFINITY, 65535), 65535);
+        for v in 0..=255u32 {
+            assert_eq!(quantize(v as f64 / 255.0, 255), v);
+        }
+        for v in 0..=65535u32 {
+            assert_eq!(quantize(v as f64 / 65535.0, 65535), v);
+        }
+    }
+
+    #[test]
+    fn premultiply_round_trip_is_exact_for_opaque() {
+        for c in 0..=255 {
+            assert_eq!(premultiply_int(c, 255, 255), c);
+            assert_eq!(unpremultiply_int(c, 255, 255), c);
+        }
+        assert_eq!(premultiply_int(255, 128, 255), 128);
+        assert_eq!(premultiply_int(100, 3, 255), 1);
+        assert_eq!(unpremultiply_int(1, 3, 255), 85);
+        assert_eq!(unpremultiply_int(7, 0, 255), 0);
+        assert_eq!(unpremultiply_int(200, 100, 255), 255);
+        assert_eq!(premultiply_int(65535, 65535, 65535), 65535);
+    }
+
+    #[test]
+    fn expand_color_rules() {
+        assert_eq!(
+            expand_color(&[0.5], Layout::Rgba, "fill").unwrap(),
+            vec![0.5, 0.5, 0.5, 1.0]
+        );
+        assert_eq!(
+            expand_color(&[0.5], Layout::Gray, "fill").unwrap(),
+            vec![0.5]
+        );
+        assert_eq!(
+            expand_color(&[0.1, 0.2], Layout::GrayA, "fill").unwrap(),
+            vec![0.1, 0.2]
+        );
+        assert!(expand_color(&[0.1, 0.2], Layout::Rgb, "fill").is_err());
+        assert!(expand_color(&[], Layout::Rgb, "fill").is_err());
+        assert!(expand_color(&[f64::NAN], Layout::Rgb, "fill").is_err());
+    }
+
+    #[test]
+    fn srgb_round_trip() {
+        for i in 0..=100 {
+            let v = i as f64 / 100.0;
+            assert!((linear_to_srgb(srgb_to_linear(v)) - v).abs() < 1e-12);
+        }
+    }
+}

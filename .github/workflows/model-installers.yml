@@ -1,0 +1,38 @@
+name: Model installers
+on:
+  push:
+    branches: [main]
+    paths: [install_ocr_model.bat, install_ocr_model.sh, .github/workflows/model-installers.yml]
+  pull_request:
+    paths: [install_ocr_model.bat, install_ocr_model.sh, .github/workflows/model-installers.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Replace an old model and reuse the verified download
+        shell: pwsh
+        env:
+          MIWAKE_MODEL_DIR: ${{ runner.temp }}/model installation
+        run: |
+          $model = Join-Path $env:MIWAKE_MODEL_DIR 'miwake-ocr-ja.mwk'
+          New-Item -ItemType Directory -Path $env:MIWAKE_MODEL_DIR | Out-Null
+          [IO.File]::WriteAllText($model, 'old model')
+          foreach ($attempt in 1..2) {
+            if ($IsWindows) { cmd /c install_ocr_model.bat } else { sh ./install_ocr_model.sh }
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $time = [IO.File]::GetLastWriteTimeUtc($model)
+            if ($attempt -eq 1) {
+              if ((Get-Item -LiteralPath $model).Length -le 64) { throw 'Missing model payload' }
+              $installed = $time
+            } elseif ($time -ne $installed) { throw 'Reinstalled a matching model' }
+          }

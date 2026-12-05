@@ -1,0 +1,920 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "`cargo xtask codegen` が生成した。手で書き換えない。",
+  "title": "miwake pipeline, version 1",
+  "description": "A list of image operations, each taking one image and returning one. Omitted values take the defaults given here, which are fixed for version 1.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "ops": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/op"
+      }
+    }
+  },
+  "required": [
+    "version",
+    "ops"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "op": {
+      "description": "One operation, chosen by `op`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/op_crop"
+        },
+        {
+          "$ref": "#/$defs/op_pad"
+        },
+        {
+          "$ref": "#/$defs/op_flip_vertical"
+        },
+        {
+          "$ref": "#/$defs/op_flip_horizontal"
+        },
+        {
+          "$ref": "#/$defs/op_rotate90"
+        },
+        {
+          "$ref": "#/$defs/op_resize"
+        },
+        {
+          "$ref": "#/$defs/op_gray"
+        },
+        {
+          "$ref": "#/$defs/op_to"
+        },
+        {
+          "$ref": "#/$defs/op_premultiply"
+        },
+        {
+          "$ref": "#/$defs/op_unpremultiply"
+        },
+        {
+          "$ref": "#/$defs/op_depth"
+        },
+        {
+          "$ref": "#/$defs/op_channel"
+        },
+        {
+          "$ref": "#/$defs/op_levels"
+        },
+        {
+          "$ref": "#/$defs/op_gamma"
+        },
+        {
+          "$ref": "#/$defs/op_brightness_contrast"
+        },
+        {
+          "$ref": "#/$defs/op_curves"
+        },
+        {
+          "$ref": "#/$defs/op_auto_level"
+        },
+        {
+          "$ref": "#/$defs/op_contrast_stretch"
+        },
+        {
+          "$ref": "#/$defs/op_normalize"
+        },
+        {
+          "$ref": "#/$defs/op_invert"
+        },
+        {
+          "$ref": "#/$defs/op_threshold"
+        },
+        {
+          "$ref": "#/$defs/op_posterize"
+        },
+        {
+          "$ref": "#/$defs/op_lut"
+        },
+        {
+          "$ref": "#/$defs/op_draw_rect"
+        }
+      ]
+    },
+    "op_crop": {
+      "description": "Crop a rectangle. The result is a view that shares the source buffer; no pixels are copied. An empty rectangle or one that reaches outside the image is an error.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "crop"
+        },
+        "x": {
+          "description": "Left edge. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "y": {
+          "description": "Top edge. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "width": {
+          "description": "Width. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "height": {
+          "description": "Height. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "op",
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "op_pad": {
+      "description": "Add borders. `mode` chooses how to fill them: a constant color, the edge pixels, or a reflection. Without any border the input is returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "pad"
+        },
+        "left": {
+          "description": "Pixels to add on the left. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0
+        },
+        "top": {
+          "description": "Pixels to add at the top. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0
+        },
+        "right": {
+          "description": "Pixels to add on the right. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0
+        },
+        "bottom": {
+          "description": "Pixels to add at the bottom. Unit: pixels.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0
+        },
+        "mode": {
+          "description": "How to fill the border.",
+          "$ref": "#/$defs/pad_mode",
+          "default": "constant"
+        },
+        "fill": {
+          "description": "Border color for `constant`; the default is opaque black. One value sets every color channel and makes alpha opaque; otherwise give one value per channel in memory order (B, G, R for BGR). Ignored by the other modes. Unit: normalized (0 to 1).",
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "default": [
+            0.0
+          ]
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_flip_vertical": {
+      "description": "Flip upside down.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "flip_vertical"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_flip_horizontal": {
+      "description": "Flip left to right.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "flip_horizontal"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_rotate90": {
+      "description": "Rotate by a multiple of 90 degrees. Positive turns are clockwise, negative ones counterclockwise; only the remainder of 4 matters.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "rotate90"
+        },
+        "turns": {
+          "description": "Number of quarter turns clockwise. Unit: quarter turns clockwise.",
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647,
+          "default": 1
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_resize": {
+      "description": "Scale up or down. With only `width` or only `height`, the other side keeps the aspect ratio; with both, `fit` decides. At least one of them is required, and 0 is an error. Images with straight alpha are resampled with color weighted by alpha.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "resize"
+        },
+        "width": {
+          "description": "Output width. Unit: pixels. Omitted or null: decided from `height`, keeping the aspect ratio.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "height": {
+          "description": "Output height. Unit: pixels. Omitted or null: decided from `width`, keeping the aspect ratio.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "fit": {
+          "description": "How to fit when both width and height are given.",
+          "$ref": "#/$defs/fit",
+          "default": "stretch"
+        },
+        "filter": {
+          "description": "Resampling filter.",
+          "$ref": "#/$defs/filter",
+          "default": "lanczos3"
+        },
+        "linear": {
+          "description": "Convert sRGB values to linear light before resampling and back afterwards.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          },
+          "required": [
+            "width"
+          ]
+        },
+        {
+          "properties": {
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          },
+          "required": [
+            "height"
+          ]
+        }
+      ]
+    },
+    "op_gray": {
+      "description": "Convert to gray. Alpha is kept (the result is GrayA); a gray input is returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "gray"
+        },
+        "weights": {
+          "description": "Weights of R, G and B.",
+          "$ref": "#/$defs/gray_weights",
+          "default": "bt601"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_to": {
+      "description": "Convert the channel layout: swap RGB and BGR, add alpha (opaque) or drop it, and convert between gray (BT.601) and color. The same layout is returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "to"
+        },
+        "layout": {
+          "description": "Target layout.",
+          "$ref": "#/$defs/layout"
+        }
+      },
+      "required": [
+        "op",
+        "layout"
+      ],
+      "additionalProperties": false
+    },
+    "op_premultiply": {
+      "description": "Multiply color by alpha (premultiplied alpha). Images without alpha and images that are already premultiplied are returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "premultiply"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_unpremultiply": {
+      "description": "Divide premultiplied color by alpha (straight alpha); color becomes 0 where alpha is 0. Images without alpha and images that are not premultiplied are returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "unpremultiply"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_depth": {
+      "description": "Convert the sample type. u8 to u16 is v × 257, u16 to u8 is round(v / 257), integers to f32 divide by the maximum, and f32 to integers clamp to 0–1 and round half up.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "depth"
+        },
+        "type": {
+          "description": "Target sample type.",
+          "$ref": "#/$defs/sample_type"
+        }
+      },
+      "required": [
+        "op",
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "op_channel": {
+      "description": "Extract one channel as a gray image. The index is in memory order (0 is blue for BGR).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "channel"
+        },
+        "i": {
+          "description": "Channel index in memory order.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "op",
+        "i"
+      ],
+      "additionalProperties": false
+    },
+    "op_levels": {
+      "description": "Levels (ImageMagick's -level with an output range). With t = clamp((v - black) / (white - black), 0, 1) and s = t^(1/gamma), the result is out_black × (1 - s) + out_white × s. `white` must be greater than `black` and `gamma` must be positive.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "levels"
+        },
+        "black": {
+          "description": "Input black point; values at or below it become `out_black`. Unit: normalized (0 to 1).",
+          "type": "number",
+          "default": 0.0
+        },
+        "white": {
+          "description": "Input white point; values at or above it become `out_white`. Unit: normalized (0 to 1).",
+          "type": "number",
+          "default": 1.0
+        },
+        "gamma": {
+          "description": "Gamma; above 1 brightens the midtones.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0
+        },
+        "out_black": {
+          "description": "Output black point. Unit: normalized (0 to 1).",
+          "type": "number",
+          "default": 0.0
+        },
+        "out_white": {
+          "description": "Output white point. It may be below `out_black` (the result is inverted). Unit: normalized (0 to 1).",
+          "type": "number",
+          "default": 1.0
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_gamma": {
+      "description": "Gamma correction, v' = v^(1/g). Values above 1 brighten the image.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "gamma"
+        },
+        "g": {
+          "description": "Gamma.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op",
+        "g"
+      ],
+      "additionalProperties": false
+    },
+    "op_brightness_contrast": {
+      "description": "Brightness and contrast with the formula of ImageMagick 7.1.2-36's -brightness-contrast (BrightnessContrastImage; the arguments are its percentages divided by 100). The slope is 1 + contrast for a negative contrast and 1 / (1 - contrast) otherwise (1e14 at 1), and v' = slope × (v - 0.5 + brightness) + 0.5, so the slope also scales the brightness. With contrast 0, brightness is simply added. Integer images are rounded to the nearest value (halves up) and clamped to their range; f32 images are not clamped.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "brightness_contrast"
+        },
+        "brightness": {
+          "description": "Brightness.",
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1,
+          "default": 0.0
+        },
+        "contrast": {
+          "description": "Contrast.",
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1,
+          "default": 0.0
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_curves": {
+      "description": "Tone curve through the given points (monotone cubic interpolation, Fritsch-Carlson). Points are sorted by x; at least 2 are needed and x must not repeat. Left of the first point and right of the last, the curve stays flat.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "curves"
+        },
+        "points": {
+          "description": "Control points (x, y). Unit: normalized (0 to 1).",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false,
+            "minItems": 2
+          }
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op",
+        "points"
+      ],
+      "additionalProperties": false
+    },
+    "op_auto_level": {
+      "description": "Stretch the minimum and maximum of the chosen channels (taken together) to 0 and 1, keeping the balance between channels. A uniform image is returned as is.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "auto_level"
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_contrast_stretch": {
+      "description": "Stretch contrast like ImageMagick's -contrast-stretch: the given fractions of the darkest and the brightest pixels are saturated, and the rest is stretched to 0 to 1. `black` + `white` must be below 1.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "contrast_stretch"
+        },
+        "black": {
+          "description": "Fraction of pixels saturated to black. Unit: fraction of pixels.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "white": {
+          "description": "Fraction of pixels saturated to white. Unit: fraction of pixels.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_normalize": {
+      "description": "`contrast_stretch` with black = 0.02 and white = 0.01, as ImageMagick's -normalize. These fractions are part of pipeline version 1.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "normalize"
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_invert": {
+      "description": "Invert, v' = 1 - v (maximum - v for integer samples).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "invert"
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "op_threshold": {
+      "description": "Binarize: values above `value` become the maximum (1 for f32), the others 0.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "threshold"
+        },
+        "value": {
+          "description": "Threshold. Unit: normalized (0 to 1).",
+          "type": "number"
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "op_posterize": {
+      "description": "Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "posterize"
+        },
+        "levels": {
+          "description": "Number of steps.",
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 4294967295
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op",
+        "levels"
+      ],
+      "additionalProperties": false
+    },
+    "op_lut": {
+      "description": "Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear interpolation in between). Inputs below 0 or above 1 take the end values. One table is shared by all chosen channels.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "lut"
+        },
+        "table": {
+          "description": "Output values. Unit: normalized (0 to 1).",
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "channels": {
+          "description": "Channels to change: \"color\" (the color channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of channel indices in memory order.",
+          "$ref": "#/$defs/channels",
+          "default": "color"
+        }
+      },
+      "required": [
+        "op",
+        "table"
+      ],
+      "additionalProperties": false
+    },
+    "op_draw_rect": {
+      "description": "Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a thickness of half the width or height or more fills it). Parts outside the image are cut off; pixels are replaced, not blended.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "draw_rect"
+        },
+        "rect": {
+          "description": "Rectangle to draw. An empty one is an error.",
+          "$ref": "#/$defs/rect"
+        },
+        "color": {
+          "description": "Color, with the rules of `fill` of `pad`. Values are written as they are, so give premultiplied values to a premultiplied image. Unit: normalized (0 to 1).",
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "thickness": {
+          "description": "Line width. Unit: pixels.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 1
+        }
+      },
+      "required": [
+        "op",
+        "rect",
+        "color"
+      ],
+      "additionalProperties": false
+    },
+    "channels": {
+      "description": "Channels to change: \"color\" (the color channels, not alpha), \"all\", \"alpha\", \"gray\", letters from r, g, b, a and y (\"r\" is red whatever the layout; \"gray\" is a word, not letters), or a bit mask of channel indices in memory order. Channels the image does not have, and selecting nothing, are errors when the pipeline runs.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(color|all|alpha|gray|[rgbay]+)$"
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      ]
+    },
+    "rect": {
+      "description": "Rectangle in pixels; the origin is the top-left corner.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "description": "Left edge.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "y": {
+          "description": "Top edge.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "width": {
+          "description": "Width.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "height": {
+          "description": "Height.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "layout": {
+      "description": "Channel layout. Memory is interleaved.",
+      "oneOf": [
+        {
+          "const": "gray",
+          "description": "Gray."
+        },
+        {
+          "const": "graya",
+          "description": "Gray and alpha."
+        },
+        {
+          "const": "rgb",
+          "description": "Red, green, blue."
+        },
+        {
+          "const": "rgba",
+          "description": "Red, green, blue, alpha."
+        },
+        {
+          "const": "bgr",
+          "description": "Blue, green, red (OpenCV)."
+        },
+        {
+          "const": "bgra",
+          "description": "Blue, green, red, alpha."
+        }
+      ]
+    },
+    "sample_type": {
+      "description": "Sample type.",
+      "oneOf": [
+        {
+          "const": "u8",
+          "description": "0 to 255."
+        },
+        {
+          "const": "u16",
+          "description": "0 to 65535."
+        },
+        {
+          "const": "f32",
+          "description": "Nominally 0.0 to 1.0; values outside are kept."
+        }
+      ]
+    },
+    "gray_weights": {
+      "description": "Weights for converting color to gray.",
+      "oneOf": [
+        {
+          "const": "bt601",
+          "description": "ITU-R BT.601 (0.299, 0.587, 0.114). For u8 and u16 the result matches OpenCV's COLOR_RGB2GRAY."
+        },
+        {
+          "const": "bt709",
+          "description": "ITU-R BT.709 (0.2126, 0.7152, 0.0722)."
+        },
+        {
+          "const": "average",
+          "description": "Mean of R, G and B."
+        }
+      ]
+    },
+    "pad_mode": {
+      "description": "How `pad` fills the border.",
+      "oneOf": [
+        {
+          "const": "constant",
+          "description": "The color `fill`."
+        },
+        {
+          "const": "edge",
+          "description": "Repeat the edge pixels (OpenCV's BORDER_REPLICATE)."
+        },
+        {
+          "const": "reflect",
+          "description": "Reflect around the edge pixel without repeating it (OpenCV's BORDER_REFLECT_101)."
+        }
+      ]
+    },
+    "fit": {
+      "description": "How `resize` fits when both width and height are given.",
+      "oneOf": [
+        {
+          "const": "stretch",
+          "description": "Exactly the given size; the aspect ratio is not kept."
+        },
+        {
+          "const": "contain",
+          "description": "The largest size that fits in the box, keeping the aspect ratio."
+        },
+        {
+          "const": "cover",
+          "description": "The smallest size that covers the box, keeping the aspect ratio, then the center is cut to the box."
+        }
+      ]
+    },
+    "filter": {
+      "description": "Resampling filter.",
+      "oneOf": [
+        {
+          "const": "nearest",
+          "description": "Nearest neighbor."
+        },
+        {
+          "const": "box",
+          "description": "Box (support 0.5); area average when shrinking."
+        },
+        {
+          "const": "bilinear",
+          "description": "Bilinear (triangle, support 1)."
+        },
+        {
+          "const": "bicubic",
+          "description": "Bicubic (Catmull-Rom, a = -0.5, support 2)."
+        },
+        {
+          "const": "mitchell",
+          "description": "Mitchell-Netravali (B = C = 1/3, support 2)."
+        },
+        {
+          "const": "lanczos3",
+          "description": "Lanczos with 3 lobes (support 3)."
+        }
+      ]
+    }
+  }
+}

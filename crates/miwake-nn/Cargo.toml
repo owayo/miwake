@@ -1,0 +1,22 @@
+[package]
+name = "miwake-nn"
+description = "Pure Rust inference for .mwk models (OCR text recognition) for miwake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+miwake-core.workspace = true
+crc32fast.workspace = true
+half = "2.7.1"
+serde.workspace = true
+serde_json.workspace = true
+
+# 並列は miwake-core の補助関数を通す。試験は呼び出し側のプールを作るのに使う
+[dev-dependencies]
+rayon.workspace = true
+
+[lints]
+workspace = true

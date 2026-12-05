@@ -1,0 +1,92 @@
+//! 小書きの仮名の補正。
+//!
+//! モデルは行をどれも同じ高さに縮尺するので、1 文字だけの行では「あ」と「ぁ」の見分けが付かない。
+//! 大きさでは分けられないが、小書きの仮名は字面の下寄りに書くので、ページの中の行の上下の位置で
+//! 分けられる。1 文字の行で、行の中心がページの高さの [`SMALL_KANA_CENTER`] 以上の下にあれば、
+//! 小書きに直す (旧エンジンと同じ規則と値)。
+//!
+//! 2 文字以上の行には当てない。行には複数の字があり、1 字ごとの位置は分からない (隣の字と比べられる
+//! ので、モデルはそこを正しく読む)。
+
+use miwake_core::Rect;
+
+/// 小書きとみなす、ページの高さに対する行の中心の位置の下限。
+pub(crate) const SMALL_KANA_CENTER: f32 = 0.525;
+
+/// 仮名の小書きの形。対応が無ければ `None`。
+fn small_form(c: char) -> Option<char> {
+    Some(match c {
+        'あ' => 'ぁ',
+        'い' => 'ぃ',
+        'う' => 'ぅ',
+        'え' => 'ぇ',
+        'お' => 'ぉ',
+        'つ' => 'っ',
+        'や' => 'ゃ',
+        'ゆ' => 'ゅ',
+        'よ' => 'ょ',
+        'わ' => 'ゎ',
+        'か' => 'ゕ',
+        'け' => 'ゖ',
+        'ア' => 'ァ',
+        'イ' => 'ィ',
+        'ウ' => 'ゥ',
+        'エ' => 'ェ',
+        'オ' => 'ォ',
+        'ツ' => 'ッ',
+        'ヤ' => 'ャ',
+        'ユ' => 'ュ',
+        'ヨ' => 'ョ',
+        'ワ' => 'ヮ',
+        'カ' => 'ヵ',
+        'ケ' => 'ヶ',
+        _ => return None,
+    })
+}
+
+/// 1 文字の行の、ページの高さに対する行の中心の位置。1 文字でないか、ページの高さが 0 なら `None`。
+pub(crate) fn line_center(text: &str, bbox: &Rect, page_height: u32) -> Option<f32> {
+    let mut chars = text.chars();
+    chars.next()?;
+    if chars.next().is_some() || page_height == 0 {
+        return None;
+    }
+    Some((bbox.y as f32 + bbox.height as f32 / 2.0) / page_height as f32)
+}
+
+/// 1 文字の行の仮名を、行が下寄りなら小書きにした文字列。直さないときは `None`。
+pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page_height: u32) -> Option<String> {
+    let center = line_center(text, bbox, page_height)?;
+    let small = small_form(text.chars().next()?)?;
+    (center >= SMALL_KANA_CENTER).then(|| small.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_low_kana_becomes_small() {
+        let low = Rect::new(0, 60, 20, 20);
+        let high = Rect::new(0, 10, 20, 20);
+        assert_eq!(correct_small_kana("つ", &low, 100).as_deref(), Some("っ"));
+        assert_eq!(correct_small_kana("ヨ", &low, 100).as_deref(), Some("ョ"));
+        assert_eq!(correct_small_kana("つ", &high, 100), None);
+        // 対応の無い字、2 文字以上、高さ 0 は直さない
+        assert_eq!(correct_small_kana("ん", &low, 100), None);
+        assert_eq!(correct_small_kana("つつ", &low, 100), None);
+        assert_eq!(correct_small_kana("", &low, 100), None);
+        assert_eq!(correct_small_kana("つ", &low, 0), None);
+    }
+
+    #[test]
+    fn the_threshold_is_inclusive() {
+        // 中心 52.5 / 100
+        let at = Rect::new(0, 50, 10, 5);
+        assert_eq!(line_center("あ", &at, 100), Some(0.525));
+        assert_eq!(correct_small_kana("あ", &at, 100).as_deref(), Some("ぁ"));
+        let above = Rect::new(0, 49, 10, 5);
+        assert_eq!(correct_small_kana("あ", &above, 100), None);
+        assert_eq!(line_center("ab", &at, 100), None);
+    }
+}
