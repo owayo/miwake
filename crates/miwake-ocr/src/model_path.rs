@@ -8,13 +8,13 @@ pub(crate) fn default_model_path() -> Result<PathBuf> {
         if dir.is_empty() {
             return Err(Error::invalid("MIWAKE_MODEL_DIR is empty"));
         }
-        return Ok(PathBuf::from(dir).join("rec.mwk"));
+        return Ok(PathBuf::from(dir).join("miwake-ocr-ja.mwk"));
     }
     let data = user_data_dir().ok_or_else(|| std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "cannot locate user data directory; set MIWAKE_MODEL_DIR to the directory containing rec.mwk",
+        "cannot locate user data directory; set MIWAKE_MODEL_DIR to the directory containing miwake-ocr-ja.mwk",
     ))?;
-    Ok(data.join("miwake").join("models").join("rec.mwk"))
+    Ok(data.join("miwake").join("models").join("miwake-ocr-ja.mwk"))
 }
 
 #[cfg(windows)]

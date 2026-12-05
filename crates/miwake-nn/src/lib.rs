@@ -9,7 +9,7 @@
 //! use miwake_nn::{Model, RunOptions, Tensor};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let model = Model::open("rec.mwk")?;
+//! let model = Model::open("miwake-ocr-ja.mwk")?;
 //! let rec = model.meta().recognition().ok_or("not a recognition model")?;
 //!
 //! // 行画像を前処理した値 (rec.input の手順で作る)。ここでは幅 320 の埋め草だけの入力

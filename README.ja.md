@@ -30,7 +30,7 @@
 
 - **テンプレート照合**　画像内からテンプレートを探し、一致位置・中心座標・スコアを取得します。複数の候補を列挙したり、全位置のスコアマップを求めたりできます。
 - **画像処理**　切り抜き、色の階調変換、リサイズなどの操作を順番に適用します。一連の操作を JSON に保存し、別の画像にも適用できます。
-- **文字認識**　ローカルの `rec.mwk` で画像を読み取り、テキストまたは行ごとの位置と確信度を含む JSON を返します。CLI、Rust、Python は同じ認識エンジンを使います。
+- **文字認識**　ローカルの `miwake-ocr-ja.mwk` で画像を読み取り、テキストまたは行ごとの位置と確信度を含む JSON を返します。CLI、Rust、Python は同じ認識エンジンを使います。
 
 ## インストール
 
@@ -44,7 +44,7 @@ GitHub Releases から、OS と CPU に合うアーカイブをダウンロー�
 
 Python では、同じリリースの環境に合う `.whl` をダウンロードし、`python -m pip install <wheelのファイル名>` でインストールします。通常版の CPython 3.11 以降に対応しています。Linux の wheel は Ubuntu 24.04 でビルドしており、互換性のある glibc 環境が必要です。
 
-OCR を使う場合は、同じリリースの `rec.mwk` を `models/` など任意のディレクトリに置きます。コマンドにはファイルを格納したディレクトリを渡します。毎回同じディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定できます。各ファイルの SHA-256 は `SHA256SUMS` にあります。[OCR モデル](https://github.com/owayo/miwake/releases/latest/download/rec.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+OCR を使う場合は、同じリリースの `miwake-ocr-ja.mwk` を `models/` など任意のディレクトリに置きます。コマンドにはファイルを格納したディレクトリを渡します。毎回同じディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定できます。各ファイルの SHA-256 は `SHA256SUMS` にあります。[日本語OCRモデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
 ## 使い方
 

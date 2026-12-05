@@ -124,10 +124,10 @@ the offset of an `roi` passed to `find` or `find_all`.
 
 ## Text recognition
 
-Load a model once and reuse it for multiple images. With no path, `OcrEngine()` looks for `rec.mwk` in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`.
+Load a model once and reuse it for multiple images. With no path, `OcrEngine()` looks for `miwake-ocr-ja.mwk` in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`.
 
 ```python
-engine = mw.OcrEngine("rec.mwk")
+engine = mw.OcrEngine("miwake-ocr-ja.mwk")
 page = engine.recognize(mw.open("page.png"))
 for line in page.lines:
     print(line.text, line.bbox, line.confidence)

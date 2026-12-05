@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {
-    /// Directory containing rec.mwk.
+    /// Directory containing miwake-ocr-ja.mwk.
     model_dir: PathBuf,
     /// Number of worker threads for recognition.
     threads: NonZeroUsize,
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let paths: Vec<PathBuf> = serde_json::from_reader(io::stdin().lock())?;
     miwake_core::parallel::set_threads(args.threads.get())?;
-    let engine = Engine::open(args.model_dir.join("rec.mwk"))?;
+    let engine = Engine::open(args.model_dir.join("miwake-ocr-ja.mwk"))?;
     let options = Options::default();
     let mut documents = Vec::with_capacity(paths.len());
     for path in paths {

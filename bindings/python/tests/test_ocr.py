@@ -10,7 +10,7 @@ MODEL = Path(__file__).resolve().parents[3] / "crates/miwake-ocr/tests/data/tiny
 
 def test_ocr_model_paths_and_shared_engine(tmp_path: Path, monkeypatch) -> None:
     """Explicit and default model loading recognize the same page."""
-    (tmp_path / "rec.mwk").write_bytes(MODEL.read_bytes())
+    (tmp_path / "miwake-ocr-ja.mwk").write_bytes(MODEL.read_bytes())
     monkeypatch.setenv("MIWAKE_MODEL_DIR", str(tmp_path))
     engine = mw.OcrEngine()
     image = mw.Image.from_buffer(bytes([255]) * 128, width=16, height=8, layout="gray")

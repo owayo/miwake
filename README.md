@@ -44,7 +44,7 @@ Download the CLI archive for your system and extract the `miwake` executable. Ea
 | macOS Intel / Apple silicon | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
 | Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
 
-For OCR, download `rec.mwk` from the same release, put it in a directory such as `models/`, and pass that directory to `miwake recognize`. Set `MIWAKE_MODEL_DIR` to reuse it across commands. Each release includes `SHA256SUMS` for checking downloads. [OCR model](https://github.com/owayo/miwake/releases/latest/download/rec.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+For OCR, download `miwake-ocr-ja.mwk` from the same release, put it in a directory such as `models/`, and pass that directory to `miwake recognize`. Set `MIWAKE_MODEL_DIR` to reuse it across commands. Each release includes `SHA256SUMS` for checking downloads. [Download the Japanese OCR model](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
 ```sh
 miwake recognize page.png --model-dir models --format json
@@ -151,7 +151,7 @@ value syntax, every option, the output formats and the errors.
 ### Text recognition
 
 Run `miwake recognize page.png --model-dir models --format json` with a recognition model
-named `rec.mwk` in that directory. The default output is plain text. Rust callers can reuse
+named `miwake-ocr-ja.mwk` in that directory. The default output is plain text. Rust callers can reuse
 a loaded model with `miwake::ocr::Engine::open(path)` and `engine.recognize(&image, &options)`.
 
 Build the OCR examples with `cargo build --release -p miwake-cli --examples`.

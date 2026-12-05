@@ -11,7 +11,7 @@
 //!
 //! # fn main() -> miwake_core::Result<()> {
 //! # let image: miwake_core::Image = unimplemented!();
-//! let engine = Engine::open("rec.mwk")?;
+//! let engine = Engine::open("miwake-ocr-ja.mwk")?;
 //! let result = engine.recognize(&image, &Options::default())?;
 //! for line in &result.lines {
 //!     println!("{} {:?} {:.3}", line.text, line.bbox, line.confidence);

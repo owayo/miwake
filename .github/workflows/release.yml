@@ -138,11 +138,11 @@ jobs:
         env:
           MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
         run: |
-          uv run --locked --project tools/model-convert python .github/scripts/build_model.py model-inputs/release "$MIWAKE_MODEL_DIR/rec.mwk"
+          uv run --locked --project tools/model-convert python .github/scripts/build_model.py model-inputs/release "$MIWAKE_MODEL_DIR/miwake-ocr-ja.mwk"
           cargo test --release --locked -p miwake-nn --test real_model -- --ignored
       - uses: actions/upload-artifact@v7
         with:
-          path: ${{ runner.temp }}/model/rec.mwk
+          path: ${{ runner.temp }}/model/miwake-ocr-ja.mwk
           archive: false
           if-no-files-found: error
 
@@ -171,7 +171,7 @@ jobs:
           done
           unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
           wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
-          [[ ${#wheels[@]} == 5 && -s rec.mwk && $(find . -maxdepth 1 -type f | wc -l) == 13 ]]
+          [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && $(find . -maxdepth 1 -type f | wc -l) == 13 ]]
           for wheel in "${wheels[@]}"; do unzip -tq "$wheel"; done
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS

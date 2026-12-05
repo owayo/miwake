@@ -314,7 +314,7 @@ CTC の貪欲な復号は、フレームごとに値が最大のクラス (同�
 ```rust
 use miwake_nn::{Model, RunOptions, Tensor};
 
-let model = Model::open("rec.mwk")?;
+let model = Model::open("miwake-ocr-ja.mwk")?;
 let rec = model.meta().recognition().ok_or("not a recognition model")?;
 
 // 幅 crop_w、高さ crop_h の切り出しの入力の幅
@@ -341,14 +341,14 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 
 ```sh
 cd tools/model-convert
-mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o rec.mwk \
+mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o miwake-ocr-ja.mwk \
     --license Apache-2.0 \
     --upstream-repo huggingface:monkt/paddleocr-onnx \
     --upstream-revision 7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65 \
     --upstream-model-path languages/chinese/rec.onnx \
     --upstream-charset-path languages/chinese/dict.txt
-mise exec -- uv run miwake-model-convert verify rec.mwk --onnx rec.onnx --charset dict.txt
-mise exec -- uv run miwake-model-convert inspect rec.mwk
+mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onnx --charset dict.txt
+mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
 `convert` はファイルを書く。`verify` は golden を ONNX Runtime で照らす (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)。`inspect` は概要を表示する (`--json` でメタデータ全体)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
@@ -409,6 +409,6 @@ Rust の試験は `crates/miwake-nn/tests/data/tiny.mwk` を読む。これは�
 変換したモデルを Rust の読み手で確かめる:
 
 ```sh
-mise exec -- cargo run --release -p miwake-nn --example model_check -- rec.mwk --bench 104,320
-MIWAKE_MODEL_DIR=<rec.mwk のあるディレクトリ> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
+mise exec -- cargo run --release -p miwake-nn --example model_check -- miwake-ocr-ja.mwk --bench 104,320
+MIWAKE_MODEL_DIR=<miwake-ocr-ja.mwk のあるディレクトリ> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
 ```

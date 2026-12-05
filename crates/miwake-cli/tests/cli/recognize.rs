@@ -2,7 +2,7 @@ use crate::{Dir, with_input};
 use miwake::prelude::*;
 
 #[test]
-#[ignore = "requires rec.mwk in MIWAKE_MODEL_DIR"]
+#[ignore = "requires miwake-ocr-ja.mwk in MIWAKE_MODEL_DIR"]
 fn blank_page_through_stdin_and_default_model() {
     let dir = Dir::new("recognize_blank");
     let blank = Image::from_fn_u8(64, 32, Layout::Gray, |_, _, _| 255).unwrap();
@@ -42,7 +42,7 @@ fn missing_explicit_model_is_an_error() {
         error["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("rec.mwk")
+            .contains("miwake-ocr-ja.mwk")
     );
 }
 

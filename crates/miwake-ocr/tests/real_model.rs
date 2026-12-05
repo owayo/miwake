@@ -1,7 +1,7 @@
 //! 本物の文字認識モデルでの試験。モデルはリポジトリに含めないので、既定では実行しない。
 //!
 //! ```text
-//! MIWAKE_MODEL_DIR=<rec.mwk のあるディレクトリ> cargo test --release -p miwake-ocr \
+//! MIWAKE_MODEL_DIR=<miwake-ocr-ja.mwk のあるディレクトリ> cargo test --release -p miwake-ocr \
 //!     --test real_model -- --ignored
 //! ```
 
@@ -15,7 +15,7 @@ fn load() -> Option<Engine> {
         eprintln!("MIWAKE_MODEL_DIR is not set; skipping");
         return None;
     };
-    let path = std::path::Path::new(&dir).join("rec.mwk");
+    let path = std::path::Path::new(&dir).join("miwake-ocr-ja.mwk");
     let started = Instant::now();
     let engine = Engine::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     eprintln!("loaded in {:?}", started.elapsed());
@@ -65,7 +65,7 @@ fn bits(result: &OcrResult) -> Vec<(String, [u32; 4], u32, usize)> {
 }
 
 #[test]
-#[ignore = "needs MIWAKE_MODEL_DIR with rec.mwk"]
+#[ignore = "needs MIWAKE_MODEL_DIR with miwake-ocr-ja.mwk"]
 fn results_do_not_depend_on_parallelism_or_the_entry_point() {
     let Some(engine) = load() else { return };
     let image = page();

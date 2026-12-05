@@ -443,8 +443,8 @@ impl Cli {
         writeln!(out, "## recognize\n").unwrap();
         writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
         writeln!(out, "{}\n", t(
-            "Read a file or standard input (`-`). The model directory contains `rec.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. Page dimensions and line coordinates are measured after applying EXIF orientation.",
-            "画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `rec.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。"
+            "Read a file or standard input (`-`). The model directory contains `miwake-ocr-ja.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. Page dimensions and line coordinates are measured after applying EXIF orientation.",
+            "画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `miwake-ocr-ja.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。"
         )).unwrap();
         errors_section(&mut out, lang);
 

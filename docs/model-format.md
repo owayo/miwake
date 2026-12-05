@@ -314,7 +314,7 @@ Paths are locations in the upstream, never local paths. Unknown keys are ignored
 ```rust
 use miwake_nn::{Model, RunOptions, Tensor};
 
-let model = Model::open("rec.mwk")?;
+let model = Model::open("miwake-ocr-ja.mwk")?;
 let rec = model.meta().recognition().ok_or("not a recognition model")?;
 
 // The input width of a crop of crop_w by crop_h pixels
@@ -341,14 +341,14 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 
 ```sh
 cd tools/model-convert
-mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o rec.mwk \
+mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o miwake-ocr-ja.mwk \
     --license Apache-2.0 \
     --upstream-repo huggingface:monkt/paddleocr-onnx \
     --upstream-revision 7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65 \
     --upstream-model-path languages/chinese/rec.onnx \
     --upstream-charset-path languages/chinese/dict.txt
-mise exec -- uv run miwake-model-convert verify rec.mwk --onnx rec.onnx --charset dict.txt
-mise exec -- uv run miwake-model-convert inspect rec.mwk
+mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onnx --charset dict.txt
+mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
 `convert` writes the file, `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary (`--json` prints the whole metadata). The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
@@ -409,6 +409,6 @@ The Rust tests read `crates/miwake-nn/tests/data/tiny.mwk`, which the converter 
 To check a converted model with the Rust reader:
 
 ```sh
-mise exec -- cargo run --release -p miwake-nn --example model_check -- rec.mwk --bench 104,320
-MIWAKE_MODEL_DIR=<directory with rec.mwk> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
+mise exec -- cargo run --release -p miwake-nn --example model_check -- miwake-ocr-ja.mwk --bench 104,320
+MIWAKE_MODEL_DIR=<directory with miwake-ocr-ja.mwk> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
 ```

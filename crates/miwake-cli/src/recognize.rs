@@ -26,7 +26,7 @@ pub(crate) fn command() -> Command {
                 .long("model-dir")
                 .value_name("DIR")
                 .value_parser(value_parser!(PathBuf))
-                .help("Directory containing rec.mwk (default: MIWAKE_MODEL_DIR or the user data directory)"),
+                .help("Directory containing miwake-ocr-ja.mwk (default: MIWAKE_MODEL_DIR or the user data directory)"),
         )
         .arg(
             Arg::new("format")
@@ -75,7 +75,7 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     }
     let image = input::image(args.get_one::<PathBuf>("image").expect("required"))?;
     let engine = match args.get_one::<PathBuf>("model-dir") {
-        Some(dir) => Engine::open(dir.join("rec.mwk"))?,
+        Some(dir) => Engine::open(dir.join("miwake-ocr-ja.mwk"))?,
         None => Engine::load_default()?,
     };
     let page = engine.recognize(&image, &opts)?;

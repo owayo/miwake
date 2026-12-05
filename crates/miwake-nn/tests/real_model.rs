@@ -1,11 +1,11 @@
 //! 本物の文字認識モデルの試験。モデルはリポジトリに含めないので、既定では実行しない。
 //!
 //! ```text
-//! MIWAKE_MODEL_DIR=<rec.mwk のあるディレクトリ> cargo test --release -p miwake-nn \
+//! MIWAKE_MODEL_DIR=<miwake-ocr-ja.mwk のあるディレクトリ> cargo test --release -p miwake-nn \
 //!     --test real_model -- --ignored
 //! ```
 //!
-//! `rec.mwk` は PaddleOCR の中国語の認識モデル (ONNX) を `tools/model-convert` で変換したもの。
+//! `miwake-ocr-ja.mwk` は PaddleOCR の中国語の認識モデル (ONNX) を `tools/model-convert` で変換したもの。
 
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ fn load() -> Option<Model> {
         eprintln!("MIWAKE_MODEL_DIR is not set; skipping");
         return None;
     };
-    let path = std::path::Path::new(&dir).join("rec.mwk");
+    let path = std::path::Path::new(&dir).join("miwake-ocr-ja.mwk");
     let started = Instant::now();
     let model = Model::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     eprintln!("loaded in {:?}", started.elapsed());
@@ -35,7 +35,7 @@ fn options(path: Path, parallelism: Parallelism) -> RunOptions {
 }
 
 #[test]
-#[ignore = "needs MIWAKE_MODEL_DIR with rec.mwk"]
+#[ignore = "needs MIWAKE_MODEL_DIR with miwake-ocr-ja.mwk"]
 fn the_recognition_model_matches_its_golden_records() {
     let Some(model) = load() else { return };
     for parallelism in [Parallelism::Auto, Parallelism::Serial] {
@@ -62,7 +62,7 @@ fn the_recognition_model_matches_its_golden_records() {
 }
 
 #[test]
-#[ignore = "needs MIWAKE_MODEL_DIR with rec.mwk"]
+#[ignore = "needs MIWAKE_MODEL_DIR with miwake-ocr-ja.mwk"]
 fn every_path_gives_the_same_bits_in_parallel_and_serial_on_the_recognition_model() {
     let Some(model) = load() else { return };
     let rec = model.meta().recognition().unwrap();

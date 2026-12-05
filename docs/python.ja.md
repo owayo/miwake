@@ -123,10 +123,10 @@ NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレー
 
 ## 文字認識
 
-モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から `rec.mwk` を読む。
+モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から `miwake-ocr-ja.mwk` を読む。
 
 ```python
-engine = mw.OcrEngine("rec.mwk")
+engine = mw.OcrEngine("miwake-ocr-ja.mwk")
 page = engine.recognize(mw.open("page.png"))
 for line in page.lines:
     print(line.text, line.bbox, line.confidence)
