@@ -15,6 +15,7 @@ mod convert;
 mod errors;
 mod image;
 mod matching;
+mod ocr;
 #[path = "generated/ops.rs"]
 mod ops;
 mod pipeline;
@@ -34,6 +35,9 @@ fn _miwake(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<matching::PyTemplate>()?;
     m.add_class::<matching::PyMatcher>()?;
     m.add_class::<pipeline::PyPipeline>()?;
+    m.add_class::<ocr::PyOcrEngine>()?;
+    m.add_class::<ocr::PyOcrResult>()?;
+    m.add_class::<ocr::PyTextLine>()?;
     errors::register(m)?;
     ops::register(m)?;
     m.add_function(wrap_pyfunction!(image::image_from_state, m)?)?;

@@ -90,6 +90,17 @@ out.save("out.png")
 NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレームには `layout="bgr"`
 か `layout="bgra"` を付ける。
 
+## 文字認識
+
+モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から `rec.mwk` を読む。
+
+```python
+engine = mw.OcrEngine("rec.mwk")
+page = engine.recognize(mw.open("page.png"))
+for line in page.lines:
+    print(line.text, line.bbox, line.confidence)
+```
+
 ## Pipeline
 
 ```python

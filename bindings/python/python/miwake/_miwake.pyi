@@ -865,6 +865,67 @@ class Histogram:
     def __eq__(self, other: object) -> bool: ...
 
 @final
+class OcrEngine:
+    """A reusable OCR engine. With no model path, load the default recognition model."""
+
+    def __init__(self, model: str | PathLike[str] | None = None) -> None: ...
+    def recognize(
+        self,
+        image: Image,
+        *,
+        mode: Literal["auto", "accurate"] = "auto",
+        charset: Literal["full", "jis"] = "full",
+        ruby_separation: bool = False,
+        beam_width: int = 5,
+        beam_threshold: float = 0.5,
+    ) -> OcrResult:
+        """Read text lines from an image in reading order."""
+
+@final
+class OcrResult:
+    """Text recognized in one image."""
+
+    @property
+    def width(self) -> int:
+        """Width of the input image."""
+
+    @property
+    def height(self) -> int:
+        """Height of the input image."""
+
+    @property
+    def lines(self) -> list[TextLine]:
+        """Recognized lines in reading order."""
+
+    @property
+    def full_text(self) -> str:
+        """Line texts joined by a newline."""
+
+@final
+class TextLine:
+    """One recognized line and its position in the image."""
+
+    @property
+    def text(self) -> str:
+        """Recognized text."""
+
+    @property
+    def bbox(self) -> Rect:
+        """Bounding rectangle in input image coordinates."""
+
+    @property
+    def direction(self) -> Literal["horizontal", "vertical"]:
+        """Writing direction of this line."""
+
+    @property
+    def confidence(self) -> float:
+        """Recognition confidence before dictionary correction."""
+
+    @property
+    def ruby(self) -> list[Rect]:
+        """Bounding rectangles of ruby annotations."""
+
+@final
 class ChannelStats:
     """Statistics of one channel, returned by Image.stats. Integer images are normalized to 0 to
     1; f32 images use the raw values and skip NaN.

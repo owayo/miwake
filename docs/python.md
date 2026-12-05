@@ -91,6 +91,17 @@ A `Match` has `x`, `y`, `width`, `height`, `score`, `rect`, `center`, `template`
 the template, or its index when it has no name) and `index`. `Matcher.find` and
 `Matcher.find_all` also take a NumPy array (or any buffer) as the input image; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
 
+## Text recognition
+
+Load a model once and reuse it for multiple images. With no path, `OcrEngine()` looks for `rec.mwk` in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`.
+
+```python
+engine = mw.OcrEngine("rec.mwk")
+page = engine.recognize(mw.open("page.png"))
+for line in page.lines:
+    print(line.text, line.bbox, line.confidence)
+```
+
 ## Pipelines
 
 ```python
