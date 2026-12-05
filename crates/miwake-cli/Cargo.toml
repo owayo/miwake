@@ -13,9 +13,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-miwake.workspace = true
+miwake = { workspace = true, features = ["ocr"] }
+miwake-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

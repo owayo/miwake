@@ -539,6 +539,7 @@ dependencies = [
  "miwake-codec",
  "miwake-core",
  "miwake-match",
+ "miwake-ocr",
  "miwake-ops",
  "proptest",
  "serde",
@@ -551,8 +552,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "miwake",
+ "miwake-core",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

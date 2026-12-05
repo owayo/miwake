@@ -47,6 +47,7 @@
 //!
 //! - `codec` (既定): ファイルの読み書き ([`open`]、[`decode`]、`save`、`encode`)。
 //! - `match` (既定): テンプレートマッチング (`find`、`find_all`、`score_map`)。
+//! - `ocr`: 文字認識のエンジン (`miwake::ocr::Engine`)。
 //! - `json` (既定): Pipeline の JSON ([`Pipeline::from_json`]、[`Pipeline::to_json`])。
 
 #[cfg(test)]
@@ -86,6 +87,10 @@ pub use miwake_match::{
 
 /// 実装のクレート。facade のメソッドに無い関数 (`lut_u8` など) を使うときに。
 pub use miwake_ops as ops;
+
+/// 文字認識のエンジン、設定、認識結果。
+#[cfg(feature = "ocr")]
+pub use miwake_ocr as ocr;
 
 /// ファイルの読み書きのクレート。
 #[cfg(feature = "codec")]

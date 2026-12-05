@@ -54,6 +54,7 @@ mod gray;
 mod input;
 mod kana;
 mod layout;
+mod model_path;
 mod morph;
 mod options;
 mod plane;

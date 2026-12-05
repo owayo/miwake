@@ -19,7 +19,10 @@ match = ["dep:miwake-match"]
 # Pipeline の JSON (Pipeline::from_json、Pipeline::to_json)
 json = ["dep:serde", "dep:serde_json"]
 
+ocr = ["dep:miwake-ocr"]
+
 [dependencies]
+miwake-ocr = { workspace = true, optional = true }
 miwake-core.workspace = true
 miwake-ops.workspace = true
 miwake-codec = { workspace = true, optional = true }

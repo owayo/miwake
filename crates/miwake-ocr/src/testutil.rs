@@ -1,6 +1,6 @@
 //! 試験の共通の部品。
 //!
-//! 試験のモデルは miwake-nn の試験用の小さな文字認識モデル (`crates/miwake-nn/tests/data/tiny.mwk`)。
+//! 試験のモデルは miwake-nn の試験用の小さな文字認識モデルと同じ内容。
 //! 入力は `[1, 3, 8, W]` (W は 8〜64 の 8 の倍数)、出力は確率で、クラスは blank・`a`・`あ`・国旗
 //! 1 つ・空白。重みは試験用の値なので、読んだ文字列に意味は無い。
 
@@ -9,11 +9,7 @@ use miwake_nn::Model;
 use serde_json::Value;
 
 fn tiny_bytes() -> Vec<u8> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../miwake-nn/tests/data/tiny.mwk"
-    );
-    std::fs::read(path).expect("the tiny model of miwake-nn is in the repository")
+    include_bytes!("../tests/data/tiny.mwk").to_vec()
 }
 
 /// 試験のモデル。

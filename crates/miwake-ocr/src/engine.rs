@@ -53,7 +53,20 @@ pub struct Engine {
 impl Engine {
     /// 文字認識のモデル (`.mwk`) を読み込む。
     pub fn open(path: impl AsRef<Path>) -> Result<Engine> {
-        Engine::new(Model::open(path)?)
+        let path = path.as_ref();
+        Model::open(path)
+            .and_then(Engine::new)
+            .map_err(|e| e.with_context(path.display().to_string()))
+    }
+
+    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから `rec.mwk` を読む。
+    pub fn load_default() -> Result<Engine> {
+        let path = crate::model_path::default_model_path()?;
+        Engine::open(path).map_err(|e| {
+            e.with_context(
+                "default OCR model (set MIWAKE_MODEL_DIR to the directory containing rec.mwk)",
+            )
+        })
     }
 
     /// 読み込んだモデルから作る。

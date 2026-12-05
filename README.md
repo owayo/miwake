@@ -103,11 +103,26 @@ is pixel-for-pixel the same as calling the methods in the same order. See the
 [command-line reference](docs/reference/cli.md) ([日本語](docs/reference/cli.ja.md)) for the
 value syntax, every option, the output formats and the errors.
 
+### Text recognition
+
+Run `miwake recognize page.png --model-dir models --format json` with a recognition model
+named `rec.mwk` in that directory. The default output is plain text. Rust callers can reuse
+a loaded model with `miwake::ocr::Engine::open(path)` and `engine.recognize(&image, &options)`.
+
+Build the OCR examples with `cargo build --release -p miwake-cli --examples`.
+`recognize_batch MODEL_DIR THREADS` reads a JSON array of image paths from standard input
+and returns an array of recognition results in the same order.
+`prepare_inputs PATHS.json OUTPUT_DIR` uses the default model (`MIWAKE_MODEL_DIR` can
+select its directory) and writes one little-endian float32 tensor per line. The new
+directory contains a manifest with each tensor's filename, NCHW shape and bounding box
+as `[left, top, right, bottom]`, with exclusive right and bottom coordinates.
+
 ## Cargo features
 
 | Feature | Default | What it adds |
 |---|---|---|
 | `codec` | yes | Reading and writing files (`open`, `decode`, `save`, `encode`) |
+| `ocr` | no | Text recognition using a local .mwk model |
 | `match` | yes | Template matching (`find`, `find_all`, `score_map`) |
 | `json` | yes | Pipeline JSON (`Pipeline::from_json`, `Pipeline::to_json`) |
 

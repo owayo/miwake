@@ -41,6 +41,7 @@ miwake-ops = { path = "crates/miwake-ops", version = "0.1.0" }
 miwake-codec = { path = "crates/miwake-codec", version = "0.1.0" }
 miwake-match = { path = "crates/miwake-match", version = "0.1.0" }
 miwake-nn = { path = "crates/miwake-nn", version = "0.1.0" }
+miwake-ocr = { path = "crates/miwake-ocr", version = "0.1.0" }
 miwake = { path = "crates/miwake", version = "0.1.0" }
 
 bytemuck = "1.25.2"

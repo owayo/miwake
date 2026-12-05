@@ -8,8 +8,10 @@ mod convert;
 mod find;
 mod info;
 mod input;
+mod ocr_json;
 #[path = "generated/options.rs"]
 mod options;
+mod recognize;
 mod report;
 mod syntax;
 
@@ -43,6 +45,7 @@ pub(crate) fn command() -> Command {
         .subcommand(convert::command())
         .subcommand(find::command())
         .subcommand(info::command())
+        .subcommand(recognize::command())
 }
 
 /// コマンドラインに `--json` があるか (`--` より前)。コマンドラインが読めないときのエラーも、
@@ -69,11 +72,13 @@ fn run(args: Vec<OsString>, json: bool) -> ExitCode {
         Err(e) => return report::clap_error(&e, json),
     };
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
-    let json = sub.get_flag("json");
+    let json = sub.get_flag("json")
+        || (name == "recognize" && sub.get_one::<String>("format").is_some_and(|f| f == "json"));
     let result = match name {
         "convert" => convert::run(sub, json),
         "find" => find::run(sub, json),
         "info" => info::run(sub, json),
+        "recognize" => recognize::run(sub, json),
         other => unreachable!("unknown subcommand {other}"),
     };
     result.unwrap_or_else(|f| report::failure(&f, json))

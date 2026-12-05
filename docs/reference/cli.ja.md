@@ -10,6 +10,7 @@
 |---|---|
 | [`miwake convert INPUT OUTPUT [OPTIONS]`](#convert) | 操作をオプションの順に当てて、画像を書き出す。 |
 | [`miwake find IMAGE TEMPLATE [OPTIONS]`](#find) | 画像からテンプレートを探す。 |
+| [`miwake recognize IMAGE`](#recognize) | 画像の文字を認識する。 |
 | [`miwake info FILE...`](#info) | 画像ファイルの形式、大きさ、チャネルの並びを表示する。 |
 
 `miwake --help` と `miwake COMMAND --help` でオプションの一覧を、`miwake --version` で版を表示する。
@@ -480,6 +481,12 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 | `icc` | ICC プロファイルを持つかどうか。 |
 
 読めないファイルは標準エラーに書き、残りのファイルは続けて表示する。そのときの終了コードは 2。`--json` のときは、エラーにファイル名を添える: `{"error":{"kind":"decode","path":"bad.png","message":"..."}}`。
+
+## recognize
+
+`miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
+
+画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `rec.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。
 
 ## エラー
 
