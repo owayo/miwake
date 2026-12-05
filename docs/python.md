@@ -189,7 +189,7 @@ _, score, _, (x, y) = cv2.min_max_loc(result)
 Inputs with 2 or 4 channels raise `UnsupportedFormatError`, because miwake does not match alpha
 as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (float32), not
 weights. `TM_CCOEFF_NORMED` with a template of a single value raises `InvalidArgumentError`,
-because its score is undefined (OpenCV returns zeros).
+because its score is undefined (unmasked OpenCV matching returns one at every position).
 
 ## Exceptions
 

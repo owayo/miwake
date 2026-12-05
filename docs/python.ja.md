@@ -187,7 +187,7 @@ _, score, _, (x, y) = cv2.min_max_loc(result)
 2 チャネルと 4 チャネルの入力は `UnsupportedFormatError` になる。miwake はアルファを色のチャネル
 として照合しないので、先に落とす。マスクは 0 と 0 以外 (uint8) か、0 と 1 (float32) で、重みは
 受けない。値が 1 種類だけのテンプレートを `TM_CCOEFF_NORMED` で探すと、スコアが定まらないので
-`InvalidArgumentError` になる (OpenCV は 0 を返す)。
+`InvalidArgumentError` になる (マスクを省略した OpenCV は全位置で 1 を返す)。
 
 ## 例外
 

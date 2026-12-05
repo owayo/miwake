@@ -18,7 +18,7 @@ Differences from OpenCV: inputs with 2 or 4 channels raise UnsupportedFormatErro
 (miwake does not match alpha as a color channel; drop it first), masks must hold
 only 0 and nonzero values (uint8) or 0 and 1 (float32), not weights, and
 TM_CCOEFF_NORMED with a template of a single value raises InvalidArgumentError (its
-score is undefined; OpenCV returns zeros).
+score is undefined; unmasked OpenCV matching returns ones).
 """
 
 from __future__ import annotations
