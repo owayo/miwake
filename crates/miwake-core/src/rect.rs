@@ -46,6 +46,14 @@ impl Rect {
         )
     }
 
+    /// 中心を各軸で切り捨てた整数座標。偶数幅では中央の右側、偶数高さでは下側の画素。
+    pub const fn center_pixel(&self) -> (u64, u64) {
+        (
+            self.x as u64 + (self.width / 2) as u64,
+            self.y as u64 + (self.height / 2) as u64,
+        )
+    }
+
     /// `other` がこの矩形に収まるかどうか。
     pub const fn contains(&self, other: &Rect) -> bool {
         other.x >= self.x
@@ -98,6 +106,13 @@ impl std::fmt::Display for Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_pixel_uses_image_coordinates_without_overflow() {
+        let rect = Rect::new(u32::MAX, 7, 4, 3);
+        assert_eq!(rect.center_pixel(), (u64::from(u32::MAX) + 2, 8));
+        assert_eq!(Rect::new(6, 9, 1, 1).center_pixel(), (6, 9));
+    }
 
     #[test]
     fn iou() {

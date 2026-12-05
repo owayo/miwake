@@ -886,6 +886,9 @@ class Rect:
     @property
     def center(self) -> tuple[float, float]:
         """Center (x, y)."""
+    @property
+    def center_pixel(self) -> tuple[int, int]:
+        """Integer center (x + width // 2, y + height // 2)."""
     def __iter__(self) -> Iterator[int]: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -935,6 +938,9 @@ class Match:
     @property
     def center(self) -> tuple[float, float]:
         """Center (x, y) of the matched rectangle."""
+    @property
+    def center_pixel(self) -> tuple[int, int]:
+        """Integer center of the match in the coordinates of the searched image."""
     def __eq__(self, other: object) -> bool: ...
 
 @final

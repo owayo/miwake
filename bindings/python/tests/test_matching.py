@@ -26,6 +26,7 @@ def test_the_example_of_the_documentation(tmp_path: Path) -> None:
 
     found = screen.find_all(icon, threshold=0.9, limit=20)
     assert [m.rect for m in found] == [mw.Rect(10, 8, 12, 10), mw.Rect(60, 40, 12, 10)]
+    assert [m.center_pixel for m in found] == [(16, 13), (66, 45)]
 
     matcher = mw.Matcher(
         [
@@ -74,6 +75,7 @@ def test_roi_accepts_rects_and_tuples(screen: mw.Image, icon_a: mw.Image) -> Non
         m = screen.find(icon_a, roi=roi)
         assert m is not None
         assert (m.x, m.y) == (60, 40)
+        assert m.center_pixel == (66, 45)
     with pytest.raises(mw.InvalidArgumentError):
         screen.find(icon_a, roi=(0, 0, 5, 5))
 
@@ -115,6 +117,8 @@ def test_match_values(screen: mw.Image, icon_b: mw.Image) -> None:
     assert m is not None
     assert m.rect == mw.Rect(40, 20, 9, 9)
     assert m.center == (44.5, 24.5)
+    assert m.center_pixel == m.rect.center_pixel == (44, 24)
+    assert all(type(v) is int for v in m.center_pixel)
     assert (m.template, m.index) == (0, 0)
     assert repr(m).startswith("Match(x=40, y=20, width=9, height=9, score=")
 

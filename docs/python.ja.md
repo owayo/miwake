@@ -117,6 +117,10 @@ Pillow 画像なら `from miwake.pil import color_run_length` として
 NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレームには `layout="bgr"`
 か `layout="bgra"` を付ける。
 
+クリック用の整数座標は `hit.center_pixel` で取得できる。値は
+`(hit.x + hit.width // 2, hit.y + hit.height // 2)`。検索時に `roi` を指定した場合も、
+元画像の左上を原点とした座標が返る。
+
 ## 文字認識
 
 モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から `rec.mwk` を読む。

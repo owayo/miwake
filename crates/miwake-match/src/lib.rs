@@ -167,6 +167,11 @@ impl Match {
     pub fn center(&self) -> (f64, f64) {
         self.rect().center()
     }
+
+    /// 元画像の座標で、クリックなどに使う中心の整数座標。
+    pub fn center_pixel(&self) -> (u64, u64) {
+        self.rect().center_pixel()
+    }
 }
 
 /// 探索の報告。経路、段階ごとの位置の数、所要時間。

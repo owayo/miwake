@@ -97,6 +97,12 @@ impl PyRect {
         self.rect.center()
     }
 
+    /// Integer center (x + width // 2, y + height // 2).
+    #[getter]
+    fn center_pixel(&self) -> (u64, u64) {
+        self.rect.center_pixel()
+    }
+
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let r = self.rect;
         PyTuple::new(py, [r.x, r.y, r.width, r.height])?
@@ -256,6 +262,12 @@ impl PyMatch {
     #[getter]
     fn center(&self) -> (f64, f64) {
         self.m.center()
+    }
+
+    /// Integer center of the match in the coordinates of the searched image.
+    #[getter]
+    fn center_pixel(&self) -> (u64, u64) {
+        self.m.center_pixel()
     }
 
     fn __repr__(&self) -> String {
