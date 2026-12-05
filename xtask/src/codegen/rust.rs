@@ -906,9 +906,16 @@ fn default_check(op: &OpSpec, arg: &Arg, default: &str) -> String {
         None => String::new(),
     };
     let names: Vec<String> = arg.params.iter().map(|p| ident(p.name)).collect();
+    writeln!(s, "{feature}{{").unwrap();
+    let default = if matches!(arg.ty, RustTy::Copy(_)) {
+        writeln!(s, "let default = {default};").unwrap();
+        "&default"
+    } else {
+        default
+    };
     writeln!(
         s,
-        "{feature}{{\nlet ({},) = {}::{}_params({default});",
+        "let ({},) = {}::{}_params({default});",
         names.join(", "),
         ident(op.name),
         arg.name
