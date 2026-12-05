@@ -334,6 +334,10 @@ pub(crate) fn image_list(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Image
         .collect()
 }
 
+pub(crate) fn color_name(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+    v.extract().map_err(|_| type_error(name, "a color name", v))
+}
+
 /// Python の辞書の挿入順を、同距離の色を判定する順序として保つ。
 pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String, [u8; 3])>> {
     let colors = v
@@ -342,9 +346,7 @@ pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String,
     colors
         .iter()
         .map(|(key, value)| {
-            let label = key
-                .extract::<String>()
-                .map_err(|_| type_error("palette key", "a color name", &key))?;
+            let label = color_name(&key, "palette key")?;
             let components = items(&value, name, "an RGB triple")?;
             let [r, g, b] = components.as_slice() else {
                 return Err(errors::invalid(

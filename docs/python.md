@@ -97,6 +97,13 @@ black, navy, teal, maroon, orange, lightcoral, limegreen. `levels` accepts 2–2
 quantizes the sampled mean before comparison. A custom palette replaces the names and
 reference colors. Its insertion order breaks ties.
 
+`screen.color_run_length(20, 30, 100, "lime")` counts consecutive lime pixels to the
+right, up to 100. To stop at the first gray pixel, use
+`screen.color_run_length(20, 30, 100, "gray", invert=True)`. Both forms accept
+`levels` and `palette` and return a pixel count.
+For a Pillow image, import `color_run_length` from `miwake.pil` and call
+`color_run_length(im, 20, 30, 100, "lime")`. Only the requested row segment is copied.
+
 ## Template matching
 
 | Call | Returns |

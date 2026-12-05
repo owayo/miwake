@@ -72,6 +72,22 @@ const SAMPLE_LEVELS: Arg = single(
         )
     }],
 );
+const PALETTE: Arg = single(
+    "palette",
+    RustTy::OptSlice("(String, [u8; 3])"),
+    true,
+    &[param(
+        "palette",
+        Ty::Palette,
+        Presence::Optional {
+            absent: doc("the built-in 19 colors", "既定の19色"),
+        },
+        doc(
+            "Ordered color names and their RGB triples (0 to 255).",
+            "色名と RGB 値 (0〜255) の組を優先順に指定する。",
+        ),
+    )],
+);
 const HEX_RESULT: Returns = Returns {
     rust: "String",
     fallible: true,
@@ -110,22 +126,7 @@ pub(crate) const GET_PIXEL_COLOR_LABEL: OpSpec = OpSpec {
         Y,
         SIZE,
         SAMPLE_LEVELS,
-        single(
-            "palette",
-            RustTy::OptSlice("(String, [u8; 3])"),
-            true,
-            &[param(
-                "palette",
-                Ty::Palette,
-                Presence::Optional {
-                    absent: doc("the built-in 19 colors", "既定の19色"),
-                },
-                doc(
-                    "Ordered color names and their RGB triples (0 to 255).",
-                    "色名と RGB 値 (0〜255) の組を優先順に指定する。",
-                ),
-            )],
-        ),
+        PALETTE,
         single(
             "quiet",
             RustTy::Copy("bool"),
@@ -149,6 +150,81 @@ pub(crate) const GET_PIXEL_COLOR_LABEL: OpSpec = OpSpec {
         ..HEX_RESULT
     },
     call: Call::Function("miwake_ops::sample_color::get_pixel_color_label"),
+    ..GET_PIXEL_COLOR
+};
+
+pub(crate) const COLOR_RUN_LENGTH: OpSpec = OpSpec {
+    name: "color_run_length",
+    doc: doc(
+        "Count consecutive pixels of a given color from left to right. Stop at the first mismatch or after length pixels. Use invert to count until the first match. Pixels outside the image have the empty color name.",
+        "横一列を右に走査し、指定した色名が先頭から何画素続くか返す。不一致の画素か指定した長さで止まる。invert を有効にすると指定色が初めて現れるまでを数える。画像外の画素の色名は空文字。",
+    ),
+    args: &[
+        Arg {
+            name: "start",
+            ty: RustTy::Copy("(i32, i32)"),
+            optional: false,
+            default: None,
+            build: Build::Expr("(x, y)"),
+            params: &[
+                Param {
+                    get: Some("start.0"),
+                    ..X.params[0]
+                },
+                Param {
+                    get: Some("start.1"),
+                    ..Y.params[0]
+                },
+            ],
+        },
+        single(
+            "length",
+            RustTy::Copy("u32"),
+            false,
+            &[param(
+                "length",
+                Ty::U32,
+                Presence::Required,
+                doc("Maximum number of pixels to scan.", "走査する最大画素数。"),
+            )],
+        ),
+        single(
+            "color",
+            RustTy::Ref("str"),
+            false,
+            &[param(
+                "color",
+                Ty::ColorName,
+                Presence::Required,
+                doc("Color name to compare.", "比較する色名。"),
+            )],
+        ),
+        single(
+            "invert",
+            RustTy::Copy("bool"),
+            true,
+            &[param(
+                "invert",
+                Ty::Bool,
+                Presence::Default(Lit::Bool(false)),
+                doc(
+                    "Count consecutive pixels with a different color.",
+                    "指定色と異なる画素が続く間を数える。",
+                ),
+            )],
+        ),
+        SAMPLE_LEVELS,
+        PALETTE,
+    ],
+    returns: Returns {
+        rust: "u32",
+        fallible: true,
+        doc: doc(
+            "Number of consecutive pixels, from zero to length.",
+            "連続した画素数 (0 から length まで)。",
+        ),
+    },
+    call: Call::Function("miwake_ops::sample_color::color_run_length"),
     ..GET_PIXEL_COLOR
 };
 

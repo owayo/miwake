@@ -327,6 +327,36 @@ mod get_pixel_color_label {
     }
 }
 
+mod color_run_length {
+    pub(super) fn start(x: i32, y: i32) -> miwake_core::Result<(i32, i32)> {
+        Ok((x, y))
+    }
+
+    pub(super) fn start_params(start: &(i32, i32)) -> (i32, i32) {
+        (start.0, start.1)
+    }
+
+    pub(super) fn length(value: u32) -> u32 {
+        value
+    }
+
+    pub(super) fn color(value: String) -> String {
+        value
+    }
+
+    pub(super) fn invert(value: bool) -> bool {
+        value
+    }
+
+    pub(super) fn levels(value: u32) -> u32 {
+        value
+    }
+
+    pub(super) fn palette(value: Option<Vec<(String, [u8; 3])>>) -> Option<Vec<(String, [u8; 3])>> {
+        value
+    }
+}
+
 mod levels {
     pub(super) fn levels(
         black: f64,

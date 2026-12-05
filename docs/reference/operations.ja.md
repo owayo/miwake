@@ -24,7 +24,7 @@
 
 - 入出力: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
 - 幾何: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
-- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label)
+- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label), [`color_run_length`](#color_run_length)
 - 階調: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - 描画: [`draw_rect`](#draw_rect)
 - 統計: [`histogram`](#histogram), [`stats`](#stats)
@@ -418,6 +418,27 @@ Rust では `width`、`height` をまとめて `size` (`(i32, i32)`) で渡す�
 | `levels` | 整数 | `256` | RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。範囲: 2 以上 256 以下。 |
 | `palette` | 色名から RGB への順序付き辞書 | 省略か null: 既定の19色 | 色名と RGB 値 (0〜255) の組を優先順に指定する。 |
 | `quiet` | 真偽値 | `false` | 色を取得できなかった場合は空文字を返す。 |
+
+### `color_run_length`
+
+横一列を右に走査し、指定した色名が先頭から何画素続くか返す。不一致の画素か指定した長さで止まる。invert を有効にすると指定色が初めて現れるまでを数える。画像外の画素の色名は空文字。
+
+| | |
+|---|---|
+| Rust | `img.color_run_length(start: (i32, i32), length: u32, color: &str) -> Result<u32>`<br>`img.color_run_length_with(start: (i32, i32), length: u32, color: &str, invert: bool, levels: u32, palette: Option<&[(String, [u8; 3])]>) -> Result<u32>` |
+| Pipeline | 不可 |
+
+Rust では `x`、`y` をまとめて `start` (`(i32, i32)`) で渡す。
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `x` | 整数 | 必須 | 左端。 |
+| `y` | 整数 | 必須 | 上端。 |
+| `length` | 整数 | 必須 | 走査する最大画素数。 |
+| `color` | 色名 | 必須 | 比較する色名。 |
+| `invert` | 真偽値 | `false` | 指定色と異なる画素が続く間を数える。 |
+| `levels` | 整数 | `256` | RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。範囲: 2 以上 256 以下。 |
+| `palette` | 色名から RGB への順序付き辞書 | 省略か null: 既定の19色 | 色名と RGB 値 (0〜255) の組を優先順に指定する。 |
 
 ## 階調
 

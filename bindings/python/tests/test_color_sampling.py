@@ -85,3 +85,95 @@ def test_vertical_join_pads_short_rows_and_converts_channels() -> None:
     assert mw.vertical_join([blue, blue]).icc_profile == b"profile"
     for pair in ([blue, gray], [gray, blue]):
         assert mw.vertical_join(pair).icc_profile is None
+
+
+def test_color_run_matches_single_pixel_labels() -> None:
+    """Scan views, outside coordinates and custom palette ties like individual reads."""
+    pixels = np.array(
+        [
+            [
+                [0, 0, 0, 255],
+                [64, 0, 0, 255],
+                [64, 0, 0, 255],
+                [192, 0, 0, 255],
+                [0, 0, 0, 255],
+            ]
+        ],
+        dtype=np.uint8,
+    )
+    image = mw.Image.from_buffer(pixels, layout="bgra").crop(
+        x=1, y=0, width=4, height=1
+    )
+    palette = {"dark": (0, 0, 0), "blue": (0, 0, 128)}
+    for levels in (4, 256):
+        for x, y, length in [(-2, 0, 9), (0, 0, 2), (0, 0, 7), (3, 0, 0), (1, -1, 2)]:
+            labels = [
+                image.get_pixel_color_label(i, y, levels=levels, palette=palette)
+                for i in range(x, x + length)
+            ]
+            for color in ("dark", "blue", "", "missing"):
+                for invert in (False, True):
+                    expected = next(
+                        (i for i, v in enumerate(labels) if (v == color) == invert),
+                        length,
+                    )
+                    assert (
+                        image.color_run_length(
+                            x,
+                            y,
+                            length,
+                            color,
+                            invert=invert,
+                            levels=levels,
+                            palette=palette,
+                        )
+                        == expected
+                    )
+    with pytest.raises(mw.InvalidArgumentError):
+        image.color_run_length(0, 0, 0, "black", levels=1)
+    with pytest.raises(mw.InvalidArgumentError):
+        image.color_run_length(0, 0, 0, "black", palette={})
+
+
+def test_color_run_uses_straight_rgb_and_skips_outside_spans() -> None:
+    """Count wide premultiplied samples and handle large off-image spans."""
+    pixels = np.array([[[32768, 0, 0, 32768], [0, 0, 0, 65535]]], dtype=np.uint16)
+    image = mw.Image.from_buffer(pixels).with_premultiplied(True)
+    assert image.color_run_length(0, 0, 2, "red") == 1
+    assert (
+        image.color_run_length(-(2**31), 0, 2**32 - 1, "black", invert=True)
+        == 2**31 + 1
+    )
+    assert image.color_run_length(0, 1, 2**32 - 1, "") == 2**32 - 1
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L", "P", "CMYK"])
+def test_pillow_run_matches_converted_image(mode: str) -> None:
+    """Read Pillow's RGB colors with the same boundary and palette rules."""
+    from miwake.pil import color_run_length
+    from PIL import Image
+
+    image = Image.new("RGB", (5, 1), "navy")
+    image.putpixel((2, 0), (255, 255, 255))
+    image = image.convert(mode)
+    reference = mw.Image.from_pil(image.convert("RGB"))
+    palette = {"off": (0, 0, 64), "on": (255, 255, 255)}
+    for x, y, length in [(-2, 0, 8), (0, 0, 7), (1, 0, 1), (2, 0, 0), (1, 3, 10)]:
+        for color in ("off", "on", ""):
+            for invert in (False, True):
+                expected = reference.color_run_length(
+                    x, y, length, color, levels=4, palette=palette, invert=invert
+                )
+                assert (
+                    color_run_length(
+                        image,
+                        x,
+                        y,
+                        length,
+                        color,
+                        levels=4,
+                        palette=palette,
+                        invert=invert,
+                    )
+                    == expected
+                )

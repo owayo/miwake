@@ -322,6 +322,52 @@ pub trait ImageExt: super::sealed::Sealed {
         quiet: bool,
     ) -> miwake_core::Result<String>;
 
+    /// 横一列を右に走査し、指定した色名が先頭から何画素続くか返す。
+    ///
+    /// 不一致の画素か指定した長さで止まる。invert を有効にすると指定色が初めて現れるまでを数える。画像外の画素の色名は空文字。
+    ///
+    /// - `start`: `x`、`y` をまとめた値。
+    /// - `length`: 走査する最大画素数。
+    /// - `color`: 比較する色名。
+    ///
+    /// 省略した引数は既定値になる (`invert` は `false`、`levels` は `256`、`palette` は `None`)。すべての引数を取る形は [`color_run_length_with`](Self::color_run_length_with)。
+    ///
+    /// 戻り値は連続した画素数 (0 から length まで)。
+    ///
+    /// 実装は [`miwake_ops::sample_color::color_run_length`]。
+    fn color_run_length(
+        &self,
+        start: (i32, i32),
+        length: u32,
+        color: &str,
+    ) -> miwake_core::Result<u32>;
+
+    /// 横一列を右に走査し、指定した色名が先頭から何画素続くか返す。
+    ///
+    /// 不一致の画素か指定した長さで止まる。invert を有効にすると指定色が初めて現れるまでを数える。画像外の画素の色名は空文字。
+    ///
+    /// - `start`: `x`、`y` をまとめた値。
+    /// - `length`: 走査する最大画素数。
+    /// - `color`: 比較する色名。
+    /// - `invert`: 指定色と異なる画素が続く間を数える。
+    /// - `levels`: RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。
+    /// - `palette`: 色名と RGB 値 (0〜255) の組を優先順に指定する。
+    ///
+    /// 省略できる引数を既定値にする形は [`color_run_length`](Self::color_run_length)。
+    ///
+    /// 戻り値は連続した画素数 (0 から length まで)。
+    ///
+    /// 実装は [`miwake_ops::sample_color::color_run_length`]。
+    fn color_run_length_with(
+        &self,
+        start: (i32, i32),
+        length: u32,
+        color: &str,
+        invert: bool,
+        levels: u32,
+        palette: Option<&[(String, [u8; 3])]>,
+    ) -> miwake_core::Result<u32>;
+
     /// レベル補正 (ImageMagick の -level に出力の範囲を足したもの)。
     ///
     /// t = clamp((v - black) / (white - black), 0, 1)、s = t^(1/gamma) として、out_black × (1 - s) + out_white × s にする。white は black より大きく、gamma は正であること。
@@ -931,6 +977,29 @@ impl ImageExt for miwake_core::Image {
         quiet: bool,
     ) -> miwake_core::Result<String> {
         miwake_ops::sample_color::get_pixel_color_label(self, x, y, size, levels, palette, quiet)
+    }
+
+    fn color_run_length(
+        &self,
+        start: (i32, i32),
+        length: u32,
+        color: &str,
+    ) -> miwake_core::Result<u32> {
+        self.color_run_length_with(start, length, color, false, 256, None)
+    }
+
+    fn color_run_length_with(
+        &self,
+        start: (i32, i32),
+        length: u32,
+        color: &str,
+        invert: bool,
+        levels: u32,
+        palette: Option<&[(String, [u8; 3])]>,
+    ) -> miwake_core::Result<u32> {
+        miwake_ops::sample_color::color_run_length(
+            self, start, length, color, invert, levels, palette,
+        )
     }
 
     fn levels(&self, levels: &miwake_ops::tone::Levels) -> miwake_core::Result<miwake_core::Image> {

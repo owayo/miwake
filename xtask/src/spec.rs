@@ -219,6 +219,8 @@ pub enum Ty {
     Bytes,
     /// 優先順を保つ色名と 8 bit RGB の組。
     Palette,
+    /// パレット内の色と照合する名前。
+    ColorName,
 }
 
 impl Ty {
@@ -226,7 +228,14 @@ impl Ty {
     pub fn is_wire(self) -> bool {
         !matches!(
             self,
-            Ty::Image | Ty::ImageList | Ty::Mask | Ty::Path | Ty::Bytes | Ty::Seconds | Ty::Palette
+            Ty::Image
+                | Ty::ImageList
+                | Ty::Mask
+                | Ty::Path
+                | Ty::Bytes
+                | Ty::Seconds
+                | Ty::Palette
+                | Ty::ColorName
         )
     }
 }

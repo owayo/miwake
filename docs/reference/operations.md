@@ -24,7 +24,7 @@ A rectangle in pixels, `{"x": 10, "y": 20, "width": 30, "height": 40}`. The orig
 
 - Input and output: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
 - Geometry: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
-- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label)
+- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label), [`color_run_length`](#color_run_length)
 - Tone: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - Drawing: [`draw_rect`](#draw_rect)
 - Statistics: [`histogram`](#histogram), [`stats`](#stats)
@@ -418,6 +418,27 @@ In Rust, `width`, `height` are given together as `size` (`(i32, i32)`).
 | `levels` | integer | `256` | Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level. Range: 2 to 256. |
 | `palette` | ordered name to RGB mapping | omitted or null: the built-in 19 colors | Ordered color names and their RGB triples (0 to 255). |
 | `quiet` | boolean | `false` | Return an empty string if sampling fails. |
+
+### `color_run_length`
+
+Count consecutive pixels of a given color from left to right. Stop at the first mismatch or after length pixels. Use invert to count until the first match. Pixels outside the image have the empty color name.
+
+| | |
+|---|---|
+| Rust | `img.color_run_length(start: (i32, i32), length: u32, color: &str) -> Result<u32>`<br>`img.color_run_length_with(start: (i32, i32), length: u32, color: &str, invert: bool, levels: u32, palette: Option<&[(String, [u8; 3])]>) -> Result<u32>` |
+| Pipeline | no |
+
+In Rust, `x`, `y` are given together as `start` (`(i32, i32)`).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `x` | integer | required | Left edge. |
+| `y` | integer | required | Top edge. |
+| `length` | integer | required | Maximum number of pixels to scan. |
+| `color` | color name | required | Color name to compare. |
+| `invert` | boolean | `false` | Count consecutive pixels with a different color. |
+| `levels` | integer | `256` | Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level. Range: 2 to 256. |
+| `palette` | ordered name to RGB mapping | omitted or null: the built-in 19 colors | Ordered color names and their RGB triples (0 to 255). |
 
 ## Tone
 

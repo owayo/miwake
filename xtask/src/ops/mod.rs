@@ -45,6 +45,7 @@ pub fn all() -> Vec<&'static OpSpec> {
         &color::MERGE,
         &color::GET_PIXEL_COLOR,
         &color::GET_PIXEL_COLOR_LABEL,
+        &color::COLOR_RUN_LENGTH,
         // 階調
         &tone::LEVELS,
         &tone::GAMMA,

@@ -1142,7 +1142,13 @@ fn op_option(op: &'static OpSpec, form: Option<&'static CliForm>) -> Result<OpOp
     for p in &params {
         if matches!(
             p.ty,
-            Ty::Image | Ty::ImageList | Ty::Mask | Ty::Path | Ty::Bytes | Ty::Palette
+            Ty::Image
+                | Ty::ImageList
+                | Ty::Mask
+                | Ty::Path
+                | Ty::Bytes
+                | Ty::Palette
+                | Ty::ColorName
         ) {
             return Err(format!(
                 "{}: `{}` cannot be written on the command line",
@@ -1367,7 +1373,7 @@ fn settings(op: &'static OpSpec) -> Result<Vec<Setting>, String> {
 fn external(ty: Ty) -> bool {
     matches!(
         ty,
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette
+        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName
     )
 }
 
@@ -1580,7 +1586,7 @@ fn type_label(ty: Ty, lang: Lang, ops_doc: &str) -> String {
             "`alpha`, `off` or an image file",
             "`alpha`、`off`、または画像ファイル",
         ),
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette => {
+        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName => {
             unreachable!("checked: not an option")
         }
     }
@@ -1696,7 +1702,7 @@ fn ty_rs(ty: Ty) -> String {
         ),
         Ty::Seconds => "Ty::Seconds".to_string(),
         Ty::Mask => "Ty::Mask".to_string(),
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette => {
+        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName => {
             unreachable!("checked: not an option")
         }
     }

@@ -43,6 +43,12 @@ fn color_sampling_uses_the_default_palette_and_requested_levels() {
         "#0000FF"
     );
     let palette = [("on".into(), [0, 0, 255]), ("off".into(), [0, 0, 0])];
+    assert_eq!(img.color_run_length((0, 0), 2, "black").unwrap(), 1);
+    assert_eq!(
+        img.color_run_length_with((-1, 0), 4, "on", true, 2, Some(&palette))
+            .unwrap(),
+        2
+    );
     assert_eq!(
         img.get_pixel_color_label_with(-1, 0, (3, 1), 2, Some(&palette), false)
             .unwrap(),

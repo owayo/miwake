@@ -757,6 +757,7 @@ fn base_value_ty(ty: Ty) -> String {
         Ty::Path => "std::path::PathBuf".to_string(),
         Ty::Bytes => "Vec<u8>".to_string(),
         Ty::Palette => "Vec<(String, [u8; 3])>".to_string(),
+        Ty::ColorName => "String".into(),
     }
 }
 
@@ -778,6 +779,7 @@ fn tri_state_fn(p: &Param, t: &crate::spec::TriState) -> String {
 /// Rust の引数の、所有する値の型。
 fn owned_arg_ty(ty: RustTy) -> String {
     match ty {
+        RustTy::Ref("str") => "String".into(),
         RustTy::Copy(t) | RustTy::CopyRef(t) | RustTy::Ref(t) => t.to_string(),
         RustTy::Slice(t) => format!("Vec<{t}>"),
         RustTy::OptSlice(t) => format!("Option<Vec<{t}>>"),

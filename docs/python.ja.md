@@ -95,6 +95,13 @@ black、navy、teal、maroon、orange、lightcoral、limegreen。
 `levels` に2〜256を指定すると、矩形の平均をその階調数に丸めてから比較する。
 `palette` を渡すと、指定した色名と RGB が候補になり、辞書の挿入順が同距離時の優先順になる。
 
+`screen.color_run_length(20, 30, 100, "lime")` は、右方向に最大100画素を調べ、先頭から
+lime が続いた画素数を返す。最初の gray の手前まで数えるときは
+`screen.color_run_length(20, 30, 100, "gray", invert=True)` とする。
+どちらも `levels` と `palette` を指定できる。
+Pillow 画像なら `from miwake.pil import color_run_length` として
+`color_run_length(im, 20, 30, 100, "lime")` と呼べる。画面全体をコピーせず、必要な行だけを読む。
+
 ## テンプレートマッチング
 
 | 呼び出し | 返すもの |

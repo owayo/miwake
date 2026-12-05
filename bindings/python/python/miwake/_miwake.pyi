@@ -440,6 +440,36 @@ class Image:
         Returns:
             Color name, or an empty string for an empty region.
         """
+    def color_run_length(
+        self,
+        x: int,
+        y: int,
+        length: int,
+        color: str,
+        *,
+        invert: bool = False,
+        levels: int = 256,
+        palette: dict[str, tuple[int, int, int]] | None = None,
+    ) -> int:
+        """Count consecutive pixels of a given color from left to right.
+
+        Stop at the first mismatch or after length pixels. Use invert to count until
+        the first match. Pixels outside the image have the empty color name.
+
+        Args:
+            x: Left edge.
+            y: Top edge.
+            length: Maximum number of pixels to scan.
+            color: Color name to compare.
+            invert: Count consecutive pixels with a different color. Defaults to False.
+            levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+                to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+            palette: Ordered color names and their RGB triples (0 to 255). Omitted or
+                None: the built-in 19 colors.
+
+        Returns:
+            Number of consecutive pixels, from zero to length.
+        """
     def levels(
         self,
         *,

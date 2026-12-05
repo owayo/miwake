@@ -265,6 +265,7 @@ fn stub_base(ty: Ty) -> String {
         Ty::Path => "_StrPath".into(),
         Ty::Bytes => "Buffer".into(),
         Ty::Palette => "dict[str, tuple[int, int, int]]".into(),
+        Ty::ColorName => "str".into(),
     }
 }
 
@@ -290,6 +291,7 @@ fn converter(ty: Ty) -> String {
         Ty::Path => "convert::path".into(),
         Ty::Bytes => "convert::bytes".into(),
         Ty::Palette => "convert::palette".into(),
+        Ty::ColorName => "convert::color_name".into(),
     }
 }
 
@@ -315,6 +317,7 @@ fn base_value_ty(ty: Ty) -> String {
         Ty::Path => "std::path::PathBuf".into(),
         Ty::Bytes => "crate::buffer::Bytes".into(),
         Ty::Palette => "Vec<(String, [u8; 3])>".into(),
+        Ty::ColorName => "String".into(),
     }
 }
 
@@ -331,6 +334,7 @@ fn param_value_ty(p: &Param) -> String {
 /// Rust の引数の、所有する値の型。
 fn owned_arg_ty(ty: RustTy) -> String {
     match ty {
+        RustTy::Ref("str") => "String".into(),
         RustTy::Copy(t) | RustTy::CopyRef(t) | RustTy::Ref(t) => rs(t),
         RustTy::Slice(t) => format!("Vec<{}>", rs(t)),
         RustTy::OptSlice(t) => format!("Option<Vec<{}>>", rs(t)),
@@ -621,6 +625,7 @@ fn ret(op: &OpSpec) -> Result<Ret, String> {
         ),
         "()" => ("()", "None", "result"),
         "String" => ("String", "str", "result"),
+        "u32" => ("u32", "int", "result"),
         "Vec<u8>" => (
             "Bound<'py, pyo3::types::PyBytes>",
             "bytes",

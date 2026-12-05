@@ -264,6 +264,11 @@ mod build {
         Ok((width, height))
     }
 
+    /// `color_run_length` の `start`。
+    pub(super) fn color_run_length_start(x: i32, y: i32) -> miwake_core::Result<(i32, i32)> {
+        Ok((x, y))
+    }
+
     /// `levels` の `levels`。
     pub(super) fn levels_levels(
         black: f64,
@@ -839,6 +844,59 @@ impl crate::image::PyImage {
                 levels,
                 palette.as_deref(),
                 quiet,
+            )
+        })?;
+        Ok(result)
+    }
+
+    /// Count consecutive pixels of a given color from left to right.
+    ///
+    /// Stop at the first mismatch or after length pixels. Use invert to count until
+    /// the first match. Pixels outside the image have the empty color name.
+    ///
+    /// Args:
+    ///     x: Left edge.
+    ///     y: Top edge.
+    ///     length: Maximum number of pixels to scan.
+    ///     color: Color name to compare.
+    ///     invert: Count consecutive pixels with a different color. Defaults to False.
+    ///     levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+    ///         to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+    ///     palette: Ordered color names and their RGB triples (0 to 255). Omitted or
+    ///         None: the built-in 19 colors.
+    ///
+    /// Returns:
+    ///     Number of consecutive pixels, from zero to length.
+    #[pyo3(signature = (x, y, length, color, *, invert = Kw::omitted(), levels = Kw::omitted(), palette = Kw::omitted()), text_signature = "($self, x, y, length, color, *, invert=False, levels=256, palette=None)")]
+    fn color_run_length<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        y: &Bound<'py, PyAny>,
+        length: &Bound<'py, PyAny>,
+        color: &Bound<'py, PyAny>,
+        invert: Kw<'py>,
+        levels: Kw<'py>,
+        palette: Kw<'py>,
+    ) -> PyResult<u32> {
+        let x = convert::i32(x, "x")?;
+        let y = convert::i32(y, "y")?;
+        let length = convert::u32(length, "length")?;
+        let color = convert::color_name(color, "color")?;
+        let invert = convert::or_default(invert, "invert", || false, convert::boolean)?;
+        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let palette = convert::optional(palette, "palette", convert::palette)?;
+        let start = build::color_run_length_start(x, y).map_err(|e| errors::to_py(py, e))?;
+        let receiver = self.image();
+        let result = run::compute(py, || {
+            miwake::ops::sample_color::color_run_length(
+                receiver,
+                start,
+                length,
+                &color,
+                invert,
+                levels,
+                palette.as_deref(),
             )
         })?;
         Ok(result)
