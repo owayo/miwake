@@ -1,0 +1,10 @@
+Recognition model (rec.mwk)
+
+This file is a conversion of the PaddleOCR recognition weights and character
+dictionary distributed by monkt/paddleocr-onnx. miwake converts the graph
+and weights to the MWK format and adds preprocessing metadata and verification
+records. The original revision and both input hashes are embedded in rec.mwk.
+
+Source: https://huggingface.co/monkt/paddleocr-onnx
+Upstream: https://github.com/PaddlePaddle/PaddleOCR
+License: Apache License, Version 2.0 (LICENSE-APACHE-2.0).

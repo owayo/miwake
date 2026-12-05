@@ -5,11 +5,50 @@
 <h1 align="center">miwake</h1>
 
 <p align="center">
-  Fast template matching and OpenCV / ImageMagick-style image processing in pure Rust.
+  Image processing, template matching and Japanese OCR in pure Rust.
 </p>
 
-The Rust library, the command-line tool and the Python package are in early development. The
-Ruby bindings are not available yet.
+<!-- standard:badges:start -->
+<h3 align="center">Supported platforms</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&amp;logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&amp;logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Windows-0078D6" alt="Windows">
+</p>
+
+<p align="center">
+  <a href="https://github.com/owayo/miwake/actions/workflows/ci.yml"><img src="https://github.com/owayo/miwake/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/owayo/miwake/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/miwake" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0"></a>
+</p>
+<!-- standard:badges:end -->
+
+---
+
+[日本語](README.ja.md)
+
+## Features
+
+- Locate templates in a screenshot, return the best match or its center pixel, and compute a score for every candidate position.
+- Crop, quantize colors, resize and convert images. Save a processing pipeline as JSON to reuse the same operations from the CLI or a binding.
+- Recognize text offline with a local recognition model. The CLI, Python package and Rust library share the inference engine.
+
+## Installation
+
+Download the CLI archive for your system and extract the `miwake` executable. Each release also provides CPython 3.11+ ABI3 wheels for the same targets. Linux wheels are built on Ubuntu 24.04 and require a compatible glibc system. Install a downloaded wheel with `python -m pip install <wheel-filename>`. [GitHub Releases](https://github.com/owayo/miwake/releases/latest)
+
+| System | CLI archive |
+|---|---|
+| Linux x86-64 / ARM64 | `miwake-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| macOS Intel / Apple silicon | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
+| Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
+
+For OCR, download `rec.mwk` from the same release, put it in a directory such as `models/`, and pass that directory to `miwake recognize`. Set `MIWAKE_MODEL_DIR` to reuse it across commands. Each release includes `SHA256SUMS` for checking downloads. [OCR model](https://github.com/owayo/miwake/releases/latest/download/rec.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+
+```sh
+miwake recognize page.png --model-dir models --format json
+```
 
 ## Usage
 
@@ -154,6 +193,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels, converts the pinned weights and character dictionary to MWK, and verifies the result with ONNX Runtime and Rust. After all targets pass, it pushes the version commit and tag and publishes the checked assets. Select `dry_run` to build and verify everything before publication. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
+
 ## License
 
-Licensed under either of the MIT license or the Apache License, Version 2.0, at your option.
+miwake is available under either MIT or Apache-2.0. The distributed recognition model is licensed under Apache-2.0. [MIT](LICENSE) · [Apache-2.0](LICENSE-APACHE-2.0) · [Model attribution](MODEL-NOTICE.txt)
