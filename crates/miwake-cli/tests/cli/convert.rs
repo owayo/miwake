@@ -1,0 +1,262 @@
+//! `miwake convert`。
+
+use miwake::codec::{EncodeOptions, FileFormat};
+use miwake::prelude::*;
+use miwake::{Channels, GrayWeights, Levels, NamedChannels, ResizeOptions};
+
+use crate::{Dir, with_input};
+
+/// 結果の画像が、即時のメソッドを同じ順に呼んだものと画素まで同じ。
+#[test]
+fn the_result_is_the_methods_in_the_same_order() {
+    let (dir, img) = with_input("convert_same_as_methods");
+    dir.run(&[
+        "convert",
+        "in.png",
+        "out.png",
+        "--crop",
+        "4,2,40,30",
+        "--levels",
+        "0.05,0.95,1.2",
+        "--resize",
+        "20x",
+        "--gray",
+    ])
+    .success();
+    let levels = Levels {
+        black: 0.05,
+        white: 0.95,
+        gamma: 1.2,
+        ..Levels::default()
+    };
+    let expected = img
+        .crop(Rect::new(4, 2, 40, 30))
+        .unwrap()
+        .levels(&levels)
+        .unwrap()
+        .resize(&ResizeOptions::width(20).unwrap())
+        .unwrap()
+        .gray()
+        .unwrap();
+    assert!(dir.open("out.png").same_pixels(&expected));
+
+    // 負の数、名前つきの値、`=` の後の値
+    dir.run(&[
+        "convert",
+        "in.png",
+        "out2.png",
+        "--rotate90",
+        "-1",
+        "--brightness-contrast",
+        "-0.2,0.1",
+        "--curves",
+        "0:0,0.5:0.6,1:1",
+        "--invert=r",
+        "--levels",
+        "0.1,gamma=0.8",
+        "--gray=bt709",
+    ])
+    .success();
+    let levels = Levels {
+        black: 0.1,
+        gamma: 0.8,
+        ..Levels::default()
+    };
+    let expected = img
+        .rotate90(-1)
+        .brightness_contrast(-0.2, 0.1)
+        .unwrap()
+        .curves(&[(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)])
+        .unwrap()
+        .invert_with(Channels::Named(NamedChannels::R))
+        .unwrap()
+        .levels(&levels)
+        .unwrap()
+        .gray_with(GrayWeights::Bt709)
+        .unwrap();
+    assert!(dir.open("out2.png").same_pixels(&expected));
+}
+
+/// 操作はオプションの順に当て、`--pipeline` はその位置で当てる。
+#[test]
+fn operations_follow_the_command_line_order() {
+    let (dir, img) = with_input("convert_order");
+    let crop = Rect::new(2, 3, 30, 20);
+    dir.file(
+        "crop.json",
+        r#"{"version": 1, "ops": [{"op": "crop", "x": 2, "y": 3, "width": 30, "height": 20}]}"#,
+    );
+    dir.run(&[
+        "convert",
+        "in.png",
+        "a.png",
+        "--rotate90",
+        "1",
+        "--pipeline",
+        "crop.json",
+        "--rotate90=-1",
+    ])
+    .success();
+    let expected = img.rotate90(1).crop(crop).unwrap().rotate90(-1);
+    assert!(dir.open("a.png").same_pixels(&expected));
+
+    // 順を変えると結果も変わる
+    dir.run(&[
+        "convert",
+        "in.png",
+        "b.png",
+        "--pipeline",
+        "crop.json",
+        "--rotate90",
+        "1",
+        "--rotate90",
+        "-1",
+    ])
+    .success();
+    let expected = img.crop(crop).unwrap();
+    assert!(dir.open("b.png").same_pixels(&expected));
+    assert!(!dir.open("a.png").same_pixels(&dir.open("b.png")));
+}
+
+/// `--pipeline` は、同じ操作をオプションで書いたものと同じ。`--json` の `pipeline` を保存して
+/// 渡しても同じ。
+#[test]
+fn a_pipeline_file_is_the_same_as_the_options() {
+    let (dir, _) = with_input("convert_pipeline");
+    dir.file(
+        "recipe.json",
+        r#"{"version": 1, "ops": [
+            {"op": "crop", "x": 4, "y": 2, "width": 40, "height": 30},
+            {"op": "levels", "black": 0.05, "white": 0.95, "gamma": 1.2},
+            {"op": "resize", "width": 20},
+            {"op": "gray", "weights": "bt709"}
+        ]}"#,
+    );
+    let by_file = dir.run(&[
+        "convert",
+        "in.png",
+        "file.png",
+        "--pipeline",
+        "recipe.json",
+        "--json",
+    ]);
+    let by_options = dir.run(&[
+        "convert",
+        "in.png",
+        "options.png",
+        "--crop",
+        "4,2,40,30",
+        "--levels",
+        "0.05,0.95,1.2",
+        "--resize",
+        "20x",
+        "--gray=bt709",
+        "--json",
+    ]);
+    by_file.success();
+    by_options.success();
+    assert!(dir.open("file.png").same_pixels(&dir.open("options.png")));
+    let pipeline = by_options.json()["pipeline"].clone();
+    assert_eq!(by_file.json()["pipeline"], pipeline);
+
+    // 結果の pipeline を保存して渡す
+    dir.file("saved.json", pipeline.to_string());
+    dir.run(&["convert", "in.png", "saved.png", "--pipeline", "saved.json"])
+        .success();
+    assert!(dir.open("saved.png").same_pixels(&dir.open("options.png")));
+}
+
+/// `--json` の形 (キーの順も)。`--json` が無ければ何も出さない。
+#[test]
+fn json_summary() {
+    let (dir, _) = with_input("convert_json");
+    let run = dir.run(&[
+        "convert", "in.png", "out.png", "--json", "--crop", "0,0,8,6", "--resize", "4x",
+    ]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        concat!(
+            r#"{"input":"in.png","output":"out.png","format":"png","width":4,"height":3,"#,
+            r#""layout":"rgb","sample":"u8","pipeline":{"version":1,"ops":["#,
+            r#"{"op":"crop","x":0,"y":0,"width":8,"height":6},"#,
+            r#"{"op":"resize","width":4,"fit":"stretch","filter":"lanczos3","linear":false}]}}"#,
+            "\n"
+        )
+    );
+    // 操作が無くてもよい
+    let run = dir.run(&["convert", "in.png", "copy.bmp", "--json"]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        concat!(
+            r#"{"input":"in.png","output":"copy.bmp","format":"bmp","width":64,"height":48,"#,
+            r#""layout":"rgb","sample":"u8","pipeline":{"version":1,"ops":[]}}"#,
+            "\n"
+        )
+    );
+
+    let run = dir.run(&["convert", "in.png", "quiet.png", "--gray"]);
+    run.success();
+    assert!(run.stdout.is_empty());
+}
+
+/// 形式は拡張子か `--format` で決め、`--quality` と `--compression` は encode_with と同じ。
+#[test]
+fn output_format_and_encode_options() {
+    let (dir, img) = with_input("convert_format");
+    let encoded = |format, quality, compression| {
+        img.encode_with(
+            format,
+            &EncodeOptions {
+                quality,
+                compression,
+            },
+        )
+        .unwrap()
+    };
+    let read = |name: &str| std::fs::read(dir.path(name)).unwrap();
+
+    dir.run(&["convert", "in.png", "out.jpg", "--quality", "80"])
+        .success();
+    assert_eq!(read("out.jpg"), encoded(FileFormat::Jpeg, Some(80), None));
+    // 拡張子より --format
+    dir.run(&["convert", "in.png", "out.img", "--format", "webp"])
+        .success();
+    assert_eq!(read("out.img"), encoded(FileFormat::WebP, None, None));
+    dir.run(&["convert", "in.png", "out.png", "--compression", "9"])
+        .success();
+    assert_eq!(read("out.png"), encoded(FileFormat::Png, None, Some(9)));
+}
+
+/// `-` は標準入出力。
+#[test]
+fn standard_input_and_output() {
+    let (dir, img) = with_input("convert_std");
+    let png = std::fs::read(dir.path("in.png")).unwrap();
+    let run = dir.run_with_input(
+        &["convert", "-", "-", "--format", "bmp", "--flip-vertical"],
+        &png,
+    );
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(
+        run.stdout,
+        img.flip_vertical().encode(FileFormat::Bmp).unwrap()
+    );
+
+    // パイプラインも標準入力から読める
+    let recipe = br#"{"version": 1, "ops": [{"op": "flip_horizontal"}]}"#;
+    dir.run_with_input(&["convert", "in.png", "out.png", "--pipeline", "-"], recipe)
+        .success();
+    assert!(dir.open("out.png").same_pixels(&img.flip_horizontal()));
+}
+
+/// 入力は `miwake::open` と同じく読む (形式は中身で決める)。
+#[test]
+fn input_is_read_like_open() {
+    let dir = Dir::new("convert_open");
+    let img = crate::pattern(40, 30, 1);
+    dir.image("in.jpg", &img);
+    dir.run(&["convert", "in.jpg", "out.png"]).success();
+    assert!(dir.open("out.png").same_pixels(&dir.open("in.jpg")));
+}

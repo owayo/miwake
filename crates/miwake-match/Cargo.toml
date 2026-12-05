@@ -1,0 +1,15 @@
+[package]
+name = "miwake-match"
+description = "Full-search-equivalent template matching with pruning bounds for miwake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+miwake-core.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

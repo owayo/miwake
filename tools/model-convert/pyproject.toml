@@ -1,0 +1,29 @@
+[project]
+name = "miwake-model-convert"
+version = "0.1.0"
+description = "Convert ONNX models to the miwake .mwk format and verify them with ONNX Runtime"
+license = "MIT OR Apache-2.0"
+requires-python = "==3.14.*"
+# 版は固定する。golden の値と BatchNormalization の畳み込みの丸めが版で変わらないように
+dependencies = [
+    "numpy==2.5.5",
+    "onnx==1.23.2",
+    "onnxruntime==1.32.0",
+]
+
+[project.scripts]
+miwake-model-convert = "miwake_model_convert.cli:main"
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+# どこから実行しても、import の並びで自前のモジュール (変換器と試験の補助) を同じに扱う
+src = ["src", "tests"]

@@ -1,0 +1,963 @@
+"""ONNX のグラフを `.mwk` のグラフにする。
+
+形は記号で推論しない。いくつかの幅で ONNX Runtime を実際に動かし、すべての中間値を
+測ってから、次の順に書き換える。
+
+1. 入力がすべて定数のノードを、測った値の定数に畳む (どの幅でも同じ値のときだけ)
+2. `Shape` から派生する形の計算を、幅の一次式 `floor((W * mul + add) / div)` に畳む
+3. 畳み込みの直後の BatchNormalization を重みに、ReLU を畳み込みに取り込む
+4. 分解された LayerNorm (ReduceMean, Sub, Pow, ReduceMean, Add, Sqrt, Div, Mul, Add)
+   を 1 つの演算にまとめる
+5. 残った演算を `.mwk` の演算に置き換え、値の形を測った形に当てはめる
+
+当てはまらない形や、扱えない演算・属性があれば変換を止める。推測で通すより止まる方がよい。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnx
+from onnx import helper, numpy_helper
+
+from miwake_model_convert import golden, ortexec
+from miwake_model_convert.graph import Dim, Graph, Node, Symbol, Tensor, Value, fit_dim
+
+Probes = dict[int, dict[str, np.ndarray]]
+
+
+class ConversionError(RuntimeError):
+    """変換を続けられない。壊れたモデルを黙って書き出すより、ここで止める。"""
+
+
+def attr(node: onnx.NodeProto, name: str, default: Any = None) -> Any:
+    """ノードの属性を取り出す。
+
+    Args:
+        node: ノード。
+        name: 属性の名前。
+        default: 無いときの値。
+
+    Returns:
+        属性の値 (文字列は str にする)。
+
+    """
+    for a in node.attribute:
+        if a.name == name:
+            v = helper.get_attribute_value(a)
+            return v.decode() if isinstance(v, bytes) else v
+    return default
+
+
+def label(node: onnx.NodeProto) -> str:
+    """ノードの表示名を返す。
+
+    Args:
+        node: ノード。
+
+    Returns:
+        名前 (無ければ最初の出力の名前)。
+
+    """
+    return node.name or node.output[0]
+
+
+@dataclass
+class OnnxGraph:
+    """書き換え途中の ONNX のグラフ。"""
+
+    nodes: list[onnx.NodeProto]
+    consts: dict[str, np.ndarray]
+    input_name: str
+    output_name: str
+    opset: int
+    #: 入力の形 `[チャネル, 高さ]` (N と W を除く)。
+    channels: int
+    height: int
+    producer: dict[str, onnx.NodeProto] = field(default_factory=dict)
+    consumers: dict[str, list[onnx.NodeProto]] = field(default_factory=dict)
+
+    def reindex(self) -> None:
+        """生産者と消費者の索引を作り直す。"""
+        self.producer = {}
+        self.consumers = {}
+        for node in self.nodes:
+            for out in node.output:
+                self.producer[out] = node
+            for inp in node.input:
+                self.consumers.setdefault(inp, []).append(node)
+
+    def users(self, name: str) -> list[onnx.NodeProto]:
+        """値を読むノード。
+
+        Args:
+            name: 値の名前。
+
+        Returns:
+            読むノード (同じノードが 2 回読むなら 2 回並ぶ)。
+
+        """
+        return self.consumers.get(name, [])
+
+    def redirect(self, old: str, new: str) -> None:
+        """値 `old` を読む箇所を `new` に付け替える。
+
+        Args:
+            old: 元の値の名前。
+            new: 新しい値の名前。
+
+        """
+        for node in self.users(old):
+            for i, name in enumerate(node.input):
+                if name == old:
+                    node.input[i] = new
+        if self.output_name == old:
+            self.output_name = new
+
+    def remove(self, removed: list[onnx.NodeProto]) -> None:
+        """ノードを取り除き、索引を作り直す。
+
+        Args:
+            removed: 取り除くノード。
+
+        """
+        ids = {id(n) for n in removed}
+        self.nodes = [n for n in self.nodes if id(n) not in ids]
+        self.reindex()
+
+
+# ---- 読み込みと実測
+
+
+def _constant_value(node: onnx.NodeProto) -> np.ndarray:
+    for a in node.attribute:
+        v = helper.get_attribute_value(a)
+        if a.name == "value":
+            return numpy_helper.to_array(v)
+        if a.name in ("value_float", "value_floats"):
+            return np.asarray(v, dtype=np.float32)
+        if a.name in ("value_int", "value_ints"):
+            return np.asarray(v, dtype=np.int64)
+    raise ConversionError(f"Constant {label(node)} has an unsupported value attribute")
+
+
+def load(path: Path) -> tuple[onnx.ModelProto, OnnxGraph]:
+    """ONNX を読み、Constant ノードと initializer を定数の表にまとめる。
+
+    Args:
+        path: ONNX のファイル。
+
+    Returns:
+        (ONNX のモデル, 書き換え用のグラフ)。
+
+    Raises:
+        ConversionError: 入力か出力が 1 つでない、ほかの domain の演算がある、など。
+
+    """
+    model = onnx.load(str(path))
+    # 融合はノードを書き換えるので、元のモデルは触らずに写しを書き換える
+    work = onnx.ModelProto()
+    work.CopyFrom(model)
+    g = work.graph
+    opset = next(
+        (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), None
+    )
+    if opset is None:
+        raise ConversionError("the model does not import the default ONNX domain")
+    consts = {init.name: numpy_helper.to_array(init) for init in g.initializer}
+    nodes = []
+    for node in g.node:
+        if node.domain not in ("", "ai.onnx"):
+            raise ConversionError(f"{label(node)}: operator domain {node.domain!r}")
+        if node.op_type == "Constant":
+            consts[node.output[0]] = _constant_value(node)
+        else:
+            nodes.append(node)
+    inputs = [i for i in g.input if i.name not in consts]
+    if len(inputs) != 1 or len(g.output) != 1:
+        raise ConversionError(
+            f"only models with one input and one output are supported "
+            f"(found {len(inputs)} inputs and {len(g.output)} outputs)"
+        )
+    dims = inputs[0].type.tensor_type.shape.dim
+    if len(dims) != 4 or not dims[1].dim_value or not dims[2].dim_value:
+        raise ConversionError(
+            "the input must be [N, C, H, W] with fixed C and H (an NCHW image)"
+        )
+    graph = OnnxGraph(
+        nodes=nodes,
+        consts=consts,
+        input_name=inputs[0].name,
+        output_name=g.output[0].name,
+        opset=opset,
+        channels=dims[1].dim_value,
+        height=dims[2].dim_value,
+    )
+    graph.reindex()
+    return model, graph
+
+
+def probe(
+    model: onnx.ModelProto, graph: OnnxGraph, widths: list[int], seed: int
+) -> Probes:
+    """すべての中間値を出力にした ONNX を幅ごとに実行し、値を集める。
+
+    Args:
+        model: ONNX のモデル。
+        graph: 書き換え用のグラフ (Constant を除いたノード)。
+        widths: 実行する幅。
+        seed: 入力の乱数の種。
+
+    Returns:
+        幅 -> {値の名前: 値}。
+
+    """
+    exposed = onnx.ModelProto()
+    exposed.CopyFrom(model)
+    names = {o.name for o in exposed.graph.output}
+    for node in graph.nodes:
+        for out in node.output:
+            if out and out not in names:
+                exposed.graph.output.append(onnx.ValueInfoProto(name=out))
+                names.add(out)
+    sess = ortexec.session(exposed)
+    outputs = [o.name for o in sess.get_outputs()]
+    result: Probes = {}
+    for w in widths:
+        x = golden.lcg_input(seed, [1, graph.channels, graph.height, w])
+        values = sess.run(None, {sess.get_inputs()[0].name: x})
+        result[w] = dict(zip(outputs, (np.asarray(v) for v in values), strict=True))
+        result[w][graph.input_name] = x
+    return result
+
+
+# ---- 定数と形の計算
+
+
+def fold_constants(graph: OnnxGraph, probes: Probes) -> int:
+    """入力がすべて定数のノードを、実測した値の定数に畳む。
+
+    どの幅でも同じ値であることを確かめてから畳むので、入力に依存する値は畳まない。
+
+    Args:
+        graph: グラフ (書き換える)。
+        probes: 幅ごとの実測値。
+
+    Returns:
+        畳んだノードの数。
+
+    """
+    widths = sorted(probes)
+    folded = []
+    for node in graph.nodes:
+        inputs = [i for i in node.input if i]
+        if not inputs or not all(i in graph.consts for i in inputs):
+            continue
+        if len(node.output) != 1 or any(
+            node.output[0] not in probes[w] for w in widths
+        ):
+            continue
+        values = [probes[w][node.output[0]] for w in widths]
+        if all(
+            v.shape == values[0].shape and np.array_equal(v, values[0]) for v in values
+        ):
+            graph.consts[node.output[0]] = values[0]
+            folded.append(node)
+    graph.remove(folded)
+    return len(folded)
+
+
+#: 形の計算に現れる演算。
+SHAPE_OPS = {
+    "Shape",
+    "Gather",
+    "Concat",
+    "Unsqueeze",
+    "Squeeze",
+    "Slice",
+    "Cast",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+}
+
+
+def shape_values(graph: OnnxGraph, probes: Probes) -> dict[str, list[Dim]]:
+    """`Shape` から派生した小さな整数の配列を見つけ、要素ごとに幅の式を当てはめる。
+
+    Args:
+        graph: グラフ。
+        probes: 幅ごとの実測値。
+
+    Returns:
+        値の名前 -> 要素ごとの式。
+
+    """
+    widths = sorted(probes)
+    found: dict[str, list[Dim]] = {}
+    for node in graph.nodes:
+        if node.op_type not in SHAPE_OPS:
+            continue
+        if node.op_type != "Shape" and not any(i in found for i in node.input):
+            continue
+        out = node.output[0]
+        if any(out not in probes[w] for w in widths):
+            continue
+        sample = probes[widths[0]][out]
+        if sample.dtype.kind not in "iu" or sample.ndim > 1 or sample.size > 8:
+            continue
+        dims = []
+        for k in range(sample.size):
+            fitted = fit_dim({w: int(np.ravel(probes[w][out])[k]) for w in widths})
+            if fitted is None:
+                break
+            dims.append(fitted)
+        else:
+            found[out] = dims
+    return found
+
+
+# ---- 融合
+
+
+def fuse_batchnorm(graph: OnnxGraph) -> int:
+    """畳み込みの直後の BatchNormalization を、畳み込みの重みとバイアスに畳む。
+
+    `factor = scale / sqrt(var + eps)`、`W' = W * factor`、
+    `b' = (b - mean) * factor + beta` を float32 で計算する。
+
+    Args:
+        graph: グラフ (書き換える)。
+
+    Returns:
+        畳んだ数。
+
+    Raises:
+        ConversionError: 畳めない BatchNormalization がある。
+
+    """
+    removed = []
+    for bn in graph.nodes:
+        if bn.op_type != "BatchNormalization":
+            continue
+        name = label(bn)
+        conv = graph.producer.get(bn.input[0])
+        if conv is None or conv.op_type != "Conv" or len(graph.users(bn.input[0])) != 1:
+            raise ConversionError(f"{name}: BatchNormalization must follow a Conv")
+        if len([o for o in bn.output if o]) != 1 or attr(bn, "training_mode", 0):
+            raise ConversionError(
+                f"{name}: only inference BatchNormalization is supported"
+            )
+        params = [graph.consts.get(i) for i in bn.input[1:5]]
+        weight = graph.consts.get(conv.input[1])
+        if any(p is None for p in params) or weight is None:
+            raise ConversionError(
+                f"{name}: BatchNormalization parameters must be constants"
+            )
+        if len(graph.users(conv.input[1])) != 1:
+            raise ConversionError(f"{label(conv)}: shared convolution weights")
+        scale, beta, mean, var = (p.astype(np.float32) for p in params)
+        eps = float(attr(bn, "epsilon", 1e-5))
+        w = weight.astype(np.float32)
+        has_bias = len(conv.input) > 2 and conv.input[2]
+        b = (
+            graph.consts[conv.input[2]].astype(np.float32)
+            if has_bias
+            else np.zeros(w.shape[0], dtype=np.float32)
+        )
+        factor = scale / np.sqrt(var + eps)
+        graph.consts[conv.input[1]] = w * factor.reshape(-1, 1, 1, 1)
+        bias_name = f"{label(conv)}.bias"
+        graph.consts[bias_name] = ((b - mean) * factor + beta).astype(np.float32)
+        while len(conv.input) < 3:
+            conv.input.append("")
+        conv.input[2] = bias_name
+        graph.redirect(bn.output[0], conv.output[0])
+        removed.append(bn)
+    graph.remove(removed)
+    return len(removed)
+
+
+def fuse_relu(graph: OnnxGraph) -> set[str]:
+    """畳み込みの直後の ReLU を畳み込みに取り込む。
+
+    Args:
+        graph: グラフ (書き換える)。
+
+    Returns:
+        ReLU を取り込んだ畳み込みの出力の名前。
+
+    """
+    fused = set()
+    removed = []
+    for relu in graph.nodes:
+        if relu.op_type != "Relu":
+            continue
+        conv = graph.producer.get(relu.input[0])
+        if (
+            conv is None
+            or conv.op_type != "Conv"
+            or len(graph.users(relu.input[0])) != 1
+        ):
+            continue
+        fused.add(conv.output[0])
+        graph.redirect(relu.output[0], conv.output[0])
+        removed.append(relu)
+    graph.remove(removed)
+    return fused
+
+
+def _reduce_axes(node: onnx.NodeProto, graph: OnnxGraph) -> list[int] | None:
+    if len(node.input) > 1 and node.input[1]:
+        axes = graph.consts.get(node.input[1])
+        return None if axes is None else [int(a) for a in np.ravel(axes)]
+    return attr(node, "axes")
+
+
+def _scalar_const(
+    graph: OnnxGraph, node: onnx.NodeProto, known: str
+) -> np.ndarray | None:
+    """2 入力のノードの、`known` でない方の入力が定数ならその値を返す。
+
+    Args:
+        graph: グラフ。
+        node: 2 入力のノード。
+        known: 分かっている方の入力の名前。
+
+    Returns:
+        もう一方の入力の定数。定数でなければ None。
+
+    """
+    others = [i for i in node.input if i != known]
+    if len(node.input) != 2 or len(others) != 1:
+        return None
+    return graph.consts.get(others[0])
+
+
+def fuse_layernorm(graph: OnnxGraph, probes: Probes) -> int:
+    """分解された LayerNorm を LayerNormalization にまとめる。
+
+    `ReduceMean, Sub, Pow(2), ReduceMean, Add(eps), Sqrt, Div, Mul(gamma), Add(beta)`
+    の並びで、最後の軸について正規化し、途中の値をほかで使わないものだけをまとめる。
+
+    Args:
+        graph: グラフ (書き換える)。
+        probes: 幅ごとの実測値 (軸の数を知るのに使う)。
+
+    Returns:
+        まとめた数。
+
+    """
+    sample = probes[min(probes)]
+    removed: list[onnx.NodeProto] = []
+    fused = 0
+
+    def only(name: str, op_type: str) -> onnx.NodeProto | None:
+        users = graph.users(name)
+        if len(users) == 1 and users[0].op_type == op_type:
+            return users[0]
+        return None
+
+    for mean1 in list(graph.nodes):
+        if mean1.op_type != "ReduceMean":
+            continue
+        x = mean1.input[0]
+        axes = _reduce_axes(mean1, graph)
+        if axes is None or len(axes) != 1 or axes[0] not in (-1, sample[x].ndim - 1):
+            continue
+        sub = only(mean1.output[0], "Sub")
+        if sub is None or list(sub.input) != [x, mean1.output[0]]:
+            continue
+        users = graph.users(sub.output[0])
+        pow_node = next((u for u in users if u.op_type == "Pow"), None)
+        div = next((u for u in users if u.op_type == "Div"), None)
+        if len(users) != 2 or pow_node is None or div is None:
+            continue
+        exponent = _scalar_const(graph, pow_node, sub.output[0])
+        if exponent is None or pow_node.input[0] != sub.output[0]:
+            continue
+        if not np.all(exponent == 2):
+            continue
+        mean2 = only(pow_node.output[0], "ReduceMean")
+        if mean2 is None or _reduce_axes(mean2, graph) != _reduce_axes(mean1, graph):
+            continue
+        if attr(mean1, "keepdims", 1) != 1 or attr(mean2, "keepdims", 1) != 1:
+            continue
+        add_eps = only(mean2.output[0], "Add")
+        eps = (
+            None if add_eps is None else _scalar_const(graph, add_eps, mean2.output[0])
+        )
+        if eps is None or eps.size != 1:
+            continue
+        sqrt = only(add_eps.output[0], "Sqrt")
+        if sqrt is None or only(sqrt.output[0], "Div") is not div:
+            continue
+        if list(div.input) != [sub.output[0], sqrt.output[0]]:
+            continue
+        mul = only(div.output[0], "Mul")
+        gamma = None if mul is None else _scalar_const(graph, mul, div.output[0])
+        if gamma is None:
+            continue
+        add_beta = only(mul.output[0], "Add")
+        beta = (
+            None if add_beta is None else _scalar_const(graph, add_beta, mul.output[0])
+        )
+        if beta is None:
+            continue
+        gamma_name = next(i for i in mul.input if i != div.output[0])
+        beta_name = next(i for i in add_beta.input if i != mul.output[0])
+        ln = helper.make_node(
+            "LayerNormalization",
+            inputs=[x, gamma_name, beta_name],
+            outputs=[add_beta.output[0]],
+            name=f"{label(mean1)}.layer_norm",
+            axis=-1,
+            epsilon=float(np.ravel(eps)[0]),
+        )
+        graph.nodes.insert(graph.nodes.index(mean1), ln)
+        removed += [mean1, sub, pow_node, mean2, add_eps, sqrt, div, mul, add_beta]
+        fused += 1
+        graph.reindex()
+    graph.remove(removed)
+    return fused
+
+
+# ---- 組み立て
+
+
+def _same_pad(
+    size: int, kernel: int, stride: int, lower: bool
+) -> tuple[int, int] | None:
+    """`auto_pad=SAME_*` の 1 つの軸の埋め草 (前, 後) を ONNX Runtime の式で求める。
+
+    出力を `ceil(size / stride)` にする量を前後に分ける。量が負になるとき (窓が
+    ストライドより小さい) の後ろの埋め草は、切り捨ての出力の大きさにも値にも
+    効かないので 0 にする。
+
+    Args:
+        size: 入力の大きさ。
+        kernel: 窓の大きさ。
+        stride: ストライド。
+        lower: SAME_LOWER なら True (余りの 1 を前に置く)。
+
+    Returns:
+        (前, 後) の埋め草。前が負になる (窓がずれる) ときは None。
+
+    """
+    needed = (-(-size // stride) - 1) * stride + kernel - size
+    # C++ の整数の割り算 (0 への切り捨て) で前の量を決める
+    head = int((needed + 1 if lower else needed) / 2)
+    if head < 0:
+        return None
+    return head, max(needed - head, 0)
+
+
+def _window_params(
+    node: onnx.NodeProto, kernel: list[int], src: list[Dim], width: Symbol
+) -> dict[str, list[int]]:
+    """畳み込みとプーリングのストライドと埋め草 `[上, 左, 下, 右]` を決める。
+
+    `auto_pad=SAME_*` は、受けるすべての幅で入力の大きさから埋め草を求め、幅に
+    よらず同じことを確かめる。プーリングの `ceil_mode=1` は、受けるすべての幅で
+    出力の大きさが切り捨てと変わらないときだけ受ける。
+
+    Args:
+        node: 畳み込みかプーリングのノード。
+        kernel: 窓の大きさ `[高さ, 幅]`。
+        src: 入力の形。
+        width: 幅の記号。
+
+    Returns:
+        `{"stride": [縦, 横], "pad": [上, 左, 下, 右]}`。
+
+    Raises:
+        ConversionError: 2 次元の窓でないか、埋め草が負になるか幅によって変わるか、
+            `ceil_mode=1` で出力の大きさが変わる。
+
+    """
+    name = label(node)
+    stride = [int(s) for s in attr(node, "strides", [1, 1])]
+    if len(kernel) != 2 or len(stride) != 2:
+        raise ConversionError(f"{name}: only 2-D windows are supported")
+    if min(stride) < 1 or min(kernel) < 1:
+        raise ConversionError(f"{name}: strides and the kernel must be positive")
+    auto = attr(node, "auto_pad", "NOTSET")
+    if auto in ("NOTSET", "VALID"):
+        pad = [0] * 4 if auto == "VALID" else list(attr(node, "pads", [0] * 4))
+        if len(pad) != 4 or min(pad) < 0:
+            raise ConversionError(f"{name}: pads must be 4 non-negative values")
+        for w in width.values() if attr(node, "ceil_mode", 0) else []:
+            for axis in (0, 1):
+                span = src[2 + axis].eval([w]) + pad[axis] + pad[axis + 2]
+                if (span - kernel[axis]) % stride[axis]:
+                    raise ConversionError(
+                        f"{name}: ceil_mode=1 changes the output size at width {w}"
+                    )
+        return {"stride": stride, "pad": [int(p) for p in pad]}
+    if auto not in ("SAME_UPPER", "SAME_LOWER"):
+        raise ConversionError(f"{name}: auto_pad={auto!r} is not supported")
+    resolved = set()
+    for w in width.values():
+        h, x = (
+            _same_pad(src[2 + a].eval([w]), kernel[a], stride[a], auto == "SAME_LOWER")
+            for a in (0, 1)
+        )
+        if h is None or x is None:
+            raise ConversionError(f"{name}: auto_pad={auto} gives negative padding")
+        resolved.add((h[0], x[0], h[1], x[1]))
+    if len(resolved) != 1:
+        raise ConversionError(f"{name}: auto_pad={auto} gives padding varying with W")
+    return {"stride": stride, "pad": list(resolved.pop())}
+
+
+def _dims_of(name: str, probes: Probes) -> list[Dim]:
+    widths = sorted(probes)
+    rank = probes[widths[0]][name].ndim
+    dims = []
+    for axis in range(rank):
+        fitted = fit_dim({w: int(probes[w][name].shape[axis]) for w in widths})
+        if fitted is None:
+            raise ConversionError(
+                f"the shape of {name!r} is not a linear function of W"
+            )
+        dims.append(fitted)
+    return dims
+
+
+#: ONNX の演算ごとに、データとして読む入力の位置 (None はすべて)。
+DATA_INPUTS: dict[str, list[int] | None] = {
+    "Conv": [0],
+    "MaxPool": [0],
+    "AveragePool": [0],
+    "MatMul": None,
+    "LayerNormalization": [0],
+    "Softmax": [0],
+    "Reshape": [0],
+    "Squeeze": [0],
+    "Unsqueeze": [0],
+    "Transpose": [0],
+    "Concat": None,
+    "Slice": [0],
+    "Add": None,
+    "Mul": None,
+    "Sigmoid": [0],
+}
+
+
+def _data_inputs(node: onnx.NodeProto) -> list[str]:
+    slots = DATA_INPUTS.get(node.op_type)
+    names = list(node.input)
+    picked = names if slots is None else [names[i] for i in slots if i < len(names)]
+    return [n for n in picked if n]
+
+
+@dataclass
+class Imported:
+    """変換したグラフと、書き換えの記録。"""
+
+    graph: Graph
+    folded: int = 0
+    shape_values: int = 0
+    batchnorms: int = 0
+    relus: int = 0
+    layernorms: int = 0
+
+
+def build(
+    graph: OnnxGraph,
+    probes: Probes,
+    shapes: dict[str, list[Dim]],
+    relus: set[str],
+    dtype: str,
+    width: Symbol,
+) -> Graph:
+    """書き換えたグラフを `.mwk` のグラフにする。
+
+    Args:
+        graph: 融合を済ませたグラフ。
+        probes: 幅ごとの実測値。
+        shapes: 形の計算に畳んだ値。
+        relus: ReLU を取り込んだ畳み込みの出力。
+        dtype: 重みを保存する型 (f16 か f32)。
+        width: 幅の記号。
+
+    Returns:
+        `.mwk` のグラフ。
+
+    Raises:
+        ConversionError: 扱えない演算や属性、形がある。
+
+    """
+    # 出力から辿れるノードだけを残す (形の計算にしか使わない値を落とす)
+    live_values = {graph.output_name}
+    live = []
+    for node in reversed(graph.nodes):
+        if node.output[0] in shapes or not any(o in live_values for o in node.output):
+            continue
+        if node.op_type not in DATA_INPUTS:
+            raise ConversionError(
+                f"{label(node)}: operator {node.op_type} is not supported"
+            )
+        live.append(node)
+        live_values.update(_data_inputs(node))
+    live.reverse()
+
+    storage = np.float16 if dtype == "f16" else np.float32
+    values: list[Value] = [
+        Value(
+            graph.input_name,
+            [
+                Dim(const=1),
+                Dim(const=graph.channels),
+                Dim(const=graph.height),
+                Dim.symbol(0),
+            ],
+        )
+    ]
+    value_id = {graph.input_name: 0}
+    tensors: list[Tensor] = []
+    tensor_id: dict[str, int] = {}
+    nodes: list[Node] = []
+
+    def ref(name: str) -> tuple[str, int]:
+        if name in value_id:
+            return ("value", value_id[name])
+        if name in graph.consts:
+            if name not in tensor_id:
+                array = graph.consts[name]
+                if array.dtype.kind != "f":
+                    raise ConversionError(f"constant {name!r} is not a float tensor")
+                stored = array.astype(storage)
+                if not np.all(np.isfinite(stored)):
+                    raise ConversionError(
+                        f"constant {name!r} does not fit in {dtype}; use --dtype f32"
+                    )
+                tensor_id[name] = len(tensors)
+                tensors.append(Tensor(name, stored))
+            return ("tensor", tensor_id[name])
+        raise ConversionError(f"value {name!r} is read before it is produced")
+
+    def const_ints(node: onnx.NodeProto, slot: int) -> list[int] | None:
+        if len(node.input) <= slot or not node.input[slot]:
+            return None
+        name = node.input[slot]
+        if name not in graph.consts:
+            raise ConversionError(f"{label(node)}: input {slot} must be a constant")
+        return [int(v) for v in np.ravel(graph.consts[name])]
+
+    def rank(name: str) -> int:
+        return probes[min(probes)][name].ndim
+
+    def src_dims(node: onnx.NodeProto) -> list[Dim]:
+        # 定数だけを読むノードは畳んであるので、最初の入力は必ず値
+        return values[value_id[node.input[0]]].dims
+
+    def axis_of(node: onnx.NodeProto, axis: int, name: str) -> int:
+        r = rank(name)
+        if not -r <= axis < r:
+            raise ConversionError(f"{label(node)}: axis {axis} is out of range")
+        return axis % r
+
+    for node in live:
+        op = node.op_type
+        name = label(node)
+        if len([o for o in node.output if o]) != 1:
+            raise ConversionError(f"{name}: only single-output operators are supported")
+        params: dict[str, Any] = {}
+        inputs = [ref(i) for i in _data_inputs(node)]
+        if op == "Conv":
+            weight = node.input[1]
+            if weight not in graph.consts or graph.consts[weight].ndim != 4:
+                raise ConversionError(f"{name}: the weight must be a rank-4 constant")
+            # kernel_shape は省略でき、そのときは重みの形から決まる
+            kernel = [int(k) for k in graph.consts[weight].shape[2:]]
+            if list(attr(node, "kernel_shape", kernel)) != kernel:
+                raise ConversionError(f"{name}: kernel_shape does not match the weight")
+            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
+                raise ConversionError(f"{name}: dilated convolutions are not supported")
+            inputs.append(ref(weight))
+            if len(node.input) > 2 and node.input[2]:
+                if node.input[2] not in graph.consts:
+                    raise ConversionError(f"{name}: the bias must be a constant")
+                inputs.append(ref(node.input[2]))
+            params = {
+                **_window_params(node, kernel, src_dims(node), width),
+                "groups": int(attr(node, "group", 1)),
+                "activation": "relu" if node.output[0] in relus else "none",
+            }
+            mwk_op = "conv2d"
+        elif op in ("MaxPool", "AveragePool"):
+            # storage_order は 2 つ目の出力 (位置) にしか効かないので見ない
+            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
+                raise ConversionError(f"{name}: dilated pooling is not supported")
+            kernel = [int(k) for k in attr(node, "kernel_shape", [])]
+            params = {
+                "kernel": kernel,
+                **_window_params(node, kernel, src_dims(node), width),
+            }
+            if (
+                op == "AveragePool"
+                and attr(node, "count_include_pad", 0)
+                and any(params["pad"])
+            ):
+                raise ConversionError(f"{name}: count_include_pad=1 is not supported")
+            mwk_op = "max_pool2d" if op == "MaxPool" else "avg_pool2d"
+        elif op == "MatMul":
+            mwk_op = "matmul"
+        elif op == "LayerNormalization":
+            for slot in (1, 2):
+                if len(node.input) <= slot or node.input[slot] not in graph.consts:
+                    raise ConversionError(f"{name}: scale and bias must be constants")
+                inputs.append(ref(node.input[slot]))
+            params = {
+                "axis": axis_of(node, int(attr(node, "axis", -1)), node.input[0]),
+                "epsilon": float(np.float32(attr(node, "epsilon", 1e-5))),
+            }
+            mwk_op = "layer_norm"
+        elif op == "Softmax":
+            r = rank(node.input[0])
+            axis = axis_of(
+                node,
+                int(attr(node, "axis", 1 if graph.opset < 13 else -1)),
+                node.input[0],
+            )
+            # opset 12 までの Softmax は axis 以降を平らにして正規化するので、
+            # 最後の軸に限る
+            if graph.opset < 13 and axis != r - 1:
+                raise ConversionError(
+                    f"{name}: Softmax before opset 13 must use the last axis"
+                )
+            params = {"axis": axis}
+            mwk_op = "softmax"
+        elif op in ("Reshape", "Squeeze", "Unsqueeze"):
+            for extra in node.input[1:]:
+                if extra and extra not in graph.consts and extra not in shapes:
+                    raise ConversionError(
+                        f"{name}: the target shape depends on the data"
+                    )
+            mwk_op = "reshape"
+        elif op == "Transpose":
+            r = rank(node.input[0])
+            perm = attr(node, "perm", list(range(r - 1, -1, -1)))
+            params = {"perm": [int(p) for p in perm]}
+            mwk_op = "transpose"
+        elif op == "Concat":
+            params = {"axis": axis_of(node, int(attr(node, "axis")), node.input[0])}
+            mwk_op = "concat"
+        elif op == "Slice":
+            params = _slice_params(node, graph, probes, shapes)
+            mwk_op = "slice"
+        elif op in ("Add", "Mul", "Sigmoid"):
+            mwk_op = op.lower()
+        else:
+            raise ConversionError(f"{name}: operator {op} is not supported")
+        out = node.output[0]
+        value_id[out] = len(values)
+        values.append(Value(out, _dims_of(out, probes)))
+        nodes.append(Node(name, mwk_op, inputs, value_id[out], params))
+
+    if graph.output_name not in value_id or value_id[graph.output_name] == 0:
+        raise ConversionError("the graph output is not produced by an operator")
+    return Graph(
+        symbols=[width],
+        values=values,
+        tensors=tensors,
+        nodes=nodes,
+        input=0,
+        output=value_id[graph.output_name],
+    )
+
+
+def _slice_params(
+    node: onnx.NodeProto, graph: OnnxGraph, probes: Probes, shapes: dict[str, list[Dim]]
+) -> dict[str, Any]:
+    """Slice を 1 つの軸の `[start, end)` と step にする。
+
+    端は幅ごとに正規化してから、次元の式に当てはめる。
+
+    Args:
+        node: Slice のノード。
+        graph: グラフ。
+        probes: 幅ごとの実測値。
+        shapes: 形の計算から決まる値の次元。
+
+    Returns:
+        slice の params。
+
+    Raises:
+        ConversionError: 対応しない形の Slice。
+
+    """
+    name = label(node)
+    if graph.opset < 10:
+        raise ConversionError(f"{name}: Slice before opset 10 is not supported")
+
+    def bound(slot: int) -> list[Dim]:
+        src = node.input[slot]
+        if src in shapes:
+            return shapes[src]
+        if src in graph.consts:
+            return [Dim(const=int(v)) for v in np.ravel(graph.consts[src])]
+        raise ConversionError(f"{name}: the slice bounds depend on the data")
+
+    starts, ends = bound(1), bound(2)
+    r = probes[min(probes)][node.input[0]].ndim
+    axes = (
+        [int(v) for v in np.ravel(graph.consts[node.input[3]])]
+        if len(node.input) > 3 and node.input[3]
+        else list(range(len(starts)))
+    )
+    steps = (
+        [int(v) for v in np.ravel(graph.consts[node.input[4]])]
+        if len(node.input) > 4 and node.input[4]
+        else [1] * len(starts)
+    )
+    if not (len(axes) == len(starts) == len(ends) == len(steps) == 1):
+        raise ConversionError(f"{name}: only single-axis slices are supported")
+    if steps[0] < 1:
+        raise ConversionError(f"{name}: only positive steps are supported")
+    axis = axes[0] % r
+    begin, stop = {}, {}
+    for w in sorted(probes):
+        n = probes[w][node.input[0]].shape[axis]
+        s, e = starts[0].eval([w]), ends[0].eval([w])
+        s = min(max(s + n if s < 0 else s, 0), n)
+        e = min(max(e + n if e < 0 else e, 0), n)
+        begin[w], stop[w] = s, max(e, s)
+    start_dim, end_dim = fit_dim(begin), fit_dim(stop)
+    if start_dim is None or end_dim is None:
+        raise ConversionError(f"{name}: the slice bounds are not linear in W")
+    return {
+        "axis": axis,
+        "start": start_dim.to_json(),
+        "end": end_dim.to_json(),
+        "step": steps[0],
+    }
+
+
+def import_onnx(
+    graph: OnnxGraph, probes: Probes, dtype: str, width: Symbol
+) -> Imported:
+    """ONNX のグラフを書き換えて `.mwk` のグラフにする。
+
+    Args:
+        graph: 読み込んだグラフ (書き換える)。
+        probes: 幅ごとの実測値。
+        dtype: 重みを保存する型。
+        width: 幅の記号。
+
+    Returns:
+        変換したグラフと書き換えの記録。
+
+    """
+    folded = fold_constants(graph, probes)
+    shapes = shape_values(graph, probes)
+    batchnorms = fuse_batchnorm(graph)
+    relus = fuse_relu(graph)
+    layernorms = fuse_layernorm(graph, probes)
+    out = build(graph, probes, shapes, relus, dtype, width)
+    return Imported(out, folded, len(shapes), batchnorms, len(relus), layernorms)

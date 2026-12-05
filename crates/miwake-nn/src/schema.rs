@@ -1,0 +1,922 @@
+//! meta (JSON) を読み、検証済みのグラフとメタデータにする。
+//!
+//! 知らないキーは、最上位と `provenance` (情報だけの節) では無視し、ほかの節では拒む。意味を変える
+//! キーを古い読み手が黙って読み飛ばさないように。意味のある値には既定値を置かず、すべて必須にする。
+
+use std::collections::HashSet;
+
+use miwake_core::{Error, Result};
+use serde_json::{Map, Value};
+
+use crate::format::{self, ALIGN, Container};
+use crate::graph::{
+    Activation, Constant, Conv2d, Graph, MAX_RANK, MAX_VALUE_ELEMENTS, Node, Op, Pool2d, Ref,
+};
+use crate::meta::{
+    ClassTable, ColorConversion, ConverterInfo, Dim, GoldenRecord, GoldenSpec, InputSpec,
+    ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
+    SourceFile, Symbol, Tolerance, ValueSpec,
+};
+
+/// 窓・ストライド・埋め草の上限 (あふれの心配をなくすため)。
+const MAX_WINDOW: u64 = 1 << 16;
+/// 記号の値の上限。
+const MAX_SYMBOL_VALUE: u64 = 1 << 20;
+
+pub(crate) struct Parsed {
+    pub graph: Graph,
+    pub meta: ModelMeta,
+}
+
+/// 検証済みの区間から、グラフとメタデータを作る。
+pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
+    format::check_unique_keys(container.meta)?;
+    let root: Value = serde_json::from_slice(container.meta)
+        .map_err(|e| Error::decode(format!("invalid metadata: {e}")))?;
+    let mut root = Obj::new("meta", &root, false)?;
+
+    // 必須の機能を最初に見る。新しい機能を使うモデルは、ほかの検査より先にその旨を報告する
+    let features = root.req("required_features")?.array()?;
+    if let Some(f) = features.first() {
+        let name = f.str().unwrap_or("?");
+        return Err(Error::unsupported(format!(
+            "the model requires the feature {name:?}, which this reader does not support; \
+             use a newer miwake"
+        )));
+    }
+    let kind_name = root.req("kind")?.str()?;
+    let kind = ModelKind::parse(kind_name)
+        .ok_or_else(|| Error::unsupported(format!("unknown model kind {kind_name:?}")))?;
+
+    let symbols = root
+        .req("symbols")?
+        .array()?
+        .into_iter()
+        .map(parse_symbol)
+        .collect::<Result<Vec<_>>>()?;
+    let values = root
+        .req("values")?
+        .array()?
+        .into_iter()
+        .map(|v| parse_value(v, symbols.len()))
+        .collect::<Result<Vec<_>>>()?;
+    let tensors = parse_tensors(root.req("tensors")?, container.data)?;
+    let nodes = root
+        .req("nodes")?
+        .array()?
+        .into_iter()
+        .map(|n| parse_node(n, symbols.len()))
+        .collect::<Result<Vec<_>>>()?;
+    let input = single_id(root.req("inputs")?)?;
+    let output = single_id(root.req("outputs")?)?;
+    let recognition_field = root.opt("recognition");
+    let golden_field = root.req("golden")?;
+    let provenance = parse_provenance(root.req("provenance")?)?;
+    root.finish()?;
+
+    let parameters = tensors.iter().map(|t| t.data.len()).sum();
+    let node_count = nodes.len();
+    let mut graph = Graph {
+        symbols,
+        values,
+        tensors,
+        nodes,
+        input,
+        output,
+        frees: Vec::new(),
+        last_use: Vec::new(),
+    };
+    graph.validate()?;
+
+    let recognition = match (kind, recognition_field) {
+        (ModelKind::OcrRecognitionCtc, Some(f)) => Some(parse_recognition(f, &graph)?),
+        (ModelKind::OcrRecognitionCtc, None) => {
+            return Err(Error::decode(format!(
+                "invalid metadata: meta.recognition is required for kind {:?}",
+                kind.name()
+            )));
+        }
+    };
+    let golden = parse_golden(golden_field, &graph)?;
+
+    let meta = ModelMeta {
+        version: (container.major, container.minor),
+        kind,
+        symbols: graph.symbols.clone(),
+        input: graph.values[graph.input].clone(),
+        output: graph.values[graph.output].clone(),
+        recognition,
+        provenance,
+        golden,
+        nodes: node_count,
+        parameters,
+    };
+    Ok(Parsed { graph, meta })
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON の取り出し
+// ---------------------------------------------------------------------------------------------
+
+fn invalid(path: &str, what: impl std::fmt::Display) -> Error {
+    Error::decode(format!("invalid metadata: {path}: {what}"))
+}
+
+/// JSON の値と、その場所 (エラーの表示用)。
+#[derive(Clone, Copy)]
+struct Field<'a> {
+    path: &'a str,
+    value: &'a Value,
+}
+
+/// 場所を持った値。`Field` は場所を借りるので、子の場所はここに持つ。
+struct Owned<'a> {
+    path: String,
+    value: &'a Value,
+}
+
+impl<'a> Owned<'a> {
+    fn field(&self) -> Field<'_> {
+        Field {
+            path: &self.path,
+            value: self.value,
+        }
+    }
+
+    fn array(&self) -> Result<Vec<Owned<'a>>> {
+        let items = self
+            .value
+            .as_array()
+            .ok_or_else(|| invalid(&self.path, "expected an array"))?;
+        Ok(items
+            .iter()
+            .enumerate()
+            .map(|(i, value)| Owned {
+                path: format!("{}[{i}]", self.path),
+                value,
+            })
+            .collect())
+    }
+
+    fn obj(&self, strict: bool) -> Result<Obj<'a>> {
+        Obj::new(&self.path, self.value, strict)
+    }
+
+    fn str(&self) -> Result<&'a str> {
+        self.value
+            .as_str()
+            .ok_or_else(|| invalid(&self.path, "expected a string"))
+    }
+
+    fn u64(&self) -> Result<u64> {
+        self.field().u64()
+    }
+
+    fn usize_max(&self, max: u64) -> Result<usize> {
+        self.field().usize_max(max)
+    }
+
+    fn f32(&self) -> Result<f32> {
+        self.field().f32()
+    }
+}
+
+impl Field<'_> {
+    fn u64(&self) -> Result<u64> {
+        self.value
+            .as_u64()
+            .ok_or_else(|| invalid(self.path, "expected a non-negative integer"))
+    }
+
+    fn usize_max(&self, max: u64) -> Result<usize> {
+        let v = self.u64()?;
+        if v > max {
+            return Err(invalid(self.path, format!("{v} is larger than {max}")));
+        }
+        usize::try_from(v).map_err(|_| invalid(self.path, "does not fit in usize"))
+    }
+
+    fn i64(&self) -> Result<i64> {
+        self.value
+            .as_i64()
+            .ok_or_else(|| invalid(self.path, "expected an integer"))
+    }
+
+    /// 有限の `f32`。JSON の数を最も近い `f32` に丸める (書き手は `f32` の値をそのまま書く)。
+    fn f32(&self) -> Result<f32> {
+        let v = self
+            .value
+            .as_f64()
+            .ok_or_else(|| invalid(self.path, "expected a number"))?;
+        let f = v as f32;
+        if !f.is_finite() {
+            return Err(invalid(self.path, "expected a finite f32 value"));
+        }
+        Ok(f)
+    }
+}
+
+/// JSON のオブジェクト。読んだキーを覚え、`finish` で残りを調べる。
+struct Obj<'a> {
+    path: String,
+    map: &'a Map<String, Value>,
+    used: HashSet<&'a str>,
+    strict: bool,
+}
+
+impl<'a> Obj<'a> {
+    fn new(path: &str, value: &'a Value, strict: bool) -> Result<Obj<'a>> {
+        let map = value
+            .as_object()
+            .ok_or_else(|| invalid(path, "expected an object"))?;
+        Ok(Obj {
+            path: path.to_string(),
+            map,
+            used: HashSet::new(),
+            strict,
+        })
+    }
+
+    fn opt(&mut self, key: &'a str) -> Option<Owned<'a>> {
+        let value = self.map.get(key)?;
+        self.used.insert(key);
+        Some(Owned {
+            path: format!("{}.{key}", self.path),
+            value,
+        })
+    }
+
+    fn req(&mut self, key: &'a str) -> Result<Owned<'a>> {
+        self.opt(key)
+            .ok_or_else(|| invalid(&self.path, format!("the key {key:?} is required")))
+    }
+
+    /// 厳格な節では、読まなかったキーを拒む。
+    fn finish(self) -> Result<()> {
+        if !self.strict {
+            return Ok(());
+        }
+        match self.map.keys().find(|k| !self.used.contains(k.as_str())) {
+            Some(k) => Err(Error::unsupported(format!(
+                "unknown metadata key {}.{k} (the model may need a newer reader)",
+                self.path
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn single_id(field: Owned<'_>) -> Result<usize> {
+    let items = field.array()?;
+    if items.len() != 1 {
+        return Err(invalid(
+            &field.path,
+            format!("exactly one entry is required, not {}", items.len()),
+        ));
+    }
+    items[0].usize_max(u32::MAX as u64)
+}
+
+fn pair(field: &Owned<'_>, min: u64) -> Result<[usize; 2]> {
+    fixed::<2>(field, min)
+}
+
+fn fixed<const N: usize>(field: &Owned<'_>, min: u64) -> Result<[usize; N]> {
+    let items = field.array()?;
+    if items.len() != N {
+        return Err(invalid(&field.path, format!("expected {N} integers")));
+    }
+    let mut out = [0usize; N];
+    for (slot, item) in out.iter_mut().zip(&items) {
+        let v = item.usize_max(MAX_WINDOW)?;
+        if (v as u64) < min {
+            return Err(invalid(&item.path, format!("must be at least {min}")));
+        }
+        *slot = v;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 記号・値・テンソル
+// ---------------------------------------------------------------------------------------------
+
+fn parse_symbol(field: Owned<'_>) -> Result<Symbol> {
+    let mut o = field.obj(true)?;
+    let name = o.req("name")?.str()?.to_string();
+    let min = o.req("min")?.usize_max(MAX_SYMBOL_VALUE)?;
+    let max = o.req("max")?.usize_max(MAX_SYMBOL_VALUE)?;
+    let multiple_of = o.req("multiple_of")?.usize_max(MAX_SYMBOL_VALUE)?;
+    o.finish()?;
+    if name.is_empty() || min == 0 || max < min || multiple_of == 0 {
+        return Err(invalid(
+            &field.path,
+            "needs a name, 1 <= min <= max and multiple_of >= 1",
+        ));
+    }
+    let symbol = Symbol {
+        name,
+        min,
+        max,
+        multiple_of,
+    };
+    if symbol.values().next().is_none() {
+        return Err(invalid(&field.path, "no value satisfies the constraints"));
+    }
+    Ok(symbol)
+}
+
+/// 次元。0 以上の整数か、`{"sym", "mul", "add", "div"}` (すべて必須)。
+fn parse_dim(field: &Owned<'_>, nsymbols: usize) -> Result<Dim> {
+    if field.value.is_object() {
+        let mut o = field.obj(true)?;
+        let symbol = o.req("sym")?.usize_max(u32::MAX as u64)?;
+        let mul = o.req("mul")?.field().i64()?;
+        let add = o.req("add")?.field().i64()?;
+        let div = o.req("div")?.field().i64()?;
+        o.finish()?;
+        if symbol >= nsymbols {
+            return Err(invalid(
+                &field.path,
+                format!("refers to unknown symbol {symbol}"),
+            ));
+        }
+        if mul < 0 || div < 1 {
+            return Err(invalid(&field.path, "needs mul >= 0 and div >= 1"));
+        }
+        Ok(Dim::Expr {
+            symbol,
+            mul,
+            add,
+            div,
+        })
+    } else {
+        let c = field.usize_max(MAX_VALUE_ELEMENTS)?;
+        Ok(Dim::Const(c as i64))
+    }
+}
+
+fn parse_value(field: Owned<'_>, nsymbols: usize) -> Result<ValueSpec> {
+    let mut o = field.obj(true)?;
+    let name = o.req("name")?.str()?.to_string();
+    let shape = o.req("shape")?;
+    o.finish()?;
+    let dims = shape
+        .array()?
+        .iter()
+        .map(|d| parse_dim(d, nsymbols))
+        .collect::<Result<Vec<_>>>()?;
+    if dims.len() > MAX_RANK {
+        return Err(invalid(&shape.path, format!("rank is above {MAX_RANK}")));
+    }
+    Ok(ValueSpec { name, dims })
+}
+
+/// テンソルを読み、`f32` に展開する。payload は ID 順に、64 バイト境界で隙間なく並ぶ (正準形)。
+fn parse_tensors(field: Owned<'_>, data: &[u8]) -> Result<Vec<Constant>> {
+    let mut end: u64 = 0;
+    let mut out = Vec::new();
+    for item in field.array()? {
+        let mut o = item.obj(true)?;
+        o.req("name")?.str()?;
+        let dtype = o.req("dtype")?;
+        let shape_field = o.req("shape")?;
+        let offset = o.req("offset")?.u64()?;
+        let length = o.req("length")?.u64()?;
+        o.finish()?;
+
+        let width: u64 = match dtype.str()? {
+            "f16" => 2,
+            "f32" => 4,
+            other => {
+                return Err(Error::unsupported(format!(
+                    "{}: unknown tensor dtype {other:?}",
+                    dtype.path
+                )));
+            }
+        };
+        let dims = shape_field.array()?;
+        if dims.len() > MAX_RANK {
+            return Err(invalid(
+                &shape_field.path,
+                format!("rank is above {MAX_RANK}"),
+            ));
+        }
+        let mut shape = Vec::with_capacity(dims.len());
+        let mut count: u64 = 1;
+        for d in &dims {
+            let n = d.u64()?;
+            count = count
+                .checked_mul(n)
+                .ok_or_else(|| invalid(&shape_field.path, "the element count overflows"))?;
+            shape.push(n);
+        }
+        let expected = count
+            .checked_mul(width)
+            .ok_or_else(|| invalid(&item.path, "the byte length overflows"))?;
+        if length != expected {
+            return Err(invalid(
+                &item.path,
+                format!("length is {length} bytes but the shape needs {expected}"),
+            ));
+        }
+        let start = format::align_up(end).ok_or_else(|| invalid(&item.path, "offset overflows"))?;
+        if offset != start {
+            return Err(invalid(
+                &item.path,
+                format!(
+                    "offset must be {start} (tensors are packed in order at {ALIGN}-byte boundaries)"
+                ),
+            ));
+        }
+        let stop = offset
+            .checked_add(length)
+            .filter(|&s| s <= data.len() as u64)
+            .ok_or_else(|| invalid(&item.path, "the tensor runs past the end of the payload"))?;
+        if data[end as usize..offset as usize].iter().any(|&b| b != 0) {
+            return Err(invalid(&item.path, "padding before the tensor is not zero"));
+        }
+        let bytes = &data[offset as usize..stop as usize];
+        // 長さは要素の幅の倍数であることを確かめてある
+        let values: Vec<f32> = if width == 2 {
+            let (halves, _) = bytes.as_chunks::<2>();
+            halves
+                .iter()
+                .map(|&c| format::f16_to_f32(u16::from_le_bytes(c)))
+                .collect()
+        } else {
+            let (words, _) = bytes.as_chunks::<4>();
+            words.iter().map(|&c| f32::from_le_bytes(c)).collect()
+        };
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(invalid(&item.path, "contains a non-finite value"));
+        }
+        let shape = shape
+            .into_iter()
+            .map(|n| usize::try_from(n).map_err(|_| invalid(&shape_field.path, "too large")))
+            .collect::<Result<Vec<_>>>()?;
+        out.push(Constant {
+            shape,
+            data: values,
+        });
+        end = stop;
+    }
+    if end != data.len() as u64 {
+        return Err(Error::decode(format!(
+            "invalid metadata: the tensors end at byte {end} of the payload but it has {} bytes",
+            data.len()
+        )));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ノード
+// ---------------------------------------------------------------------------------------------
+
+fn parse_ref(field: &Owned<'_>) -> Result<Ref> {
+    let mut o = field.obj(true)?;
+    let value = o.opt("value");
+    let tensor = o.opt("tensor");
+    o.finish()?;
+    match (value, tensor) {
+        (Some(v), None) => Ok(Ref::Value(v.usize_max(u32::MAX as u64)?)),
+        (None, Some(t)) => Ok(Ref::Tensor(t.usize_max(u32::MAX as u64)?)),
+        _ => Err(invalid(
+            &field.path,
+            "expected exactly one of \"value\" and \"tensor\"",
+        )),
+    }
+}
+
+fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
+    let mut o = field.obj(true)?;
+    let name = o.req("name")?.str()?.to_string();
+    let op_field = o.req("op")?;
+    let inputs = o
+        .req("inputs")?
+        .array()?
+        .iter()
+        .map(parse_ref)
+        .collect::<Result<Vec<_>>>()?;
+    let output = o.req("output")?.usize_max(u32::MAX as u64)?;
+    let params = o.req("params")?;
+    o.finish()?;
+
+    let mut p = params.obj(true)?;
+    let axis = |p: &mut Obj<'_>| -> Result<usize> { p.req("axis")?.usize_max(MAX_RANK as u64) };
+    let op = match op_field.str()? {
+        "conv2d" => {
+            let stride = pair(&p.req("stride")?, 1)?;
+            let pad = fixed::<4>(&p.req("pad")?, 0)?;
+            let groups = p.req("groups")?.usize_max(MAX_VALUE_ELEMENTS)?;
+            let act = p.req("activation")?;
+            let activation = match act.str()? {
+                "none" => Activation::None,
+                "relu" => Activation::Relu,
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "{}: unknown activation {other:?}",
+                        act.path
+                    )));
+                }
+            };
+            if groups == 0 {
+                return Err(invalid(&params.path, "groups must be at least 1"));
+            }
+            Op::Conv2d(Conv2d {
+                stride,
+                pad,
+                groups,
+                activation,
+            })
+        }
+        name @ ("max_pool2d" | "avg_pool2d") => {
+            let pool = Pool2d {
+                kernel: pair(&p.req("kernel")?, 1)?,
+                stride: pair(&p.req("stride")?, 1)?,
+                pad: fixed::<4>(&p.req("pad")?, 0)?,
+            };
+            if name == "max_pool2d" {
+                Op::MaxPool2d(pool)
+            } else {
+                Op::AvgPool2d(pool)
+            }
+        }
+        "matmul" => Op::MatMul,
+        "layer_norm" => {
+            let axis = axis(&mut p)?;
+            let eps = p.req("epsilon")?;
+            let epsilon = eps.f32()?;
+            if epsilon <= 0.0 {
+                return Err(invalid(&eps.path, "must be positive"));
+            }
+            Op::LayerNorm { axis, epsilon }
+        }
+        "softmax" => Op::Softmax {
+            axis: axis(&mut p)?,
+        },
+        "reshape" => Op::Reshape,
+        "transpose" => {
+            let perm_field = p.req("perm")?;
+            let perm = perm_field
+                .array()?
+                .iter()
+                .map(|v| v.usize_max(MAX_RANK as u64))
+                .collect::<Result<Vec<_>>>()?;
+            let mut seen = [false; MAX_RANK + 1];
+            let is_perm = perm.len() <= MAX_RANK
+                && perm
+                    .iter()
+                    .all(|&a| a < perm.len() && !std::mem::replace(&mut seen[a], true));
+            if !is_perm {
+                return Err(invalid(&perm_field.path, "is not a permutation"));
+            }
+            Op::Transpose { perm }
+        }
+        "concat" => Op::Concat {
+            axis: axis(&mut p)?,
+        },
+        "slice" => Op::Slice {
+            axis: axis(&mut p)?,
+            start: parse_dim(&p.req("start")?, nsymbols)?,
+            end: parse_dim(&p.req("end")?, nsymbols)?,
+            step: {
+                let s = p.req("step")?;
+                let step = s.usize_max(MAX_VALUE_ELEMENTS)?;
+                if step == 0 {
+                    return Err(invalid(&s.path, "must be at least 1"));
+                }
+                step
+            },
+        },
+        "add" => Op::Add,
+        "mul" => Op::Mul,
+        "sigmoid" => Op::Sigmoid,
+        other => {
+            return Err(Error::unsupported(format!(
+                "{}: unknown operator {other:?}",
+                op_field.path
+            )));
+        }
+    };
+    p.finish()?;
+    Ok(Node {
+        name,
+        op,
+        inputs,
+        output,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 文字認識・golden・出自
+// ---------------------------------------------------------------------------------------------
+
+fn parse_recognition(field: Owned<'_>, graph: &Graph) -> Result<RecognitionSpec> {
+    let mut o = field.obj(true)?;
+    let input_field = o.req("input")?;
+    let output_field = o.req("output")?;
+    let classes_field = o.req("classes")?;
+    o.finish()?;
+
+    let mut i = input_field.obj(true)?;
+    let channels = i.req("channels")?.usize_max(MAX_WINDOW)?;
+    let height = i.req("height")?.usize_max(MAX_WINDOW)?;
+    let color_field = i.req("color")?;
+    let color = match color_field.str()? {
+        "gray_bt601_q8" => ColorConversion::GrayBt601Q8,
+        other => {
+            return Err(Error::unsupported(format!(
+                "{}: unknown color conversion {other:?}",
+                color_field.path
+            )));
+        }
+    };
+    let resize_field = i.req("resize")?;
+    let resize = match resize_field.str()? {
+        "bilinear_asymmetric" => Resize::BilinearAsymmetric,
+        other => {
+            return Err(Error::unsupported(format!(
+                "{}: unknown resize rule {other:?}",
+                resize_field.path
+            )));
+        }
+    };
+    let mut n = i.req("normalize")?.obj(true)?;
+    let normalize = Normalize {
+        scale: n.req("scale")?.f32()?,
+        offset: n.req("offset")?.f32()?,
+    };
+    n.finish()?;
+    let pad_value = i.req("pad_value")?.f32()?;
+    i.finish()?;
+
+    // グラフの入力は [1, channels, height, W]、W は記号そのもの
+    let dims = &graph.values[graph.input].dims;
+    let width_symbol = match dims.as_slice() {
+        [Dim::Const(1), Dim::Const(c), Dim::Const(h), w]
+            if *c == channels as i64 && *h == height as i64 =>
+        {
+            w.as_symbol()
+        }
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid(
+            &input_field.path,
+            format!(
+                "the graph input must be [1, {channels}, {height}, W] with W a symbol, not {dims:?}"
+            ),
+        )
+    })?;
+    let width = &graph.symbols[width_symbol];
+    // 前処理で決める入力の幅 (InputSpec::input_width) が、いつも受ける幅になるように
+    if !(width.min.is_multiple_of(width.multiple_of) && width.max.is_multiple_of(width.multiple_of))
+    {
+        return Err(invalid(
+            &input_field.path,
+            format!(
+                "the width limits {}..={} must be multiples of {}",
+                width.min, width.max, width.multiple_of
+            ),
+        ));
+    }
+    let input = InputSpec {
+        channels,
+        height,
+        min_width: width.min,
+        max_width: width.max,
+        width_multiple: width.multiple_of,
+        color,
+        resize,
+        normalize,
+        pad_value,
+    };
+
+    let mut out = output_field.obj(true)?;
+    let values_field = out.req("values")?;
+    let values = match values_field.str()? {
+        "probabilities" => OutputValues::Probabilities,
+        "logits" => OutputValues::Logits,
+        "log_probabilities" => OutputValues::LogProbabilities,
+        other => {
+            return Err(Error::unsupported(format!(
+                "{}: unknown output values {other:?}",
+                values_field.path
+            )));
+        }
+    };
+    let blank = out.req("blank")?.usize_max(u32::MAX as u64)?;
+    out.finish()?;
+
+    let mut labels = Vec::new();
+    for item in classes_field.array()? {
+        match item.value {
+            Value::Null => labels.push(None),
+            Value::String(s) if !s.is_empty() => labels.push(Some(s.clone())),
+            _ => return Err(invalid(&item.path, "expected a non-empty string or null")),
+        }
+    }
+    let nulls: Vec<usize> = (0..labels.len()).filter(|&i| labels[i].is_none()).collect();
+    if nulls != [blank] {
+        return Err(invalid(
+            &classes_field.path,
+            format!("the blank class {blank} must be the only null entry"),
+        ));
+    }
+    match graph.values[graph.output].dims.as_slice() {
+        [Dim::Const(1), _, Dim::Const(c)] if *c == labels.len() as i64 => {}
+        dims => {
+            return Err(invalid(
+                &classes_field.path,
+                format!(
+                    "{} classes do not match the graph output {dims:?} (expected [1, T, {}])",
+                    labels.len(),
+                    labels.len()
+                ),
+            ));
+        }
+    }
+    Ok(RecognitionSpec {
+        input,
+        output: OutputSpec { values, blank },
+        classes: ClassTable { labels, blank },
+    })
+}
+
+fn parse_golden(field: Owned<'_>, graph: &Graph) -> Result<GoldenSpec> {
+    let mut o = field.obj(true)?;
+    let tol_field = o.req("tolerance")?;
+    let records_field = o.req("records")?;
+    o.finish()?;
+    let mut t = tol_field.obj(true)?;
+    let tolerance = Tolerance {
+        abs: t.req("abs")?.f32()?,
+        rel: t.req("rel")?.f32()?,
+    };
+    t.finish()?;
+    if !(tolerance.abs >= 0.0 && (0.0..1.0).contains(&tolerance.rel)) {
+        return Err(invalid(&tol_field.path, "needs abs >= 0 and 0 <= rel < 1"));
+    }
+
+    // golden の入力は記号 1 つ (幅) で決まる
+    let width_symbol = match graph.values[graph.input].dims.as_slice() {
+        [.., w] => w.as_symbol(),
+        _ => None,
+    }
+    .filter(|_| graph.symbols.len() == 1)
+    .ok_or_else(|| {
+        invalid(
+            &field.path,
+            "golden records need a model whose only symbol is the input width",
+        )
+    })?;
+
+    let items = records_field.array()?;
+    if items.is_empty() {
+        return Err(invalid(
+            &records_field.path,
+            "at least one record is required",
+        ));
+    }
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        let mut r = item.obj(true)?;
+        let seed = r.req("seed")?.usize_max(u32::MAX as u64)? as u32;
+        let width_field = r.req("width")?;
+        let width = width_field.usize_max(MAX_SYMBOL_VALUE)?;
+        let shape_field = r.req("output_shape")?;
+        let output_shape = shape_field
+            .array()?
+            .iter()
+            .map(|d| d.usize_max(MAX_VALUE_ELEMENTS))
+            .collect::<Result<Vec<_>>>()?;
+        let top2_field = r.req("top2")?;
+        r.finish()?;
+
+        if !graph.symbols[width_symbol].accepts(width) {
+            return Err(invalid(
+                &width_field.path,
+                "the width is not accepted by the model",
+            ));
+        }
+        let declared = graph
+            .shapes(&[width as i64])
+            .map_err(|e| invalid(&item.path, e))?;
+        if declared[graph.output] != output_shape {
+            return Err(invalid(
+                &shape_field.path,
+                format!(
+                    "does not match the model output {:?}",
+                    declared[graph.output]
+                ),
+            ));
+        }
+        let (frames, classes) = match output_shape.as_slice() {
+            [1, t, c] => (*t, *c),
+            _ => {
+                return Err(invalid(
+                    &shape_field.path,
+                    "golden needs an output [1, T, C]",
+                ));
+            }
+        };
+        let frames_field = top2_field.array()?;
+        if frames_field.len() != frames {
+            return Err(invalid(
+                &top2_field.path,
+                format!(
+                    "{} frames recorded for {frames} output frames",
+                    frames_field.len()
+                ),
+            ));
+        }
+        let mut top2 = Vec::with_capacity(frames);
+        for frame in frames_field {
+            let pairs = frame.array()?;
+            if pairs.len() != 2 {
+                return Err(invalid(&frame.path, "expected two [class, value] pairs"));
+            }
+            let mut entry = [(0usize, 0f32); 2];
+            for (slot, p) in entry.iter_mut().zip(&pairs) {
+                let pv = p.array()?;
+                if pv.len() != 2 {
+                    return Err(invalid(&p.path, "expected [class, value]"));
+                }
+                let class = pv[0].usize_max(u32::MAX as u64)?;
+                if class >= classes {
+                    return Err(invalid(&pv[0].path, "class is out of range"));
+                }
+                *slot = (class, pv[1].f32()?);
+            }
+            let [(c1, v1), (c2, v2)] = entry;
+            // 1 位と 2 位の差が許容幅の和より大きいこと (誤差の範囲で順位が入れ替わらない)
+            if c1 == c2 || v1 - v2 <= tolerance.band(v1) + tolerance.band(v2) {
+                return Err(invalid(
+                    &frame.path,
+                    "the top two classes must differ by more than the tolerance",
+                ));
+            }
+            top2.push(entry);
+        }
+        records.push(GoldenRecord {
+            seed,
+            width,
+            output_shape,
+            top2,
+        });
+    }
+    Ok(GoldenSpec { tolerance, records })
+}
+
+fn parse_source(field: Owned<'_>) -> Result<SourceFile> {
+    let mut o = field.obj(false)?;
+    let path = o.req("path")?.str()?.to_string();
+    let sha = o.req("sha256")?;
+    let sha256 = sha.str()?.to_string();
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid(&sha.path, "expected 64 lowercase hex digits"));
+    }
+    Ok(SourceFile { path, sha256 })
+}
+
+fn parse_provenance(field: Owned<'_>) -> Result<Provenance> {
+    let mut o = field.obj(false)?;
+    let repository = o
+        .opt("repository")
+        .map(|f| f.str().map(str::to_string))
+        .transpose()?;
+    let revision = o
+        .opt("revision")
+        .map(|f| f.str().map(str::to_string))
+        .transpose()?;
+    let model = parse_source(o.req("model")?)?;
+    let charset = o.opt("charset").map(parse_source).transpose()?;
+    let license = o.req("license")?.str()?.to_string();
+    let conv_field = o.req("converter")?;
+    let mut c = conv_field.obj(false)?;
+    let name = c.req("name")?.str()?.to_string();
+    let version = c.req("version")?.str()?.to_string();
+    let options_field = c.req("options")?;
+    if !options_field.value.is_object() {
+        return Err(invalid(&options_field.path, "expected an object"));
+    }
+    let options = options_field.value.to_string();
+    Ok(Provenance {
+        repository,
+        revision,
+        model,
+        charset,
+        license,
+        converter: ConverterInfo {
+            name,
+            version,
+            options,
+        },
+    })
+}

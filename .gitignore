@@ -22,3 +22,17 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# tools/model-convert (ONNX から .mwk への変換器) の仮想環境と、Python・pytest・ruff の生成物
+/tools/model-convert/.venv/
+/tools/model-convert/**/__pycache__/
+/tools/model-convert/.pytest_cache/
+/tools/model-convert/.ruff_cache/
+
+# bindings/python (Python 拡張) の仮想環境、`maturin develop` が置く拡張、Python・pytest・ruff の生成物
+/bindings/python/.venv/
+/bindings/python/python/miwake/*.pyd
+/bindings/python/python/miwake/*.so
+/bindings/python/**/__pycache__/
+/bindings/python/.pytest_cache/
+/bindings/python/.ruff_cache/

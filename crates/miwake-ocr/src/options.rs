@@ -1,0 +1,177 @@
+//! 呼び出しごとの設定。
+
+use miwake_core::{Error, Execution, Result};
+
+/// 認識の設定。
+///
+/// ```
+/// use miwake_ocr::{Charset, Mode, Options};
+///
+/// let options = Options {
+///     mode: Mode::Accurate,
+///     charset: Charset::Jis,
+///     ..Options::default()
+/// };
+/// assert_eq!(options.beam_width, 5);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// 読み方。既定は [`Mode::Auto`]。
+    pub mode: Mode,
+    /// 出力してよい文字。既定は [`Charset::Full`]。
+    pub charset: Charset,
+    /// 復号で選べる文字をさらに絞る。明示した場合は空白の復元や辞書置換も行わない。
+    pub allowed_chars: Option<String>,
+    /// ビーム探索の幅。1 以下ならビーム探索をしない。既定は 5。
+    pub beam_width: usize,
+    /// 貪欲な復号の確信度がこの値より低い行だけ、ビーム探索を試す。有限の 0〜1。既定は 0.5。
+    ///
+    /// [`Charset::Jis`] または `allowed_chars` で文字を制限したときはビーム探索を使わない。
+    pub beam_threshold: f32,
+    /// 行の上 (縦書きでは右) の小さな文字をルビとして本文から分けるか。既定は偽。
+    pub ruby_separation: bool,
+    /// 中断の合図、期限、並列。
+    ///
+    /// 中断と期限は、入口、前処理の後、行ごとの認識の前、結果を返す前に確かめる。
+    pub execution: Execution,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            mode: Mode::Auto,
+            charset: Charset::Full,
+            allowed_chars: None,
+            beam_width: 5,
+            beam_threshold: 0.5,
+            ruby_separation: false,
+            execution: Execution::default(),
+        }
+    }
+}
+
+impl Options {
+    /// 値を確かめる。誤りは [`Error::InvalidArgument`]。
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.allowed_chars.as_deref() == Some("") {
+            return Err(Error::invalid(
+                "allowed_chars must contain at least one character",
+            ));
+        }
+        if !(self.beam_threshold.is_finite() && (0.0..=1.0).contains(&self.beam_threshold)) {
+            return Err(Error::invalid(format!(
+                "beam_threshold must be a finite value in 0..=1 (got {})",
+                self.beam_threshold
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 読み方。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// 行のグレーの画像を 1 度読む。
+    #[default]
+    Auto,
+    /// 行を、元のグレー・画を太らせたもの・細らせたものの 3 通りで読み、2 つ以上が一致した文字列を
+    /// 採る (確信度は一致したものの中で最大)。3 つとも違えば元のグレーの結果を採る。3 倍の時間がかかる。
+    Accurate,
+}
+
+impl Mode {
+    /// 名前。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Accurate => "accurate",
+        }
+    }
+
+    /// 名前から作る (大文字小文字と前後の空白は無視する)。
+    pub fn parse(name: &str) -> Result<Mode> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Mode::Auto),
+            "accurate" => Ok(Mode::Accurate),
+            _ => Err(Error::invalid(format!(
+                "unknown mode {name:?} (expected auto or accurate)"
+            ))),
+        }
+    }
+}
+
+/// 出力してよい文字。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Charset {
+    /// モデルのすべてのクラス。
+    #[default]
+    Full,
+    /// JIS の漢字 (第 1〜第 4 水準)、常用漢字、仮名、全角と半角の英数字・記号だけ。ほかのクラスは
+    /// 復号で選ばない。空白も選ばない。
+    Jis,
+}
+
+impl Charset {
+    /// 名前。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Charset::Full => "full",
+            Charset::Jis => "jis",
+        }
+    }
+
+    /// 名前から作る (大文字小文字と前後の空白は無視する)。
+    pub fn parse(name: &str) -> Result<Charset> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Charset::Full),
+            "jis" => Ok(Charset::Jis),
+            _ => Err(Error::invalid(format!(
+                "unknown charset {name:?} (expected full or jis)"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use miwake_core::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn the_beam_threshold_must_be_a_finite_probability() {
+        assert!(Options::default().validate().is_ok());
+        for bad in [-0.1, 1.5, f32::NAN, f32::INFINITY] {
+            let options = Options {
+                beam_threshold: bad,
+                ..Options::default()
+            };
+            assert_eq!(
+                options.validate().unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+        for good in [0.0, 1.0] {
+            let options = Options {
+                beam_threshold: good,
+                ..Options::default()
+            };
+            assert!(options.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for mode in [Mode::Auto, Mode::Accurate] {
+            assert_eq!(Mode::parse(mode.name()).unwrap(), mode);
+        }
+        for charset in [Charset::Full, Charset::Jis] {
+            assert_eq!(
+                Charset::parse(&charset.name().to_uppercase()).unwrap(),
+                charset
+            );
+        }
+        assert!(Mode::parse("fast").is_err());
+        assert!(Charset::parse("ascii").is_err());
+    }
+}

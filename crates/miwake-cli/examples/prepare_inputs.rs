@@ -1,0 +1,68 @@
+//! Export the model inputs for each detected line and a JSON manifest.
+
+use clap::Parser;
+use miwake::ocr::{Engine, Options};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+struct Args {
+    /// JSON array of image paths, resolved from the working directory.
+    paths: PathBuf,
+    /// New directory to receive manifest.json and little-endian float32 tensors.
+    output: PathBuf,
+}
+
+fn write_tensor(path: &Path, data: &[f32]) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create_new(path)?);
+    for &value in data {
+        out.write_all(&value.to_le_bytes())?;
+    }
+    out.flush()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    if args.output.try_exists()? {
+        return Err(format!("output directory already exists: {}", args.output.display()).into());
+    }
+    let images: Vec<String> = serde_json::from_reader(BufReader::new(File::open(&args.paths)?))?;
+    let engine = Engine::load_default()?;
+    let options = Options::default();
+    // Publish the complete directory in one rename. On an error, only scratch files are removed.
+    let parent = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let scratch = tempfile::tempdir_in(parent)?;
+    let mut manifest = Vec::with_capacity(images.len());
+    for (image_index, image) in images.iter().enumerate() {
+        let page = engine.prepare(&miwake::open(image)?, &options)?;
+        let mut lines = Vec::with_capacity(page.lines.len());
+        for (line_index, line) in page.lines.iter().enumerate() {
+            let [tensor] = line.inputs.as_slice() else {
+                return Err(
+                    format!("expected one model input for line {line_index} of {image}").into(),
+                );
+            };
+            let file = format!("{image_index:06}-{line_index:04}.f32");
+            write_tensor(&scratch.path().join(&file), tensor.data())?;
+            let r = line.rect;
+            lines.push(json!({
+                "file": file,
+                "shape": tensor.shape(),
+                "bbox": [r.x, r.y, r.right(), r.bottom()],
+            }));
+        }
+        manifest.push(json!({"image": image, "lines": lines}));
+    }
+    let mut out = BufWriter::new(File::create_new(scratch.path().join("manifest.json"))?);
+    serde_json::to_writer(&mut out, &manifest)?;
+    out.flush()?;
+    drop(out);
+    fs::rename(scratch.path(), &args.output)?;
+    Ok(())
+}
