@@ -1,4 +1,4 @@
-//! 単語の間の空白の復元。モデルが落とした英数字の単語の区切りを、文字の位置 (CTC のフレーム) と
+//! 単語の間の空白の復元。英数字の語間や和文と英数字の間の区切りを、文字の位置 (CTC のフレーム) と
 //! 行の入力の隙間から戻す。
 //!
 //! 旧エンジンと同じく、正規化した入力の最初のチャネルを読み、0 を明暗の境にする。右の埋め草も
@@ -19,7 +19,12 @@ fn can_separate(left: char, right: char) -> bool {
     // その隙間はモデルに任せる
     let word_end = is_word_character(left) || ",!?)]}|-+<>=".contains(left);
     let word_start = is_word_character(right) || matches!(right, '-' | '+' | '|' | '<' | '>' | '=');
-    word_end && word_start
+    word_end && word_start || mixed_script_boundary(left, right)
+}
+
+fn mixed_script_boundary(left: char, right: char) -> bool {
+    let japanese = |c| matches!(c, 'ぁ'..='ヿ' | '㐀'..='鿿');
+    (japanese(left) && is_word_character(right)) || (is_word_character(left) && japanese(right))
 }
 
 /// パス・URL・小数のような連なりの中の区切りは復元しない。
@@ -216,6 +221,14 @@ mod tests {
         let restored = restore(&plain, &spans, &input, &bbox);
         assert_eq!(restored, text);
         assert_eq!(restored.replace(' ', ""), plain);
+    }
+
+    #[test]
+    fn mixed_script_spacing_requires_a_visible_gap() {
+        for text in ["合計 42点", "合計42点", "42 件"] {
+            let (plain, spans, input, bbox) = image_and_spans(text, false);
+            assert_eq!(restore(&plain, &spans, &input, &bbox), text);
+        }
     }
 
     #[test]
