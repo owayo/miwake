@@ -56,7 +56,7 @@ provides-extras = ["compat", "pil"]
 dev = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "pillow", specifier = ">=11.0" },
-    { name = "pytest", specifier = ">=9.0" },
+    { name = "pytest", specifier = ">=9.2.0" },
 ]
 
 [[package]]

@@ -37,7 +37,7 @@ Documentation = "https://github.com/owayo/miwake/blob/main/docs/python.md"
 dev = [
     "numpy>=2.0",
     "pillow>=11.0",
-    "pytest>=9.0",
+    "pytest>=9.2.0",
 ]
 
 [tool.maturin]
