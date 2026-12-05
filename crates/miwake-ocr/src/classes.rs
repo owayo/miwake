@@ -95,13 +95,15 @@ impl Classes {
 
     /// 指定した文字と元の文字集合との共通部分。CTC の blank は常に有効。
     pub fn character_mask(&self, allowed: &str, jis: bool) -> Vec<bool> {
-        let allowed: std::collections::HashSet<char> = allowed.chars().collect();
+        let allowed: std::collections::HashSet<char> =
+            crate::width::normalize(allowed).chars().collect();
         self.chars
             .iter()
             .enumerate()
             .map(|(id, ch)| {
                 id == self.blank
-                    || ((!jis || self.jis[id]) && ch.is_some_and(|c| allowed.contains(&c)))
+                    || ((!jis || self.jis[id])
+                        && ch.is_some_and(|c| allowed.contains(&crate::width::fold(c))))
             })
             .collect()
     }
@@ -136,6 +138,25 @@ mod tests {
         assert_eq!(
             classes.character_mask("z", false),
             [false, false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn allowlist_accepts_both_display_widths() {
+        let classes = Classes::from_labels(
+            [
+                None,
+                Some("7"),
+                Some("７"),
+                Some("ガ"),
+                Some("。"),
+                Some("A"),
+            ],
+            0,
+        );
+        assert_eq!(
+            classes.character_mask("７ｶﾞ｡", false),
+            [true, true, true, true, true, false]
         );
     }
 

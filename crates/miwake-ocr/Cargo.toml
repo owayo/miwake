@@ -12,6 +12,7 @@ daachorse.workspace = true
 miwake-core.workspace = true
 miwake-nn.workspace = true
 miwake-ops.workspace = true
+unicode-normalization.workspace = true
 
 # 試験のモデルの meta を書き換えるのに使う
 [dev-dependencies]

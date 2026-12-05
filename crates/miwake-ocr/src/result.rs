@@ -32,7 +32,7 @@ impl OcrResult {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct TextLine {
-    /// 文字列。補正の辞書があれば、置き換えた後の文字列。
+    /// 辞書補正後の文字列。英数字と幅違いのある記号は半角、カタカナは全角。
     pub text: String,
     /// 行の矩形 (入力の画像の座標、半開区間)。
     pub bbox: Rect,

@@ -159,6 +159,8 @@ value syntax, every option, the output formats and the errors.
 Once the model is installed, run `miwake recognize page.png` for plain text or add
 `--format json` for line positions and confidence scores. Rust callers can reuse
 a loaded model with `miwake::ocr::Engine::open(path)` and `engine.recognize(&image, &options)`.
+OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equivalents,
+and full-width katakana. For example, `￥９，０００　ﾎﾟｲﾝﾄ` becomes `¥9,000 ポイント`.
 
 Build the OCR examples with `cargo build --release -p miwake-cli --examples`.
 `recognize_batch MODEL_DIR THREADS` reads a JSON array of image paths from standard input

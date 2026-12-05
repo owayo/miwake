@@ -395,7 +395,7 @@ impl Engine {
             None => text,
         };
         let line = TextLine {
-            text,
+            text: crate::width::normalize(&text),
             bbox: candidate.rect,
             direction: candidate.direction,
             confidence: voted.confidence,
@@ -791,14 +791,14 @@ mod tests {
         let image = two_lines();
         let options = Options::default();
         let plain = engine().recognize(&image, &options).unwrap();
-        // 読んだ文字列 (前後に空白の無いもの) を X に置き換える辞書
+        // 辞書の置換結果にも通常の幅変換を適用する。
         let words: std::collections::BTreeSet<&str> = plain
             .lines
             .iter()
             .map(|l| l.text.as_str())
             .filter(|t| !t.is_empty() && t.trim() == *t)
             .collect();
-        let rules: String = words.iter().map(|w| format!("{w}\tX\n")).collect();
+        let rules: String = words.iter().map(|w| format!("{w}\tＸ９ｶﾞ\n")).collect();
         let dictionary = Dictionary::parse(&rules).unwrap();
         let corrected = engine()
             .with_dictionary(dictionary)
@@ -809,7 +809,7 @@ mod tests {
             assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
             assert_eq!(a.bbox, b.bbox);
             if words.contains(a.text.as_str()) {
-                assert_eq!(b.text, "X");
+                assert_eq!(b.text, "X9ガ");
             } else {
                 assert_eq!(b.text, a.text);
             }

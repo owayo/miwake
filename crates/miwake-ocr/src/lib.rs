@@ -61,6 +61,7 @@ mod panels;
 mod plane;
 mod result;
 mod spacing;
+mod width;
 
 pub use dictionary::Dictionary;
 pub use engine::Engine;
