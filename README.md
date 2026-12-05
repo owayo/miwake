@@ -1,6 +1,12 @@
-# miwake
+<p align="center">
+  <img src="docs/images/app.png" alt="miwake logo" width="128" height="128">
+</p>
 
-Fast template matching and OpenCV / ImageMagick-style image processing in pure Rust.
+<h1 align="center">miwake</h1>
+
+<p align="center">
+  Fast template matching and OpenCV / ImageMagick-style image processing in pure Rust.
+</p>
 
 The Rust library, the command-line tool and the Python package are in early development. The
 Ruby bindings are not available yet.
