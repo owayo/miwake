@@ -214,7 +214,7 @@ class Image:
         right: int = 0,
         bottom: int = 0,
         mode: _PadMode = "constant",
-        fill: Sequence[float] = (0.0,),
+        fill: Sequence[float] = [0.0],
     ) -> Image:
         """Add borders.
 
@@ -231,7 +231,7 @@ class Image:
             fill: Border color for `constant`; the default is opaque black. One value
                 sets every color channel and makes alpha opaque; otherwise give one
                 value per channel in memory order (B, G, R for BGR). Ignored by the
-                other modes. Unit: normalized (0 to 1). Defaults to (0.0,).
+                other modes. Unit: normalized (0 to 1). Defaults to [0.0].
 
         Returns:
             The new image.
@@ -957,8 +957,8 @@ class Matcher:
 
         Args:
             image: Image to search: a miwake.Image, or a buffer such as a numpy array
-                of shape (H, W) or (H, W, C) with uint8, uint16 or float32 elements,
-                borrowed without a copy for the call.
+                of shape (H, W) or (H, W, C) with uint8, uint16 or float32 elements.
+                Mutable buffers are copied before the search.
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
                 0.8 for zncc, ncc and sad_normed; exact needs none; the other metrics
@@ -994,8 +994,8 @@ class Matcher:
 
         Args:
             image: Image to search: a miwake.Image, or a buffer such as a numpy array
-                of shape (H, W) or (H, W, C) with uint8, uint16 or float32 elements,
-                borrowed without a copy for the call.
+                of shape (H, W) or (H, W, C) with uint8, uint16 or float32 elements.
+                Mutable buffers are copied before the search.
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
                 0.8 for zncc, ncc and sad_normed; exact needs none; the other metrics
@@ -1074,7 +1074,7 @@ class Pipeline:
         right: int = 0,
         bottom: int = 0,
         mode: _PadMode = "constant",
-        fill: Sequence[float] = (0.0,),
+        fill: Sequence[float] = [0.0],
     ) -> Pipeline:
         """Add borders.
 
@@ -1091,7 +1091,7 @@ class Pipeline:
             fill: Border color for `constant`; the default is opaque black. One value
                 sets every color channel and makes alpha opaque; otherwise give one
                 value per channel in memory order (B, G, R for BGR). Ignored by the
-                other modes. Unit: normalized (0 to 1). Defaults to (0.0,).
+                other modes. Unit: normalized (0 to 1). Defaults to [0.0].
 
         Returns:
             A new Pipeline with the operation appended.

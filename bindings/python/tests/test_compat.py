@@ -8,6 +8,23 @@ import pytest
 from miwake import compat
 
 
+@pytest.mark.skipif(not hasattr(bytes, "__buffer__"), reason="requires PEP 688")
+def test_match_copies_readonly_view_of_mutable_pixels() -> None:
+    """A write through another view cannot change the imported search image."""
+    pixels = bytearray([7])
+    image = memoryview(pixels).cast("B", (1, 1)).toreadonly()
+
+    class Template:
+        def __buffer__(self, flags: int) -> memoryview:
+            # The first input was imported before the template was requested.
+            pixels[0] = 19
+            return memoryview(bytes([7])).cast("B", (1, 1))
+
+    scores = compat.match_template(image, Template(), compat.TM_SQDIFF)
+    assert pixels == bytearray([19])
+    assert scores.item() == 0.0
+
+
 def reference(image: np.ndarray, templ: np.ndarray, method: int) -> np.ndarray:
     """Compute a score map with the formulas of OpenCV's documentation.
 

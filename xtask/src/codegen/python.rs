@@ -111,8 +111,7 @@ const SEARCH_IMAGE: Extra = Extra {
     required: true,
     stub: "Image | Buffer",
     doc: "Image to search: a miwake.Image, or a buffer such as a numpy array of shape (H, W) or \
-          (H, W, C) with uint8, uint16 or float32 elements, borrowed without a copy for the \
-          call.",
+          (H, W, C) with uint8, uint16 or float32 elements. Mutable buffers are copied before the search.",
 };
 
 const SEARCH_LAYOUT: Extra = Extra {
@@ -212,11 +211,8 @@ fn py_lit(lit: Lit, quote: char) -> String {
         Lit::Str(s) => py_str(s, quote),
         Lit::FloatList(v) => {
             let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            if items.len() == 1 {
-                format!("({},)", items[0])
-            } else {
-                format!("({})", items.join(", "))
-            }
+            // Python 3.11's inspect strips the comma from a one-element tuple in a native signature.
+            format!("[{}]", items.join(", "))
         }
     }
 }

@@ -49,7 +49,7 @@ out.save("out.png")
 ```
 
 The Python package (`bindings/python`, CPython 3.11 or later) has the same operations,
-parameters and defaults as keyword arguments, reads NumPy arrays without copying, and raises
+parameters and defaults as keyword arguments, copies mutable NumPy input before processing, and raises
 one exception class per error kind. See the [Python guide](docs/python.md)
 ([日本語](docs/python.ja.md)).
 

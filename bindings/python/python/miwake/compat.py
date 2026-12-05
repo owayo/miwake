@@ -11,7 +11,7 @@ Code written for OpenCV keeps working after replacing the import:
     _, score, _, (x, y) = cv2.min_max_loc(result)
 
 Inputs are NumPy arrays (or other buffers, or miwake.Image) of shape (H, W) or (H, W, 3)
-with uint8 or float32 elements, read without a copy. match_template needs NumPy for its
+with uint8 or float32 elements. Mutable inputs are copied before matching. match_template needs NumPy for its
 result; the rest of miwake does not.
 
 Differences from OpenCV: inputs with 2 or 4 channels raise UnsupportedFormatError

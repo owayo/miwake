@@ -87,7 +87,7 @@ out.save("out.png")
 
 `Match` は `x`、`y`、`width`、`height`、`score`、`rect`、`center`、`template` (テンプレートの名前。
 名前が無ければ番号)、`index` を持つ。`Matcher.find` と `Matcher.find_all` は、画像の代わりに
-NumPy の配列 (や任意のバッファ) も受け、コピーせずに読む。OpenCV のフレームには `layout="bgr"`
+NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレームには `layout="bgr"`
 か `layout="bgra"` を付ける。
 
 ## Pipeline
@@ -111,20 +111,18 @@ out = mw.Pipeline.from_json(text).run(img)
 `memoryview`、`numpy.ndarray` など) で、要素はこのマシンのバイト順の uint8 / uint16 / float32、
 形は (H, W) か (H, W, C)。
 
-画像は画素を持ち続けるので、渡した側が後から書き換えられるバッファは、画像にするときにコピー
-する。1 回の呼び出しの間だけ借りるバッファはコピーしない。
+画像の取り込み・照合・デコードでは、処理を始める前に書き換え可能な入力をコピーする。
 
 | 入力 | `Image.from_buffer` (持ち続ける) | `Matcher.find_all` など (1 回の呼び出し) |
 |---|---|---|
 | `bytes`、`bytes` の上の読み取り専用の `memoryview`、`mw.Image` | 共有 (コピーなし) | コピーなし |
-| `bytearray`、書き込める `memoryview` | コピー | コピーなし |
-| `numpy.ndarray` (読み取り専用のものも) | コピー | コピーなし |
+| `bytearray`、書き込める `memoryview` | コピー | コピー |
+| `numpy.ndarray` (読み取り専用のものも) | コピー | コピー |
 
 - `copy=True` は常にコピーする。`copy=False` はコピーしない。後から書き換えられうる入力や、
   並びの詰め直しが要る入力では `InvalidArgumentError` になる。読み取り専用の NumPy の配列も、
   書き込める別のビューから書き換えられることがあるので、コピーする。
-- 借りている間は、バッファの大きさは変えられない (`bytearray` の大きさを変えると `BufferError`)。
-  その間に別のスレッドが中身を書き換えた場合の結果は不定。ただし、バッファの外は読まない。
+- 別スレッドから配列や外部メモリに書き込む場合は、入力をコピーする間、呼び出し側で書き込みを同期する。
 - 負のストライドの配列、転置した配列など、詰まっていない配列はコピーして受け取る。
 - 1 次元の生の画素列は `layout`、`width`、`height` が要り、`stride` (行の間のバイト数) と
   `sample_type` も受ける。

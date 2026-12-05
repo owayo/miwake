@@ -217,6 +217,16 @@ def test_classes_match_the_stub(name: str) -> None:
             expected = comparable(stub_parameters(item)[1:])
             assert comparable(runtime_parameters(cls)) == expected, member
             continue
+        if (
+            name == "Image"
+            and item.name in {"__buffer__", "__release_buffer__"}
+            and not hasattr(bytes, item.name)
+        ):
+            # Before PEP 688 the native buffer slots work through memoryview only.
+            pixel = mw.Image.from_buffer(b"x", width=1, height=1, layout="gray")
+            with memoryview(pixel) as view:
+                assert view.tobytes() == b"x"
+            continue
         assert getattr(cls, item.name, None) is not None, f"{member} is missing"
         if is_dunder(item.name):
             continue

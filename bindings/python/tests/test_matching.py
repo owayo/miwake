@@ -119,10 +119,10 @@ def test_match_values(screen: mw.Image, icon_b: mw.Image) -> None:
     assert repr(m).startswith("Match(x=40, y=20, width=9, height=9, score=")
 
 
-def test_matcher_borrows_arrays_without_copying(
+def test_matcher_accepts_arrays_with_explicit_layout(
     screen: mw.Image, icon_a: mw.Image
 ) -> None:
-    """Arrays given to a Matcher are read in place, and their layout is given."""
+    """A Matcher accepts arrays and interprets the supplied layout."""
     matcher = mw.Matcher([icon_a])
     rgb = np.array(screen)
     found = matcher.find_all(rgb)

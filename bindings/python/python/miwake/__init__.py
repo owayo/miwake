@@ -9,7 +9,7 @@
 
 Images are immutable; every operation returns a new image and releases the GIL while
 it runs. numpy.asarray(img) gives a read-only view without copying, and Matcher.find_all
-reads NumPy arrays (for example OpenCV frames with layout="bgra") without copying.
+accepts NumPy arrays (for example OpenCV frames with layout="bgra").
 miwake.compat has cv2.matchTemplate and cv2.minMaxLoc with the same arguments and
 results.
 """

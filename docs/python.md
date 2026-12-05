@@ -89,8 +89,7 @@ Template matching on the main thread can be interrupted with Ctrl-C (`KeyboardIn
 
 A `Match` has `x`, `y`, `width`, `height`, `score`, `rect`, `center`, `template` (the name of
 the template, or its index when it has no name) and `index`. `Matcher.find` and
-`Matcher.find_all` also take a NumPy array (or any buffer) instead of an image, read without a
-copy; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
+`Matcher.find_all` also take a NumPy array (or any buffer) as the input image; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
 
 ## Pipelines
 
@@ -114,21 +113,18 @@ writable copy. Inputs are objects with the buffer protocol: `bytes`, `bytearray`
 `memoryview`, `numpy.ndarray` and others, with uint8, uint16 or float32 elements in the native
 byte order, of shape (H, W) or (H, W, C).
 
-Images keep their pixels, so a buffer the caller could change later is copied when it becomes
-an image. A buffer lent for one call is not copied.
+Mutable inputs are copied before image processing, matching and decoding.
 
 | Input | `Image.from_buffer` (kept) | `Matcher.find_all` etc. (one call) |
 |---|---|---|
 | `bytes`, a read-only `memoryview` of `bytes`, `mw.Image` | Shared, no copy | No copy |
-| `bytearray`, a writable `memoryview` | Copied | No copy |
-| `numpy.ndarray` (read-only ones too) | Copied | No copy |
+| `bytearray`, a writable `memoryview` | Copied | Copied |
+| `numpy.ndarray` (read-only ones too) | Copied | Copied |
 
 - `copy=True` always copies. `copy=False` never copies: it raises `InvalidArgumentError` when
   the input could change later or its strides need a copy. A read-only NumPy array can still
   change through another view, so it is copied too.
-- While a buffer is borrowed for a call, its size cannot change (resizing a `bytearray` raises
-  `BufferError`). If another thread writes into it during the call, the result is undefined,
-  but nothing outside the buffer is read.
+- Synchronize writers to an array or external buffer while its input snapshot is being taken.
 - Arrays with negative strides, transposed arrays and other non-packed arrays are copied.
 - A 1-D buffer of raw pixels needs `layout`, `width` and `height`, and takes `stride` (bytes
   from one row to the next) and `sample_type`.

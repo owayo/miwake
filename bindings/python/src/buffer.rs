@@ -7,10 +7,8 @@
 //!   `miwake.Image`) だけをコピーなしで包み、ほかは既定でコピーする。`copy=False` は
 //!   「コピーしない」で、共有の安全を保証できない入力や、並びを詰め直す必要のある入力では、
 //!   黙って共有せずにエラーにする。
-//! - 1 回の呼び出しの間だけ借りる ([`borrow`]、`Matcher.find_all(ndarray)` など)。コピーしない。
-//!   借りている間は Py_buffer を持つので、相手のオブジェクトの大きさは変えられない
-//!   (`bytearray` の大きさを変えると BufferError になる)。借りている間に別のスレッドが中身を
-//!   書き換えた場合の結果は不定 (範囲の外は読まない)。
+//! - 1 回の呼び出しでも、書き換え可能な画素・符号化済みバイトは計算前にコピーする。
+//!   Rust が GIL を離して読むのは、不変の外部バッファかコピーした領域だけ。
 //!
 //! どちらも、そのまま使える並びは画素とチャネルが詰まって並ぶもの (行の間隔は自由) で、要素は
 //! `uint8` / `uint16` / `float32` (このマシンのバイト順)、形は (H, W) か (H, W, C)。負の間隔や
@@ -22,6 +20,7 @@ use std::ops::Deref;
 use miwake::{Image, ImageBuf, Layout, PixelFormat, SampleType};
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::prelude::*;
+use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBytes, PyMemoryView};
 
 use crate::convert::type_error;
@@ -31,8 +30,7 @@ use crate::image::PyImage;
 /// Python の Py_buffer を持ち続け、その範囲を miwake の画像のバッファとして見せる。
 ///
 /// Py_buffer を持っている間は、エクスポートした側は大きさを変えず、アドレスも動かさない
-/// (buffer protocol の約束)。中身が変わらないことは、[`import`] では入力の型で確かめ、
-/// [`borrow`] では呼び出しの間だけ使うことで、利用者の約束の範囲にとどめる。
+/// (buffer protocol の約束)。共有する前に、元のオブジェクトが不変であることも確かめる。
 struct Held {
     buf: PyUntypedBuffer,
     /// `buf` の先頭から、最後の行の終わりまでのバイト数。
@@ -56,13 +54,13 @@ fn held_bytes(buf: &PyUntypedBuffer, len: usize) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) }
 }
 
-/// 1 回の呼び出しの間だけ借りるバイト列 (`decode` の入力など)。
-pub(crate) struct Bytes {
-    buf: PyUntypedBuffer,
+/// 符号化済み画像などの入力。計算中は必ず不変の領域を指す。
+pub(crate) enum Bytes {
+    Shared(PyUntypedBuffer),
+    Owned(Vec<u8>),
 }
 
 impl Bytes {
-    /// 借りる。C 連続のバッファだけを受ける (要素の型は問わず、バイト列として読む)。
     pub(crate) fn borrow(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Bytes> {
         let buf =
             PyUntypedBuffer::get(v).map_err(|_| type_error(name, "a bytes-like object", v))?;
@@ -72,7 +70,23 @@ impl Bytes {
                 format!("{name} must be a contiguous buffer"),
             ));
         }
-        Ok(Bytes { buf })
+        if immutable(v) {
+            return Ok(Bytes::Shared(buf));
+        }
+        let mut bytes = vec![0; buf.len_bytes()];
+        if !bytes.is_empty() {
+            with_critical_section(&copy_owner(v)?, || {
+                // SAFETY: the export pins a C-contiguous range of exactly this length.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        buf.buf_ptr().cast::<u8>(),
+                        bytes.as_mut_ptr(),
+                        bytes.len(),
+                    );
+                }
+            });
+        }
+        Ok(Bytes::Owned(bytes))
     }
 }
 
@@ -80,8 +94,19 @@ impl Deref for Bytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        held_bytes(&self.buf, self.buf.len_bytes())
+        match self {
+            Bytes::Shared(buf) => held_bytes(buf, buf.len_bytes()),
+            Bytes::Owned(bytes) => bytes,
+        }
     }
+}
+
+/// A memoryview can alias a bytearray. Lock the exporter during the copy on free-threaded Python.
+fn copy_owner<'py>(data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(view) = data.cast::<PyMemoryView>() {
+        return view.getattr("obj");
+    }
+    Ok(data.clone())
 }
 
 /// 取り込みの指定 (`Image.from_buffer` の引数)。
@@ -158,17 +183,17 @@ impl Source {
     }
 
     /// 詰めて並べた新しい画像にコピーする。
-    fn copy(self, py: Python<'_>) -> PyResult<Image> {
+    fn copy(self, data: &Bound<'_, PyAny>) -> PyResult<Image> {
+        let py = data.py();
         let mut out = ImageBuf::new(self.width, self.height, self.format)
             .map_err(|e| errors::to_py(py, e))?;
-        let base = self.buf.buf_ptr() as usize;
+        let base = self.buf.buf_ptr().cast::<u8>();
         let size = self.sample_size();
         let channels = self.format.channels();
         let strides = self.strides;
         let (width, height) = (self.width as usize, self.height as usize);
         let packed_pixels = strides[2] == size as isize && strides[1] == (channels * size) as isize;
-        py.detach(|| {
-            let base = base as *const u8;
+        with_critical_section(&copy_owner(data)?, || {
             for y in 0..height {
                 let row = out.row_mut(y as u32);
                 // SAFETY: 位置はバッファの形と間隔から求めたもので、エクスポートした側が
@@ -402,7 +427,7 @@ fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source>
 
 /// 中身が変わらず、アドレスも動かないと保証できる入力か。
 fn immutable(data: &Bound<'_, PyAny>) -> bool {
-    if data.is_instance_of::<PyBytes>() || data.is_instance_of::<PyImage>() {
+    if data.is_exact_instance_of::<PyBytes>() || data.is_instance_of::<PyImage>() {
         return true;
     }
     let Ok(view) = data.cast::<PyMemoryView>() else {
@@ -414,7 +439,7 @@ fn immutable(data: &Bound<'_, PyAny>) -> bool {
         .unwrap_or(false);
     let base_ok = view
         .getattr("obj")
-        .map(|o| o.is_instance_of::<PyBytes>() || o.is_instance_of::<PyImage>())
+        .map(|o| o.is_exact_instance_of::<PyBytes>() || o.is_instance_of::<PyImage>())
         .unwrap_or(false);
     readonly && base_ok
 }
@@ -428,9 +453,9 @@ pub(crate) fn import(data: &Bound<'_, PyAny>, spec: &Spec, copy: CopyMode) -> Py
     let shared_ok = immutable(data);
     let source = inspect(data, "data", spec)?;
     match copy {
-        CopyMode::Always => source.copy(py),
+        CopyMode::Always => source.copy(data),
         CopyMode::IfNeeded if shared_ok && source.shareable() => source.wrap(py),
-        CopyMode::IfNeeded => source.copy(py),
+        CopyMode::IfNeeded => source.copy(data),
         CopyMode::Never if !shared_ok => Err(errors::invalid(
             py,
             format!(
@@ -479,9 +504,7 @@ fn from_image(py: Python<'_>, img: &Image, spec: &Spec, copy: CopyMode) -> PyRes
     })
 }
 
-/// 1 回の呼び出しの間だけ借りる。並びがそのまま使えなければコピーする。
-///
-/// 返す画像は Py_buffer を持つので、呼び出しが終わったら捨てること (結果に含めない)。
+/// 計算用の画像。不変で並びも使える入力を共有し、それ以外は計算前にコピーする。
 pub(crate) fn borrow(
     data: &Bound<'_, PyAny>,
     name: &str,
@@ -508,9 +531,9 @@ pub(crate) fn borrow(
         ..Spec::default()
     };
     let source = inspect(data, name, &spec)?;
-    if source.shareable() {
+    if immutable(data) && source.shareable() {
         source.wrap(py)
     } else {
-        source.copy(py)
+        source.copy(data)
     }
 }

@@ -1,6 +1,6 @@
 //! `miwake.compat` の下回り。OpenCV の `matchTemplate` と `minMaxLoc` と同じ形で、同じ値を返す。
 //!
-//! 入力は 1 回の呼び出しの間だけ借りる (コピーしない)。miwake はアルファを照合しないので、
+//! 計算前に書き換え可能な入力をコピーする。miwake はアルファを照合しないので、
 //! OpenCV が 4 番目のチャネルも値として照合する 2 チャネルと 4 チャネルの入力は、結果が
 //! 食い違わないよう UnsupportedFormatError にする。
 
