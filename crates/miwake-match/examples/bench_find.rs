@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p miwake-match --example bench_find
+//! cargo run --release -p miwake-match --example bench_find -- --matcher
 //! ```
 //!
 //! 1920×1080 の UI 風の合成画像から、切り出したテンプレートを探す。
@@ -9,7 +10,9 @@
 use std::time::Instant;
 
 use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType};
-use miwake_match::{MatchOptions, Path, Threshold, find_all_with_report, find_with_report};
+use miwake_match::{
+    MatchOptions, Matcher, Path, Threshold, find, find_all_with_report, find_with_report,
+};
 
 fn synth(w: u32, h: u32, cpp: usize, seed: u64) -> Image {
     let mut s = seed;
@@ -57,6 +60,10 @@ fn synth(w: u32, h: u32, cpp: usize, seed: u64) -> Image {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--matcher") {
+        bench_matcher();
+        return;
+    }
     for (cpp, tw, th) in [
         (1usize, 64u32, 48u32),
         (3, 64, 48),
@@ -105,5 +112,49 @@ fn main() {
                 rep.positions
             );
         }
+    }
+}
+
+/// 同じ 20 枚を 1 枚ずつ探す時間と、準備済み Matcher で探す時間。画像としきい値は共通。
+fn bench_matcher() {
+    let image = synth(1920, 1080, 3, 0x5EED);
+    let templates: Vec<_> = (0..20)
+        .map(|i| {
+            image
+                .crop(Rect::new(41 + i * 87, 31 + i * 47, 64, 64))
+                .unwrap()
+                .copy()
+        })
+        .collect();
+    let matcher = Matcher::new(templates.iter().cloned()).unwrap();
+    let opts = MatchOptions::default();
+    let individual = || {
+        let start = Instant::now();
+        for template in &templates {
+            std::hint::black_box(find(&image, template, &opts).unwrap().unwrap());
+        }
+        start.elapsed()
+    };
+    let grouped = || {
+        let start = Instant::now();
+        std::hint::black_box(matcher.find(&image, &opts).unwrap().unwrap());
+        start.elapsed()
+    };
+    individual();
+    grouped();
+    println!("round,individual_ms,matcher_ms");
+    for i in 0..11 {
+        let (a, b) = if i % 2 == 0 {
+            (individual(), grouped())
+        } else {
+            let b = grouped();
+            (individual(), b)
+        };
+        println!(
+            "{},{:.3},{:.3}",
+            i + 1,
+            a.as_secs_f64() * 1000.,
+            b.as_secs_f64() * 1000.
+        );
     }
 }

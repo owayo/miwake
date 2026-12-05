@@ -22,6 +22,7 @@
 //! ```
 
 mod bound;
+mod cache;
 mod engine;
 mod kernels;
 mod metric;
@@ -35,14 +36,15 @@ mod window;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miwake_core::{Cancel, Error, Image, Rect, Result};
 
 use crate::bound::BlockPlan;
+use crate::cache::{PreparedCache, TemplateData};
 use crate::engine::{Job, Mode, Outcome, Route};
 use crate::kernels::Kernels;
-use crate::prep::Prepared;
 use crate::score::key_of;
 use crate::select::{Cand, nms};
 use crate::stop::Stop;
@@ -232,9 +234,13 @@ impl From<Image> for Template {
 }
 
 /// 複数のテンプレートをまとめて探す。NMS はテンプレートをまたいでかける。
+///
+/// 同じ並び・照合設定の次の画像では、登録したテンプレートの画素、マスク、統計と既定のブロック和を
+/// 再利用する。探索領域の寸法と深度は呼び出しごとに検査する。
 #[derive(Clone, Debug, Default)]
 pub struct Matcher {
     templates: Vec<Template>,
+    prepared: Arc<[PreparedCache]>,
 }
 
 impl Matcher {
@@ -246,7 +252,13 @@ impl Matcher {
         if templates.len() > u32::MAX as usize {
             return Err(Error::invalid("too many templates"));
         }
-        Ok(Matcher { templates })
+        let prepared = (0..templates.len())
+            .map(|_| PreparedCache::default())
+            .collect();
+        Ok(Matcher {
+            templates,
+            prepared,
+        })
     }
 
     pub fn templates(&self) -> &[Template] {
@@ -268,7 +280,16 @@ impl Matcher {
         let mut best: Option<(Cand, (u32, u32))> = None;
         let mut report = MatchReport::default();
         for (i, t) in self.templates.iter().enumerate() {
-            let (out, rep) = search(image, &t.image, &t.mask, opts, Mode::Best, i as u32, stop)?;
+            let (out, rep) = search(
+                image,
+                &t.image,
+                &t.mask,
+                opts,
+                Mode::Best,
+                i as u32,
+                stop,
+                Some(&self.prepared[i]),
+            )?;
             report.absorb(&rep);
             report.path = rep.path;
             report.block = rep.block;
@@ -304,7 +325,16 @@ impl Matcher {
             .map(|t| (t.image.width(), t.image.height()))
             .collect();
         for (i, t) in self.templates.iter().enumerate() {
-            let (out, rep) = search(image, &t.image, &t.mask, opts, Mode::All, i as u32, stop)?;
+            let (out, rep) = search(
+                image,
+                &t.image,
+                &t.mask,
+                opts,
+                Mode::All,
+                i as u32,
+                stop,
+                Some(&self.prepared[i]),
+            )?;
             report.absorb(&rep);
             report.path = rep.path;
             report.block = rep.block;
@@ -335,7 +365,7 @@ pub fn find_with_report(
 ) -> Result<(Option<Match>, MatchReport)> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
-    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::Best, 0, stop)?;
+    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::Best, 0, stop, None)?;
     let m = out
         .cands
         .first()
@@ -358,7 +388,7 @@ pub fn find_all_with_report(
 ) -> Result<(Vec<Match>, MatchReport)> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
-    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::All, 0, stop)?;
+    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::All, 0, stop, None)?;
     let dims = [(template.width(), template.height())];
     let kept = nms(out.cands, &dims, opts.max_overlap, opts.limit, stop)?;
     let matches = kept
@@ -376,7 +406,7 @@ pub fn find_all_with_report(
 pub fn score_map(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Image> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
-    let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, stop)?;
+    let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, stop, None)?;
     let map = out
         .map
         .expect("the map mode returns a score map")
@@ -415,6 +445,7 @@ fn search(
     mode: Mode,
     tpl: u32,
     stop: Stop<'_>,
+    cache: Option<&PreparedCache>,
 ) -> Result<(Outcome, MatchReport)> {
     stop.check()?;
     if opts.max_overlap.is_nan() || opts.max_overlap < 0.0 {
@@ -427,7 +458,16 @@ fn search(
         None => image.clone(),
     };
     let (ox, oy) = opts.roi.map_or((0, 0), |r| (r.x, r.y));
-    let prep = Prepared::new(&area, template, mask, opts.metric, opts.tolerance, stop)?;
+    let owned;
+    let shared;
+    let data = if let Some(cache) = cache {
+        shared = cache.get(&area, template, mask, opts, stop)?;
+        shared.as_ref()
+    } else {
+        owned = TemplateData::new(&area, template, mask, opts, stop)?;
+        &owned
+    };
+    let prep = &data.pixels;
     let thr_key = if mode == Mode::Map {
         None
     } else {
@@ -436,7 +476,7 @@ fn search(
             .map(|t| key_of(opts.metric, t))
     };
 
-    let prunable = mode != Mode::Map && opts.metric.is_correlation() && BlockPlan::supported(&prep);
+    let prunable = mode != Mode::Map && opts.metric.is_correlation() && BlockPlan::supported(prep);
     let route = match opts.path {
         Path::Reference => Route::Reference,
         Path::Direct => Route::Direct,
@@ -445,6 +485,7 @@ fn search(
         Path::Auto if prunable && prep.w * prep.h >= 256 => Route::Pruned,
         Path::Auto => Route::Direct,
     };
+    let custom_plan;
     let plan = if route == Route::Pruned {
         let mb = match opts.block {
             Some(b) => {
@@ -457,23 +498,28 @@ fn search(
                 }
                 b
             }
-            None => BlockPlan::default_block(&prep),
+            None => BlockPlan::default_block(prep),
         };
         // 枝刈りの準備はテンプレートの画素数 (上限 `bound::MAX_PIXELS`) に比例するだけなので、前で確かめれば足りる
         stop.check()?;
-        Some(BlockPlan::new(&prep, mb))
+        Some(if opts.block.is_none() {
+            data.default_plan.get_or_init(|| BlockPlan::new(prep, mb))
+        } else {
+            custom_plan = BlockPlan::new(prep, mb);
+            &custom_plan
+        })
     } else {
         None
     };
     let kernels = Kernels::select();
     let job = Job {
         img: &area,
-        prep: &prep,
+        prep,
         metric: opts.metric,
         thr_key,
         mode,
         route,
-        plan: plan.as_ref(),
+        plan,
         kernels,
         stop,
         tpl,

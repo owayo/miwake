@@ -1159,6 +1159,54 @@ fn exact_match_found_with_full_score() {
 }
 
 #[test]
+fn matcher_reuses_preparation_and_still_checks_each_frame() {
+    let mut rng = Rng(17);
+    let image = make_u8(&mut rng, 48, 40, Layout::Rgb, Kind::Noise);
+    let template = image.crop(Rect::new(10, 8, 16, 16)).unwrap();
+    let opts = MatchOptions::default();
+    let matcher = Matcher::new([template.clone()]).unwrap();
+    let stop = Stop::default();
+    let prepared = |matcher: &Matcher, frame: &Image, opts: &MatchOptions| {
+        matcher.prepared[0]
+            .get(frame, &template, &MaskMode::Alpha, opts, stop)
+            .unwrap()
+    };
+    let first = prepared(&matcher, &image, &opts);
+    assert!(first.default_plan.get().is_none());
+    let other_frame = make_u8(&mut rng, 50, 35, Layout::Rgb, Kind::Noise);
+    assert_eq!(
+        matcher.find(&image, &opts).unwrap(),
+        find(&image, &template, &opts).unwrap()
+    );
+    assert!(first.default_plan.get().is_some());
+    assert_eq!(
+        matcher.find_all(&other_frame, &opts).unwrap(),
+        find_all(&other_frame, &template, &opts).unwrap()
+    );
+    assert!(Arc::ptr_eq(
+        &first,
+        &prepared(&matcher.clone(), &other_frame, &opts)
+    ));
+
+    let small = image.crop(Rect::new(0, 0, 3, 3)).unwrap();
+    assert!(matcher.find(&small, &opts).is_err());
+    let wrong_depth = Image::from_packed(
+        48,
+        40,
+        PixelFormat::new(SampleType::U16, Layout::Rgb),
+        &vec![0; 48 * 40 * 6],
+    )
+    .unwrap();
+    assert!(matcher.find(&wrong_depth, &opts).is_err());
+    let bgr = image.relabel(Layout::Bgr).unwrap();
+    assert_eq!(
+        matcher.find(&bgr, &opts).unwrap(),
+        find(&bgr, &template, &opts).unwrap()
+    );
+    assert!(!Arc::ptr_eq(&first, &prepared(&matcher, &bgr, &opts)));
+}
+
+#[test]
 fn matcher_orders_by_template_index_and_suppresses_across() {
     let mut rng = Rng(3);
     let img = make_u8(&mut rng, 40, 30, Layout::Gray, Kind::Noise);

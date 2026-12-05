@@ -124,6 +124,33 @@ fn int_tolerance(tolerance: f64, max: u64) -> u64 {
     d
 }
 
+/// キャッシュを使う場合も、探索領域の寸法と深度を毎回確かめる。
+pub(crate) fn validate_image(image: &Image, template: &Image) -> Result<()> {
+    if template.width() > image.width() || template.height() > image.height() {
+        return Err(Error::invalid(format!(
+            "template of {}x{} is larger than the search area of {}x{}",
+            template.width(),
+            template.height(),
+            image.width(),
+            image.height()
+        )));
+    }
+    let (w, h) = (template.width(), template.height());
+    if u64::from(w) * u64::from(h) > MAX_TEMPLATE_PIXELS {
+        return Err(Error::LimitExceeded(format!(
+            "template of {w}x{h} pixels exceeds the limit of {MAX_TEMPLATE_PIXELS} pixels"
+        )));
+    }
+    if template.sample_type() != image.sample_type() {
+        return Err(Error::invalid(format!(
+            "template sample type {} differs from image sample type {}; convert with depth() first",
+            template.sample_type().name(),
+            image.sample_type().name()
+        )));
+    }
+    Ok(())
+}
+
 impl Prepared {
     /// テンプレートを準備する。テンプレートは大きい (画素数の上限は [`MAX_TEMPLATE_PIXELS`]) ことがあるので、
     /// 中断と期限は、引数を確かめた後、テンプレートをなめる処理の行ごとに確かめる。テンプレートの中身による
@@ -136,29 +163,9 @@ impl Prepared {
         tolerance: f64,
         stop: Stop<'_>,
     ) -> Result<Prepared> {
+        validate_image(image, template)?;
         let (w, h) = (template.width() as usize, template.height() as usize);
-        if template.width() > image.width() || template.height() > image.height() {
-            return Err(Error::invalid(format!(
-                "template of {}x{} is larger than the search area of {}x{}",
-                template.width(),
-                template.height(),
-                image.width(),
-                image.height()
-            )));
-        }
-        if (w * h) as u64 > MAX_TEMPLATE_PIXELS {
-            return Err(Error::LimitExceeded(format!(
-                "template of {w}x{h} pixels exceeds the limit of {MAX_TEMPLATE_PIXELS} pixels"
-            )));
-        }
         let sample = image.sample_type();
-        if template.sample_type() != sample {
-            return Err(Error::invalid(format!(
-                "template sample type {} differs from image sample type {}; convert with depth() first",
-                template.sample_type().name(),
-                sample.name()
-            )));
-        }
         if tolerance.is_nan() || tolerance < 0.0 {
             return Err(Error::invalid("tolerance must be non-negative"));
         }
