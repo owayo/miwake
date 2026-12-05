@@ -106,6 +106,7 @@ fn labels_in_band(image: &Image, band: Rect) -> Result<Vec<Candidate>> {
     if groups.is_empty() {
         strokes::collect(&light, band, &mut groups)?;
     }
+    strokes::collect_flat_fields(&light, band, &mut groups)?;
     // The order of the intensity bins does not reflect the page reading order.
     // Order adjacent controls from left to right, keeping their stacked captions together.
     groups.sort_by_key(|group| group[0].rect.y);
