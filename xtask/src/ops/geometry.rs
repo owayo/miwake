@@ -50,6 +50,37 @@ pub(crate) const CROP: OpSpec = OpSpec {
     example: Some(r#"{"op": "crop", "x": 100, "y": 80, "width": 640, "height": 360}"#),
 };
 
+pub(crate) const VERTICAL_JOIN: OpSpec = OpSpec {
+    name: "vertical_join",
+    category: Category::Geometry,
+    doc: doc(
+        "Stack images from top to bottom, aligned to the left. Return an 8-bit RGB image as wide as the widest input, padding shorter rows with black.",
+        "画像を左端にそろえて上から順に連結する。出力は最も広い入力と同じ幅の8 bit RGB。幅の短い行の右側は黒で埋める。",
+    ),
+    receiver: Receiver::Module,
+    args: &[single(
+        "images",
+        RustTy::Slice("miwake_core::Image"),
+        false,
+        &[param(
+            "images",
+            Ty::ImageList,
+            Presence::Required,
+            doc(
+                "One or more images in display order.",
+                "表示する順に並べた1枚以上の画像。",
+            ),
+        )],
+    )],
+    returns: IMAGE_RESULT,
+    call: Call::Function("miwake_ops::geometry::vertical_join"),
+    facade: Facade::Manual,
+    pipeline: false,
+    feature: None,
+    any_of: &[],
+    example: None,
+};
+
 pub(crate) const COPY: OpSpec = OpSpec {
     name: "copy",
     category: Category::Geometry,

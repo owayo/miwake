@@ -31,6 +31,26 @@ fn assert_same(a: miwake::Result<Image>, b: miwake::Result<Image>) {
 }
 
 #[test]
+fn color_sampling_uses_the_default_palette_and_requested_levels() {
+    let img = Image::from_fn_u8(2, 1, Layout::Rgb, |x, _, c| {
+        [[0, 0, 64], [0, 0, 192]][x as usize][c]
+    })
+    .unwrap();
+    assert_eq!(img.get_pixel_color(0, 0).unwrap(), "#000040");
+    assert_eq!(img.get_pixel_color_label(0, 0).unwrap(), "black");
+    assert_eq!(
+        img.get_pixel_color_with(-1, 0, (3, 1), 2).unwrap(),
+        "#0000FF"
+    );
+    let palette = [("on".into(), [0, 0, 255]), ("off".into(), [0, 0, 0])];
+    assert_eq!(
+        img.get_pixel_color_label_with(-1, 0, (3, 1), 2, Some(&palette), false)
+            .unwrap(),
+        "on"
+    );
+}
+
+#[test]
 fn geometry_methods_call_the_ops_functions() {
     for layout in Layout::ALL {
         let img = sample(layout);

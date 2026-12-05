@@ -251,6 +251,19 @@ mod build {
         )
     }
 
+    /// `get_pixel_color` の `size`。
+    pub(super) fn get_pixel_color_size(width: i32, height: i32) -> miwake_core::Result<(i32, i32)> {
+        Ok((width, height))
+    }
+
+    /// `get_pixel_color_label` の `size`。
+    pub(super) fn get_pixel_color_label_size(
+        width: i32,
+        height: i32,
+    ) -> miwake_core::Result<(i32, i32)> {
+        Ok((width, height))
+    }
+
     /// `levels` の `levels`。
     pub(super) fn levels_levels(
         black: f64,
@@ -736,6 +749,99 @@ impl crate::image::PyImage {
         let receiver = self.image();
         let result = run::compute(py, || Ok(miwake::ops::color::split(receiver)))?;
         Ok(result.into_iter().map(crate::image::PyImage::new).collect())
+    }
+
+    /// Sample the mean RGB color of a point or rectangle.
+    ///
+    /// Clip to the image, convert to straight 8-bit RGB and round the mean down per
+    /// channel. Alpha is excluded from the average.
+    ///
+    /// Args:
+    ///     x: Left edge.
+    ///     y: Top edge.
+    ///     width: Width in pixels. Defaults to 1.
+    ///     height: Height in pixels. Defaults to 1.
+    ///     levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+    ///         to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+    ///
+    /// Returns:
+    ///     Uppercase #RRGGBB, or an empty string if there are no pixels in the
+    ///         intersection.
+    #[pyo3(signature = (x, y, *, width = Kw::omitted(), height = Kw::omitted(), levels = Kw::omitted()), text_signature = "($self, x, y, *, width=1, height=1, levels=256)")]
+    fn get_pixel_color<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        y: &Bound<'py, PyAny>,
+        width: Kw<'py>,
+        height: Kw<'py>,
+        levels: Kw<'py>,
+    ) -> PyResult<String> {
+        let x = convert::i32(x, "x")?;
+        let y = convert::i32(y, "y")?;
+        let width = convert::or_default(width, "width", || 1, convert::i32)?;
+        let height = convert::or_default(height, "height", || 1, convert::i32)?;
+        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let size = build::get_pixel_color_size(width, height).map_err(|e| errors::to_py(py, e))?;
+        let receiver = self.image();
+        let result = run::compute(py, || {
+            miwake::ops::sample_color::get_pixel_color(receiver, x, y, size, levels)
+        })?;
+        Ok(result)
+    }
+
+    /// Name the mean RGB color sampled by get_pixel_color.
+    ///
+    /// Choose the nearest palette entry by Euclidean RGB distance. The first entry
+    /// wins a tie.
+    ///
+    /// Args:
+    ///     x: Left edge.
+    ///     y: Top edge.
+    ///     width: Width in pixels. Defaults to 1.
+    ///     height: Height in pixels. Defaults to 1.
+    ///     levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+    ///         to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+    ///     palette: Ordered color names and their RGB triples (0 to 255). Omitted or
+    ///         None: the built-in 19 colors.
+    ///     quiet: Return an empty string if sampling fails. Defaults to False.
+    ///
+    /// Returns:
+    ///     Color name, or an empty string for an empty region.
+    #[pyo3(signature = (x, y, *, width = Kw::omitted(), height = Kw::omitted(), levels = Kw::omitted(), palette = Kw::omitted(), quiet = Kw::omitted()), text_signature = "($self, x, y, *, width=1, height=1, levels=256, palette=None, quiet=False)")]
+    fn get_pixel_color_label<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        y: &Bound<'py, PyAny>,
+        width: Kw<'py>,
+        height: Kw<'py>,
+        levels: Kw<'py>,
+        palette: Kw<'py>,
+        quiet: Kw<'py>,
+    ) -> PyResult<String> {
+        let x = convert::i32(x, "x")?;
+        let y = convert::i32(y, "y")?;
+        let width = convert::or_default(width, "width", || 1, convert::i32)?;
+        let height = convert::or_default(height, "height", || 1, convert::i32)?;
+        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let palette = convert::optional(palette, "palette", convert::palette)?;
+        let quiet = convert::or_default(quiet, "quiet", || false, convert::boolean)?;
+        let size =
+            build::get_pixel_color_label_size(width, height).map_err(|e| errors::to_py(py, e))?;
+        let receiver = self.image();
+        let result = run::compute(py, || {
+            miwake::ops::sample_color::get_pixel_color_label(
+                receiver,
+                x,
+                y,
+                size,
+                levels,
+                palette.as_deref(),
+                quiet,
+            )
+        })?;
+        Ok(result)
     }
 
     /// Levels (ImageMagick's -level with an output range).
@@ -2292,6 +2398,27 @@ fn decode<'py>(
     Ok(crate::image::PyImage::new(result))
 }
 
+/// Stack images from top to bottom, aligned to the left.
+///
+/// Return an 8-bit RGB image as wide as the widest input, padding shorter rows
+/// with black.
+///
+/// Args:
+///     images: One or more images in display order.
+///
+/// Returns:
+///     The new image.
+#[pyfunction]
+#[pyo3(signature = (images), text_signature = "(images)")]
+fn vertical_join<'py>(
+    py: Python<'py>,
+    images: &Bound<'py, PyAny>,
+) -> PyResult<crate::image::PyImage> {
+    let images = convert::image_list(images, "images")?;
+    let result = run::compute(py, || miwake::ops::geometry::vertical_join(&images))?;
+    Ok(crate::image::PyImage::new(result))
+}
+
 /// Build one image from gray planes, one per channel in memory order (the inverse
 /// of `split`).
 ///
@@ -2322,6 +2449,7 @@ fn merge<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(vertical_join, m)?)?;
     m.add_function(wrap_pyfunction!(merge, m)?)?;
     Ok(())
 }

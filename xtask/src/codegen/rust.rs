@@ -756,6 +756,7 @@ fn base_value_ty(ty: Ty) -> String {
         Ty::Mask => "miwake_match::MaskMode".to_string(),
         Ty::Path => "std::path::PathBuf".to_string(),
         Ty::Bytes => "Vec<u8>".to_string(),
+        Ty::Palette => "Vec<(String, [u8; 3])>".to_string(),
     }
 }
 

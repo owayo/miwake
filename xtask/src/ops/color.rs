@@ -2,7 +2,154 @@
 
 use super::{GRAY_WEIGHTS, IMAGE_RESULT, LAYOUT, SAMPLE_TYPE, param, single};
 use crate::spec::{
-    Call, Category, Facade, Lit, OpSpec, Presence, Receiver, Returns, RustTy, Ty, doc,
+    Arg, Build, Call, Category, Facade, Lit, OpSpec, Param, Presence, Receiver, Returns, RustTy,
+    Ty, between, doc,
+};
+
+const X: Arg = single(
+    "x",
+    RustTy::Copy("i32"),
+    false,
+    &[param(
+        "x",
+        Ty::I32,
+        Presence::Required,
+        doc("Left edge.", "左端。"),
+    )],
+);
+const Y: Arg = single(
+    "y",
+    RustTy::Copy("i32"),
+    false,
+    &[param(
+        "y",
+        Ty::I32,
+        Presence::Required,
+        doc("Top edge.", "上端。"),
+    )],
+);
+const SIZE: Arg = Arg {
+    name: "size",
+    ty: RustTy::Copy("(i32, i32)"),
+    optional: true,
+    default: Some("(1, 1)"),
+    build: Build::Expr("(width, height)"),
+    params: &[
+        Param {
+            get: Some("size.0"),
+            ..param(
+                "width",
+                Ty::I32,
+                Presence::Default(Lit::Int(1)),
+                doc("Width in pixels.", "幅 (画素)。"),
+            )
+        },
+        Param {
+            get: Some("size.1"),
+            ..param(
+                "height",
+                Ty::I32,
+                Presence::Default(Lit::Int(1)),
+                doc("Height in pixels.", "高さ (画素)。"),
+            )
+        },
+    ],
+};
+const SAMPLE_LEVELS: Arg = single(
+    "levels",
+    RustTy::Copy("u32"),
+    true,
+    &[Param {
+        range: between(2.0, 256.0),
+        ..param(
+            "levels",
+            Ty::U32,
+            Presence::Default(Lit::Int(256)),
+            doc(
+                "Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level.",
+                "RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。",
+            ),
+        )
+    }],
+);
+const HEX_RESULT: Returns = Returns {
+    rust: "String",
+    fallible: true,
+    doc: doc(
+        "Uppercase #RRGGBB, or an empty string if there are no pixels in the intersection.",
+        "大文字の #RRGGBB。画像と重なる画素がなければ空文字。",
+    ),
+};
+
+pub(crate) const GET_PIXEL_COLOR: OpSpec = OpSpec {
+    name: "get_pixel_color",
+    category: Category::Color,
+    doc: doc(
+        "Sample the mean RGB color of a point or rectangle. Clip to the image, convert to straight 8-bit RGB and round the mean down per channel. Alpha is excluded from the average.",
+        "点または矩形の平均色を読む。画像と重なる部分を非乗算の8 bit RGBとして読み、チャネルごとの平均の小数部を切り捨てる。アルファは平均から除く。",
+    ),
+    receiver: Receiver::Image,
+    args: &[X, Y, SIZE, SAMPLE_LEVELS],
+    returns: HEX_RESULT,
+    call: Call::Function("miwake_ops::sample_color::get_pixel_color"),
+    facade: Facade::Ext,
+    pipeline: false,
+    feature: None,
+    any_of: &[],
+    example: None,
+};
+
+pub(crate) const GET_PIXEL_COLOR_LABEL: OpSpec = OpSpec {
+    name: "get_pixel_color_label",
+    doc: doc(
+        "Name the mean RGB color sampled by get_pixel_color. Choose the nearest palette entry by Euclidean RGB distance. The first entry wins a tie.",
+        "get_pixel_color と同じ平均色に最も近い色名を RGB のユークリッド距離で選ぶ。同距離ならパレットの先頭側を採る。",
+    ),
+    args: &[
+        X,
+        Y,
+        SIZE,
+        SAMPLE_LEVELS,
+        single(
+            "palette",
+            RustTy::OptSlice("(String, [u8; 3])"),
+            true,
+            &[param(
+                "palette",
+                Ty::Palette,
+                Presence::Optional {
+                    absent: doc("the built-in 19 colors", "既定の19色"),
+                },
+                doc(
+                    "Ordered color names and their RGB triples (0 to 255).",
+                    "色名と RGB 値 (0〜255) の組を優先順に指定する。",
+                ),
+            )],
+        ),
+        single(
+            "quiet",
+            RustTy::Copy("bool"),
+            true,
+            &[param(
+                "quiet",
+                Ty::Bool,
+                Presence::Default(Lit::Bool(false)),
+                doc(
+                    "Return an empty string if sampling fails.",
+                    "色を取得できなかった場合は空文字を返す。",
+                ),
+            )],
+        ),
+    ],
+    returns: Returns {
+        doc: doc(
+            "Color name, or an empty string for an empty region.",
+            "色名。空の領域は空文字。",
+        ),
+        ..HEX_RESULT
+    },
+    call: Call::Function("miwake_ops::sample_color::get_pixel_color_label"),
+    ..GET_PIXEL_COLOR
 };
 
 pub(crate) const GRAY: OpSpec = OpSpec {

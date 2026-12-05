@@ -33,6 +33,7 @@ pub fn all() -> Vec<&'static OpSpec> {
         &geometry::FLIP_HORIZONTAL,
         &geometry::ROTATE90,
         &geometry::RESIZE,
+        &geometry::VERTICAL_JOIN,
         // 画素の形式と色
         &color::GRAY,
         &color::TO,
@@ -42,6 +43,8 @@ pub fn all() -> Vec<&'static OpSpec> {
         &color::CHANNEL,
         &color::SPLIT,
         &color::MERGE,
+        &color::GET_PIXEL_COLOR,
+        &color::GET_PIXEL_COLOR_LABEL,
         // 階調
         &tone::LEVELS,
         &tone::GAMMA,

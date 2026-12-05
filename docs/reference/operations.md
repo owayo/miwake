@@ -23,8 +23,8 @@ A rectangle in pixels, `{"x": 10, "y": 20, "width": 30, "height": 40}`. The orig
 ## Contents
 
 - Input and output: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
-- Geometry: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize)
-- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge)
+- Geometry: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
+- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label)
 - Tone: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - Drawing: [`draw_rect`](#draw_rect)
 - Statistics: [`histogram`](#histogram), [`stats`](#stats)
@@ -247,6 +247,19 @@ At least one of `width` and `height` must be given.
 {"op": "resize", "width": 320}
 ```
 
+### `vertical_join`
+
+Stack images from top to bottom, aligned to the left. Return an 8-bit RGB image as wide as the widest input, padding shorter rows with black.
+
+| | |
+|---|---|
+| Rust | `miwake::vertical_join(images: &[Image]) -> Result<Image>` |
+| Pipeline | no |
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `images` | list of images | required | One or more images in display order. |
+
 ## Pixel format and color
 
 ### `gray`
@@ -365,6 +378,46 @@ Build one image from gray planes, one per channel in memory order (the inverse o
 |---|---|---|---|
 | `planes` | list of images | required | Gray images of the same size and sample type, as many as the channels of `layout`. |
 | `layout` | [`layout`](#layout) | required | Layout of the result. |
+
+### `get_pixel_color`
+
+Sample the mean RGB color of a point or rectangle. Clip to the image, convert to straight 8-bit RGB and round the mean down per channel. Alpha is excluded from the average.
+
+| | |
+|---|---|
+| Rust | `img.get_pixel_color(x: i32, y: i32) -> Result<String>`<br>`img.get_pixel_color_with(x: i32, y: i32, size: (i32, i32), levels: u32) -> Result<String>` |
+| Pipeline | no |
+
+In Rust, `width`, `height` are given together as `size` (`(i32, i32)`).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `x` | integer | required | Left edge. |
+| `y` | integer | required | Top edge. |
+| `width` | integer | `1` | Width in pixels. |
+| `height` | integer | `1` | Height in pixels. |
+| `levels` | integer | `256` | Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level. Range: 2 to 256. |
+
+### `get_pixel_color_label`
+
+Name the mean RGB color sampled by get_pixel_color. Choose the nearest palette entry by Euclidean RGB distance. The first entry wins a tie.
+
+| | |
+|---|---|
+| Rust | `img.get_pixel_color_label(x: i32, y: i32) -> Result<String>`<br>`img.get_pixel_color_label_with(x: i32, y: i32, size: (i32, i32), levels: u32, palette: Option<&[(String, [u8; 3])]>, quiet: bool) -> Result<String>` |
+| Pipeline | no |
+
+In Rust, `width`, `height` are given together as `size` (`(i32, i32)`).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `x` | integer | required | Left edge. |
+| `y` | integer | required | Top edge. |
+| `width` | integer | `1` | Width in pixels. |
+| `height` | integer | `1` | Height in pixels. |
+| `levels` | integer | `256` | Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level. Range: 2 to 256. |
+| `palette` | ordered name to RGB mapping | omitted or null: the built-in 19 colors | Ordered color names and their RGB triples (0 to 255). |
+| `quiet` | boolean | `false` | Return an empty string if sampling fails. |
 
 ## Tone
 

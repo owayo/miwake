@@ -75,6 +75,26 @@ out.save("out.png")
 操作は実行の間 GIL を離すので、複数のスレッドで同時に画像を処理できる。メインスレッドの
 テンプレートマッチングは Ctrl-C (`KeyboardInterrupt`) で中断できる。
 
+### 画面の色を判定する
+
+`get_pixel_color` は色を大文字の `#RRGGBB` で返す。矩形を指定すると、画像と重なる画素の
+RGB を平均し、チャネルごとに小数部を切り捨てる。アルファは平均から除く。重なりがなければ
+空文字を返す。`get_pixel_color_label` は平均色に最も近い色名を RGB 距離で選ぶ。
+
+```python
+screen = mw.open("screen.png")
+rgb = screen.get_pixel_color(20, 30, width=3, height=3)
+label = screen.get_pixel_color_label(20, 30)
+coarse = screen.get_pixel_color(20, 30, levels=4)  # 各チャネルは 0、85、170、255
+state = screen.get_pixel_color_label(20, 30, palette={"消灯": (64, 64, 64), "点灯": (0, 200, 80)})
+```
+
+既定は各チャネル256階調で、色名は次の19色。同距離なら先にある色を選ぶ。
+white、olive、yellow、fuchsia、silver、aqua、lime、red、gray、blue、green、purple、
+black、navy、teal、maroon、orange、lightcoral、limegreen。
+`levels` に2〜256を指定すると、矩形の平均をその階調数に丸めてから比較する。
+`palette` を渡すと、指定した色名と RGB が候補になり、辞書の挿入順が同距離時の優先順になる。
+
 ## テンプレートマッチング
 
 | 呼び出し | 返すもの |

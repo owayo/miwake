@@ -384,6 +384,62 @@ class Image:
         Returns:
             One gray image per channel.
         """
+    def get_pixel_color(
+        self,
+        x: int,
+        y: int,
+        *,
+        width: int = 1,
+        height: int = 1,
+        levels: int = 256,
+    ) -> str:
+        """Sample the mean RGB color of a point or rectangle.
+
+        Clip to the image, convert to straight 8-bit RGB and round the mean down per
+        channel. Alpha is excluded from the average.
+
+        Args:
+            x: Left edge.
+            y: Top edge.
+            width: Width in pixels. Defaults to 1.
+            height: Height in pixels. Defaults to 1.
+            levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+                to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+
+        Returns:
+            Uppercase #RRGGBB, or an empty string if there are no pixels in the
+                intersection.
+        """
+    def get_pixel_color_label(
+        self,
+        x: int,
+        y: int,
+        *,
+        width: int = 1,
+        height: int = 1,
+        levels: int = 256,
+        palette: dict[str, tuple[int, int, int]] | None = None,
+        quiet: bool = False,
+    ) -> str:
+        """Name the mean RGB color sampled by get_pixel_color.
+
+        Choose the nearest palette entry by Euclidean RGB distance. The first entry
+        wins a tie.
+
+        Args:
+            x: Left edge.
+            y: Top edge.
+            width: Width in pixels. Defaults to 1.
+            height: Height in pixels. Defaults to 1.
+            levels: Levels per RGB channel, from 2 to 256. Round each averaged channel
+                to the nearest equally spaced level. Range: 2 to 256. Defaults to 256.
+            palette: Ordered color names and their RGB triples (0 to 255). Omitted or
+                None: the built-in 19 colors.
+            quiet: Return an empty string if sampling fails. Defaults to False.
+
+        Returns:
+            Color name, or an empty string for an empty region.
+        """
     def levels(
         self,
         *,
@@ -1611,6 +1667,19 @@ def decode(
         limit_pixels: Largest number of pixels; larger images are an error before
             decoding. It cannot loosen the global limit. Omitted or None: only the
             global limit (MIWAKE_LIMIT_PIXELS, 2^28 by default).
+
+    Returns:
+        The new image.
+    """
+
+def vertical_join(images: Sequence[Image]) -> Image:
+    """Stack images from top to bottom, aligned to the left.
+
+    Return an 8-bit RGB image as wide as the widest input, padding shorter rows
+    with black.
+
+    Args:
+        images: One or more images in display order.
 
     Returns:
         The new image.

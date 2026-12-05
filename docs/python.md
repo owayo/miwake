@@ -77,6 +77,26 @@ passed by position or keyword; the others are keyword-only.
 Operations release the GIL while they run, so several threads can process images at once.
 Template matching on the main thread can be interrupted with Ctrl-C (`KeyboardInterrupt`).
 
+### Sampling screen colors
+
+`get_pixel_color` returns uppercase `#RRGGBB`. For a rectangle it averages the pixels
+inside the image, ignoring alpha and rounding each channel down. An empty intersection
+returns `""`. `get_pixel_color_label` selects the closest named color in RGB space.
+
+```python
+screen = mw.open("screen.png")
+rgb = screen.get_pixel_color(20, 30, width=3, height=3)
+label = screen.get_pixel_color_label(20, 30)
+coarse = screen.get_pixel_color(20, 30, levels=4)  # 0, 85, 170, 255 per channel
+state = screen.get_pixel_color_label(20, 30, palette={"off": (64, 64, 64), "on": (0, 200, 80)})
+```
+
+The default uses all 256 levels per channel. Ties favor the first of the following 19 names.
+white, olive, yellow, fuchsia, silver, aqua, lime, red, gray, blue, green, purple,
+black, navy, teal, maroon, orange, lightcoral, limegreen. `levels` accepts 2–256 and
+quantizes the sampled mean before comparison. A custom palette replaces the names and
+reference colors. Its insertion order breaks ties.
+
 ## Template matching
 
 | Call | Returns |

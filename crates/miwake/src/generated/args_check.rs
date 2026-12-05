@@ -224,6 +224,16 @@ mod resize {
     }
 }
 
+mod vertical_join {
+    pub(super) fn images(value: Vec<miwake_core::Image>) -> Vec<miwake_core::Image> {
+        value
+    }
+
+    pub(super) fn call(images: &[miwake_core::Image]) -> miwake_core::Result<miwake_core::Image> {
+        miwake_ops::geometry::vertical_join(images)
+    }
+}
+
 mod gray {
     pub(super) fn weights(value: miwake_ops::color::GrayWeights) -> miwake_ops::color::GrayWeights {
         value
@@ -262,6 +272,58 @@ mod merge {
         layout: miwake_core::Layout,
     ) -> miwake_core::Result<miwake_core::Image> {
         miwake_ops::color::merge(planes, layout)
+    }
+}
+
+mod get_pixel_color {
+    pub(super) fn x(value: i32) -> i32 {
+        value
+    }
+
+    pub(super) fn y(value: i32) -> i32 {
+        value
+    }
+
+    pub(super) fn size(width: i32, height: i32) -> miwake_core::Result<(i32, i32)> {
+        Ok((width, height))
+    }
+
+    pub(super) fn size_params(size: &(i32, i32)) -> (i32, i32) {
+        (size.0, size.1)
+    }
+
+    pub(super) fn levels(value: u32) -> u32 {
+        value
+    }
+}
+
+mod get_pixel_color_label {
+    pub(super) fn x(value: i32) -> i32 {
+        value
+    }
+
+    pub(super) fn y(value: i32) -> i32 {
+        value
+    }
+
+    pub(super) fn size(width: i32, height: i32) -> miwake_core::Result<(i32, i32)> {
+        Ok((width, height))
+    }
+
+    pub(super) fn size_params(size: &(i32, i32)) -> (i32, i32) {
+        (size.0, size.1)
+    }
+
+    pub(super) fn levels(value: u32) -> u32 {
+        value
+    }
+
+    pub(super) fn palette(value: Option<Vec<(String, [u8; 3])>>) -> Option<Vec<(String, [u8; 3])>> {
+        value
+    }
+
+    pub(super) fn quiet(value: bool) -> bool {
+        value
     }
 }
 
@@ -616,6 +678,34 @@ fn rust_defaults_are_the_declared_defaults() {
             encode::options_params(&miwake_codec::EncodeOptions::default());
         assert_eq!(format!("{:?}", quality), "None", "encode: quality");
         assert_eq!(format!("{:?}", compression), "None", "encode: compression");
+    }
+    {
+        let default = (1, 1);
+        let (width, height) = get_pixel_color::size_params(&default);
+        assert_eq!(
+            format!("{:?}", width),
+            format!("{:?}", 1),
+            "get_pixel_color: width"
+        );
+        assert_eq!(
+            format!("{:?}", height),
+            format!("{:?}", 1),
+            "get_pixel_color: height"
+        );
+    }
+    {
+        let default = (1, 1);
+        let (width, height) = get_pixel_color_label::size_params(&default);
+        assert_eq!(
+            format!("{:?}", width),
+            format!("{:?}", 1),
+            "get_pixel_color_label: width"
+        );
+        assert_eq!(
+            format!("{:?}", height),
+            format!("{:?}", 1),
+            "get_pixel_color_label: height"
+        );
     }
     #[cfg(feature = "match")]
     {

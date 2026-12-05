@@ -264,6 +264,7 @@ fn stub_base(ty: Ty) -> String {
         Ty::Mask => "_Mask".into(),
         Ty::Path => "_StrPath".into(),
         Ty::Bytes => "Buffer".into(),
+        Ty::Palette => "dict[str, tuple[int, int, int]]".into(),
     }
 }
 
@@ -288,6 +289,7 @@ fn converter(ty: Ty) -> String {
         Ty::Mask => "convert::mask".into(),
         Ty::Path => "convert::path".into(),
         Ty::Bytes => "convert::bytes".into(),
+        Ty::Palette => "convert::palette".into(),
     }
 }
 
@@ -312,6 +314,7 @@ fn base_value_ty(ty: Ty) -> String {
         Ty::Mask => "miwake::matching::MaskMode".into(),
         Ty::Path => "std::path::PathBuf".into(),
         Ty::Bytes => "crate::buffer::Bytes".into(),
+        Ty::Palette => "Vec<(String, [u8; 3])>".into(),
     }
 }
 
@@ -617,6 +620,7 @@ fn ret(op: &OpSpec) -> Result<Ret, String> {
             "crate::image::PyImage::new(result)",
         ),
         "()" => ("()", "None", "result"),
+        "String" => ("String", "str", "result"),
         "Vec<u8>" => (
             "Bound<'py, pyo3::types::PyBytes>",
             "bytes",

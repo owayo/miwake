@@ -22,6 +22,7 @@ pub mod draw;
 pub mod geometry;
 mod pixel;
 pub mod resize;
+pub mod sample_color;
 pub mod stats;
 pub mod tone;
 

@@ -23,8 +23,8 @@
 ## 目次
 
 - 入出力: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
-- 幾何: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize)
-- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge)
+- 幾何: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
+- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`get_pixel_color`](#get_pixel_color), [`get_pixel_color_label`](#get_pixel_color_label)
 - 階調: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - 描画: [`draw_rect`](#draw_rect)
 - 統計: [`histogram`](#histogram), [`stats`](#stats)
@@ -247,6 +247,19 @@ Rust では `width`、`height`、`fit`、`filter`、`linear` をまとめて `op
 {"op": "resize", "width": 320}
 ```
 
+### `vertical_join`
+
+画像を左端にそろえて上から順に連結する。出力は最も広い入力と同じ幅の8 bit RGB。幅の短い行の右側は黒で埋める。
+
+| | |
+|---|---|
+| Rust | `miwake::vertical_join(images: &[Image]) -> Result<Image>` |
+| Pipeline | 不可 |
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `images` | 画像の列 | 必須 | 表示する順に並べた1枚以上の画像。 |
+
 ## 画素の形式と色
 
 ### `gray`
@@ -365,6 +378,46 @@ Gray の画像をチャネルごとにメモリ上の順に並べて、1 枚の�
 |---|---|---|---|
 | `planes` | 画像の列 | 必須 | 同じ大きさ、同じサンプルの型の Gray の画像。数は layout のチャネル数。 |
 | `layout` | [`layout`](#layout) | 必須 | 結果の並び。 |
+
+### `get_pixel_color`
+
+点または矩形の平均色を読む。画像と重なる部分を非乗算の8 bit RGBとして読み、チャネルごとの平均の小数部を切り捨てる。アルファは平均から除く。
+
+| | |
+|---|---|
+| Rust | `img.get_pixel_color(x: i32, y: i32) -> Result<String>`<br>`img.get_pixel_color_with(x: i32, y: i32, size: (i32, i32), levels: u32) -> Result<String>` |
+| Pipeline | 不可 |
+
+Rust では `width`、`height` をまとめて `size` (`(i32, i32)`) で渡す。
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `x` | 整数 | 必須 | 左端。 |
+| `y` | 整数 | 必須 | 上端。 |
+| `width` | 整数 | `1` | 幅 (画素)。 |
+| `height` | 整数 | `1` | 高さ (画素)。 |
+| `levels` | 整数 | `256` | RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。範囲: 2 以上 256 以下。 |
+
+### `get_pixel_color_label`
+
+get_pixel_color と同じ平均色に最も近い色名を RGB のユークリッド距離で選ぶ。同距離ならパレットの先頭側を採る。
+
+| | |
+|---|---|
+| Rust | `img.get_pixel_color_label(x: i32, y: i32) -> Result<String>`<br>`img.get_pixel_color_label_with(x: i32, y: i32, size: (i32, i32), levels: u32, palette: Option<&[(String, [u8; 3])]>, quiet: bool) -> Result<String>` |
+| Pipeline | 不可 |
+
+Rust では `width`、`height` をまとめて `size` (`(i32, i32)`) で渡す。
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `x` | 整数 | 必須 | 左端。 |
+| `y` | 整数 | 必須 | 上端。 |
+| `width` | 整数 | `1` | 幅 (画素)。 |
+| `height` | 整数 | `1` | 高さ (画素)。 |
+| `levels` | 整数 | `256` | RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。範囲: 2 以上 256 以下。 |
+| `palette` | 色名から RGB への順序付き辞書 | 省略か null: 既定の19色 | 色名と RGB 値 (0〜255) の組を優先順に指定する。 |
+| `quiet` | 真偽値 | `false` | 色を取得できなかった場合は空文字を返す。 |
 
 ## 階調
 

@@ -12,7 +12,7 @@ use miwake::{Channels, Image, MaskMode, NamedChannels, Rect};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyString};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString};
 
 use crate::buffer::Bytes;
 use crate::errors;
@@ -331,6 +331,29 @@ pub(crate) fn image_list(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Image
         .iter()
         .enumerate()
         .map(|(i, x)| image(x, &format!("{name}[{i}]")))
+        .collect()
+}
+
+/// Python の辞書の挿入順を、同距離の色を判定する順序として保つ。
+pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String, [u8; 3])>> {
+    let colors = v
+        .cast::<PyDict>()
+        .map_err(|_| type_error(name, "a dict of RGB colors", v))?;
+    colors
+        .iter()
+        .map(|(key, value)| {
+            let label = key
+                .extract::<String>()
+                .map_err(|_| type_error("palette key", "a color name", &key))?;
+            let components = items(&value, name, "an RGB triple")?;
+            let [r, g, b] = components.as_slice() else {
+                return Err(errors::invalid(
+                    v.py(),
+                    format!("{name}[{label:?}] must have 3 channels"),
+                ));
+            };
+            Ok((label, [u8(r, name)?, u8(g, name)?, u8(b, name)?]))
+        })
         .collect()
 }
 

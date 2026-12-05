@@ -217,6 +217,8 @@ pub enum Ty {
     Path,
     /// バイト列。Pipeline には載らない。
     Bytes,
+    /// 優先順を保つ色名と 8 bit RGB の組。
+    Palette,
 }
 
 impl Ty {
@@ -224,7 +226,7 @@ impl Ty {
     pub fn is_wire(self) -> bool {
         !matches!(
             self,
-            Ty::Image | Ty::ImageList | Ty::Mask | Ty::Path | Ty::Bytes | Ty::Seconds
+            Ty::Image | Ty::ImageList | Ty::Mask | Ty::Path | Ty::Bytes | Ty::Seconds | Ty::Palette
         )
     }
 }

@@ -246,6 +246,82 @@ pub trait ImageExt: super::sealed::Sealed {
     /// 実装は [`miwake_ops::color::split`]。
     fn split(&self) -> Vec<miwake_core::Image>;
 
+    /// 点または矩形の平均色を読む。
+    ///
+    /// 画像と重なる部分を非乗算の8 bit RGBとして読み、チャネルごとの平均の小数部を切り捨てる。アルファは平均から除く。
+    ///
+    /// - `x`: 左端。
+    /// - `y`: 上端。
+    ///
+    /// 省略した引数は既定値になる (`size` は `(1, 1)`、`levels` は `256`)。すべての引数を取る形は [`get_pixel_color_with`](Self::get_pixel_color_with)。
+    ///
+    /// 戻り値は大文字の #RRGGBB。画像と重なる画素がなければ空文字。
+    ///
+    /// 実装は [`miwake_ops::sample_color::get_pixel_color`]。
+    fn get_pixel_color(&self, x: i32, y: i32) -> miwake_core::Result<String>;
+
+    /// 点または矩形の平均色を読む。
+    ///
+    /// 画像と重なる部分を非乗算の8 bit RGBとして読み、チャネルごとの平均の小数部を切り捨てる。アルファは平均から除く。
+    ///
+    /// - `x`: 左端。
+    /// - `y`: 上端。
+    /// - `size`: `width`、`height` をまとめた値。
+    /// - `levels`: RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。
+    ///
+    /// 省略できる引数を既定値にする形は [`get_pixel_color`](Self::get_pixel_color)。
+    ///
+    /// 戻り値は大文字の #RRGGBB。画像と重なる画素がなければ空文字。
+    ///
+    /// 実装は [`miwake_ops::sample_color::get_pixel_color`]。
+    fn get_pixel_color_with(
+        &self,
+        x: i32,
+        y: i32,
+        size: (i32, i32),
+        levels: u32,
+    ) -> miwake_core::Result<String>;
+
+    /// get_pixel_color と同じ平均色に最も近い色名を RGB のユークリッド距離で選ぶ。
+    ///
+    /// 同距離ならパレットの先頭側を採る。
+    ///
+    /// - `x`: 左端。
+    /// - `y`: 上端。
+    ///
+    /// 省略した引数は既定値になる (`size` は `(1, 1)`、`levels` は `256`、`palette` は `None`、`quiet` は `false`)。すべての引数を取る形は [`get_pixel_color_label_with`](Self::get_pixel_color_label_with)。
+    ///
+    /// 戻り値は色名。空の領域は空文字。
+    ///
+    /// 実装は [`miwake_ops::sample_color::get_pixel_color_label`]。
+    fn get_pixel_color_label(&self, x: i32, y: i32) -> miwake_core::Result<String>;
+
+    /// get_pixel_color と同じ平均色に最も近い色名を RGB のユークリッド距離で選ぶ。
+    ///
+    /// 同距離ならパレットの先頭側を採る。
+    ///
+    /// - `x`: 左端。
+    /// - `y`: 上端。
+    /// - `size`: `width`、`height` をまとめた値。
+    /// - `levels`: RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。
+    /// - `palette`: 色名と RGB 値 (0〜255) の組を優先順に指定する。
+    /// - `quiet`: 色を取得できなかった場合は空文字を返す。
+    ///
+    /// 省略できる引数を既定値にする形は [`get_pixel_color_label`](Self::get_pixel_color_label)。
+    ///
+    /// 戻り値は色名。空の領域は空文字。
+    ///
+    /// 実装は [`miwake_ops::sample_color::get_pixel_color_label`]。
+    fn get_pixel_color_label_with(
+        &self,
+        x: i32,
+        y: i32,
+        size: (i32, i32),
+        levels: u32,
+        palette: Option<&[(String, [u8; 3])]>,
+        quiet: bool,
+    ) -> miwake_core::Result<String>;
+
     /// レベル補正 (ImageMagick の -level に出力の範囲を足したもの)。
     ///
     /// t = clamp((v - black) / (white - black), 0, 1)、s = t^(1/gamma) として、out_black × (1 - s) + out_white × s にする。white は black より大きく、gamma は正であること。
@@ -825,6 +901,36 @@ impl ImageExt for miwake_core::Image {
 
     fn split(&self) -> Vec<miwake_core::Image> {
         miwake_ops::color::split(self)
+    }
+
+    fn get_pixel_color(&self, x: i32, y: i32) -> miwake_core::Result<String> {
+        self.get_pixel_color_with(x, y, (1, 1), 256)
+    }
+
+    fn get_pixel_color_with(
+        &self,
+        x: i32,
+        y: i32,
+        size: (i32, i32),
+        levels: u32,
+    ) -> miwake_core::Result<String> {
+        miwake_ops::sample_color::get_pixel_color(self, x, y, size, levels)
+    }
+
+    fn get_pixel_color_label(&self, x: i32, y: i32) -> miwake_core::Result<String> {
+        self.get_pixel_color_label_with(x, y, (1, 1), 256, None, false)
+    }
+
+    fn get_pixel_color_label_with(
+        &self,
+        x: i32,
+        y: i32,
+        size: (i32, i32),
+        levels: u32,
+        palette: Option<&[(String, [u8; 3])]>,
+        quiet: bool,
+    ) -> miwake_core::Result<String> {
+        miwake_ops::sample_color::get_pixel_color_label(self, x, y, size, levels, palette, quiet)
     }
 
     fn levels(&self, levels: &miwake_ops::tone::Levels) -> miwake_core::Result<miwake_core::Image> {

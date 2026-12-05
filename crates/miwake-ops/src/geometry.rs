@@ -1,12 +1,51 @@
-//! 幾何の操作。余白 ([`pad`])、切り詰め ([`trim`])、反転、90 度単位の回転。
+//! 幾何の操作。余白 ([`pad`])、切り詰め ([`trim`])、反転、90 度単位の回転、縦の連結。
 //!
-//! 画素の値は変えずに写すだけなので、すべてのサンプルの型と並びで使え、ICC プロファイルと
-//! 色空間の印を引き継ぐ。
+//! 余白、切り詰め、反転、90 度単位の回転はサンプルの型と並びを保ち、ICC プロファイルと
+//! 色空間の印を引き継ぐ。[`vertical_join`] は入力を 8 bit RGB にそろえる。
 
-use miwake_core::{Error, Image, ImageBuf, Rect, Result, SampleType};
+use miwake_core::{
+    ColorSpace, Error, Image, ImageBuf, Layout, PixelFormat, Rect, Result, SampleType,
+};
 use rayon::prelude::*;
 
 use crate::pixel::{self, IntSample};
+
+/// 画像を左にそろえて縦に連結する。出力は 8 bit RGB で、幅が足りない行の右側は黒になる。
+pub fn vertical_join(images: &[Image]) -> Result<Image> {
+    let first = images
+        .first()
+        .ok_or_else(|| Error::invalid("vertical_join needs at least one image"))?;
+    let width = images.iter().map(Image::width).max().unwrap_or(0);
+    let height = images
+        .iter()
+        .try_fold(0u32, |h, img| h.checked_add(img.height()))
+        .ok_or_else(|| Error::LimitExceeded("combined height exceeds u32".into()))?;
+    let mut out = ImageBuf::new(width, height, PixelFormat::new(SampleType::U8, Layout::Rgb))?;
+    let mut y0 = 0;
+    for img in images {
+        let straight = crate::color::unpremultiply(img)?;
+        let bytes = crate::color::depth(&straight, SampleType::U8)?;
+        let rgb = crate::color::to_layout(&bytes, Layout::Rgb)?;
+        for y in 0..rgb.height() {
+            out.row_mut(y0 + y)[..rgb.row_bytes()].copy_from_slice(rgb.row(y));
+        }
+        y0 += rgb.height();
+    }
+    // 異なるプロファイルを持つ画素を一つのプロファイルで表すことはできない。
+    let out = out.into_image();
+    if images.iter().all(|im| {
+        im.format().color_space == first.format().color_space
+            && im.icc_profile() == first.icc_profile()
+    }) {
+        if images.iter().any(|img| img.layout().is_gray()) {
+            Ok(out.with_color_space(first.format().color_space))
+        } else {
+            Ok(out.inherit_metadata(first))
+        }
+    } else {
+        Ok(out.with_color_space(ColorSpace::Unknown))
+    }
+}
 
 /// [`pad`] の余白の埋め方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

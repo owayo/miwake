@@ -69,7 +69,7 @@ pub use miwake_core::{
 
 // 操作の設定の型。持ち主は実装のクレートで、ここでは名前を出すだけ。
 pub use miwake_ops::color::{GrayWeights, merge};
-pub use miwake_ops::geometry::PadMode;
+pub use miwake_ops::geometry::{PadMode, vertical_join};
 pub use miwake_ops::resize::{Filter, Fit, ResizeOptions, TargetSize};
 pub use miwake_ops::stats::{ChannelStats, Histogram};
 pub use miwake_ops::tone::Levels;

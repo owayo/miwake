@@ -41,6 +41,7 @@ from miwake._miwake import (
     decode,
     merge,
     open,
+    vertical_join,
 )
 
 __all__ = [
@@ -70,4 +71,5 @@ __all__ = [
     "decode",
     "merge",
     "open",
+    "vertical_join",
 ]
