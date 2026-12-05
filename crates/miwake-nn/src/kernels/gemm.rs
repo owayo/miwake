@@ -93,6 +93,36 @@ impl Im2col<'_> {
 
     /// 列 `[j0, j0 + cols)` を `dst` (k 行 × `NR` 列) に並べる。
     fn pack(&self, k: usize, j0: usize, cols: usize, dst: &mut [f32]) {
+        // 水平ストライド 1 の帯が画像の 1 行に収まるときは、窓の各行から連続した NR 要素を読める。
+        let ox = j0 % self.ow;
+        if cols == NR
+            && self.stride[1] == 1
+            && self.ow - ox >= NR
+            && let Some(x) = ox.checked_sub(self.pad[1])
+            && self.w.saturating_sub(x) >= self.kw + (NR - 1)
+            && self.h != 0
+        {
+            let top = j0 / self.ow * self.stride[0];
+            let plane_len = self.h * self.w;
+            for (plane, packed) in self
+                .x
+                .chunks_exact(plane_len)
+                .zip(dst.chunks_exact_mut(self.kh * self.kw * NR))
+            {
+                for (ky, taps) in packed.chunks_exact_mut(self.kw * NR).enumerate() {
+                    let y = (top + ky).wrapping_sub(self.pad[0]);
+                    if y >= self.h {
+                        taps.fill(0.0);
+                        continue;
+                    }
+                    let start = y * self.w + x;
+                    for (kx, row) in taps.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                        row.copy_from_slice(&plane[start + kx..start + kx + NR]);
+                    }
+                }
+            }
+            return;
+        }
         // 列ごとの、窓の左上の (埋め草を含めた) 入力の位置
         let mut top = [0usize; NR];
         let mut left = [0usize; NR];
