@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 miwake-core.workspace = true
 crc32fast.workspace = true
-half = "2.7.1"
+half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
