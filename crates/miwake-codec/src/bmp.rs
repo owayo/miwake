@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
 
+use crate::bytes::{u16_le, u32_le};
 use crate::{DecodeOptions, EncodeOptions, FileFormat, ImageInfo, check_limits, convert};
 
 /// ファイルヘッダ (BITMAPFILEHEADER) の大きさ。DIB ヘッダはこの後ろから始まる。
@@ -71,18 +72,9 @@ struct Header {
     icc: Option<(usize, usize)>,
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn i32_at(b: &[u8], at: usize) -> Option<i32> {
-    u32_at(b, at).map(|v| v as i32)
+/// `at` から始まるリトルエンディアンの i32 (幅と高さ)。足りなければ `None`。
+fn i32_le(b: &[u8], at: usize) -> Option<i32> {
+    u32_le(b, at).map(|v| v as i32)
 }
 
 /// 1 行のバイト数 (4 バイト境界まで詰め物を含む)。
@@ -92,7 +84,7 @@ fn row_stride(width: u32, bits: u16) -> u64 {
 
 /// 形式の判定に使う。`BM` で始まり、DIB ヘッダの大きさの欄が読めて既知の大きさなら true。
 pub(crate) fn matches_signature(b: &[u8]) -> bool {
-    b.starts_with(b"BM") && u32_at(b, FILE_HEADER).is_some_and(known_header_size)
+    b.starts_with(b"BM") && u32_le(b, FILE_HEADER).is_some_and(known_header_size)
 }
 
 /// 読める DIB ヘッダの大きさ (CORE、INFO、V2、V3、OS/2 2.x、V4、V5) かどうか。
@@ -113,8 +105,8 @@ fn parse_header(b: &[u8]) -> Result<Header> {
     if !b.starts_with(b"BM") {
         return Err(Error::decode("not a BMP file"));
     }
-    let data_offset = u32_at(b, 10).ok_or_else(truncated_header)? as usize;
-    let size = u32_at(b, FILE_HEADER).ok_or_else(truncated_header)?;
+    let data_offset = u32_le(b, 10).ok_or_else(truncated_header)? as usize;
+    let size = u32_le(b, FILE_HEADER).ok_or_else(truncated_header)?;
     if !known_header_size(size) {
         return Err(Error::unsupported(format!(
             "unsupported BMP header size {size}"
@@ -170,15 +162,15 @@ fn geometry(dib: &[u8]) -> Result<Geometry> {
     let (width, height, top_down, bits, compression) = if dib.len() == 12 {
         // BITMAPCOREHEADER: 幅と高さは符号なし 16 ビット、常に下の行から
         (
-            u16_at(dib, 4).ok_or_else(truncated_header)? as u32,
-            u16_at(dib, 6).ok_or_else(truncated_header)? as u32,
+            u16_le(dib, 4).ok_or_else(truncated_header)? as u32,
+            u16_le(dib, 6).ok_or_else(truncated_header)? as u32,
             false,
-            u16_at(dib, 10).ok_or_else(truncated_header)?,
+            u16_le(dib, 10).ok_or_else(truncated_header)?,
             BI_RGB,
         )
     } else {
-        let width = i32_at(dib, 4).ok_or_else(truncated_header)?;
-        let height = i32_at(dib, 8).ok_or_else(truncated_header)?;
+        let width = i32_le(dib, 4).ok_or_else(truncated_header)?;
+        let height = i32_le(dib, 8).ok_or_else(truncated_header)?;
         if width < 0 {
             return Err(Error::decode(format!("BMP width {width} is negative")));
         }
@@ -186,8 +178,8 @@ fn geometry(dib: &[u8]) -> Result<Geometry> {
             width as u32,
             height.unsigned_abs(),
             height < 0,
-            u16_at(dib, 14).ok_or_else(truncated_header)?,
-            u32_at(dib, 16).ok_or_else(truncated_header)?,
+            u16_le(dib, 14).ok_or_else(truncated_header)?,
+            u32_le(dib, 16).ok_or_else(truncated_header)?,
         )
     };
     if width == 0 || height == 0 {
@@ -227,11 +219,11 @@ fn encoding(b: &[u8], dib: &[u8], header_end: usize, geo: &Geometry) -> Result<(
             let masks = if dib.len() >= 52 {
                 // V2 はアルファのマスクを持たない
                 let alpha = if dib.len() >= 56 {
-                    u32_at(dib, 52)
+                    u32_le(dib, 52)
                 } else {
                     Some(0)
                 };
-                [u32_at(dib, 40), u32_at(dib, 44), u32_at(dib, 48), alpha]
+                [u32_le(dib, 40), u32_le(dib, 44), u32_le(dib, 48), alpha]
             } else {
                 let n = if compression == BI_ALPHABITFIELDS {
                     4
@@ -241,7 +233,7 @@ fn encoding(b: &[u8], dib: &[u8], header_end: usize, geo: &Geometry) -> Result<(
                 masks_after = n * 4;
                 let at = |i: usize| {
                     if i < n {
-                        u32_at(b, header_end + i * 4)
+                        u32_le(b, header_end + i * 4)
                     } else {
                         Some(0)
                     }
@@ -298,7 +290,7 @@ fn palette(
     let declared = if core {
         max
     } else {
-        match u32_at(dib, 32).ok_or_else(truncated_header)? as usize {
+        match u32_le(dib, 32).ok_or_else(truncated_header)? as usize {
             0 => max,
             n => n.min(max),
         }
@@ -320,11 +312,11 @@ fn palette(
 /// V5 ヘッダに埋め込まれた ICC プロファイルの範囲。位置は V5 ヘッダの先頭から数える。
 /// 埋め込みでない色空間、空、ファイルの範囲外なら無視して `None`。
 fn embedded_icc(dib: &[u8], file_len: usize) -> Option<(usize, usize)> {
-    if dib.len() != 124 || u32_at(dib, 56) != Some(PROFILE_EMBEDDED) {
+    if dib.len() != 124 || u32_le(dib, 56) != Some(PROFILE_EMBEDDED) {
         return None;
     }
-    let offset = u32_at(dib, 112).unwrap_or(0) as usize;
-    let len = u32_at(dib, 116).unwrap_or(0) as usize;
+    let offset = u32_le(dib, 112).unwrap_or(0) as usize;
+    let len = u32_le(dib, 116).unwrap_or(0) as usize;
     let start = FILE_HEADER.saturating_add(offset);
     let end = start.saturating_add(len);
     (len > 0 && end <= file_len).then_some((start, end))
@@ -643,20 +635,10 @@ fn decode_rle(h: &Header, data: &[u8], four: bool) -> Result<Image> {
 
 /// 書き出す。
 pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
-    if img.sample_type() != SampleType::U8 {
-        return Err(Error::unsupported(format!(
-            "BMP can only store u8 samples (got {}); convert with depth() first",
-            img.sample_type().name()
-        )));
-    }
+    convert::require_u8(img, "BMP")?;
+    // 幅と高さは符号つき 32 ビットの欄に書く
+    convert::check_max_side(img, "BMP", i32::MAX as u32)?;
     let (width, height) = (img.width(), img.height());
-    if width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err(Error::encode(format!(
-            "BMP is limited to {}x{} pixels (got {width}x{height})",
-            i32::MAX,
-            i32::MAX
-        )));
-    }
     let layout = img.layout();
     // 出力の B、G、R (、A) に置く入力のチャネル
     let (bits, order): (u16, Vec<usize>) = match (layout.rgb_indices(), layout.alpha_index()) {

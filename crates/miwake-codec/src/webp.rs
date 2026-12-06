@@ -6,6 +6,7 @@ use std::sync::Arc;
 use image_webp::{ColorType, DecodingError, WebPDecoder, WebPEncoder};
 use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
 
+use crate::bytes::u32_le;
 use crate::{DecodeOptions, EncodeOptions, FileFormat, ImageInfo, check_limits, convert, exif};
 
 /// 書き出せる幅と高さの最大 (VP8L は 14 ビット)。
@@ -216,12 +217,6 @@ fn vp8l_size(data: &[u8]) -> Result<(u32, u32)> {
     Ok(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
 }
 
-/// リトルエンディアンの u32。
-fn u32_le(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 /// リトルエンディアンの 24 ビット。
 fn u24_le(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], 0])
@@ -229,18 +224,9 @@ fn u24_le(b: &[u8]) -> u32 {
 
 /// 書き出す。可逆 (VP8L) だけ。
 pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
-    if img.sample_type() != SampleType::U8 {
-        return Err(Error::unsupported(format!(
-            "WebP can only store u8 samples (got {}); convert with depth() first",
-            img.sample_type().name()
-        )));
-    }
+    convert::require_u8(img, "WebP")?;
+    convert::check_max_side(img, "WebP", MAX_SIDE)?;
     let (width, height) = (img.width(), img.height());
-    if width > MAX_SIDE || height > MAX_SIDE {
-        return Err(Error::encode(format!(
-            "WebP is limited to {MAX_SIDE}x{MAX_SIDE} pixels (got {width}x{height})"
-        )));
-    }
     let layout = img.layout();
     let color = match layout {
         Layout::Gray => ColorType::L8,

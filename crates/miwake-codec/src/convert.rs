@@ -1,8 +1,30 @@
-//! 書き出しのための画素の並べ替えと、乗算済みアルファの戻し。
+//! 書き出しの前提の検査と、書き出しのための画素の並べ替えと、乗算済みアルファの戻し。
 
 use std::borrow::Cow;
 
-use miwake_core::{Image, Layout};
+use miwake_core::{Error, Image, Layout, Result, SampleType};
+
+/// u8 のサンプルしか書けない形式 (`format` は文の中の形式の名前) で、画像のサンプルの型を確かめる。
+pub(crate) fn require_u8(img: &Image, format: &str) -> Result<()> {
+    if img.sample_type() != SampleType::U8 {
+        return Err(Error::unsupported(format!(
+            "{format} can only store u8 samples (got {}); convert with depth() first",
+            img.sample_type().name()
+        )));
+    }
+    Ok(())
+}
+
+/// 幅と高さが、形式 (`format` は文の中の形式の名前) の上限 `max` 以下であることを確かめる。
+pub(crate) fn check_max_side(img: &Image, format: &str, max: u32) -> Result<()> {
+    let (width, height) = (img.width(), img.height());
+    if width > max || height > max {
+        return Err(Error::encode(format!(
+            "{format} is limited to {max}x{max} pixels (got {width}x{height})"
+        )));
+    }
+    Ok(())
+}
 
 /// アルファの乗算を戻せるサンプル。
 pub(crate) trait Sample: Copy {

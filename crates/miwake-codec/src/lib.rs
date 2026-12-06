@@ -14,6 +14,7 @@ use std::path::Path;
 use miwake_core::{Error, Image, Layout, Result, SampleType, limits};
 
 mod bmp;
+mod bytes;
 mod convert;
 mod exif;
 mod jpeg;

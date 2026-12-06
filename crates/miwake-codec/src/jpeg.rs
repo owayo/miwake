@@ -305,24 +305,16 @@ fn skip_scan_data(bytes: &[u8], mut pos: usize) -> Option<usize> {
 
 /// 書き出す。
 pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
-    if img.sample_type() != SampleType::U8 {
-        return Err(Error::unsupported(format!(
-            "JPEG can only store u8 samples (got {}); convert with depth() first",
-            img.sample_type().name()
-        )));
-    }
+    crate::convert::require_u8(img, "JPEG")?;
     let quality = opts.quality.unwrap_or(DEFAULT_QUALITY);
     if !(1..=100).contains(&quality) {
         return Err(Error::invalid(format!(
             "JPEG quality must be 1 to 100 (got {quality})"
         )));
     }
-    let (w, h) = (img.width(), img.height());
-    let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
-        return Err(Error::encode(format!(
-            "JPEG is limited to 65535x65535 pixels (got {w}x{h})"
-        )));
-    };
+    crate::convert::check_max_side(img, "JPEG", MAX_SIDE as u32)?;
+    // 上で 65535 以下と確かめたので u16 に収まる
+    let (width, height) = (img.width() as u16, img.height() as u16);
     let layout = img.layout();
     let rows = Rows {
         img,
