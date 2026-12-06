@@ -66,24 +66,18 @@ fn read_head(bytes: &[u8]) -> Result<Head> {
 ///
 /// zune-jpeg が読めるのは 8 ビットのハフマン符号 (SOF0〜SOF2) だけ。算術符号・可逆・階層や
 /// 12 ビットの JPEG は、壊れたファイルではないので [`Error::UnsupportedFormat`] にする
-/// (zune-jpeg はこれらを形式の誤りとして返す)。SOFn が見つからなければ何もしない。
+/// (zune-jpeg はこれらを形式の誤りとして返す)。SOFn より先に SOS・EOI・長さの壊れたセグメント・
+/// ファイルの終わりが来たら、そこで止めて何もしない (壊れたファイルの診断は zune-jpeg に任せる)。
+// ヘッダを読む前に 1 回呼ぶだけなので展開しない。read_head に展開すると probe が数 % 遅くなる
+#[inline(never)]
 fn check_frame_type(bytes: &[u8]) -> Result<()> {
-    let mut i = 2;
-    while let Some(&b) = bytes.get(i) {
-        if b != 0xFF {
-            i += 1;
+    // SOI の後ろから
+    let mut pos = 2;
+    while let Some(marker) = next_marker(bytes, &mut pos) {
+        if is_standalone(marker) {
             continue;
         }
-        while bytes.get(i) == Some(&0xFF) {
-            i += 1;
-        }
-        let Some(&marker) = bytes.get(i) else {
-            break;
-        };
-        i += 1;
         match marker {
-            // 長さを持たないマーカー
-            0x00 | 0x01 | 0xD0..=0xD8 => continue,
             // SOS や EOI より後ろにフレームヘッダは来ない
             0xD9 | 0xDA => break,
             // SOFn (DHT・JPG・DAC を除く)
@@ -95,7 +89,7 @@ fn check_frame_type(bytes: &[u8]) -> Result<()> {
                     )));
                 }
                 // 長さ (2 バイト) の後ろが精度
-                if let Some(&precision) = bytes.get(i + 2)
+                if let Some(&precision) = bytes.get(pos + 2)
                     && precision != 8
                 {
                     return Err(Error::unsupported(format!(
@@ -106,14 +100,10 @@ fn check_frame_type(bytes: &[u8]) -> Result<()> {
             }
             _ => {}
         }
-        let Some(len) = bytes.get(i..i + 2) else {
+        let Some(len) = segment_len(bytes, pos) else {
             break;
         };
-        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
-        if len < 2 {
-            break;
-        }
-        i += len;
+        pos += len;
     }
     Ok(())
 }
@@ -236,60 +226,81 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
 ///
 /// セグメントは長さで飛ばし (EXIF のサムネイルの中の EOI を拾わないため)、
 /// SOS の後ろの符号化されたデータは、FF00 と RSTn 以外のマーカーまで読み進める。
+/// 長さが欠けているか 2 未満、またはファイルの外まで続くセグメントがあれば、EOI は無いとする。
 fn has_eoi(bytes: &[u8]) -> bool {
-    let n = bytes.len();
     // SOI の後ろから
-    let mut i = 2;
-    while i < n {
-        if bytes[i] != 0xFF {
-            // セグメントの間の余分なバイト
-            i += 1;
+    let mut pos = 2;
+    while let Some(marker) = next_marker(bytes, &mut pos) {
+        if marker == 0xD9 {
+            return true;
+        }
+        if is_standalone(marker) {
             continue;
         }
-        // 詰め物の FF を飛ばす
-        while i < n && bytes[i] == 0xFF {
-            i += 1;
-        }
-        let Some(&marker) = bytes.get(i) else {
+        let Some(len) = segment_len(bytes, pos) else {
             return false;
         };
-        i += 1;
-        match marker {
-            0xD9 => return true,
-            // 長さを持たないマーカー
-            0x00 | 0x01 | 0xD0..=0xD8 => continue,
-            _ => {}
-        }
-        let Some(len) = bytes.get(i..i + 2) else {
-            return false;
-        };
-        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
-        if len < 2 || i + len > n {
+        if pos + len > bytes.len() {
             return false;
         }
-        i += len;
+        pos += len;
         if marker == 0xDA {
-            // 符号化されたデータ。次のマーカーの FF の位置まで進める
-            loop {
-                let Some(p) = bytes[i..].iter().position(|&b| b == 0xFF) else {
-                    return false;
-                };
-                let mut k = i + p + 1;
-                while k < n && bytes[k] == 0xFF {
-                    k += 1;
-                }
-                match bytes.get(k) {
-                    None => return false,
-                    Some(0x00 | 0xD0..=0xD7) => i = k + 1,
-                    Some(_) => {
-                        i = k - 1;
-                        break;
-                    }
-                }
-            }
+            let Some(next) = skip_scan_data(bytes, pos) else {
+                return false;
+            };
+            pos = next;
         }
     }
     false
+}
+
+/// `pos` から余分なバイトと詰め物の FF を飛ばして次のマーカーを返し、`pos` をその次に進める。
+/// ファイルの終わりまでにマーカーが無ければ `None` (`pos` は動かさない)。
+fn next_marker(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+    let mut i = *pos;
+    // セグメントの間の余分なバイト
+    while *bytes.get(i)? != 0xFF {
+        i += 1;
+    }
+    // 詰め物の FF の後ろの、FF でないバイトがマーカー
+    loop {
+        i += 1;
+        let marker = *bytes.get(i)?;
+        if marker != 0xFF {
+            *pos = i + 1;
+            return Some(marker);
+        }
+    }
+}
+
+/// 長さを持たないマーカー (FF00、TEM、RSTn、SOI) かどうか。
+const fn is_standalone(marker: u8) -> bool {
+    matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8)
+}
+
+/// `pos` から始まるセグメントの長さ (長さの 2 バイトを含む)。欠けているか 2 未満なら `None`。
+/// 長さがファイルの中に収まるかは見ない。
+fn segment_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    let len = bytes.get(pos..pos + 2)?;
+    let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+    (len >= 2).then_some(len)
+}
+
+/// SOS のセグメントの後ろ `pos` から符号化されたデータを飛ばし、次のマーカーの直前の FF の
+/// 位置を返す。FF00 と RSTn はデータの続きとする。ファイルの終わりまでに無ければ `None`。
+fn skip_scan_data(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let ff = pos + bytes.get(pos..)?.iter().position(|&b| b == 0xFF)?;
+        // 詰め物の FF を飛ばす
+        let mut next = ff + 1;
+        while bytes.get(next) == Some(&0xFF) {
+            next += 1;
+        }
+        match *bytes.get(next)? {
+            0x00 | 0xD0..=0xD7 => pos = next + 1,
+            _ => return Some(next - 1),
+        }
+    }
 }
 
 /// 書き出す。
@@ -533,6 +544,33 @@ mod tests {
             "12-bit JPEG is not supported (only 8-bit)"
         );
         assert_eq!(sof(0xC3, 12).unwrap_err().to_string(), lossless);
+    }
+
+    #[test]
+    fn marker_helpers_report_positions() {
+        // 余分なバイトと詰め物の FF の先のマーカーを返し、その次へ進む
+        let bytes = [
+            0xFF, 0xD8, 0x12, 0xFF, 0xFF, 0xE1, 0x00, 0x04, 0xAB, 0xCD, 0xFF,
+        ];
+        let mut pos = 2;
+        assert_eq!(next_marker(&bytes, &mut pos), Some(0xE1));
+        assert_eq!(pos, 6);
+        assert_eq!(segment_len(&bytes, pos), Some(4));
+        pos += 4;
+        // 最後の FF の後ろにマーカーが無ければ None で、位置は動かない
+        assert_eq!(next_marker(&bytes, &mut pos), None);
+        assert_eq!(pos, 10);
+        // 長さが欠けているか 2 未満なら None
+        assert_eq!(segment_len(&[0x00, 0x02], 0), Some(2));
+        assert_eq!(segment_len(&[0x00, 0x01], 0), None);
+        assert_eq!(segment_len(&[0x00], 0), None);
+        // FF00 と RSTn を越え、次のマーカーの直前の FF の位置を返す
+        let scan = [
+            0x12, 0xFF, 0x00, 0x34, 0xFF, 0xFF, 0xD3, 0x56, 0xFF, 0xFF, 0xD9,
+        ];
+        assert_eq!(skip_scan_data(&scan, 0), Some(9));
+        assert_eq!(skip_scan_data(&scan[..10], 0), None);
+        assert_eq!(skip_scan_data(&scan[..8], 0), None);
     }
 
     #[test]
