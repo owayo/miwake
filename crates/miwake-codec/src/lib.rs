@@ -114,7 +114,7 @@ fn from_name(lower: &str) -> Option<FileFormat> {
     }
 }
 
-/// ヘッダから読んだ画像の情報。
+/// 画素を復号せずに分かる画像の情報 ([`probe`] の結果)。
 #[derive(Clone, Debug)]
 pub struct ImageInfo {
     /// 幅。
@@ -164,7 +164,11 @@ pub struct EncodeOptions {
     pub compression: Option<u8>,
 }
 
-/// ヘッダだけを読んで、大きさや形式を返す。画素は復号しない。
+/// 画素を復号せずに、大きさや形式を返す。
+///
+/// 読むのはヘッダと、それに付く情報 (EXIF の Orientation と、ICC プロファイルの有無)。その情報が
+/// ファイルの後ろにあれば、そこまでたどる。BI_RGB の 32 ビットの BMP は、読み込んだときの並びが
+/// RGB か RGBA かを決めるために、画素の 4 バイト目も走査する。
 ///
 /// 画素数の上限は確かめない。上限を超える画像でも大きさを返す。
 pub fn probe(bytes: &[u8]) -> Result<ImageInfo> {
@@ -177,7 +181,7 @@ pub fn probe(bytes: &[u8]) -> Result<ImageInfo> {
     })
 }
 
-/// ファイルのヘッダだけを読む。
+/// ファイルの [`probe`]。ファイルは丸ごと読み込む (画素は復号しない)。
 pub fn probe_file(path: impl AsRef<Path>) -> Result<ImageInfo> {
     probe(&read_bytes(path.as_ref())?)
 }

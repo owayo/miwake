@@ -895,9 +895,9 @@ fn info_section(out: &mut String, lang: Lang) {
         out,
         "{}\n",
         t(
-            "Reads the headers of the files (the pixels are not decoded) and writes one line per \
-             file:",
-            "ファイルのヘッダを読み (画素は復号しない)、ファイルごとに 1 行を書く:",
+            "Inspects the files without decoding the pixels (each file is read whole) and writes \
+             one line per file:",
+            "ファイルを丸ごと読んで調べ (画素は復号しない)、ファイルごとに 1 行を書く:",
         )
     )
     .unwrap();

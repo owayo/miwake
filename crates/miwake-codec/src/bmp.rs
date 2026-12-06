@@ -300,7 +300,7 @@ fn bgrx_has_alpha(h: &Header, data: &[u8]) -> bool {
     false
 }
 
-/// ヘッダを読む。
+/// ヘッダを読む。BI_RGB の 32 ビットは、並びを決めるために画素の 4 バイト目も走査する。
 pub(crate) fn probe(b: &[u8]) -> Result<ImageInfo> {
     let h = parse_header(b)?;
     let data = b.get(h.data_offset..).unwrap_or(&[]);

@@ -1,4 +1,4 @@
-//! `miwake info`: 画像ファイルのヘッダを読み、形式、大きさ、チャネルの並びなどを表示する。
+//! `miwake info`: 画像ファイルを復号せずに調べ、形式、大きさ、チャネルの並びなどを表示する。
 //!
 //! 読めないファイルは標準エラーに書いて、残りのファイルを続ける。そのときの終了コードは 2。
 
@@ -20,10 +20,10 @@ pub(crate) fn command() -> Command {
     Command::new("info")
         .about("Show the format, size and channel layout of image files")
         .long_about(
-            "Read the headers of image files (the pixels are not decoded) and show the format, \
-             the size stored in the file (before the EXIF orientation is applied), the channel \
-             layout and sample type that reading the file gives, the EXIF orientation and whether \
-             the file has an ICC profile.",
+            "Inspect image files without decoding the pixels (each file is read whole) and show \
+             the format, the size stored in the file (before the EXIF orientation is applied), \
+             the channel layout and sample type that reading the file gives, the EXIF orientation \
+             and whether the file has an ICC profile.",
         )
         .arg(
             Arg::new("files")
@@ -123,7 +123,8 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
     })
 }
 
-/// ヘッダを読む。エラーにファイルの名前は添えない (報告するときに添える)。
+/// ファイルを丸ごと読んで調べる (画素は復号しない)。エラーにファイルの名前は添えない
+/// (報告するときに添える)。
 fn probe(path: &Path) -> Result<ImageInfo> {
     let bytes = input::read_raw(path).map_err(Error::from)?;
     miwake::probe(&bytes)

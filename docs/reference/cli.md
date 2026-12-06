@@ -459,7 +459,7 @@ With `--json`, one object whose `matches` holds the matches (at most one without
 
 `miwake info FILE...`
 
-Reads the headers of the files (the pixels are not decoded) and writes one line per file:
+Inspects the files without decoding the pixels (each file is read whole) and writes one line per file:
 
 ```text
 photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6 icc=true

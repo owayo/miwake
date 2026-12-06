@@ -459,7 +459,7 @@ x=120 y=48 width=32 height=32 score=0.9931
 
 `miwake info FILE...`
 
-ファイルのヘッダを読み (画素は復号しない)、ファイルごとに 1 行を書く:
+ファイルを丸ごと読んで調べ (画素は復号しない)、ファイルごとに 1 行を書く:
 
 ```text
 photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6 icc=true
