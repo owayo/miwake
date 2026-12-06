@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import copy
 import pickle
+import re
+import subprocess
+import sys
+import textwrap
 from datetime import timedelta
 from pathlib import Path
 
@@ -14,6 +18,19 @@ from miwake import _miwake
 from PIL import Image as PILImage
 
 RAW = bytes(range(256)) * 3  # 16x16 RGB
+
+#: Message of copy=False for an input whose contents may change ({} is its type).
+MUTABLE = (
+    "copy=False cannot share a {}: its contents may change after the call (only bytes, "
+    "read-only memoryviews of bytes and miwake.Image are shared); omit copy to copy it"
+)
+#: Message of copy=False for an input that cannot change, but whose strides or alignment
+#: need a copy.
+NEEDS_COPY = "copy=False cannot share this buffer: its strides or alignment need a copy"
+#: Element types that miwake reads, as the error messages list them.
+ELEMENTS = "(expected uint8 'B', uint16 'H' or float32 'f' in the native byte order)"
+#: Byte order mark of u16 arrays in the other byte order than this machine's.
+SWAPPED = ">" if sys.byteorder == "little" else "<"
 
 
 def shares(image: mw.Image, data: object) -> bool:
@@ -28,6 +45,53 @@ def shares(image: mw.Image, data: object) -> bool:
 
     """
     return bool(np.shares_memory(np.asarray(image), np.frombuffer(data, np.uint8)))
+
+
+def exactly(message: str) -> str:
+    """Make a pattern that matches the whole message of an exception.
+
+    Args:
+        message: The message.
+
+    Returns:
+        A pattern for pytest.raises(match=...).
+
+    """
+    return f"^{re.escape(message)}$"
+
+
+def odd_view(size: int) -> memoryview:
+    """Make a read-only view of bytes that starts at an odd address.
+
+    Args:
+        size: Length of the view in bytes.
+
+    Returns:
+        A memoryview of a bytes object, misaligned for u16 and f32 samples.
+
+    """
+    data = bytes(range(1, size + 2))
+    start = 1 if np.frombuffer(data, np.uint8).ctypes.data % 2 == 0 else 0
+    return memoryview(data)[start : start + size]
+
+
+def huge(shape: tuple[int, ...]) -> np.ndarray:
+    """Make a large array that takes no memory: every element is the same byte.
+
+    Args:
+        shape: Shape of the array.
+
+    Returns:
+        A uint8 array whose strides are all 0.
+
+    """
+    return np.lib.stride_tricks.as_strided(
+        np.zeros(1, np.uint8), shape=shape, strides=(0,) * len(shape)
+    )
+
+
+class Raw(bytes):
+    """A subclass of bytes. miwake shares only bytes itself, so this is copied."""
 
 
 # Buffers ----------------------------------------------------------------------------
@@ -179,6 +243,450 @@ def test_an_image_is_a_buffer_too() -> None:
     assert bgr.to_bytes() == RAW
 
 
+@pytest.mark.parametrize(
+    ("data", "kwargs", "message"),
+    [
+        pytest.param(
+            RAW, {}, "a 1-D buffer needs layout, width and height", id="no-layout"
+        ),
+        pytest.param(
+            RAW,
+            {"layout": "rgb", "width": 16},
+            "a 1-D buffer needs layout, width and height",
+            id="no-height",
+        ),
+        pytest.param(
+            memoryview(RAW)[::2],
+            {},
+            "a 1-D buffer needs layout, width and height",
+            id="size-before-strides",
+        ),
+        pytest.param(
+            memoryview(bytes(16)).cast("H")[::2],
+            {"layout": "gray", "width": 2, "height": 1, "sample_type": "f32"},
+            "a 1-D buffer must be contiguous",
+            id="strides-before-sample-type",
+        ),
+        pytest.param(
+            memoryview(bytes(8)).cast("H"),
+            {
+                "layout": "gray",
+                "width": 2,
+                "height": 2,
+                "stride": 1,
+                "sample_type": "f32",
+            },
+            "sample_type f32 does not match the buffer's element type u16",
+            id="sample-type-before-stride",
+        ),
+        pytest.param(
+            memoryview(bytes(16)).cast("f"),
+            {"layout": "gray", "width": 2, "height": 2, "sample_type": "u8"},
+            "sample_type u8 does not match the buffer's element type f32",
+            id="f32-as-u8",
+        ),
+        pytest.param(
+            RAW,
+            {"layout": "rgb", "width": 16, "height": 16, "stride": 47},
+            "stride 47 must be at least the row size 48 and a multiple of the sample "
+            "size 1",
+            id="stride-too-small",
+        ),
+        pytest.param(
+            bytes(16),
+            {
+                "layout": "gray",
+                "width": 2,
+                "height": 2,
+                "stride": 5,
+                "sample_type": "u16",
+            },
+            "stride 5 must be at least the row size 4 and a multiple of the sample "
+            "size 2",
+            id="stride-between-samples",
+        ),
+        pytest.param(
+            b"abc",
+            {"layout": "gray", "width": 3, "height": 1, "stride": 2},
+            "stride 2 must be at least the row size 3 and a multiple of the sample "
+            "size 1",
+            id="stride-of-one-row",
+        ),
+        pytest.param(
+            bytes(4),
+            {
+                "layout": "gray",
+                "width": 0,
+                "height": 1,
+                "stride": 3,
+                "sample_type": "u16",
+            },
+            "stride 3 must be at least the row size 0 and a multiple of the sample "
+            "size 2",
+            id="stride-before-size",
+        ),
+        pytest.param(
+            RAW,
+            {"layout": "rgb", "width": 0, "height": 1},
+            "width and height must be positive",
+            id="zero-width",
+        ),
+        pytest.param(
+            RAW,
+            {"layout": "rgb", "width": 1, "height": 0, "stride": 3},
+            "width and height must be positive",
+            id="zero-height",
+        ),
+        pytest.param(
+            RAW,
+            {"layout": "rgb", "width": 16, "height": 17},
+            "a buffer of 768 bytes is too small for a 16x17 u8 rgb image",
+            id="too-short",
+        ),
+        pytest.param(
+            bytes(13),
+            {
+                "layout": "gray",
+                "width": 3,
+                "height": 2,
+                "stride": 8,
+                "sample_type": "u16",
+            },
+            "a buffer of 13 bytes is too small for a 3x2 u16 gray image",
+            id="last-row-too-short",
+        ),
+        pytest.param(
+            bytes(4),
+            {"layout": "gray", "width": 1, "height": 2**32 - 1, "stride": 2**63},
+            "a buffer of 4 bytes is too small for a 1x4294967295 u8 gray image",
+            id="size-overflows",
+        ),
+    ],
+)
+def test_raw_buffers_are_checked_in_order(
+    data: object, kwargs: dict[str, object], message: str
+) -> None:
+    """A 1-D buffer reports the first of its errors.
+
+    The checks run in this order: the size arguments, the strides, the sample type,
+    the stride, the width and height, and the length.
+    """
+    with pytest.raises(mw.InvalidArgumentError, match=exactly(message)):
+        mw.Image.from_buffer(data, **kwargs)
+
+
+def test_raw_buffers_read_u8_data_as_any_sample_type() -> None:
+    """u8 data holds samples of the given type; other elements must be that type."""
+    f32 = mw.Image.from_buffer(
+        np.array([0.5, 2.0], np.float32).tobytes(),
+        layout="gray",
+        width=2,
+        height=1,
+        sample_type="f32",
+    )
+    assert np.asarray(f32).tolist() == [[0.5, 2.0]]
+    u16 = memoryview(np.array([1, 2, 3, 4], np.uint16).tobytes()).cast("H")
+    for kwargs in ({}, {"sample_type": "u16"}):
+        img = mw.Image.from_buffer(u16, layout="gray", width=2, height=2, **kwargs)
+        assert (img.sample_type, np.asarray(img).tolist()) == ("u16", [[1, 2], [3, 4]])
+    # the last row needs no padding after it
+    rows = mw.Image.from_buffer(
+        bytes([1, 2, 3, 0, 4, 5, 6]), layout="gray", width=3, height=2, stride=4
+    )
+    assert rows.to_bytes() == bytes([1, 2, 3, 4, 5, 6])
+
+
+def test_one_row_is_read_with_its_own_size_as_the_stride(rgb: mw.Image) -> None:
+    """The row stride of one row does not matter: it is neither checked nor kept."""
+    data = bytes([1, 2, 3])
+    row = mw.Image.from_buffer(
+        data, layout="gray", width=3, height=1, stride=1000, copy=False
+    )
+    assert shares(row, data)
+    assert memoryview(row).strides == (3, 1)
+    one = memoryview(rgb.crop(x=3, y=2, width=5, height=1))
+    two = memoryview(rgb.crop(x=3, y=2, width=5, height=2))
+    assert one.strides == two.strides == (64 * 3, 3, 1)
+    shared_one = mw.Image.from_buffer(one, copy=False)
+    shared_two = mw.Image.from_buffer(two, copy=False)
+    for shared in (shared_one, shared_two):
+        assert np.shares_memory(np.asarray(shared), np.asarray(rgb))
+    assert memoryview(shared_one).strides == (5 * 3, 3, 1)
+    assert memoryview(shared_two).strides == (64 * 3, 3, 1)
+    base = np.arange(30, dtype=np.uint8)
+    for stride in (-7, 0, 1):
+        array = np.lib.stride_tricks.as_strided(
+            base[10:], shape=(1, 4, 3), strides=(stride, 3, 1)
+        )
+        assert np.array_equal(np.asarray(mw.Image.from_buffer(array)), array)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+def test_negative_strides_are_copied(dtype: type) -> None:
+    """Arrays read backwards along any axis are copied, never shared."""
+    base = np.arange(4 * 5 * 3).reshape(4, 5, 3).astype(dtype)
+    arrays = [
+        base[::-1],
+        base[:, ::-1],
+        base[:, :, ::-1],
+        base[::-1, ::-2, ::-1],
+        base[::-1, :, 0],
+    ]
+    for array in arrays:
+        for copy_mode in (None, True):
+            img = mw.Image.from_buffer(array, copy=copy_mode)
+            assert np.array_equal(np.asarray(img), array)
+            assert not np.shares_memory(np.asarray(img), base)
+        with pytest.raises(
+            mw.InvalidArgumentError, match=exactly(MUTABLE.format("numpy.ndarray"))
+        ):
+            mw.Image.from_buffer(array, copy=False)
+
+
+@pytest.mark.parametrize(
+    ("make", "kwargs", "error", "message"),
+    [
+        pytest.param(
+            lambda: "text",
+            {},
+            TypeError,
+            "data must be a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...), "
+            "not str",
+            id="not-a-buffer",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2, 1, 1), np.float64),
+            {},
+            mw.UnsupportedFormatError,
+            f'unsupported element format "d" of 8 bytes {ELEMENTS}',
+            id="element-before-dimensions",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2), np.dtype(f"{SWAPPED}u2")),
+            {},
+            mw.UnsupportedFormatError,
+            f'unsupported element format "{SWAPPED}H" of 2 bytes {ELEMENTS}',
+            id="byte-swapped",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2, 1, 1), np.uint8),
+            {},
+            mw.InvalidArgumentError,
+            "a buffer must have 1, 2 or 3 dimensions (got 4)",
+            id="4d",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2), np.uint8),
+            {"width": 2, "sample_type": "u16"},
+            mw.InvalidArgumentError,
+            "width, height and stride are only for 1-D buffers; the shape of the "
+            "buffer gives them",
+            id="size-before-sample-type",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2), np.uint8),
+            {"stride": 2},
+            mw.InvalidArgumentError,
+            "width, height and stride are only for 1-D buffers; the shape of the "
+            "buffer gives them",
+            id="stride",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 2), np.uint8),
+            {"sample_type": "u16", "layout": "rgb"},
+            mw.InvalidArgumentError,
+            "sample_type u16 does not match the buffer's element type u8",
+            id="sample-type-before-layout",
+        ),
+        pytest.param(
+            lambda: np.zeros((0, 2, 5), np.uint8),
+            {},
+            mw.InvalidArgumentError,
+            "the last axis must have 1 to 4 channels (got 5)",
+            id="channels-before-size",
+        ),
+        pytest.param(
+            lambda: np.zeros((0, 2, 3), np.uint8),
+            {"layout": "rgba"},
+            mw.InvalidArgumentError,
+            "layout rgba needs 4 channels, but the buffer has 3",
+            id="layout-before-size",
+        ),
+        pytest.param(
+            lambda: np.zeros((0, 0), np.uint8),
+            {},
+            mw.InvalidArgumentError,
+            "the buffer has no pixels (the height is 0)",
+            id="height-before-width",
+        ),
+        pytest.param(
+            lambda: np.zeros((2, 0), np.uint8),
+            {},
+            mw.InvalidArgumentError,
+            "the buffer has no pixels (the width is 0)",
+            id="no-width",
+        ),
+        pytest.param(
+            lambda: huge((2**32, 0)),
+            {},
+            mw.LimitExceededError,
+            "the buffer is too large (the height is 4294967296)",
+            id="too-high",
+        ),
+        pytest.param(
+            lambda: huge((1, 2**32)),
+            {},
+            mw.LimitExceededError,
+            "the buffer is too large (the width is 4294967296)",
+            id="too-wide",
+        ),
+    ],
+)
+def test_arrays_are_checked_in_order(
+    make: object, kwargs: dict[str, object], error: type[Exception], message: str
+) -> None:
+    """An array reports the first of its errors, with copy=False too.
+
+    The checks run in this order: the element type, the dimensions, the size
+    arguments, the sample type, the channels and layout, the height and the width.
+    """
+    data = make()  # type: ignore[operator]
+    with pytest.raises(error, match=exactly(message)):
+        mw.Image.from_buffer(data, **kwargs)
+    with pytest.raises(error, match=exactly(message)):
+        mw.Image.from_buffer(data, copy=False, **kwargs)
+
+
+def test_copy_false_reports_the_first_reason() -> None:
+    """copy=False reports the first reason why it cannot share a buffer.
+
+    A wrong buffer comes first, then contents that may change, then strides or an
+    alignment that need a copy.
+    """
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("a 1-D buffer needs layout, width and height"),
+    ):
+        mw.Image.from_buffer(bytearray(RAW), copy=False)
+    reversed_rows = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)[::-1]
+    with pytest.raises(
+        mw.InvalidArgumentError, match=exactly(MUTABLE.format("numpy.ndarray"))
+    ):
+        mw.Image.from_buffer(reversed_rows, copy=False)
+    rgb = {"layout": "rgb", "width": 16, "height": 16}
+    for data, name in (
+        (bytearray(RAW), "bytearray"),
+        (memoryview(bytearray(RAW)), "memoryview"),
+        (memoryview(bytearray(RAW)).toreadonly(), "memoryview"),
+    ):
+        with pytest.raises(
+            mw.InvalidArgumentError, match=exactly(MUTABLE.format(name))
+        ):
+            mw.Image.from_buffer(data, copy=False, **rgb)
+    odd = odd_view(8)
+    for view, kwargs in (
+        (odd, {"layout": "gray", "width": 2, "height": 2, "sample_type": "u16"}),
+        (odd.cast("H", (2, 2)), {}),
+    ):
+        with pytest.raises(mw.InvalidArgumentError, match=exactly(NEEDS_COPY)):
+            mw.Image.from_buffer(view, copy=False, **kwargs)
+        img = mw.Image.from_buffer(view, **kwargs)
+        assert (img.sample_type, img.to_bytes()) == ("u16", odd.tobytes())
+        assert not shares(img, odd)
+
+
+def test_only_inputs_that_cannot_change_are_shared(rgb: mw.Image) -> None:
+    """Only bytes, read-only views of bytes and images are shared.
+
+    Subclasses of bytes and read-only views of mutable buffers are copied.
+    """
+    view = memoryview(memoryview(RAW)).cast("B", (16, 16, 3))
+    assert shares(mw.Image.from_buffer(view, copy=False), RAW)
+    image_view = mw.Image.from_buffer(memoryview(rgb), copy=False)
+    assert np.shares_memory(np.asarray(image_view), np.asarray(rgb))
+    sub = Raw(RAW)
+    for data, name in (
+        (sub, f"{Raw.__module__}.{Raw.__qualname__}"),
+        (memoryview(sub), "memoryview"),
+    ):
+        img = mw.Image.from_buffer(data, layout="rgb", width=16, height=16)
+        assert img.to_bytes() == RAW
+        assert not shares(img, sub)
+        with pytest.raises(
+            mw.InvalidArgumentError, match=exactly(MUTABLE.format(name))
+        ):
+            mw.Image.from_buffer(data, layout="rgb", width=16, height=16, copy=False)
+    pixels = bytearray(RAW)
+    copied = mw.Image.from_buffer(
+        memoryview(pixels).toreadonly(), layout="rgb", width=16, height=16
+    )
+    pixels[0] = 99
+    assert copied.to_bytes() == RAW
+
+
+def test_images_keep_their_own_size_and_sample_type(rgb: mw.Image) -> None:
+    """Image.from_buffer of an image takes only layout (and an equal sample_type)."""
+    for kwargs in ({"width": 2}, {"stride": 3, "sample_type": "u16"}):
+        with pytest.raises(
+            mw.InvalidArgumentError,
+            match=exactly("width, height and stride are only for 1-D buffers"),
+        ):
+            mw.Image.from_buffer(rgb, **kwargs)
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("sample_type u16 does not match the image's sample type u8"),
+    ):
+        mw.Image.from_buffer(rgb, sample_type="u16")
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("cannot relabel rgb as rgba: channel counts differ"),
+    ):
+        mw.Image.from_buffer(rgb, layout="rgba")
+    same = mw.Image.from_buffer(rgb, sample_type="u8", copy=False)
+    assert np.shares_memory(np.asarray(same), np.asarray(rgb))
+
+
+def test_buffers_are_held_only_by_images_that_share_them() -> None:
+    """Only an image that shares a buffer holds it, until the image is freed.
+
+    A copy lets the buffer go at once, also after an error.
+    """
+    data = bytearray(RAW)
+    mw.Image.from_buffer(data, layout="rgb", width=16, height=16)
+    with pytest.raises(mw.InvalidArgumentError):
+        mw.Image.from_buffer(data, layout="rgb", width=16, height=17)
+    data.extend(b"\0")  # no export is left
+    view = memoryview(RAW)
+    img = mw.Image.from_buffer(view, layout="rgb", width=16, height=16)
+    with pytest.raises(BufferError):
+        view.release()
+    del img
+    view.release()
+
+
+def test_byte_arguments_are_contiguous_buffers(rgb: mw.Image) -> None:
+    """icc_profile and decode take any contiguous buffer, and copy mutable ones."""
+    with pytest.raises(
+        TypeError, match=exactly("icc_profile must be a bytes-like object, not str")
+    ):
+        rgb.with_icc_profile("profile")  # type: ignore[arg-type]
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("icc_profile must be a contiguous buffer"),
+    ):
+        rgb.with_icc_profile(memoryview(b"profile")[::2])
+    with pytest.raises(
+        mw.InvalidArgumentError, match=exactly("bytes must be a contiguous buffer")
+    ):
+        mw.decode(memoryview(b"profile")[::2])
+    profile = bytearray(b"profile")
+    img = rgb.with_icc_profile(profile)
+    profile[0] = ord("P")
+    assert img.icc_profile == b"profile"
+    assert rgb.with_icc_profile(b"").icc_profile == b""
+    assert img.with_icc_profile(None).icc_profile is None
+
+
 # NumPy views -------------------------------------------------------------------------
 
 
@@ -281,6 +789,364 @@ def test_pillow_icc_profile() -> None:
     assert img.to_pil().info["icc_profile"] == b"profile"
 
 
+@pytest.mark.parametrize(
+    ("mode", "layout", "sample_type", "premultiplied", "back"),
+    [
+        ("L", "gray", "u8", False, "L"),
+        ("LA", "graya", "u8", False, "LA"),
+        ("La", "graya", "u8", True, "La"),
+        ("RGB", "rgb", "u8", False, "RGB"),
+        ("RGBA", "rgba", "u8", False, "RGBA"),
+        ("RGBa", "rgba", "u8", True, "RGBa"),
+        ("I;16", "gray", "u16", False, "I;16"),
+        ("I;16L", "gray", "u16", False, "I;16"),
+        ("I;16B", "gray", "u16", False, "I;16"),
+        ("I;16N", "gray", "u16", False, "I;16"),
+        ("F", "gray", "f32", False, "F"),
+    ],
+)
+def test_pillow_modes_that_are_read_directly(
+    mode: str, layout: str, sample_type: str, premultiplied: bool, back: str
+) -> None:
+    """These modes keep their samples both ways.
+
+    16-bit modes of any byte order come back as I;16.
+    """
+    if sample_type == "f32":
+        raw = np.array([0.5, -1.25, 3.0, 1e-3, 7.0, 0.0], np.float32).tobytes()
+    else:
+        channels = {"gray": 1, "graya": 2, "rgb": 3, "rgba": 4}[layout]
+        size = 2 if sample_type == "u16" else 1
+        raw = bytes((i * 37 + 11) % 256 for i in range(3 * 2 * channels * size))
+    pil = PILImage.frombytes(mode, (3, 2), raw)
+    img = mw.Image.from_pil(pil)
+    assert (img.layout, img.sample_type, img.premultiplied) == (
+        layout,
+        sample_type,
+        premultiplied,
+    )
+    assert np.asarray(img).tolist() == np.asarray(pil).tolist()
+    again = img.to_pil()
+    assert (again.mode, again.size) == (back, (3, 2))
+    assert np.asarray(again).tolist() == np.asarray(pil).tolist()
+
+
+def test_pillow_modes_that_are_converted_first() -> None:
+    """1, P, PA and RGBX are converted with Pillow first.
+
+    P gets alpha only with transparency in info; other modes ignore transparency.
+    """
+    rng = np.random.default_rng(2)
+    rgba = PILImage.fromarray(rng.integers(0, 255, (2, 3, 4), dtype=np.uint8))
+    for mode, target, layout in (
+        ("1", "L", "gray"),
+        ("P", "RGB", "rgb"),
+        ("PA", "RGBA", "rgba"),
+        ("RGBX", "RGB", "rgb"),
+    ):
+        pil = rgba.convert(mode)
+        img = mw.Image.from_pil(pil)
+        assert (img.layout, img.sample_type, img.premultiplied) == (layout, "u8", False)
+        assert img.to_bytes() == pil.convert(target).tobytes()
+    palette = PILImage.new("P", (3, 2))
+    palette.putpalette([0, 0, 0, 255, 0, 0] + [0] * (256 * 3 - 6))
+    palette.putpixel((1, 0), 1)
+    palette.info["transparency"] = 0
+    img = mw.Image.from_pil(palette)
+    assert (img.layout, img.to_bytes()) == ("rgba", palette.convert("RGBA").tobytes())
+    for mode, transparency, layout in (
+        ("L", 0, "gray"),
+        ("LA", 0, "graya"),
+        ("RGB", (0, 0, 0), "rgb"),
+        ("RGBA", (0, 0, 0), "rgba"),
+    ):
+        pil = PILImage.new(mode, (3, 2))
+        pil.info["transparency"] = transparency
+        assert mw.Image.from_pil(pil).layout == layout
+
+
+@pytest.mark.parametrize("mode", ["CMYK", "YCbCr", "I", "LAB", "HSV"])
+def test_pillow_modes_that_are_refused(mode: str) -> None:
+    """Modes that miwake has no layout for must be converted by the caller."""
+    message = (
+        f'Pillow mode "{mode}" is not supported; convert it first '
+        '(for example im.convert("RGB"))'
+    )
+    with pytest.raises(mw.UnsupportedFormatError, match=exactly(message)):
+        mw.Image.from_pil(PILImage.new(mode, (3, 2)))
+
+
+def test_pillow_icc_profile_is_non_empty_bytes() -> None:
+    """Only a non-empty bytes object in info is taken as the ICC profile.
+
+    to_pil adds no profile when the image has none.
+    """
+    for icc in (b"", "profile", None, bytearray(b"profile")):
+        pil = PILImage.new("RGB", (3, 2))
+        pil.info["icc_profile"] = icc
+        assert mw.Image.from_pil(pil).icc_profile is None
+    plain = mw.Image.from_pil(PILImage.new("RGB", (3, 2)))
+    assert "icc_profile" not in plain.to_pil().info
+
+
+@pytest.mark.parametrize(
+    ("layout", "premultiplied", "mode", "order"),
+    [
+        ("gray", False, "L", [0]),
+        ("gray", True, "L", [0]),
+        ("graya", False, "LA", [0, 1]),
+        ("graya", True, "La", [0, 1]),
+        ("rgb", False, "RGB", [0, 1, 2]),
+        ("rgb", True, "RGB", [0, 1, 2]),
+        ("rgba", False, "RGBA", [0, 1, 2, 3]),
+        ("rgba", True, "RGBa", [0, 1, 2, 3]),
+        ("bgr", False, "RGB", [2, 1, 0]),
+        ("bgr", True, "RGB", [2, 1, 0]),
+        ("bgra", False, "RGBA", [2, 1, 0, 3]),
+        ("bgra", True, "RGBa", [2, 1, 0, 3]),
+    ],
+)
+def test_to_pil_modes_of_u8_images(
+    layout: str, premultiplied: bool, mode: str, order: list[int]
+) -> None:
+    """u8 images get the Pillow mode of their layout.
+
+    BGR is reordered to RGB, and only images with alpha use the premultiplied modes.
+    """
+    array = (np.arange(2 * 3 * len(order)).reshape(2, 3, len(order)) * 7 + 1).astype(
+        np.uint8
+    )
+    data = array[:, :, 0] if layout == "gray" else array
+    img = mw.Image.from_buffer(data, layout=layout).with_premultiplied(premultiplied)
+    pil = img.to_pil()
+    assert (pil.mode, pil.size) == (mode, (3, 2))
+    assert pil.tobytes() == array[:, :, order].tobytes()
+
+
+def test_to_pil_of_u16_and_f32_images() -> None:
+    """Only gray u16 and f32 images have a Pillow mode (I;16 and F)."""
+    u16 = np.arange(6, dtype=np.uint16).reshape(2, 3) * 4000 + 1
+    f32 = np.array([[0.5, -1.25, 3.0], [1e-3, 7.0, 0.0]], np.float32)
+    for premultiplied in (False, True):
+        pil = mw.Image.from_buffer(u16).with_premultiplied(premultiplied).to_pil()
+        assert (pil.mode, pil.tobytes()) == ("I;16", u16.astype("<u2").tobytes())
+        pil = mw.Image.from_buffer(f32).with_premultiplied(premultiplied).to_pil()
+        assert (pil.mode, np.asarray(pil).tolist()) == ("F", f32.tolist())
+    for sample_type, dtype in (("u16", np.uint16), ("f32", np.float32)):
+        for layout, channels in (
+            ("graya", 2),
+            ("rgb", 3),
+            ("rgba", 4),
+            ("bgr", 3),
+            ("bgra", 4),
+        ):
+            img = mw.Image.from_buffer(np.zeros((2, 3, channels), dtype), layout=layout)
+            message = (
+                f"Pillow has no mode for {layout} {sample_type} images; "
+                'convert with depth(type="u8") first'
+            )
+            with pytest.raises(mw.UnsupportedFormatError, match=exactly(message)):
+                img.to_pil()
+
+
+def test_to_pil_of_a_view(rgb: mw.Image) -> None:
+    """A crop with padded rows gives a Pillow image of its own pixels."""
+    part = rgb.crop(x=3, y=2, width=5, height=4)
+    pil = part.to_pil()
+    assert (pil.mode, pil.size, pil.tobytes()) == ("RGB", (5, 4), part.to_bytes())
+    bgr = mw.Image.from_buffer(part, layout="bgr").to_pil()
+    assert bgr.tobytes() == np.asarray(part)[:, :, ::-1].tobytes()
+
+
+class Info(dict):
+    """The info of FakePillow, which logs the keys that are looked up."""
+
+    def __init__(self, log: list[str], owner: str, items: dict[str, object]) -> None:
+        """Make the info of an image.
+
+        Args:
+            log: List to append the lookups to.
+            owner: Name of the image in the log.
+            items: The entries.
+
+        """
+        super().__init__(items)
+        self.log = log
+        self.owner = owner
+
+    def __contains__(self, key: object) -> bool:
+        """Log `key in info`.
+
+        Returns:
+            Whether the key is in the info.
+
+        """
+        self.log.append(f"{key} in {self.owner}.info")
+        return super().__contains__(key)
+
+    def __getitem__(self, key: str) -> object:
+        """Log `info[key]`.
+
+        Returns:
+            The value of the key.
+
+        """
+        self.log.append(f"{self.owner}.info[{key!r}]")
+        return super().__getitem__(key)
+
+
+class FakePillow:
+    """An object with the attributes from_pil reads, which logs every access."""
+
+    def __init__(
+        self,
+        log: list[str],
+        name: str,
+        mode: str,
+        info: dict[str, object],
+        data: object = b"\x01\x02",
+        converted: FakePillow | None = None,
+    ) -> None:
+        """Make a 2x1 image.
+
+        Args:
+            log: List to append the accesses to.
+            name: Name of the image in the log.
+            mode: The Pillow mode.
+            info: Entries of the info dict.
+            data: What tobytes returns.
+            converted: What convert returns.
+
+        """
+        self.log = log
+        self.name = name
+        self._mode = mode
+        self._info = Info(log, name, info)
+        self.data = data
+        self.converted = converted
+
+    @property
+    def mode(self) -> str:
+        """The Pillow mode."""
+        self.log.append(f"{self.name}.mode")
+        return self._mode
+
+    @property
+    def info(self) -> Info:
+        """The info dict."""
+        self.log.append(f"{self.name}.info")
+        return self._info
+
+    @property
+    def size(self) -> tuple[int, int]:
+        """The size, always 2x1."""
+        self.log.append(f"{self.name}.size")
+        return (2, 1)
+
+    def tobytes(self) -> object:
+        """The samples.
+
+        Returns:
+            The data given to the constructor.
+
+        """
+        self.log.append(f"{self.name}.tobytes()")
+        return self.data
+
+    def convert(self, mode: str) -> FakePillow | None:
+        """Convert to another mode.
+
+        Returns:
+            The image given to the constructor as converted.
+
+        """
+        self.log.append(f"{self.name}.convert({mode!r})")
+        return self.converted
+
+
+def test_from_pil_reads_the_attributes_in_order() -> None:
+    """from_pil reads the attributes of a Pillow image in a fixed order.
+
+    It reads the mode and info, converts when needed, reads the size and bytes of the
+    converted image, and takes the ICC profile from the original image.
+    """
+    log: list[str] = []
+    rgba = FakePillow(log, "rgba", "RGBA", {"icc_profile": b"rgba"}, bytes(8))
+    p = FakePillow(
+        log, "p", "P", {"transparency": 0, "icc_profile": b"p"}, converted=rgba
+    )
+    img = mw.Image.from_pil(p)
+    assert (img.layout, img.to_bytes(), img.icc_profile) == ("rgba", bytes(8), b"p")
+    assert log == [
+        "p.mode",
+        "p.info",
+        "transparency in p.info",
+        "p.convert('RGBA')",
+        "rgba.size",
+        "rgba.tobytes()",
+        "p.info['icc_profile']",
+    ]
+    log.clear()
+    img = mw.Image.from_pil(FakePillow(log, "l", "L", {}, bytearray(b"\x05\x06")))
+    assert (img.layout, img.to_bytes(), img.icc_profile) == ("gray", b"\x05\x06", None)
+    assert log == [
+        "l.mode",
+        "l.info",
+        "transparency in l.info",
+        "l.size",
+        "l.tobytes()",
+        "l.info['icc_profile']",
+    ]
+    log.clear()
+    with pytest.raises(mw.UnsupportedFormatError, match='"CMYK"'):
+        mw.Image.from_pil(FakePillow(log, "cmyk", "CMYK", {}))
+    assert log == ["cmyk.mode", "cmyk.info", "transparency in cmyk.info"]
+    swapped = "I;16B" if sys.byteorder == "little" else "I;16L"
+    with pytest.raises(
+        mw.InvalidArgumentError, match=exactly("the Pillow image has too few bytes")
+    ):
+        mw.Image.from_pil(FakePillow(log, "u16", swapped, {}, b"\x01"))
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("a buffer of 1 bytes is too small for a 2x1 u8 gray image"),
+    ):
+        mw.Image.from_pil(FakePillow(log, "l", "L", {}, b"\x01"))
+
+
+def test_to_pil_imports_pillow_when_first_used() -> None:
+    """to_pil imports PIL.Image when it is first used, and keeps the module.
+
+    Without Pillow it raises ImportError.
+    """
+    code = textwrap.dedent(
+        """
+        import sys
+        sys.modules["PIL.Image"] = None
+        import miwake as mw
+        img = mw.Image.from_buffer(bytes(1), layout="gray", width=1, height=1)
+        try:
+            img.to_pil()
+        except ImportError as e:
+            print(type(e).__name__, "|", e, "|", type(e.__cause__).__name__)
+        del sys.modules["PIL.Image"]
+        print(img.to_pil().mode)
+        sys.modules["PIL.Image"] = None
+        print(img.to_pil().mode)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.splitlines() == [
+        (
+            "ImportError | Image.to_pil needs Pillow (pip install pillow) "
+            "| ModuleNotFoundError"
+        ),
+        "L",
+        "L",
+    ]
+
+
 # Files -------------------------------------------------------------------------------
 
 
@@ -355,6 +1221,58 @@ def test_pickle_keeps_everything(fixture: str, request: pytest.FixtureRequest) -
     assert _miwake._image_from_state.__module__ == "miwake._miwake"
     f32 = img.depth("f32")
     assert pickle.loads(pickle.dumps(f32)).same_pixels(f32)
+
+
+def test_pickled_state_is_checked_in_order(rgb: mw.Image) -> None:
+    """The state of a pickled image is checked from the layout to the ICC profile.
+
+    It shares its bytes and keeps an empty ICC profile.
+    """
+    assert pickle.loads(pickle.dumps(rgb)).icc_profile is None
+    data = b"ab"
+    state: list[object] = [2, 1, "gray", "u8", "srgb", False, None, data]
+    img = _miwake._image_from_state(*state)
+    assert (img.layout, img.width, img.height, img.icc_profile) == ("gray", 2, 1, None)
+    assert shares(img, data)
+    empty = _miwake._image_from_state(*state[:6], b"", data)
+    assert empty.icc_profile == b""
+    # wrong values are set from the last one checked to the first
+    for index, value, error, message in (
+        (6, "nope", TypeError, "icc_profile must be a bytes-like object, not str"),
+        (5, "nope", TypeError, "premultiplied must be a bool, not str"),
+        (
+            4,
+            "nope",
+            mw.InvalidArgumentError,
+            'color_space must be one of "srgb", "linear", "unknown" (got "nope")',
+        ),
+        (
+            7,
+            b"a",
+            mw.InvalidArgumentError,
+            "a buffer of 1 bytes is too small for a 2x1 u8 gray image",
+        ),
+        (
+            3,
+            "u9",
+            mw.InvalidArgumentError,
+            'sample_type must be one of "u8", "u16", "f32" (got "u9")',
+        ),
+        (1, "nope", TypeError, "height must be an int, not str"),
+        (0, "nope", TypeError, "width must be an int, not str"),
+        (
+            2,
+            "nope",
+            mw.InvalidArgumentError,
+            (
+                'layout must be one of "gray", "graya", "rgb", "rgba", "bgr", "bgra" '
+                '(got "nope")'
+            ),
+        ),
+    ):
+        state[index] = value
+        with pytest.raises(error, match=exactly(message)):
+            _miwake._image_from_state(*state)
 
 
 def test_pickle_of_the_value_classes() -> None:

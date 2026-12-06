@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import re
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,19 @@ import numpy as np
 import pytest
 
 IMAGES = Path(__file__).resolve().parents[3] / "conformance" / "images"
+
+
+def exactly(message: str) -> str:
+    """Make a pattern that matches the whole message of an exception.
+
+    Args:
+        message: The message.
+
+    Returns:
+        A pattern for pytest.raises(match=...).
+
+    """
+    return f"^{re.escape(message)}$"
 
 
 def test_the_example_of_the_documentation(tmp_path: Path) -> None:
@@ -153,6 +167,72 @@ def test_borrowed_buffers_are_released_after_the_call(icon_a: mw.Image) -> None:
     assert len(matcher.find_all(array)) == 2
     del array
     data.extend(b"\0")  # no export is left after the call
+
+
+def test_buffers_are_released_after_failed_searches(
+    screen: mw.Image, icon_a: mw.Image
+) -> None:
+    """A copied or a shared buffer is let go after the call, also when it fails."""
+    matcher = mw.Matcher([icon_a])
+    data = bytearray(np.array(screen).tobytes())
+    array = np.frombuffer(data, np.uint8).reshape(64, 96, 3)
+    assert matcher.find(array) is not None
+    for search in (matcher.find, matcher.find_all):
+        with pytest.raises(mw.TimeLimitError, match=exactly("time limit exceeded")):
+            search(array, deadline=0)
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("template of 12x10 is larger than the search area of 5x5"),
+    ):
+        matcher.find(array[:5, :5])
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("layout rgba needs 4 channels, but the buffer has 3"),
+    ):
+        matcher.find_all(array, layout="rgba")
+    del array
+    data.extend(b"\0")  # no export is left after the calls
+    view = memoryview(np.array(screen).tobytes()).cast("B", (64, 96, 3))
+    assert matcher.find(view) is not None
+    assert len(matcher.find_all(view)) == 2
+    for search in (matcher.find, matcher.find_all):
+        with pytest.raises(mw.TimeLimitError):
+            search(view, deadline=0)
+    with pytest.raises(mw.InvalidArgumentError):
+        matcher.find(view, layout="rgba")
+    view.release()
+
+
+def test_the_layout_is_checked_before_the_image(
+    screen: mw.Image, icon_a: mw.Image
+) -> None:
+    """The layout is read before the image, and only buffers take a layout."""
+    matcher = mw.Matcher([icon_a])
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly(
+            'layout must be one of "gray", "graya", "rgb", "rgba", "bgr", "bgra" '
+            '(got "xyz")'
+        ),
+    ):
+        matcher.find(object(), layout="xyz")
+    with pytest.raises(
+        TypeError,
+        match=exactly(
+            "image must be a buffer (bytes, bytearray, memoryview, numpy.ndarray, "
+            "...), not str"
+        ),
+    ):
+        matcher.find_all("text")
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly(
+            "layout is for buffers; image is a miwake.Image of layout rgb "
+            "(use relabel() to read it as bgr)"
+        ),
+    ):
+        matcher.find(screen, layout="bgr")
+    assert matcher.find(screen, layout="rgb") == matcher.find(screen)
 
 
 def test_deadline(screen: mw.Image, icon_a: mw.Image) -> None:
