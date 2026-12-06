@@ -1319,7 +1319,7 @@ mod tests {
 
     use super::*;
     use crate::color;
-    use crate::testutil::{self, bytes, every_pixel_is, noise_u8, values_f32, values_u16};
+    use crate::testutil::{self, bytes, every_pixel_is, gray_u8, noise_u8};
 
     const FILTERS: [Filter; 6] = [
         Filter::Nearest,
@@ -1329,10 +1329,6 @@ mod tests {
         Filter::Mitchell,
         Filter::Lanczos3,
     ];
-
-    fn gray(w: u32, h: u32, values: &[u8]) -> Image {
-        Image::from_packed(w, h, PixelFormat::new(SampleType::U8, Layout::Gray), values).unwrap()
-    }
 
     fn size(w: Option<u32>, h: Option<u32>, fit: Fit) -> ResizeOptions {
         ResizeOptions::new(TargetSize::from_sides(w, h).unwrap()).with_fit(fit)
@@ -1355,7 +1351,7 @@ mod tests {
             assert!(out.same_pixels(&img), "{filter:?}");
         }
         // 片方の軸だけ大きさが変わるときも、変わらない軸はぼかさない
-        let col = gray(1, 4, &[0, 255, 0, 255]);
+        let col = gray_u8(1, 4, &[0, 255, 0, 255]);
         let wide = resize_exact(&col, 3, 4, Filter::Mitchell).unwrap();
         assert_eq!(
             bytes(&wide),
@@ -1365,7 +1361,7 @@ mod tests {
 
     #[test]
     fn small_exact_values() {
-        let row = gray(4, 1, &[10, 20, 30, 41]);
+        let row = gray_u8(4, 1, &[10, 20, 30, 41]);
         assert_eq!(
             bytes(&resize_exact(&row, 2, 1, Filter::Box).unwrap()),
             [15, 36]
@@ -1374,7 +1370,7 @@ mod tests {
             bytes(&resize_exact(&row, 2, 1, Filter::Nearest).unwrap()),
             [20, 41]
         );
-        let two = gray(2, 1, &[0, 100]);
+        let two = gray_u8(2, 1, &[0, 100]);
         assert_eq!(
             bytes(&resize_exact(&two, 4, 1, Filter::Bilinear).unwrap()),
             [0, 25, 75, 100]
@@ -1384,17 +1380,17 @@ mod tests {
             [0, 0, 100, 100]
         );
         // 縦も同じ
-        let col = gray(1, 2, &[0, 100]);
+        let col = gray_u8(1, 2, &[0, 100]);
         assert_eq!(
             bytes(&resize_exact(&col, 1, 4, Filter::Bilinear).unwrap()),
             [0, 25, 75, 100]
         );
         // 2x2 の箱の平均 (縦横の 2 回で丸めは最後だけ)
-        let sq = gray(2, 2, &[0, 1, 1, 1]);
+        let sq = gray_u8(2, 2, &[0, 1, 1, 1]);
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [1]);
-        let sq = gray(2, 2, &[0, 0, 1, 1]);
+        let sq = gray_u8(2, 2, &[0, 0, 1, 1]);
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [1]);
-        let sq = gray(2, 2, &[0, 0, 0, 1]);
+        let sq = gray_u8(2, 2, &[0, 0, 0, 1]);
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [0]);
     }
 
@@ -1523,20 +1519,23 @@ mod tests {
             }
         }
         // Lanczos3 の縮小: u16、半透明のアルファ付き、f32
-        let u = testutil::from_fn_u16(203, 101, Layout::Gray, |_, _, _| 40_000);
+        let u = testutil::from_fn::<u16>(203, 101, Layout::Gray, |_, _, _| 40_000);
         assert!(
-            values_u16(&resize_exact(&u, 50, 25, Filter::Lanczos3).unwrap())
+            testutil::values::<u16>(&resize_exact(&u, 50, 25, Filter::Lanczos3).unwrap())
                 .iter()
                 .all(|&v| v == 40_000)
         );
         let a = Image::from_fn_u8(64, 48, Layout::Rgba, |_, _, c| [100, 50, 7, 3][c]).unwrap();
         let out = resize_exact(&a, 13, 7, Filter::Lanczos3).unwrap();
         assert!(every_pixel_is(&bytes(&out), &[100, 50, 7, 3]));
-        let a16 = testutil::from_fn_u16(40, 30, Layout::Bgra, |_, _, c| [1, 65535, 30000, 2][c]);
+        let a16 = testutil::from_fn::<u16>(40, 30, Layout::Bgra, |_, _, c| [1, 65535, 30000, 2][c]);
         let out = resize_exact(&a16, 9, 31, Filter::Lanczos3).unwrap();
-        assert!(every_pixel_is(&values_u16(&out), &[1, 65535, 30000, 2]));
-        let f = testutil::from_fn_f32(64, 64, Layout::GrayA, |_, _, c| [0.3, 0.5][c]);
-        let out = values_f32(&resize_exact(&f, 10, 10, Filter::Lanczos3).unwrap());
+        assert!(every_pixel_is(
+            &testutil::values::<u16>(&out),
+            &[1, 65535, 30000, 2]
+        ));
+        let f = testutil::from_fn::<f32>(64, 64, Layout::GrayA, |_, _, c| [0.3, 0.5][c]);
+        let out = testutil::values::<f32>(&resize_exact(&f, 10, 10, Filter::Lanczos3).unwrap());
         let near = |v: f32, want: f32| (v - want).abs() < 1e-6;
         assert!(
             out.as_chunks::<2>()
@@ -1563,9 +1562,9 @@ mod tests {
         // 先頭の画素だけが残る
         let mut values = vec![0u8; 65536];
         values[0] = 255;
-        let row = gray(65536, 1, &values);
+        let row = gray_u8(65536, 1, &values);
         assert_eq!(bytes(&resize_exact(&row, 1, 1, Filter::Box).unwrap()), [0]);
-        let flat = gray(65536, 1, &vec![200; 65536]);
+        let flat = gray_u8(65536, 1, &vec![200; 65536]);
         assert_eq!(
             bytes(&resize_exact(&flat, 1, 1, Filter::Box).unwrap()),
             [200]
@@ -1573,23 +1572,23 @@ mod tests {
         // 箱で 1000 分の 1: 重みの偏りが無ければ、1 画素の 255 は平均に 0.255 しか効かない
         let mut values = vec![0u8; 1000];
         values[0] = 255;
-        let row = gray(1000, 1, &values);
+        let row = gray_u8(1000, 1, &values);
         assert_eq!(bytes(&resize_exact(&row, 1, 1, Filter::Box).unwrap()), [0]);
     }
 
     #[test]
     fn cover_with_a_huge_virtual_size() {
         // 131072x1 を 1x65536 で覆うと、仮想の幅は 2^33 (u32 に収まらない)。中央の列は 65535
-        let img = testutil::from_fn_u16(131072, 1, Layout::Gray, |x, _, _| x as u16);
+        let img = testutil::from_fn::<u16>(131072, 1, Layout::Gray, |x, _, _| x as u16);
         let opts = ResizeOptions::size(1, 65536)
             .unwrap()
             .with_fit(Fit::Cover)
             .with_filter(Filter::Nearest);
         let out = resize(&img, &opts).unwrap();
         assert_eq!((out.width(), out.height()), (1, 65536));
-        assert!(values_u16(&out).iter().all(|&v| v == 65535));
+        assert!(testutil::values::<u16>(&out).iter().all(|&v| v == 65535));
         // 片方だけ指定して u32 に収まらない大きさになるならエラー
-        let tall = gray(1, 2, &[0, 0]);
+        let tall = gray_u8(1, 2, &[0, 0]);
         assert!(resize(&tall, &size(Some(u32::MAX), None, Fit::Stretch)).is_err());
     }
 
@@ -1618,8 +1617,11 @@ mod tests {
             .with_filter(Filter::Box)
             .with_linear(true);
         // リニアでもアルファは生の値で平均するので、ちょうど半分は切り上がる
-        let u = testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| [65535, x as u16][c]);
-        assert_eq!(values_u16(&resize(&u, &lin).unwrap()), [65535, 1]);
+        let u = testutil::from_fn::<u16>(2, 1, Layout::GrayA, |x, _, c| [65535, x as u16][c]);
+        assert_eq!(
+            testutil::values::<u16>(&resize(&u, &lin).unwrap()),
+            [65535, 1]
+        );
         // 乗算済みをリニアにするときは、アルファで割ってから 1 回だけ丸める
         let pm = Image::from_fn_u8(2, 1, Layout::GrayA, |x, _, c| {
             [[8, 11], [9, 11]][x as usize][c]
@@ -1629,16 +1631,16 @@ mod tests {
         assert_eq!(bytes(&resize(&pm, &lin).unwrap()), [9, 11]);
         // f32 に書くとアルファが 0 になる画素は、色も 0
         let tiny = f32::from_bits(1);
-        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+        let f = testutil::from_fn::<f32>(2, 1, Layout::GrayA, |x, _, c| {
             [[1.0, tiny], [0.0, 0.0]][x as usize][c]
         });
-        let out = values_f32(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
+        let out = testutil::values::<f32>(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
         assert_eq!(out, [0.0, 0.0]);
         // 透明な画素の NaN は混ぜない
-        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+        let f = testutil::from_fn::<f32>(2, 1, Layout::GrayA, |x, _, c| {
             [[f32::NAN, 0.0], [1.0, 1.0]][x as usize][c]
         });
-        let out = values_f32(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
+        let out = testutil::values::<f32>(&resize_exact(&f, 1, 1, Filter::Box).unwrap());
         assert_eq!(out, [1.0, 0.5]);
     }
 
@@ -1674,7 +1676,7 @@ mod tests {
 
     #[test]
     fn linear_light_averages() {
-        let img = gray(2, 1, &[0, 255]);
+        let img = gray_u8(2, 1, &[0, 255]);
         assert_eq!(
             bytes(&resize_exact(&img, 1, 1, Filter::Box).unwrap()),
             [128]
@@ -1687,11 +1689,11 @@ mod tests {
         // リニアの印がある画像は、そのまま平均する
         let marked = img.with_color_space(ColorSpace::Linear);
         assert_eq!(bytes(&resize(&marked, &lin).unwrap()), [128]);
-        let u = testutil::from_fn_u16(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
-        let v = values_u16(&resize(&u, &lin).unwrap())[0];
+        let u = testutil::from_fn::<u16>(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
+        let v = testutil::values::<u16>(&resize(&u, &lin).unwrap())[0];
         assert_eq!(v, pixel::quantize(pixel::linear_to_srgb(0.5), 65535) as u16);
-        let f = testutil::from_fn_f32(2, 1, Layout::Gray, |x, _, _| x as f32);
-        let v = values_f32(&resize(&f, &lin).unwrap())[0];
+        let f = testutil::from_fn::<f32>(2, 1, Layout::Gray, |x, _, _| x as f32);
+        let v = testutil::values::<f32>(&resize(&f, &lin).unwrap())[0];
         assert!((v as f64 - pixel::linear_to_srgb(0.5)).abs() < 1e-6);
         // 乗算済みの画像は、非乗算に戻してから計算する
         let pm = color::premultiply(

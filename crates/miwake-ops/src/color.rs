@@ -228,35 +228,47 @@ pub fn premultiply(img: &Image) -> Result<Image> {
     let mut format = img.format();
     format.premultiplied = true;
     let mut buf = ImageBuf::new_like_format(img, format)?;
-    let n = img.channels();
     match img.sample_type() {
-        SampleType::U8 => premultiply_rows::<u8>(img, &mut buf, n, alpha),
-        SampleType::U16 => premultiply_rows::<u16>(img, &mut buf, n, alpha),
-        SampleType::F32 => pixel::map_rows::<f32, f32, _>(img, &mut buf, |s, d| {
-            for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(n)) {
-                let a = p[alpha];
-                for c in 0..n {
-                    o[c] = if c == alpha { a } else { p[c] * a };
-                }
-            }
-        }),
+        SampleType::U8 => scale_by_alpha(img, &mut buf, alpha, times_alpha::<u8>),
+        SampleType::U16 => scale_by_alpha(img, &mut buf, alpha, times_alpha::<u16>),
+        SampleType::F32 => scale_by_alpha(img, &mut buf, alpha, |c: f32, a: f32| c * a),
     }
     Ok(buf.into_image().inherit_metadata(img))
 }
 
-fn premultiply_rows<T: IntSample>(img: &Image, buf: &mut ImageBuf, n: usize, alpha: usize) {
+/// 各画素の、アルファ以外のチャネルを `op(色, アルファ)` で写す。アルファはそのまま写す。
+/// `alpha` はアルファのチャネルの番号。
+fn scale_by_alpha<T: Sample>(
+    img: &Image,
+    buf: &mut ImageBuf,
+    alpha: usize,
+    op: impl Fn(T, T) -> T + Sync,
+) {
+    let n = img.channels();
     pixel::map_rows::<T, T, _>(img, buf, |s, d| {
         for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(n)) {
-            let a = p[alpha].get();
-            for c in 0..n {
-                o[c] = if c == alpha {
-                    p[c]
-                } else {
-                    T::from_u32(pixel::premultiply_int(p[c].get(), a, T::MAX))
-                };
+            let a = p[alpha];
+            // アルファの前と後ろのチャネルを、画素の中で分岐せずに写す
+            let (before, rest) = o.split_at_mut(alpha);
+            for (o, &v) in before.iter_mut().zip(p) {
+                *o = op(v, a);
+            }
+            rest[0] = a;
+            for (o, &v) in rest[1..].iter_mut().zip(&p[alpha + 1..]) {
+                *o = op(v, a);
             }
         }
     });
+}
+
+/// 整数の色 `c` にアルファ `a` を掛ける ([`pixel::premultiply_int`])。
+fn times_alpha<T: IntSample>(c: T, a: T) -> T {
+    T::from_u32(pixel::premultiply_int(c.get(), a.get(), T::MAX))
+}
+
+/// 整数の色 `c` をアルファ `a` で割る ([`pixel::unpremultiply_int`])。
+fn over_alpha<T: IntSample>(c: T, a: T) -> T {
+    T::from_u32(pixel::unpremultiply_int(c.get(), a.get(), T::MAX))
 }
 
 /// 乗算済みの色をアルファで割って、非乗算 (straight) に戻す。
@@ -274,41 +286,16 @@ pub fn unpremultiply(img: &Image) -> Result<Image> {
     let mut format = img.format();
     format.premultiplied = false;
     let mut buf = ImageBuf::new_like_format(img, format)?;
-    let n = img.channels();
     match img.sample_type() {
-        SampleType::U8 => unpremultiply_rows::<u8>(img, &mut buf, n, alpha),
-        SampleType::U16 => unpremultiply_rows::<u16>(img, &mut buf, n, alpha),
-        SampleType::F32 => pixel::map_rows::<f32, f32, _>(img, &mut buf, |s, d| {
-            for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(n)) {
-                let a = p[alpha];
-                for c in 0..n {
-                    o[c] = if c == alpha {
-                        a
-                    } else if a > 0.0 {
-                        p[c] / a
-                    } else {
-                        0.0
-                    };
-                }
-            }
-        }),
+        SampleType::U8 => scale_by_alpha(img, &mut buf, alpha, over_alpha::<u8>),
+        SampleType::U16 => scale_by_alpha(img, &mut buf, alpha, over_alpha::<u16>),
+        SampleType::F32 => {
+            // 0 以下と NaN のアルファでは割らない
+            let divide = |c: f32, a: f32| if a > 0.0 { c / a } else { 0.0 };
+            scale_by_alpha(img, &mut buf, alpha, divide)
+        }
     }
     Ok(buf.into_image().inherit_metadata(img))
-}
-
-fn unpremultiply_rows<T: IntSample>(img: &Image, buf: &mut ImageBuf, n: usize, alpha: usize) {
-    pixel::map_rows::<T, T, _>(img, buf, |s, d| {
-        for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(n)) {
-            let a = p[alpha].get();
-            for c in 0..n {
-                o[c] = if c == alpha {
-                    p[c]
-                } else {
-                    T::from_u32(pixel::unpremultiply_int(p[c].get(), a, T::MAX))
-                };
-            }
-        }
-    });
 }
 
 /// サンプルの型を変える。
@@ -478,7 +465,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::testutil::{self, bytes, noise_u8, values_f32, values_u16};
+    use crate::testutil::{self, bytes, noise_u8};
 
     /// 論理の (R, G, B) で指定した画素を、並び `layout` の画像にする。アルファは 200。
     fn rgb_pixels(layout: Layout, pixels: &[[u8; 3]]) -> Image {
@@ -548,16 +535,16 @@ mod tests {
 
     #[test]
     fn gray_u16_f32_and_gray_input() {
-        let img = testutil::from_fn_u16(3, 1, Layout::Bgr, |x, _, c| {
+        let img = testutil::from_fn::<u16>(3, 1, Layout::Bgr, |x, _, c| {
             if c == 2 - x as usize { 65535 } else { 0 }
         });
         // BGR で x=0 は R、x=1 は G、x=2 は B
         assert_eq!(
-            values_u16(&gray(&img, GrayWeights::Bt601).unwrap()),
+            testutil::values::<u16>(&gray(&img, GrayWeights::Bt601).unwrap()),
             [19596, 38469, 7470]
         );
-        let f = testutil::from_fn_f32(1, 1, Layout::Rgb, |_, _, c| [1.0, 0.5, 0.0][c]);
-        let g = values_f32(&gray(&f, GrayWeights::Bt601).unwrap());
+        let f = testutil::from_fn::<f32>(1, 1, Layout::Rgb, |_, _, c| [1.0, 0.5, 0.0][c]);
+        let g = testutil::values::<f32>(&gray(&f, GrayWeights::Bt601).unwrap());
         assert!((g[0] - (0.299 + 0.5 * 0.587) as f32).abs() < 1e-6);
         let g = noise_u8(4, 4, Layout::GrayA, 1);
         assert!(gray(&g, GrayWeights::Bt709).unwrap().same_pixels(&g));
@@ -651,14 +638,16 @@ mod tests {
             assert_eq!(bytes(&check(&img.unwrap())), want, "{name}");
 
             let f = pick(&OPENCV_U16, layout, 65535);
-            let img = testutil::from_fn_u16(OPENCV_U16.len() as u32, 1, layout, |x, _, c| f(x, c));
+            let img =
+                testutil::from_fn::<u16>(OPENCV_U16.len() as u32, 1, layout, |x, _, c| f(x, c));
             let want: Vec<u16> = OPENCV_U16.iter().map(|p| p.1).collect();
-            assert_eq!(values_u16(&check(&img)), want, "{name}");
+            assert_eq!(testutil::values::<u16>(&check(&img)), want, "{name}");
 
             // f32 は OpenCV が f32 で計算するので、丸めの分だけ違ってよい
             let f = pick(&OPENCV_F32, layout, 1.0);
-            let img = testutil::from_fn_f32(OPENCV_F32.len() as u32, 1, layout, |x, _, c| f(x, c));
-            for (got, (_, want)) in values_f32(&check(&img)).iter().zip(OPENCV_F32) {
+            let img =
+                testutil::from_fn::<f32>(OPENCV_F32.len() as u32, 1, layout, |x, _, c| f(x, c));
+            for (got, (_, want)) in testutil::values::<f32>(&check(&img)).iter().zip(OPENCV_F32) {
                 assert!((got - want).abs() <= 2e-7, "{name}: {got} vs {want}");
             }
         }
@@ -695,14 +684,14 @@ mod tests {
         let px = rgb_pixels(Layout::Bgra, &[[255, 0, 0]]);
         assert_eq!(bytes(&to_layout(&px, Layout::GrayA).unwrap()), [76, 200]);
         assert_eq!(bytes(&to_layout(&px, Layout::Gray).unwrap()), [76]);
-        let u = testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| 5);
+        let u = testutil::from_fn::<u16>(1, 1, Layout::Gray, |_, _, _| 5);
         assert_eq!(
-            values_u16(&to_layout(&u, Layout::Rgba).unwrap()),
+            testutil::values::<u16>(&to_layout(&u, Layout::Rgba).unwrap()),
             [5, 5, 5, 65535]
         );
-        let f = testutil::from_fn_f32(1, 1, Layout::Rgb, |_, _, c| c as f32);
+        let f = testutil::from_fn::<f32>(1, 1, Layout::Rgb, |_, _, c| c as f32);
         assert_eq!(
-            values_f32(&to_layout(&f, Layout::Bgra).unwrap()),
+            testutil::values::<f32>(&to_layout(&f, Layout::Bgra).unwrap()),
             [2.0, 1.0, 0.0, 1.0]
         );
         // 乗算済みの印は、アルファが残るときだけ残す
@@ -749,15 +738,18 @@ mod tests {
                 .unwrap()
                 .same_pixels(&opaque)
         );
-        let u16img = testutil::from_fn_u16(1, 1, Layout::GrayA, |_, _, c| [65535, 32768][c]);
-        assert_eq!(values_u16(&premultiply(&u16img).unwrap()), [32768, 32768]);
-        let f = testutil::from_fn_f32(2, 1, Layout::GrayA, |x, _, c| {
+        let u16img = testutil::from_fn::<u16>(1, 1, Layout::GrayA, |_, _, c| [65535, 32768][c]);
+        assert_eq!(
+            testutil::values::<u16>(&premultiply(&u16img).unwrap()),
+            [32768, 32768]
+        );
+        let f = testutil::from_fn::<f32>(2, 1, Layout::GrayA, |x, _, c| {
             [[0.5, 0.5], [0.3, 0.0]][x as usize][c]
         });
         let pf = premultiply(&f).unwrap();
-        assert_eq!(values_f32(&pf), [0.25, 0.5, 0.0, 0.0]);
+        assert_eq!(testutil::values::<f32>(&pf), [0.25, 0.5, 0.0, 0.0]);
         assert_eq!(
-            values_f32(&unpremultiply(&pf).unwrap()),
+            testutil::values::<f32>(&unpremultiply(&pf).unwrap()),
             [0.5, 0.5, 0.0, 0.0]
         );
     }
@@ -766,30 +758,33 @@ mod tests {
     fn depth_conversions() {
         let img = Image::from_fn_u8(256, 1, Layout::Gray, |x, _, _| x as u8).unwrap();
         let wide = depth(&img, SampleType::U16).unwrap();
-        assert_eq!(values_u16(&wide)[255], 65535);
-        assert_eq!(values_u16(&wide)[1], 257);
+        assert_eq!(testutil::values::<u16>(&wide)[255], 65535);
+        assert_eq!(testutil::values::<u16>(&wide)[1], 257);
         assert!(depth(&wide, SampleType::U8).unwrap().same_pixels(&img));
         let f = depth(&img, SampleType::F32).unwrap();
-        assert_eq!(values_f32(&f)[51], 0.2);
+        assert_eq!(testutil::values::<f32>(&f)[51], 0.2);
         assert!(depth(&f, SampleType::U8).unwrap().same_pixels(&img));
-        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| {
+        let u = testutil::from_fn::<u16>(4, 1, Layout::Gray, |x, _, _| {
             [128, 129, 385, 386][x as usize]
         });
         assert_eq!(bytes(&depth(&u, SampleType::U8).unwrap()), [0, 1, 1, 2]);
-        let f = testutil::from_fn_f32(5, 1, Layout::Gray, |x, _, _| {
+        let f = testutil::from_fn::<f32>(5, 1, Layout::Gray, |x, _, _| {
             [0.5, -1.0, 2.0, f32::NAN, 0.6 / 255.0][x as usize]
         });
         assert_eq!(
             bytes(&depth(&f, SampleType::U8).unwrap()),
             [128, 0, 255, 0, 1]
         );
-        assert_eq!(values_u16(&depth(&f, SampleType::U16).unwrap())[0], 32768);
+        assert_eq!(
+            testutil::values::<u16>(&depth(&f, SampleType::U16).unwrap())[0],
+            32768
+        );
         let fu = depth(
-            &testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| 65535),
+            &testutil::from_fn::<u16>(1, 1, Layout::Gray, |_, _, _| 65535),
             SampleType::F32,
         )
         .unwrap();
-        assert_eq!(values_f32(&fu), [1.0]);
+        assert_eq!(testutil::values::<f32>(&fu), [1.0]);
         assert!(depth(&img, SampleType::U8).unwrap().same_pixels(&img));
     }
 
@@ -828,7 +823,7 @@ mod tests {
         assert!(merge(&[planes[0].clone(), planes[1].clone(), small], Layout::Rgb).is_err());
         let wide = depth(&planes[0], SampleType::U16).unwrap();
         assert!(merge(&[wide, planes[1].clone(), planes[2].clone()], Layout::Rgb).is_err());
-        let f = testutil::from_fn_f32(2, 2, Layout::Rgba, |x, y, c| {
+        let f = testutil::from_fn::<f32>(2, 2, Layout::Rgba, |x, y, c| {
             (x + y) as f32 + c as f32 * 0.25
         });
         assert!(merge(&split(&f), Layout::Rgba).unwrap().same_pixels(&f));
@@ -931,7 +926,7 @@ mod tests {
             let img = Image::from_fn_u8(1, 1, Layout::Gray, |_, _, _| v).unwrap();
             prop_assert!(depth(&depth(&img, SampleType::U16).unwrap(), SampleType::U8).unwrap().same_pixels(&img));
             prop_assert!(depth(&depth(&img, SampleType::F32).unwrap(), SampleType::U8).unwrap().same_pixels(&img));
-            let u = testutil::from_fn_u16(1, 1, Layout::Gray, |_, _, _| w);
+            let u = testutil::from_fn::<u16>(1, 1, Layout::Gray, |_, _, _| w);
             prop_assert!(depth(&depth(&u, SampleType::F32).unwrap(), SampleType::U16).unwrap().same_pixels(&u));
             let narrow = bytes(&depth(&u, SampleType::U8).unwrap())[0];
             prop_assert_eq!(narrow as f64, (w as f64 / 257.0).round());

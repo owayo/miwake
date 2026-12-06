@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use miwake_core::{Error, Image, Result, SampleType};
+use miwake_core::{Error, Image, Result, Sample, SampleType};
 use rayon::prelude::*;
 
 use crate::pixel::{self, IntSample};
@@ -35,8 +35,8 @@ pub fn histogram(img: &Image, bins: usize) -> Result<Histogram> {
         )));
     }
     let counts = match img.sample_type() {
-        SampleType::U8 => rebin(value_counts::<u8>(img), 255, bins),
-        SampleType::U16 => rebin(value_counts::<u16>(img), 65535, bins),
+        SampleType::U8 => int_histogram::<u8>(img, bins),
+        SampleType::U16 => int_histogram::<u16>(img, bins),
         SampleType::F32 => float_histogram(img, bins),
     };
     Ok(Histogram { bins, counts })
@@ -76,22 +76,37 @@ impl ChannelStats {
 /// 無限大を含むと、平均と標準偏差は無限大か NaN になる。
 pub fn stats(img: &Image) -> Result<Vec<ChannelStats>> {
     Ok(match img.sample_type() {
-        SampleType::U8 => value_counts::<u8>(img)
-            .iter()
-            .map(|c| stats_from_counts(c, 255.0))
-            .collect(),
-        SampleType::U16 => value_counts::<u16>(img)
-            .iter()
-            .map(|c| stats_from_counts(c, 65535.0))
-            .collect(),
+        SampleType::U8 => int_stats::<u8>(img),
+        SampleType::U16 => int_stats::<u16>(img),
         SampleType::F32 => float_stats(img),
     })
 }
 
+/// 整数の画像のヒストグラム。値ごとの度数を `bins` 個のビンにまとめ直す。
+fn int_histogram<T: IntSample>(img: &Image, bins: usize) -> Vec<Vec<u64>> {
+    rebin(value_counts::<T>(img), T::MAX as u64, bins)
+}
+
+/// 整数の画像の統計。値ごとの度数から計算し、最大値で割って正規化する。
+fn int_stats<T: IntSample>(img: &Image) -> Vec<ChannelStats> {
+    value_counts::<T>(img)
+        .iter()
+        .map(|c| stats_from_counts(c, T::MAX as f64))
+        .collect()
+}
+
 /// チャネルごとの、値ごとの度数 (`u8` は 256、`u16` は 65536 の項目)。
 pub(crate) fn value_counts<T: IntSample>(img: &Image) -> Vec<Vec<u64>> {
+    count_bins::<T>(img, T::MAX as usize + 1, |v| Some(v.get() as usize))
+}
+
+/// チャネルごとに、`bin(値)` が返した番号 (`size` 未満) の度数を数える。`None` の値は数えない。
+fn count_bins<T: Sample>(
+    img: &Image,
+    size: usize,
+    bin: impl Fn(T) -> Option<usize> + Sync + Send,
+) -> Vec<Vec<u64>> {
     let n = img.channels();
-    let size = T::MAX as usize + 1;
     let flat = fold_rows(
         img,
         || vec![0u64; n * size],
@@ -99,8 +114,10 @@ pub(crate) fn value_counts<T: IntSample>(img: &Image) -> Vec<Vec<u64>> {
             for y in rows {
                 let row: &[T] = pixel::cast(img.row(y));
                 for p in row.chunks_exact(n) {
-                    for (c, v) in p.iter().enumerate() {
-                        acc[c * size + v.get() as usize] += 1;
+                    for (c, &v) in p.iter().enumerate() {
+                        if let Some(b) = bin(v) {
+                            acc[c * size + b] += 1;
+                        }
                     }
                 }
             }
@@ -182,36 +199,22 @@ fn rebin(counts: Vec<Vec<u64>>, max: u64, bins: usize) -> Vec<Vec<u64>> {
         .collect()
 }
 
+/// `f32` の画像のヒストグラム。範囲外の値 (±∞ を含む) は端のビンに寄せ、NaN は数えない。
 fn float_histogram(img: &Image, bins: usize) -> Vec<Vec<u64>> {
-    let n = img.channels();
     let scale = bins as f64;
-    let flat = fold_rows(
-        img,
-        || vec![0u64; n * bins],
-        |acc, rows| {
-            for y in rows {
-                let row: &[f32] = pixel::cast(img.row(y));
-                for p in row.chunks_exact(n) {
-                    for (c, &v) in p.iter().enumerate() {
-                        if v.is_nan() {
-                            continue;
-                        }
-                        let x = (v as f64 * scale).floor();
-                        let b = if x < 0.0 {
-                            0
-                        } else if x >= scale {
-                            bins - 1
-                        } else {
-                            x as usize
-                        };
-                        acc[c * bins + b] += 1;
-                    }
-                }
-            }
-        },
-        add_counts,
-    );
-    flat.chunks_exact(bins).map(<[u64]>::to_vec).collect()
+    count_bins::<f32>(img, bins, |v| {
+        if v.is_nan() {
+            return None;
+        }
+        let x = (v as f64 * scale).floor();
+        Some(if x < 0.0 {
+            0
+        } else if x >= scale {
+            bins - 1
+        } else {
+            x as usize
+        })
+    })
 }
 
 /// 値ごとの度数から統計を計算する。`max` で割って正規化する。
@@ -367,30 +370,20 @@ mod tests {
     use miwake_core::{Layout, PixelFormat};
 
     use super::*;
-    use crate::testutil::{self, noise_u8};
-
-    fn gray(values: &[u8]) -> Image {
-        Image::from_packed(
-            values.len() as u32,
-            1,
-            PixelFormat::new(SampleType::U8, Layout::Gray),
-            values,
-        )
-        .unwrap()
-    }
+    use crate::testutil::{self, gray_u8, noise_u8};
 
     #[test]
     fn u8_histogram_uses_values_as_bins() {
         let values: Vec<u8> = (0..=255).collect();
-        let h = histogram(&gray(&values), 256).unwrap();
+        let h = histogram(&gray_u8(values.len() as u32, 1, &values), 256).unwrap();
         assert_eq!(h.bins, 256);
         assert_eq!(h.counts, vec![vec![1u64; 256]]);
-        let h = histogram(&gray(&values), 4).unwrap();
+        let h = histogram(&gray_u8(values.len() as u32, 1, &values), 4).unwrap();
         assert_eq!(h.counts, vec![vec![64u64; 4]]);
-        let h = histogram(&gray(&[0, 255, 255]), 1).unwrap();
+        let h = histogram(&gray_u8(3, 1, &[0, 255, 255]), 1).unwrap();
         assert_eq!(h.counts, vec![vec![3]]);
-        assert!(histogram(&gray(&[0]), 0).is_err());
-        assert!(histogram(&gray(&[0]), MAX_BINS + 1).is_err());
+        assert!(histogram(&gray_u8(1, 1, &[0]), 0).is_err());
+        assert!(histogram(&gray_u8(1, 1, &[0]), MAX_BINS + 1).is_err());
     }
 
     #[test]
@@ -402,7 +395,7 @@ mod tests {
         assert_eq!(h.counts[2][202], 2);
         assert_eq!(h.counts[3][3], 2);
         // u16 の 256 ビンは v × 256 / 65535 の切り捨て (255 は 0 番、257 は 1 番)
-        let u = testutil::from_fn_u16(4, 1, Layout::Gray, |x, _, _| {
+        let u = testutil::from_fn::<u16>(4, 1, Layout::Gray, |x, _, _| {
             [0, 255, 257, 65535][x as usize]
         });
         let h = histogram(&u, 256).unwrap();
@@ -410,7 +403,7 @@ mod tests {
             (h.counts[0][0], h.counts[0][1], h.counts[0][255]),
             (2, 1, 1)
         );
-        let f = testutil::from_fn_f32(7, 1, Layout::Gray, |x, _, _| {
+        let f = testutil::from_fn::<f32>(7, 1, Layout::Gray, |x, _, _| {
             [-0.5, 0.0, 0.49, 0.5, 1.0, 2.0, f32::NAN][x as usize]
         });
         assert_eq!(histogram(&f, 2).unwrap().counts, vec![vec![3, 3]]);
@@ -418,7 +411,7 @@ mod tests {
 
     #[test]
     fn integer_stats() {
-        let s = stats(&gray(&[0, 10, 20, 30])).unwrap();
+        let s = stats(&gray_u8(4, 1, &[0, 10, 20, 30])).unwrap();
         assert_eq!(s.len(), 1);
         let s = s[0];
         assert_eq!(s.min, 0.0);
@@ -426,7 +419,10 @@ mod tests {
         assert_eq!(s.mean, 15.0 / 255.0);
         assert!((s.stddev - 125f64.sqrt() / 255.0).abs() < 1e-15);
         assert_eq!(s.median, 15.0 / 255.0);
-        assert_eq!(stats(&gray(&[5, 1, 3])).unwrap()[0].median, 3.0 / 255.0);
+        assert_eq!(
+            stats(&gray_u8(3, 1, &[5, 1, 3])).unwrap()[0].median,
+            3.0 / 255.0
+        );
         let img = Image::from_fn_u8(2, 2, Layout::GrayA, |x, y, c| {
             if c == 1 { 255 } else { (x + 2 * y) as u8 }
         })
@@ -443,7 +439,7 @@ mod tests {
             }
         );
         assert_eq!(s[0].median, 1.5 / 255.0);
-        let u = testutil::from_fn_u16(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
+        let u = testutil::from_fn::<u16>(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
         let s = stats(&u).unwrap()[0];
         assert_eq!(
             (s.min, s.max, s.mean, s.stddev, s.median),
@@ -453,7 +449,7 @@ mod tests {
 
     #[test]
     fn float_stats_skip_nan() {
-        let f = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| {
+        let f = testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| {
             [f32::NAN, 1.0, 2.0, 4.0][x as usize]
         });
         let s = stats(&f).unwrap()[0];
@@ -464,11 +460,11 @@ mod tests {
             + (4.0f64 - 7.0 / 3.0).powi(2))
             / 3.0;
         assert!((s.stddev - var.sqrt()).abs() < 1e-12);
-        let even = testutil::from_fn_f32(4, 1, Layout::Gray, |x, _, _| {
+        let even = testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| {
             [3.0, -1.0, 2.0, 10.0][x as usize]
         });
         assert_eq!(stats(&even).unwrap()[0].median, 2.5);
-        let nan = testutil::from_fn_f32(2, 1, Layout::Gray, |_, _, _| f32::NAN);
+        let nan = testutil::from_fn::<f32>(2, 1, Layout::Gray, |_, _, _| f32::NAN);
         assert!(stats(&nan).unwrap()[0].mean.is_nan());
     }
 
@@ -481,7 +477,7 @@ mod tests {
         assert_eq!(one, eight);
         let total: u64 = one.0.counts[1].iter().sum();
         assert_eq!(total, 1_000_000);
-        let f = testutil::from_fn_f32(1000, 1000, Layout::GrayA, |x, y, c| {
+        let f = testutil::from_fn::<f32>(1000, 1000, Layout::GrayA, |x, y, c| {
             (testutil::hash(x, y, c as u32, 3) % 1000) as f32 / 999.0
         });
         let one = testutil::with_threads(1, || stats(&f).unwrap());
@@ -548,7 +544,7 @@ mod tests {
         ];
         let mut order_matters = false;
         for ((w, h), want) in WANT {
-            let img = testutil::from_fn_f32(w, h, Layout::GrayA, mixed);
+            let img = testutil::from_fn::<f32>(w, h, Layout::GrayA, mixed);
             let bits = |s: Vec<ChannelStats>| -> Vec<(u64, u64)> {
                 s.iter()
                     .map(|c| (c.mean.to_bits(), c.stddev.to_bits()))

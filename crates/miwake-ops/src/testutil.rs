@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use miwake_core::{ColorSpace, Image, ImageBuf, Layout, PixelFormat, Rect, SampleType};
+use miwake_core::{ColorSpace, Image, ImageBuf, Layout, PixelFormat, Rect, Sample, SampleType};
 
 static THREADS: Mutex<()> = Mutex::new(());
 
@@ -27,17 +27,17 @@ pub(crate) fn assert_thread_invariant(f: impl Fn() -> Image) {
     );
 }
 
-/// 画素ごとの関数から `u16` の画像を作る。
-pub(crate) fn from_fn_u16(
+/// 画素ごとの関数 `f(x, y, チャネル)` から、サンプルの型 `T` の画像を作る。
+pub(crate) fn from_fn<T: Sample>(
     width: u32,
     height: u32,
     layout: Layout,
-    f: impl Fn(u32, u32, usize) -> u16,
+    f: impl Fn(u32, u32, usize) -> T,
 ) -> Image {
-    let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::U16, layout)).unwrap();
+    let mut buf = ImageBuf::new(width, height, PixelFormat::new(T::TYPE, layout)).unwrap();
     let c = layout.channels();
     for y in 0..height {
-        let row = buf.row_u16_mut(y);
+        let row = buf.row_as_mut::<T>(y).unwrap();
         for x in 0..width {
             for ch in 0..c {
                 row[x as usize * c + ch] = f(x, y, ch);
@@ -47,24 +47,15 @@ pub(crate) fn from_fn_u16(
     buf.into_image()
 }
 
-/// 画素ごとの関数から `f32` の画像を作る。
-pub(crate) fn from_fn_f32(
-    width: u32,
-    height: u32,
-    layout: Layout,
-    f: impl Fn(u32, u32, usize) -> f32,
-) -> Image {
-    let mut buf = ImageBuf::new(width, height, PixelFormat::new(SampleType::F32, layout)).unwrap();
-    let c = layout.channels();
-    for y in 0..height {
-        let row = buf.row_f32_mut(y);
-        for x in 0..width {
-            for ch in 0..c {
-                row[x as usize * c + ch] = f(x, y, ch);
-            }
-        }
-    }
-    buf.into_image()
+/// `u8` のグレーの画像を、行を詰めた値 `values` から作る。
+pub(crate) fn gray_u8(width: u32, height: u32, values: &[u8]) -> Image {
+    Image::from_packed(
+        width,
+        height,
+        PixelFormat::new(SampleType::U8, Layout::Gray),
+        values,
+    )
+    .unwrap()
 }
 
 /// 同じ画素を持つ、切り出したビュー (ストライドが行より大きい画像) を作る。
@@ -93,17 +84,10 @@ pub(crate) fn bytes(img: &Image) -> Vec<u8> {
     img.to_packed_vec()
 }
 
-/// `u16` の画像の全画素 (行を詰めた並び)。
-pub(crate) fn values_u16(img: &Image) -> Vec<u16> {
+/// サンプルの型 `T` の画像の全サンプル (行を詰めた並び)。型が違えば panic する。
+pub(crate) fn values<T: Sample>(img: &Image) -> Vec<T> {
     (0..img.height())
-        .flat_map(|y| img.row_u16(y).to_vec())
-        .collect()
-}
-
-/// `f32` の画像の全画素 (行を詰めた並び)。
-pub(crate) fn values_f32(img: &Image) -> Vec<f32> {
-    (0..img.height())
-        .flat_map(|y| img.row_f32(y).to_vec())
+        .flat_map(|y| img.row_as::<T>(y).unwrap().to_vec())
         .collect()
 }
 
@@ -124,7 +108,7 @@ pub(crate) fn noise_u8(width: u32, height: u32, layout: Layout, seed: u32) -> Im
 
 /// 試験用の、値がよく散らばった `u16` の画像。
 pub(crate) fn noise_u16(width: u32, height: u32, layout: Layout, seed: u32) -> Image {
-    from_fn_u16(width, height, layout, |x, y, c| {
+    from_fn::<u16>(width, height, layout, |x, y, c| {
         hash(x, y, c as u32, seed) as u16
     })
 }
@@ -144,7 +128,7 @@ pub(crate) fn noise(width: u32, height: u32, format: PixelFormat, seed: u32) -> 
     match format.sample {
         SampleType::U8 => noise_u8(width, height, format.layout, seed),
         SampleType::U16 => noise_u16(width, height, format.layout, seed),
-        SampleType::F32 => from_fn_f32(width, height, format.layout, |x, y, c| {
+        SampleType::F32 => from_fn::<f32>(width, height, format.layout, |x, y, c| {
             (hash(x, y, c as u32, seed) % 2001) as f32 / 1000.0 - 0.5
         }),
     }
@@ -180,11 +164,11 @@ pub(crate) fn noise_with_edges(width: u32, height: u32, format: PixelFormat, see
             edge(x, y, c, U8_EDGES.len()).map_or(hash(x, y, c as u32, seed) as u8, |i| U8_EDGES[i])
         })
         .unwrap(),
-        SampleType::U16 => from_fn_u16(width, height, layout, |x, y, c| {
+        SampleType::U16 => from_fn::<u16>(width, height, layout, |x, y, c| {
             edge(x, y, c, U16_EDGES.len())
                 .map_or(hash(x, y, c as u32, seed) as u16, |i| U16_EDGES[i])
         }),
-        SampleType::F32 => from_fn_f32(width, height, layout, |x, y, c| {
+        SampleType::F32 => from_fn::<f32>(width, height, layout, |x, y, c| {
             edge(x, y, c, F32_EDGES.len()).map_or(
                 (hash(x, y, c as u32, seed) % 2001) as f32 / 1000.0 - 0.5,
                 |i| F32_EDGES[i],

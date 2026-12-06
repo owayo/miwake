@@ -418,15 +418,11 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::testutil::{self, bytes, noise_u8};
-
-    fn gray(w: u32, h: u32, values: &[u8]) -> Image {
-        Image::from_packed(w, h, PixelFormat::new(SampleType::U8, Layout::Gray), values).unwrap()
-    }
+    use crate::testutil::{self, bytes, gray_u8, noise_u8};
 
     #[test]
     fn pad_modes_small() {
-        let img = gray(3, 1, &[1, 2, 3]);
+        let img = gray_u8(3, 1, &[1, 2, 3]);
         let c = pad(&img, 2, 0, 2, 0, PadMode::Constant, &[9.0 / 255.0]).unwrap();
         assert_eq!(bytes(&c), [9, 9, 1, 2, 3, 9, 9]);
         let e = pad(&img, 2, 0, 2, 0, PadMode::Edge, &[]).unwrap();
@@ -437,7 +433,7 @@ mod tests {
         let big = pad(&img, 5, 0, 5, 0, PadMode::Reflect, &[]).unwrap();
         assert_eq!(bytes(&big), [2, 1, 2, 3, 2, 1, 2, 3, 2, 1, 2, 3, 2]);
         // 幅 1 の折り返しは端の延長と同じ
-        let one = gray(1, 1, &[7]);
+        let one = gray_u8(1, 1, &[7]);
         let r1 = pad(&one, 2, 1, 2, 1, PadMode::Reflect, &[]).unwrap();
         assert_eq!(bytes(&r1), [7; 15]);
     }
@@ -671,10 +667,10 @@ mod tests {
     #[test]
     fn pad_u16_and_f32() {
         let img =
-            testutil::from_fn_u16(2, 1, Layout::GrayA, |x, _, c| (x * 1000 + c as u32) as u16);
+            testutil::from_fn::<u16>(2, 1, Layout::GrayA, |x, _, c| (x * 1000 + c as u32) as u16);
         let p = pad(&img, 1, 0, 0, 0, PadMode::Constant, &[0.5]).unwrap();
         assert_eq!(p.row_u16(0), &[32768, 65535, 0, 1, 1000, 1001]);
-        let f = testutil::from_fn_f32(1, 1, Layout::Gray, |_, _, _| 0.25);
+        let f = testutil::from_fn::<f32>(1, 1, Layout::Gray, |_, _, _| 0.25);
         let p = pad(&f, 0, 0, 1, 0, PadMode::Constant, &[1.5]).unwrap();
         assert_eq!(p.row_f32(0), &[0.25, 1.5]);
     }
@@ -684,7 +680,7 @@ mod tests {
         let mut values = vec![5u8; 8 * 6];
         values[2 * 8 + 3] = 9;
         values[4 * 8 + 5] = 7;
-        let img = gray(8, 6, &values);
+        let img = gray_u8(8, 6, &values);
         let (t, r) = trim(&img, 0.0, None).unwrap();
         assert_eq!(r, Rect::new(3, 2, 3, 3));
         assert_eq!(bytes(&t), [9, 5, 5, 5, 5, 5, 5, 5, 7]);
@@ -719,7 +715,7 @@ mod tests {
         .unwrap();
         let (_, r) = trim(&img, 0.0, None).unwrap();
         assert_eq!(r, Rect::new(2, 1, 1, 1));
-        let f = testutil::from_fn_f32(5, 4, Layout::Gray, |x, y, _| {
+        let f = testutil::from_fn::<f32>(5, 4, Layout::Gray, |x, y, _| {
             if (x, y) == (1, 2) {
                 0.5
             } else if (x, y) == (3, 0) {
@@ -731,12 +727,13 @@ mod tests {
         let (t, r) = trim(&f, 0.1, None).unwrap();
         assert_eq!(r, Rect::new(1, 0, 3, 3));
         assert_eq!(t.row_f32(2), &[0.5, 0.0, 0.0]);
-        let u = testutil::from_fn_u16(
-            3,
-            3,
-            Layout::Gray,
-            |x, y, _| if (x, y) == (2, 2) { 300 } else { 0 },
-        );
+        let u =
+            testutil::from_fn::<u16>(
+                3,
+                3,
+                Layout::Gray,
+                |x, y, _| if (x, y) == (2, 2) { 300 } else { 0 },
+            );
         let (_, r) = trim(&u, 0.0, None).unwrap();
         assert_eq!(r, Rect::new(2, 2, 1, 1));
         let (_, r) = trim(&u, 300.0 / 65535.0, None).unwrap();
@@ -746,7 +743,7 @@ mod tests {
     #[test]
     fn flips_and_rotations_small() {
         // 2x3: [a b] [c d] [e f]
-        let img = gray(2, 3, &[1, 2, 3, 4, 5, 6]);
+        let img = gray_u8(2, 3, &[1, 2, 3, 4, 5, 6]);
         assert_eq!(bytes(&flip_vertical(&img)), [5, 6, 3, 4, 1, 2]);
         assert_eq!(bytes(&flip_horizontal(&img)), [2, 1, 4, 3, 6, 5]);
         let cw = rotate90(&img, 1);
@@ -765,7 +762,7 @@ mod tests {
         let imgs = [
             noise_u8(13, 7, Layout::Rgb, 2),
             testutil::noise_u16(9, 11, Layout::Bgra, 3),
-            testutil::from_fn_f32(6, 5, Layout::GrayA, |x, y, c| {
+            testutil::from_fn::<f32>(6, 5, Layout::GrayA, |x, y, c| {
                 x as f32 * 0.1 - y as f32 + c as f32
             }),
             noise_u8(70, 130, Layout::GrayA, 4),
@@ -807,7 +804,7 @@ mod tests {
         let mut values = vec![0u8; 1000 * 1000];
         values[123_456] = 1;
         values[654_321] = 1;
-        let sparse = gray(1000, 1000, &values);
+        let sparse = gray_u8(1000, 1000, &values);
         let one = testutil::with_threads(1, || trim(&sparse, 0.0, None).unwrap().1);
         let eight = testutil::with_threads(8, || trim(&sparse, 0.0, None).unwrap().1);
         assert_eq!(one, eight);

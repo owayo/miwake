@@ -69,17 +69,7 @@ mod tests {
     use miwake_core::{Layout, PixelFormat, SampleType};
 
     use super::*;
-    use crate::testutil::{self, bytes, noise_u8, values_f32, values_u16};
-
-    fn blank(w: u32, h: u32) -> Image {
-        Image::from_packed(
-            w,
-            h,
-            PixelFormat::new(SampleType::U8, Layout::Gray),
-            &vec![0; (w * h) as usize],
-        )
-        .unwrap()
-    }
+    use crate::testutil::{self, bytes, gray_u8, noise_u8};
 
     fn picture(img: &Image) -> Vec<String> {
         (0..img.height())
@@ -94,7 +84,7 @@ mod tests {
 
     #[test]
     fn outline_and_fill() {
-        let img = blank(7, 6);
+        let img = gray_u8(7, 6, &[0; 42]);
         let r = draw_rect(&img, Rect::new(1, 1, 5, 4), &[1.0], 1).unwrap();
         assert_eq!(
             picture(&r),
@@ -126,7 +116,7 @@ mod tests {
 
     #[test]
     fn clipped_at_image_edges() {
-        let img = blank(6, 4);
+        let img = gray_u8(6, 4, &[0; 24]);
         // 右下にはみ出す矩形は、画像の外の辺が描かれない
         let r = draw_rect(&img, Rect::new(3, 2, 10, 10), &[1.0], 1).unwrap();
         assert_eq!(picture(&r), ["......", "......", "...###", "...#.."]);
@@ -149,14 +139,17 @@ mod tests {
         let u = testutil::noise_u16(3, 3, Layout::GrayA, 2);
         let r = draw_rect(&u, Rect::new(1, 0, 2, 2), &[1.0], 1).unwrap();
         assert_eq!(&r.row_u16(0)[2..], &[65535, 65535, 65535, 65535]);
-        assert_eq!(values_u16(&r)[..2], values_u16(&u)[..2]);
-        let f = testutil::from_fn_f32(2, 1, Layout::Gray, |_, _, _| 0.5);
         assert_eq!(
-            values_f32(&draw_rect(&f, Rect::new(1, 0, 1, 1), &[2.0], 1).unwrap()),
+            testutil::values::<u16>(&r)[..2],
+            testutil::values::<u16>(&u)[..2]
+        );
+        let f = testutil::from_fn::<f32>(2, 1, Layout::Gray, |_, _, _| 0.5);
+        assert_eq!(
+            testutil::values::<f32>(&draw_rect(&f, Rect::new(1, 0, 1, 1), &[2.0], 1).unwrap()),
             [0.5, 2.0]
         );
         assert_eq!(
-            bytes(&draw_rect(&blank(2, 1), Rect::new(0, 0, 1, 1), &[-1.0], 1).unwrap()),
+            bytes(&draw_rect(&gray_u8(2, 1, &[0; 2]), Rect::new(0, 0, 1, 1), &[-1.0], 1).unwrap()),
             [0, 0]
         );
     }

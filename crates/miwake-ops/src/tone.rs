@@ -354,17 +354,11 @@ pub fn contrast_stretch(img: &Image, black: f64, white: f64, ch: Channels) -> Re
              (got black {black}, white {white})"
         )));
     }
-    let mask = ch.mask_for(img.layout())?;
-    let straight = color::unpremultiply(img)?;
-    let out = match straight.sample_type() {
-        SampleType::U8 => stretch_int::<u8>(&straight, mask, black, white)?,
-        SampleType::U16 => stretch_int::<u16>(&straight, mask, black, white)?,
-        SampleType::F32 => stretch_f32(&straight, mask, black, white)?,
-    };
-    match out {
-        Some(out) => restore_premultiplied(img, out),
-        None => Ok(img.clone()),
-    }
+    on_straight(img, ch, |straight, mask| match straight.sample_type() {
+        SampleType::U8 => Ok(stretch_int::<u8>(straight, mask, black, white)),
+        SampleType::U16 => Ok(stretch_int::<u16>(straight, mask, black, white)),
+        SampleType::F32 => stretch_f32(straight, mask, black, white),
+    })
 }
 
 /// [`contrast_stretch`] の `black = 0.02`、`white = 0.01` (ImageMagick の `-normalize` と同じ)。
@@ -373,17 +367,8 @@ pub fn normalize(img: &Image, ch: Channels) -> Result<Image> {
 }
 
 /// 整数の画像を引き伸ばす。黒点と白点が一致すれば `None`。
-fn stretch_int<T: IntSample>(
-    img: &Image,
-    mask: u8,
-    black: f64,
-    white: f64,
-) -> Result<Option<Image>> {
-    let Some((lo, hi)) =
-        stretch_points_int::<T>(img, mask, black, white).filter(|(lo, hi)| hi > lo)
-    else {
-        return Ok(None);
-    };
+fn stretch_int<T: IntSample>(img: &Image, mask: u8, black: f64, white: f64) -> Option<Image> {
+    let (lo, hi) = stretch_points_int::<T>(img, mask, black, white).filter(|(lo, hi)| hi > lo)?;
     let max = T::MAX;
     let range = (hi - lo) as f64;
     let table: Vec<T> = (0..=max)
@@ -399,7 +384,7 @@ fn stretch_int<T: IntSample>(
             T::from_u32(q.min(max))
         })
         .collect();
-    map_samples::<T>(img, mask, |v| table[v.get() as usize]).map(Some)
+    Some(map_samples::<T>(img, mask, |v| table[v.get() as usize]))
 }
 
 /// `f32` の画像を引き伸ばす。黒点と白点が一致すれば `None`。
@@ -413,7 +398,7 @@ fn stretch_f32(img: &Image, mask: u8, black: f64, white: f64) -> Result<Option<I
         white: hi,
         ..Levels::default()
     })?;
-    map_channels(img, mask, &f).map(Some)
+    Ok(Some(map_channels(img, mask, &f)))
 }
 
 /// 対象のチャネルをまとめた度数から、黒点と白点 (値) を決める。
@@ -546,18 +531,33 @@ pub fn lut_u8(img: &Image, table: &[u8; 256], ch: Channels) -> Result<Image> {
             img.sample_type().name()
         )));
     }
-    let mask = ch.mask_for(img.layout())?;
-    let straight = color::unpremultiply(img)?;
-    let out = map_samples::<u8>(&straight, mask, |v| table[v as usize])?;
-    restore_premultiplied(img, out)
+    on_straight(img, ch, |straight, mask| {
+        Ok(Some(map_samples::<u8>(straight, mask, |v| {
+            table[v as usize]
+        })))
+    })
 }
 
 /// 対象のチャネルに `f` (正規化した値 → 正規化した値) を当てる。
 fn apply<F: Fn(f64) -> f64 + Sync>(img: &Image, ch: Channels, f: F) -> Result<Image> {
+    on_straight(img, ch, |straight, mask| {
+        Ok(Some(map_channels(straight, mask, &f)))
+    })
+}
+
+/// 対象のチャネルのマスクを決め、非乗算に戻した画像とマスクで `f` を呼ぶ。入力が乗算済みなら、
+/// 結果を乗算済みに戻す。`f` が `None` を返したら (何も変えないとき)、入力をそのまま (複製で) 返す。
+fn on_straight(
+    img: &Image,
+    ch: Channels,
+    f: impl FnOnce(&Image, u8) -> Result<Option<Image>>,
+) -> Result<Image> {
     let mask = ch.mask_for(img.layout())?;
     let straight = color::unpremultiply(img)?;
-    let out = map_channels(&straight, mask, &f)?;
-    restore_premultiplied(img, out)
+    match f(&straight, mask)? {
+        Some(out) => restore_premultiplied(img, out),
+        None => Ok(img.clone()),
+    }
 }
 
 /// 入力が乗算済みだったなら、結果を乗算済みに戻す。
@@ -570,7 +570,7 @@ fn restore_premultiplied(original: &Image, out: Image) -> Result<Image> {
 }
 
 /// マスクのチャネルに `f` を当てる。整数は対応表を作って引く。
-fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Result<Image> {
+fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image {
     match img.sample_type() {
         SampleType::U8 => {
             let table = build_table::<u8>(f);
@@ -592,7 +592,7 @@ fn build_table<T: IntSample>(f: &impl Fn(f64) -> f64) -> Vec<T> {
 }
 
 /// マスクのチャネルのサンプルを `g` で写す。ほかのチャネルはそのまま。
-fn map_samples<T: SampleMath>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) -> Result<Image> {
+fn map_samples<T: SampleMath>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) -> Image {
     let n = img.channels();
     let mut buf = ImageBuf::new_like(img);
     let every = mask == pixel::all_bits(img.layout());
@@ -610,7 +610,7 @@ fn map_samples<T: SampleMath>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) 
             }
         }
     });
-    Ok(buf.into_image().inherit_metadata(img))
+    buf.into_image().inherit_metadata(img)
 }
 
 #[cfg(test)]
@@ -620,20 +620,10 @@ mod tests {
 
     use super::*;
     use crate::NamedChannels;
-    use crate::testutil::{self, bytes, noise_u8, values_f32, values_u16};
+    use crate::testutil::{self, bytes, gray_u8, noise_u8};
 
     fn ramp() -> Image {
         Image::from_fn_u8(256, 1, Layout::Gray, |x, _, _| x as u8).unwrap()
-    }
-
-    fn gray(values: &[u8]) -> Image {
-        Image::from_packed(
-            values.len() as u32,
-            1,
-            PixelFormat::new(SampleType::U8, Layout::Gray),
-            values,
-        )
-        .unwrap()
     }
 
     #[test]
@@ -673,7 +663,7 @@ mod tests {
                 .unwrap()
                 .same_pixels(&u)
         );
-        let f = testutil::from_fn_f32(8, 8, Layout::GrayA, |x, y, c| {
+        let f = testutil::from_fn::<f32>(8, 8, Layout::GrayA, |x, y, c| {
             (x * 8 + y + c as u32) as f32 / 128.0
         });
         assert!(levels(&f, &Levels::default(), all).unwrap().same_pixels(&f));
@@ -708,7 +698,7 @@ mod tests {
             out_white: 0.5 / 255.0,
             ..Levels::default()
         };
-        let out = bytes(&levels(&gray(&[0, 255]), &edge, Channels::Color).unwrap());
+        let out = bytes(&levels(&gray_u8(2, 1, &[0, 255]), &edge, Channels::Color).unwrap());
         assert_eq!(
             out,
             [
@@ -766,18 +756,20 @@ mod tests {
 
     #[test]
     fn gamma_and_brightness_contrast() {
-        let g = bytes(&gamma(&gray(&[0, 64, 128, 255]), 2.0, Channels::Color).unwrap());
+        let g = bytes(&gamma(&gray_u8(4, 1, &[0, 64, 128, 255]), 2.0, Channels::Color).unwrap());
         assert_eq!(g, [0, 128, 181, 255]);
         assert!(gamma(&ramp(), 0.0, Channels::Color).is_err());
         assert!(gamma(&ramp(), f64::INFINITY, Channels::Color).is_err());
-        let f = testutil::from_fn_f32(2, 1, Layout::Gray, |x, _, _| [-0.25, 4.0][x as usize]);
+        let f = testutil::from_fn::<f32>(2, 1, Layout::Gray, |x, _, _| [-0.25, 4.0][x as usize]);
         assert_eq!(
-            values_f32(&gamma(&f, 2.0, Channels::Color).unwrap()),
+            testutil::values::<f32>(&gamma(&f, 2.0, Channels::Color).unwrap()),
             [-0.5, 2.0]
         );
         // 明るさだけなら値を足すのと同じ
-        let b =
-            bytes(&brightness_contrast(&gray(&[0, 100, 250]), 0.2, 0.0, Channels::Color).unwrap());
+        let b = bytes(
+            &brightness_contrast(&gray_u8(3, 1, &[0, 100, 250]), 0.2, 0.0, Channels::Color)
+                .unwrap(),
+        );
         assert_eq!(b, [51, 151, 255]);
         assert!(brightness_contrast(&ramp(), 1.5, 0.0, Channels::Color).is_err());
         assert!(brightness_contrast(&ramp(), 0.0, -1.5, Channels::Color).is_err());
@@ -794,7 +786,15 @@ mod tests {
     fn brightness_contrast_follows_imagemagick() {
         let values = [0u8, 50, 100, 127, 128, 150, 200, 255];
         let run = |b: f64, c: f64| {
-            bytes(&brightness_contrast(&gray(&values), b, c, Channels::Color).unwrap())
+            bytes(
+                &brightness_contrast(
+                    &gray_u8(values.len() as u32, 1, &values),
+                    b,
+                    c,
+                    Channels::Color,
+                )
+                .unwrap(),
+            )
         };
         // C = 60: slope 2.5、intercept -0.75。v' × 255 = 2.5 × v - 191.25
         assert_eq!(run(0.0, 0.6), [0, 0, 59, 126, 129, 184, 255, 255]);
@@ -835,7 +835,7 @@ mod tests {
 
         // 丸めの境目。C = 0 では v' = v + B なので、0 に 0.5 を足すと 127.5 で切り上げて 128、
         // そのすぐ下の f64 なら 127
-        let zero = gray(&[0]);
+        let zero = gray_u8(1, 1, &[0]);
         let edge = |b: f64| bytes(&brightness_contrast(&zero, b, 0.0, Channels::Color).unwrap())[0];
         assert_eq!(edge(0.5f64.next_down()), 127);
         assert_eq!(edge(0.5), 128);
@@ -843,49 +843,55 @@ mod tests {
         // 10 進ではちょうど半分 (0.4 × (15 - 127.5) + 127.5 = 82.5) でも、f64 の -0.6 は -3/5 より
         // わずかに大きく、厳密に計算しても 82.5 の下なので 82
         assert_eq!(
-            bytes(&brightness_contrast(&gray(&[15]), 0.0, -0.6, Channels::Color).unwrap()),
+            bytes(&brightness_contrast(&gray_u8(1, 1, &[15]), 0.0, -0.6, Channels::Color).unwrap()),
             [82]
         );
 
         // u16: C = 60 で v' × 65535 = 2.5 × v - 49151.25
-        let u = testutil::from_fn_u16(3, 1, Layout::Gray, |x, _, _| {
+        let u = testutil::from_fn::<u16>(3, 1, Layout::Gray, |x, _, _| {
             [20000, 32768, 40000][x as usize]
         });
         assert_eq!(
-            values_u16(&brightness_contrast(&u, 0.0, 0.6, Channels::Color).unwrap()),
+            testutil::values::<u16>(&brightness_contrast(&u, 0.0, 0.6, Channels::Color).unwrap()),
             [849, 32769, 50849]
         );
         // C = -100 は u16 でも明るさによらず 0.5 (32767.5 を切り上げて 32768)
         for b in [-1.0, 0.0, 0.4] {
             assert!(
-                values_u16(&brightness_contrast(&u, b, -1.0, Channels::Color).unwrap())
-                    .iter()
-                    .all(|&v| v == 32768),
+                testutil::values::<u16>(
+                    &brightness_contrast(&u, b, -1.0, Channels::Color).unwrap()
+                )
+                .iter()
+                .all(|&v| v == 32768),
                 "{b}"
             );
         }
 
         // f32 は収めない。値は 2 進で割り切れる組なので、式の値がそのまま出る
-        let f = testutil::from_fn_f32(5, 1, Layout::Gray, |x, _, _| {
+        let f = testutil::from_fn::<f32>(5, 1, Layout::Gray, |x, _, _| {
             [-0.5, 0.0, 0.25, 0.5, 1.5][x as usize]
         });
         // C = 50、B = 25: v' = 2 × v
         assert_eq!(
-            values_f32(&brightness_contrast(&f, 0.25, 0.5, Channels::Color).unwrap()),
+            testutil::values::<f32>(&brightness_contrast(&f, 0.25, 0.5, Channels::Color).unwrap()),
             [-1.0, 0.0, 0.5, 1.0, 3.0]
         );
         // C = -50、B = -25: v' = 0.5 × v + 0.125
         assert_eq!(
-            values_f32(&brightness_contrast(&f, -0.25, -0.5, Channels::Color).unwrap()),
+            testutil::values::<f32>(
+                &brightness_contrast(&f, -0.25, -0.5, Channels::Color).unwrap()
+            ),
             [-0.125, 0.125, 0.25, 0.375, 0.875]
         );
         // C = 100 でも、境 (0.5 - B) の値は桁落ちせずに 0.5 になる
         assert_eq!(
-            values_f32(&brightness_contrast(&f, 0.0, 1.0, Channels::Color).unwrap())[3],
+            testutil::values::<f32>(&brightness_contrast(&f, 0.0, 1.0, Channels::Color).unwrap())
+                [3],
             0.5
         );
         assert_eq!(
-            values_f32(&brightness_contrast(&f, 0.25, 1.0, Channels::Color).unwrap())[2],
+            testutil::values::<f32>(&brightness_contrast(&f, 0.25, 1.0, Channels::Color).unwrap())
+                [2],
             0.5
         );
     }
@@ -896,7 +902,7 @@ mod tests {
     /// `brightness_contrast_follows_imagemagick` の決まった値で確かめる)。
     #[test]
     fn brightness_contrast_matches_the_imagemagick_order() {
-        let ramp16 = testutil::from_fn_u16(65536, 1, Layout::Gray, |x, _, _| x as u16);
+        let ramp16 = testutil::from_fn::<u16>(65536, 1, Layout::Gray, |x, _, _| x as u16);
         for b in [-1.0, -0.6, -0.15, 0.0, 0.05, 0.3, 0.8, 1.0] {
             for c in [-1.0, -0.7, -0.2, 0.0, 0.1, 0.45, 0.6, 0.9] {
                 let (bp, cp) = (100.0 * b, 100.0 * c);
@@ -911,11 +917,12 @@ mod tests {
                         .iter()
                         .map(|&v| v as u32)
                         .collect();
-                let u16s: Vec<u32> =
-                    values_u16(&brightness_contrast(&ramp16, b, c, Channels::Color).unwrap())
-                        .iter()
-                        .map(|&v| v as u32)
-                        .collect();
+                let u16s: Vec<u32> = testutil::values::<u16>(
+                    &brightness_contrast(&ramp16, b, c, Channels::Color).unwrap(),
+                )
+                .iter()
+                .map(|&v| v as u32)
+                .collect();
                 for (max, got) in [(255u32, u8s), (65535, u16s)] {
                     for (q, &g) in got.iter().enumerate() {
                         let y = (slope * (q as f64 / max as f64) + intercept) * max as f64;
@@ -967,8 +974,14 @@ mod tests {
     #[test]
     fn curves_are_exact_on_lines_and_robust_to_extreme_points() {
         // 直線の区間は 3 次式を通さずに補間する: 17 × 0.5 = 8.5 段で、切り上げて 9
-        let half =
-            bytes(&curves(&gray(&[17]), &[(0.0, 0.0), (1.0, 0.5)], Channels::Color).unwrap());
+        let half = bytes(
+            &curves(
+                &gray_u8(1, 1, &[17]),
+                &[(0.0, 0.0), (1.0, 0.5)],
+                Channels::Color,
+            )
+            .unwrap(),
+        );
         assert_eq!(half, [9]);
         // 一直線に並ぶ 3 点も直線
         let pts = [(0.0, 0.0), (0.5, 0.25), (1.0, 0.5)];
@@ -1041,7 +1054,7 @@ mod tests {
         assert_eq!(&px[..3], &[0, 128, 128]);
         assert_eq!(&px[150..153], &[128, 255, 128]);
         // 一様な画像は変えない
-        let flat = gray(&[7; 10]);
+        let flat = gray_u8(10, 1, &[7; 10]);
         assert!(
             auto_level(&flat, Channels::Color)
                 .unwrap()
@@ -1054,7 +1067,7 @@ mod tests {
         );
         // 割合で端を切る: 100 画素の 0〜99 で black 0.1 なら 10、white 0.2 なら 79
         let values: Vec<u8> = (0..100).collect();
-        let img = gray(&values);
+        let img = gray_u8(values.len() as u32, 1, &values);
         let out = bytes(&contrast_stretch(&img, 0.1, 0.2, Channels::Color).unwrap());
         assert_eq!(out[10], 0);
         assert_eq!(out[79], 255);
@@ -1062,30 +1075,32 @@ mod tests {
         assert_eq!(out[90], 255);
         assert_eq!(out[30], ((20.0 * 255.0) / 69.0f64 + 0.5).floor() as u8);
         // ちょうど半分は切り上げる: 黒点 50、白点 150 で 60 は 25.5 → 26
-        let tie = bytes(&auto_level(&gray(&[50, 60, 150]), Channels::Color).unwrap());
+        let tie = bytes(&auto_level(&gray_u8(3, 1, &[50, 60, 150]), Channels::Color).unwrap());
         assert_eq!(tie, [0, 26, 255]);
         assert!(contrast_stretch(&img, 0.5, 0.5, Channels::Color).is_err());
         assert!(contrast_stretch(&img, -0.1, 0.0, Channels::Color).is_err());
         // f32 も順位で同じ点を選ぶ
-        let f = testutil::from_fn_f32(100, 1, Layout::Gray, |x, _, _| x as f32 / 99.0);
-        let out = values_f32(&contrast_stretch(&f, 0.1, 0.2, Channels::Color).unwrap());
+        let f = testutil::from_fn::<f32>(100, 1, Layout::Gray, |x, _, _| x as f32 / 99.0);
+        let out =
+            testutil::values::<f32>(&contrast_stretch(&f, 0.1, 0.2, Channels::Color).unwrap());
         assert_eq!(out[10], 0.0);
         assert_eq!(out[79], 1.0);
-        let f = testutil::from_fn_f32(3, 1, Layout::Gray, |x, _, _| {
+        let f = testutil::from_fn::<f32>(3, 1, Layout::Gray, |x, _, _| {
             [0.2, f32::INFINITY, 0.6][x as usize]
         });
-        let out = values_f32(&auto_level(&f, Channels::Color).unwrap());
+        let out = testutil::values::<f32>(&auto_level(&f, Channels::Color).unwrap());
         assert_eq!(out, [0.0, 1.0, 1.0]);
     }
 
     #[test]
     fn threshold_posterize_lut() {
-        let t = bytes(&threshold(&gray(&[0, 127, 128, 255]), 0.5, Channels::Color).unwrap());
+        let t =
+            bytes(&threshold(&gray_u8(4, 1, &[0, 127, 128, 255]), 0.5, Channels::Color).unwrap());
         assert_eq!(t, [0, 0, 255, 255]);
         assert!(threshold(&ramp(), f64::NAN, Channels::Color).is_err());
         let p = bytes(
             &posterize(
-                &gray(&[0, 42, 43, 127, 128, 212, 213, 255]),
+                &gray_u8(8, 1, &[0, 42, 43, 127, 128, 212, 213, 255]),
                 4,
                 Channels::Color,
             )
@@ -1093,10 +1108,17 @@ mod tests {
         );
         assert_eq!(p, [0, 0, 85, 85, 170, 170, 255, 255]);
         assert!(posterize(&ramp(), 1, Channels::Color).is_err());
-        let l = bytes(&lut(&gray(&[0, 64, 128, 255]), &[1.0, 0.0, 1.0], Channels::Color).unwrap());
+        let l = bytes(
+            &lut(
+                &gray_u8(4, 1, &[0, 64, 128, 255]),
+                &[1.0, 0.0, 1.0],
+                Channels::Color,
+            )
+            .unwrap(),
+        );
         assert_eq!(l, [255, 127, 1, 255]);
         // 端ではちょうど表の値になる (0.5 / 255 は 0.5 段で、切り上げて 1)
-        let l = bytes(&lut(&gray(&[255]), &[1.0, 0.5 / 255.0], Channels::Color).unwrap());
+        let l = bytes(&lut(&gray_u8(1, 1, &[255]), &[1.0, 0.5 / 255.0], Channels::Color).unwrap());
         assert_eq!(l, [pixel::quantize(0.5 / 255.0, 255) as u8]);
         assert_eq!(l, [1]);
         // 256 項目の表は、u8 の値ごとにちょうど表の値を引く
@@ -1111,15 +1133,16 @@ mod tests {
         assert_eq!(l, want);
         assert!(lut(&ramp(), &[0.5], Channels::Color).is_err());
         assert!(lut(&ramp(), &[0.5, f64::NAN], Channels::Color).is_err());
-        let f = testutil::from_fn_f32(3, 1, Layout::Gray, |x, _, _| [-1.0, 0.25, 2.0][x as usize]);
+        let f =
+            testutil::from_fn::<f32>(3, 1, Layout::Gray, |x, _, _| [-1.0, 0.25, 2.0][x as usize]);
         assert_eq!(
-            values_f32(&lut(&f, &[0.0, 0.5], Channels::Color).unwrap()),
+            testutil::values::<f32>(&lut(&f, &[0.0, 0.5], Channels::Color).unwrap()),
             [0.0, 0.125, 0.5]
         );
         let mut table = [0u8; 256];
         table[7] = 99;
         assert_eq!(
-            bytes(&lut_u8(&gray(&[7, 8]), &table, Channels::Color).unwrap()),
+            bytes(&lut_u8(&gray_u8(2, 1, &[7, 8]), &table, Channels::Color).unwrap()),
             [99, 0]
         );
         let u = testutil::noise_u16(2, 2, Layout::Gray, 1);
@@ -1145,9 +1168,9 @@ mod tests {
         let alpha = bytes(&invert(&img, Channels::Alpha).unwrap());
         assert_eq!(&alpha[..3], &src[..3]);
         assert_eq!(alpha[3], 255 - src[3]);
-        assert!(invert(&gray(&[1]), Channels::Alpha).is_err());
-        assert!(invert(&gray(&[1]), Channels::parse("r").unwrap()).is_err());
-        assert!(invert(&gray(&[1]), Channels::Mask(0b10)).is_err());
+        assert!(invert(&gray_u8(1, 1, &[1]), Channels::Alpha).is_err());
+        assert!(invert(&gray_u8(1, 1, &[1]), Channels::parse("r").unwrap()).is_err());
+        assert!(invert(&gray_u8(1, 1, &[1]), Channels::Mask(0b10)).is_err());
         let view = testutil::strided(&img);
         assert!(
             invert(&view, Channels::All)
@@ -1175,31 +1198,32 @@ mod tests {
 
     #[test]
     fn u16_and_f32_values() {
-        let u = testutil::from_fn_u16(3, 1, Layout::Gray, |x, _, _| [0, 32768, 65535][x as usize]);
+        let u =
+            testutil::from_fn::<u16>(3, 1, Layout::Gray, |x, _, _| [0, 32768, 65535][x as usize]);
         assert_eq!(
-            values_u16(&invert(&u, Channels::Color).unwrap()),
+            testutil::values::<u16>(&invert(&u, Channels::Color).unwrap()),
             [65535, 32767, 0]
         );
         assert_eq!(
-            values_u16(&threshold(&u, 0.5, Channels::Color).unwrap()),
+            testutil::values::<u16>(&threshold(&u, 0.5, Channels::Color).unwrap()),
             [0, 65535, 65535]
         );
-        let g = values_u16(&gamma(&u, 2.0, Channels::Color).unwrap());
+        let g = testutil::values::<u16>(&gamma(&u, 2.0, Channels::Color).unwrap());
         assert_eq!(
             g[1],
             pixel::quantize(libm::pow(32768.0 / 65535.0, 0.5), 65535) as u16
         );
-        let f = testutil::from_fn_f32(3, 1, Layout::Gray, |x, _, _| [0.0, 0.5, 1.5][x as usize]);
+        let f = testutil::from_fn::<f32>(3, 1, Layout::Gray, |x, _, _| [0.0, 0.5, 1.5][x as usize]);
         assert_eq!(
-            values_f32(&invert(&f, Channels::Color).unwrap()),
+            testutil::values::<f32>(&invert(&f, Channels::Color).unwrap()),
             [1.0, 0.5, -0.5]
         );
         assert_eq!(
-            values_f32(&brightness_contrast(&f, 0.5, 0.0, Channels::Color).unwrap()),
+            testutil::values::<f32>(&brightness_contrast(&f, 0.5, 0.0, Channels::Color).unwrap()),
             [0.5, 1.0, 2.0]
         );
         assert_eq!(
-            values_f32(&posterize(&f, 3, Channels::Color).unwrap()),
+            testutil::values::<f32>(&posterize(&f, 3, Channels::Color).unwrap()),
             [0.0, 0.5, 1.0]
         );
     }
@@ -1236,8 +1260,10 @@ mod tests {
             SampleType::U8 => {
                 Image::from_fn_u8(5, 3, layout, |_, _, c| u8::from_unit(v(c))).unwrap()
             }
-            SampleType::U16 => testutil::from_fn_u16(5, 3, layout, |_, _, c| u16::from_unit(v(c))),
-            SampleType::F32 => testutil::from_fn_f32(5, 3, layout, |_, _, c| v(c) as f32),
+            SampleType::U16 => {
+                testutil::from_fn::<u16>(5, 3, layout, |_, _, c| u16::from_unit(v(c)))
+            }
+            SampleType::F32 => testutil::from_fn::<f32>(5, 3, layout, |_, _, c| v(c) as f32),
         }
     }
 
@@ -1374,9 +1400,9 @@ mod tests {
             g in 0.1f64..5.0,
             ys in proptest::collection::vec(0.0f64..1.0, 2..6),
         ) {
-            let ramp16 = testutil::from_fn_u16(65535, 1, Layout::Gray, |x, _, _| x as u16);
+            let ramp16 = testutil::from_fn::<u16>(65535, 1, Layout::Gray, |x, _, _| x as u16);
             let p = Levels { black, white: black + span, gamma: g, out_black: 0.0, out_white: 1.0 };
-            let out = values_u16(&levels(&ramp16, &p, Channels::Color).unwrap());
+            let out = testutil::values::<u16>(&levels(&ramp16, &p, Channels::Color).unwrap());
             prop_assert!(out.windows(2).all(|w| w[0] <= w[1]));
             let out = bytes(&gamma(&ramp(), g, Channels::Color).unwrap());
             prop_assert!(out.windows(2).all(|w| w[0] <= w[1]));
