@@ -8,6 +8,7 @@ mod docs;
 mod json;
 mod python;
 mod rust;
+mod rust_types;
 mod schema;
 
 use std::io::Write as _;
@@ -15,6 +16,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::spec::{Arg, Build, EnumSpec, Lit, OpSpec, Presence, RustTy, Ty, short_type};
+use rust_types::Target;
 
 /// 生成したファイル。
 #[derive(Debug)]
@@ -158,13 +160,11 @@ pub fn facade_ty(ty: RustTy) -> String {
     }
 }
 
-/// Pipeline の操作のフィールドの型。
+/// Pipeline の操作のフィールドの型 (引数を所有する型)。
 pub fn field_ty(ty: RustTy) -> String {
     match ty {
-        RustTy::Copy(t) | RustTy::CopyRef(t) => t.to_string(),
-        RustTy::Slice(t) => format!("Vec<{t}>"),
-        RustTy::OptSlice(t) => format!("Option<Vec<{t}>>"),
         RustTy::Ref(_) | RustTy::Path => unreachable!("checked: not in a pipeline"),
+        ty => Target::Declared.owned_ty(ty),
     }
 }
 

@@ -24,6 +24,7 @@
 
 use std::fmt::Write as _;
 
+use super::rust_types::Target;
 use super::{MARK, bound_number, float, lit_rust};
 use crate::spec::{
     Arg, Build, Call, EnumSpec, Lit, OpSpec, Param, Presence, Range, Receiver, RustTy, Ty, camel,
@@ -132,15 +133,6 @@ const MATCHER_FIND_DOC: &str = "Find the best match among the templates. Among e
 const MATCHER_FIND_ALL_DOC: &str = "Find every match of every template that reaches the \
      threshold, remove overlaps across the templates with non-maximum suppression, and return \
      them best first.";
-
-/// 宣言の Rust の道を、Python 拡張のクレートから見た道にする。facade (`miwake`) が出している
-/// 実装のクレートを使い、`miwake_core` は直接の依存をそのまま使う。
-fn rs(s: &str) -> String {
-    s.replace("crate::", "miwake::")
-        .replace("miwake_ops::", "miwake::ops::")
-        .replace("miwake_match::", "miwake::matching::")
-        .replace("miwake_codec::", "miwake::codec::")
-}
 
 /// 宣言の英語の説明を、Python の言い方にする (JSON の null と「無し」は None、エラーの種類は
 /// 例外の名前)。
@@ -294,53 +286,6 @@ fn converter(ty: Ty) -> String {
         Ty::Bytes => "convert::bytes".into(),
         Ty::Palette => "convert::palette".into(),
         Ty::ColorName => "convert::color_name".into(),
-    }
-}
-
-/// param の値 1 つの Rust の型 (変換した先)。
-fn base_value_ty(ty: Ty) -> String {
-    match ty {
-        Ty::Bool => "bool".into(),
-        Ty::U8 => "u8".into(),
-        Ty::U32 => "u32".into(),
-        Ty::U64 => "u64".into(),
-        Ty::I32 => "i32".into(),
-        Ty::Usize => "usize".into(),
-        Ty::F64 => "f64".into(),
-        Ty::F64List => "Vec<f64>".into(),
-        Ty::Points => "Vec<(f64, f64)>".into(),
-        Ty::Rect => "miwake_core::Rect".into(),
-        Ty::Channels => "miwake::ops::Channels".into(),
-        Ty::Enum(e) => rs(e.rust),
-        Ty::Seconds => "std::time::Duration".into(),
-        Ty::Image => "miwake_core::Image".into(),
-        Ty::ImageList => "Vec<miwake_core::Image>".into(),
-        Ty::Mask => "miwake::matching::MaskMode".into(),
-        Ty::Path => "std::path::PathBuf".into(),
-        Ty::Bytes => "crate::buffer::Bytes".into(),
-        Ty::Palette => "Vec<(String, [u8; 3])>".into(),
-        Ty::ColorName => "String".into(),
-    }
-}
-
-/// param の Rust の値の型 (省略や None を含む)。
-fn param_value_ty(p: &Param) -> String {
-    let base = base_value_ty(p.ty);
-    match p.presence {
-        Presence::Optional { .. } => format!("Option<{base}>"),
-        Presence::TriState(t) => rs(t.rust),
-        Presence::Required | Presence::Default(_) => base,
-    }
-}
-
-/// Rust の引数の、所有する値の型。
-fn owned_arg_ty(ty: RustTy) -> String {
-    match ty {
-        RustTy::Ref("str") => "String".into(),
-        RustTy::Copy(t) | RustTy::CopyRef(t) | RustTy::Ref(t) => rs(t),
-        RustTy::Slice(t) => format!("Vec<{}>", rs(t)),
-        RustTy::OptSlice(t) => format!("Option<Vec<{}>>", rs(t)),
-        RustTy::Path => "std::path::PathBuf".to_string(),
     }
 }
 
@@ -692,7 +637,7 @@ fn convert_stmt(p: &Param) -> String {
         Presence::Required => format!("let {var} = {conv}({var}, \"{name}\")?;\n"),
         Presence::Default(lit) => format!(
             "let {var} = convert::or_default({var}, \"{name}\", || {}, {conv})?;\n",
-            rs(&lit_rust(lit, p.ty, RustTy::Copy("")))
+            Target::Python.path(&lit_rust(lit, p.ty, RustTy::Copy("")))
         ),
         Presence::Optional { .. } => {
             format!("let {var} = convert::optional({var}, \"{name}\", {conv})?;\n")
@@ -700,9 +645,9 @@ fn convert_stmt(p: &Param) -> String {
         Presence::TriState(t) => format!(
             "let {var} = match convert::tri_state({var}, \"{name}\", {conv})? {{\nNone => {},\n\
              Some(None) => {},\nSome(Some(given)) => {},\n}};\n",
-            rs(t.omitted_rust),
-            rs(t.null_rust),
-            rs(&t.value_rust.replace("{}", "given"))
+            Target::Python.path(t.omitted_rust),
+            Target::Python.path(t.null_rust),
+            Target::Python.path(&t.value_rust.replace("{}", "given"))
         ),
     }
 }
@@ -757,7 +702,7 @@ fn call_expr(op: &OpSpec, receiver: Option<&str>) -> String {
         Call::Function(f) => {
             let mut all: Vec<String> = receiver.map(str::to_string).into_iter().collect();
             all.extend(args);
-            format!("{}({})", rs(f), all.join(", "))
+            format!("{}({})", Target::Python.path(f), all.join(", "))
         }
         Call::Method(m) => format!(
             "{}.{m}({})",
@@ -1093,7 +1038,7 @@ fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
                     body,
                     "let {} = {};",
                     ident(p.name),
-                    rs(&lit_rust(lit, p.ty, RustTy::Copy("")))
+                    Target::Python.path(&lit_rust(lit, p.ty, RustTy::Copy("")))
                 )
                 .unwrap();
             } else {
@@ -1154,7 +1099,7 @@ fn enum_fns(enums: &[&EnumSpec]) -> String {
             .iter()
             .map(|v| format!("\"{}\"", v.name))
             .collect();
-        let ty = rs(e.rust);
+        let ty = Target::Python.path(e.rust);
         writeln!(
             out,
             "/// `{}` の値を読む ({})。",
@@ -1208,7 +1153,7 @@ fn build_fns(ops: &[&OpSpec]) -> String {
             let inputs: Vec<String> = arg
                 .params
                 .iter()
-                .map(|p| format!("{}: {}", ident(p.name), param_value_ty(p)))
+                .map(|p| format!("{}: {}", ident(p.name), Target::Python.param_ty(p)))
                 .collect();
             writeln!(
                 out,
@@ -1217,8 +1162,8 @@ fn build_fns(ops: &[&OpSpec]) -> String {
                 arg.name,
                 build_fn(op, arg),
                 inputs.join(", "),
-                owned_arg_ty(arg.ty),
-                rs(expr)
+                Target::Python.owned_ty(arg.ty),
+                Target::Python.path(expr)
             )
             .unwrap();
         }

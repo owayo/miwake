@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 
+use super::rust_types::Target;
 use super::{Lang, MARK, bound_number, lit_rust};
 use crate::spec::{
     Bound, Build, CliForm, EnumSpec, Lit, OpSpec, Param, Presence, Range, RustTy, Ty, ident,
@@ -249,7 +250,7 @@ impl Cli {
             }
         }
         for e in enums {
-            let ty = facade_path(e.rust);
+            let ty = Target::Cli.path(e.rust);
             writeln!(
                 s,
                 "impl crate::syntax::FromVal for {ty} {{\n\
@@ -1742,16 +1743,15 @@ fn glue(op: &'static OpSpec, name: &str, doc: &str) -> Result<String, String> {
         for p in arg.params {
             writeln!(body, "let {} = {};", ident(p.name), param_expr(p, arg.ty)).unwrap();
         }
-        let ty = match arg.ty {
-            RustTy::Copy(t) | RustTy::CopyRef(t) | RustTy::Ref(t) => facade_path(t),
-            RustTy::Slice(t) => format!("Vec<{}>", facade_path(t)),
-            RustTy::OptSlice(t) => format!("Option<Vec<{}>>", facade_path(t)),
-            RustTy::Path => return Err(format!("{}: `{}` is a path", op.name, arg.name)),
-        };
+        // パスの引数は設定からは作らない。`owned_ty` はパスにも型を返すので、呼ぶ前に確かめる
+        if matches!(arg.ty, RustTy::Path) {
+            return Err(format!("{}: `{}` is a path", op.name, arg.name));
+        }
+        let ty = Target::Cli.owned_ty(arg.ty);
         match arg.build {
             Build::Single => values.push((ident(arg.params[0].name), ty)),
             Build::Expr(e) => {
-                writeln!(body, "let {} = {};", ident(arg.name), facade_path(e)).unwrap();
+                writeln!(body, "let {} = {};", ident(arg.name), Target::Cli.path(e)).unwrap();
                 values.push((ident(arg.name), ty));
             }
         }
@@ -1789,10 +1789,23 @@ fn param_expr(p: &Param, arg_ty: RustTy) -> String {
     // 値 1 つを変換する関数と、失敗しうるか
     let (f, fallible) = match p.ty {
         Ty::Mask => ("crate::input::mask".to_string(), true),
-        ty => (
-            format!("<{} as crate::syntax::FromVal>::from_val", value_ty(ty)),
+        Ty::Bool
+        | Ty::U8
+        | Ty::U32
+        | Ty::U64
+        | Ty::Usize
+        | Ty::I32
+        | Ty::F64
+        | Ty::Rect
+        | Ty::Seconds
+        | Ty::Enum(_) => (
+            format!(
+                "<{} as crate::syntax::FromVal>::from_val",
+                Target::Cli.value_ty(p.ty)
+            ),
             false,
         ),
+        _ => unreachable!("checked: not a setting"),
     };
     let call = if fallible {
         format!("{f}(v)?")
@@ -1803,92 +1816,23 @@ fn param_expr(p: &Param, arg_ty: RustTy) -> String {
         Presence::Required => format!("{{ let v = {get}.expect(\"clap requires it\"); {call} }}"),
         Presence::Default(lit) => format!(
             "match {get} {{ Some(v) => {call}, None => {} }}",
-            facade_path(&lit_rust(lit, p.ty, arg_ty))
+            Target::Cli.path(&lit_rust(lit, p.ty, arg_ty))
         ),
         Presence::Optional { .. } if fallible => format!("{get}.map({f}).transpose()?"),
         Presence::Optional { .. } => format!("{get}.map({f})"),
         // 宣言の式の道だけを facade の道にする (`call` の `crate::` はコマンドの道)
         Presence::TriState(t) => format!(
             "match {get} {{ None => {}, Some(crate::syntax::Val::Null) => {}, Some(v) => {} }}",
-            facade_path(t.omitted_rust),
-            facade_path(t.null_rust),
-            facade_path(t.value_rust).replace("{}", &call),
+            Target::Cli.path(t.omitted_rust),
+            Target::Cli.path(t.null_rust),
+            Target::Cli.path(t.value_rust).replace("{}", &call),
         ),
     }
-}
-
-/// 設定の値の Rust の型。
-fn value_ty(ty: Ty) -> String {
-    match ty {
-        Ty::Bool => "bool".to_string(),
-        Ty::U8 => "u8".to_string(),
-        Ty::U32 => "u32".to_string(),
-        Ty::U64 => "u64".to_string(),
-        Ty::Usize => "usize".to_string(),
-        Ty::I32 => "i32".to_string(),
-        Ty::F64 => "f64".to_string(),
-        Ty::Rect => "miwake::Rect".to_string(),
-        Ty::Seconds => "std::time::Duration".to_string(),
-        Ty::Enum(e) => facade_path(e.rust),
-        _ => unreachable!("checked: not a setting"),
-    }
-}
-
-/// 宣言の Rust の道 (実装のクレート) を、コマンドから見た facade の道にする。
-fn facade_path(code: &str) -> String {
-    const MAP: [(&str, &str); 5] = [
-        ("miwake_core::", "miwake::"),
-        ("miwake_ops::", "miwake::ops::"),
-        ("miwake_codec::", "miwake::codec::"),
-        ("miwake_match::", "miwake::matching::"),
-        ("crate::", "miwake::"),
-    ];
-    let mut out = String::new();
-    let mut rest = code;
-    'scan: while let Some(c) = rest.chars().next() {
-        let boundary = out
-            .chars()
-            .last()
-            .is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == ':'));
-        if boundary {
-            for (from, to) in MAP {
-                if let Some(r) = rest.strip_prefix(from) {
-                    out.push_str(to);
-                    rest = r;
-                    continue 'scan;
-                }
-            }
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn facade_paths() {
-        assert_eq!(
-            facade_path(
-                "miwake_match::MatchOptions { metric, ..miwake_match::MatchOptions::default() }"
-            ),
-            "miwake::matching::MatchOptions { metric, ..miwake::matching::MatchOptions::default() }"
-        );
-        assert_eq!(
-            facade_path("Option<miwake_codec::FileFormat>"),
-            "Option<miwake::codec::FileFormat>"
-        );
-        assert_eq!(facade_path("miwake_core::Rect"), "miwake::Rect");
-        assert_eq!(
-            facade_path("crate::OpenOptions::default()"),
-            "miwake::OpenOptions::default()"
-        );
-        // 道の途中は置き換えない
-        assert_eq!(facade_path("x::miwake_core::Rect"), "x::miwake_core::Rect");
-    }
 
     #[test]
     fn first_sentences() {

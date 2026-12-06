@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use super::rust_types::Target;
 use super::{
     MARK, default_expr, facade_ty, field_ty, float, lit_rust, pipeline_enums, ret_ty,
     split_first_sentence,
@@ -443,13 +444,8 @@ fn wire_base(ty: Ty) -> String {
 }
 
 /// param の Rust の値の型 (JSON の型から変換が要るものだけ)。
-fn value_ty(ty: Ty) -> Option<String> {
-    match ty {
-        Ty::Rect => Some("miwake_core::Rect".into()),
-        Ty::Channels => Some("miwake_ops::Channels".into()),
-        Ty::Enum(e) => Some(e.rust.into()),
-        _ => None,
-    }
+fn converted_ty(ty: Ty) -> Option<String> {
+    matches!(ty, Ty::Rect | Ty::Channels | Ty::Enum(_)).then(|| Target::Declared.value_ty(ty))
 }
 
 /// serde の属性。
@@ -546,7 +542,7 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         let params: Vec<String> = op.params().map(|p| ident(p.name)).collect();
         let mut lets = String::new();
         for p in op.params() {
-            if let Some(vt) = value_ty(p.ty) {
+            if let Some(vt) = converted_ty(p.ty) {
                 let name = ident(p.name);
                 let (ty, conv) = match p.presence {
                     Presence::Optional { .. } => {
@@ -740,42 +736,6 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
     out
 }
 
-/// param の Rust の値の型 (JSON やキーワード引数の値を変換した先)。
-fn param_value_ty(p: &Param) -> String {
-    let base = base_value_ty(p.ty);
-    match p.presence {
-        Presence::Optional { .. } => format!("Option<{base}>"),
-        Presence::TriState(t) => t.rust.to_string(),
-        Presence::Required | Presence::Default(_) => base,
-    }
-}
-
-/// param の型の、値 1 つの Rust の型 (省略や null を含まない)。
-fn base_value_ty(ty: Ty) -> String {
-    match ty {
-        Ty::Bool => "bool".to_string(),
-        Ty::U8 => "u8".to_string(),
-        Ty::U32 => "u32".to_string(),
-        Ty::U64 => "u64".to_string(),
-        Ty::I32 => "i32".to_string(),
-        Ty::Usize => "usize".to_string(),
-        Ty::F64 => "f64".to_string(),
-        Ty::F64List => "Vec<f64>".to_string(),
-        Ty::Points => "Vec<(f64, f64)>".to_string(),
-        Ty::Rect => "miwake_core::Rect".to_string(),
-        Ty::Channels => "miwake_ops::Channels".to_string(),
-        Ty::Enum(e) => e.rust.to_string(),
-        Ty::Seconds => "std::time::Duration".to_string(),
-        Ty::Image => "miwake_core::Image".to_string(),
-        Ty::ImageList => "Vec<miwake_core::Image>".to_string(),
-        Ty::Mask => "miwake_match::MaskMode".to_string(),
-        Ty::Path => "std::path::PathBuf".to_string(),
-        Ty::Bytes => "Vec<u8>".to_string(),
-        Ty::Palette => "Vec<(String, [u8; 3])>".to_string(),
-        Ty::ColorName => "String".into(),
-    }
-}
-
 /// 3 つの状態を持つ param の、状態から Rust の値への対応 (省略は `None`、null は `Some(None)`、
 /// 値は `Some(Some(v))`)。
 fn tri_state_fn(p: &Param, t: &crate::spec::TriState) -> String {
@@ -783,23 +743,12 @@ fn tri_state_fn(p: &Param, t: &crate::spec::TriState) -> String {
         "pub(super) fn {}_state(value: Option<Option<{}>>) -> {} {{\nmatch value {{\n\
          None => {},\nSome(None) => {},\nSome(Some(v)) => {},\n}}\n}}\n\n",
         p.name,
-        base_value_ty(p.ty),
+        Target::Declared.value_ty(p.ty),
         t.rust,
         t.omitted_rust,
         t.null_rust,
         t.value_rust.replace("{}", "v")
     )
-}
-
-/// Rust の引数の、所有する値の型。
-fn owned_arg_ty(ty: RustTy) -> String {
-    match ty {
-        RustTy::Ref("str") => "String".into(),
-        RustTy::Copy(t) | RustTy::CopyRef(t) | RustTy::Ref(t) => t.to_string(),
-        RustTy::Slice(t) => format!("Vec<{t}>"),
-        RustTy::OptSlice(t) => format!("Option<Vec<{t}>>"),
-        RustTy::Path => "std::path::PathBuf".to_string(),
-    }
 }
 
 /// 宣言の確かめ (試験だけで使う)。
@@ -824,7 +773,7 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
         let cfg = cfg(op);
         let mut fns = String::new();
         for arg in op.args {
-            let owned = owned_arg_ty(arg.ty);
+            let owned = Target::Declared.owned_ty(arg.ty);
             let name = ident(arg.name);
             for p in arg.params {
                 if let Presence::TriState(t) = p.presence {
@@ -837,7 +786,7 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
                     writeln!(
                         fns,
                         "pub(super) fn {name}(value: {}) -> {owned} {{\nvalue\n}}\n",
-                        param_value_ty(p)
+                        Target::Declared.param_ty(p)
                     )
                     .unwrap();
                 }
@@ -845,7 +794,7 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
                     let inputs: Vec<String> = arg
                         .params
                         .iter()
-                        .map(|p| format!("{}: {}", ident(p.name), param_value_ty(p)))
+                        .map(|p| format!("{}: {}", ident(p.name), Target::Declared.param_ty(p)))
                         .collect();
                     writeln!(
                         fns,
@@ -853,7 +802,11 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
                         inputs.join(", ")
                     )
                     .unwrap();
-                    let types: Vec<String> = arg.params.iter().map(param_value_ty).collect();
+                    let types: Vec<String> = arg
+                        .params
+                        .iter()
+                        .map(|p| Target::Declared.param_ty(p))
+                        .collect();
                     let gets: Vec<String> = arg
                         .params
                         .iter()
