@@ -82,15 +82,7 @@ pub(crate) fn cast_mut<T: bytemuck::Pod>(bytes: &mut [u8]) -> &mut [T] {
 /// (`floor(v * max + 0.5)` を 0〜`max` に収める)。NaN は 0。
 #[inline]
 pub(crate) fn quantize(v: f64, max: u32) -> u32 {
-    let m = max as f64;
-    let x = (v * m + 0.5).floor();
-    if x >= m {
-        max
-    } else if x >= 0.0 {
-        x as u32
-    } else {
-        0
-    }
+    round_raw(v * max as f64, max)
 }
 
 /// サンプルの型ごとの、加工に要る計算 (正規化、丸め、アルファ、sRGB)。
