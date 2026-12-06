@@ -4,7 +4,7 @@
 //! `cargo xtask codegen` が操作の宣言 (`xtask/src/ops/`) から `generated/ops.rs` に生成する。
 //! 型スタブ (`python/miwake/_miwake.pyi`) も同じ生成器が作る。ここにあるのは、生成したコードが
 //! 使う変換 (`convert`、`buffer`)、計算の実行 (`run`)、例外 (`errors`) と、手で書くクラスの
-//! 部分 (`image`、`matching`、`pipeline`、`types`) と、`miwake.compat` の下回り (`compat`)。
+//! 部分 (`image`、`matching`、`ocr`、`pipeline`、`types`) と、`miwake.compat` の下回り (`compat`)。
 //!
 //! 計算の間は GIL を離す。`Image` は不変なので、free-threaded のビルドでも複数のスレッドから
 //! 同時に使える (`gil_used = false`)。

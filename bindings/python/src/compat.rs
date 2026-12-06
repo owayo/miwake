@@ -134,6 +134,7 @@ pub(crate) fn match_template(
     let cancel = Cancel::new();
     let options = MatchOptions {
         metric,
+        // score_map は閾値を読まない (すべての位置のスコアを返す)
         threshold: Threshold::Off,
         mask,
         cancel: Some(cancel.clone()),

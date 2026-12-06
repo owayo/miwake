@@ -120,7 +120,8 @@ struct PilMode {
     big_endian: bool,
 }
 
-/// Pillow のモードから読み方を決める。`None` なら先に変換する先のモード。
+/// Pillow のモードから読み方を決める。そのまま読めないモードは `Err` で、中身は先に変換する先の
+/// モード (`None` は対応していないモード)。
 fn pil_mode(mode: &str, has_transparency: bool) -> Result<PilMode, Option<&'static str>> {
     let mode_of = |layout, sample, premultiplied, big_endian| PilMode {
         layout,
