@@ -740,7 +740,166 @@ pub(crate) fn broadcast(a: &[usize], b: &[usize]) -> InferResult<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use miwake_core::ErrorKind;
+
     use super::*;
+    use crate::testutil::{constant, graph, halves, node};
+
+    /// 検証が報告する、同時に要る要素の数。上限以内で検証が通れば `None`。
+    #[track_caller]
+    fn peak(mut graph: Graph) -> Option<u64> {
+        let err = graph.validate().err()?;
+        let message = err.to_string();
+        let tail = format!(" elements at once (limit {MAX_LIVE_ELEMENTS}) with ");
+        let peak = message
+            .strip_prefix("running the model needs ")
+            .and_then(|rest| rest.strip_suffix(tail.as_str()))
+            .and_then(|n| n.parse().ok());
+        assert!(
+            err.kind() == ErrorKind::LimitExceeded && peak.is_some(),
+            "{message}"
+        );
+        peak
+    }
+
+    /// 入力 `x` (値 0) のシグモイドを 2 つ作ってから `op` を実行し、最後に 3 つを足すグラフ。`op` の
+    /// 出力は `x` と同じ形。`op` が動くときに生きている値 (`x`、2 つのシグモイド、`op` の出力) の
+    /// 要素数は `x` の 4 倍で、ほかのノードが動くときより多い。
+    fn around(x: &[usize], op: Op, inputs: &[Ref], tensors: Vec<Constant>) -> Graph {
+        let v = Ref::Value;
+        graph(
+            &[x, x, x, x, x, x],
+            tensors,
+            vec![
+                node(Op::Sigmoid, &[v(0)], 1),
+                node(Op::Sigmoid, &[v(0)], 2),
+                node(op, inputs, 3),
+                node(Op::Add, &[v(1), v(2)], 4),
+                node(Op::Add, &[v(4), v(3)], 5),
+            ],
+        )
+    }
+
+    /// 形の並びの定数。`compact` なら `f16` のまま持つ。
+    fn constants(shapes: &[&[usize]], compact: bool) -> Vec<Constant> {
+        shapes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| constant(s, &halves(i as u32, s.iter().product()), compact))
+            .collect()
+    }
+
+    #[test]
+    fn the_peak_memory_counts_work_areas_and_widened_constants() {
+        // 同時に要る要素の数は、生きている値、出力、作業領域 (詰めた右辺) と、f16 の定数を f32 に
+        // 広げる量の和。f16 の定数は、実行時に広げずに読む場合も、読む枠ごとに数える
+        let (v, t) = (Ref::Value, Ref::Tensor);
+        let full = 4 << 28;
+
+        // 行列の積の右辺 [64, 64]。作業領域は右辺を詰めた 64 × 64、広げる量は右辺の要素の数
+        let build = |compact| {
+            let tensors = constants(&[&[64, 64]], compact);
+            around(&[1 << 22, 64], Op::MatMul, &[v(0), t(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), Some(full + 64 * 64));
+        assert_eq!(peak(build(true)), Some(full + 64 * 64 + 4096));
+
+        // 前の軸がある右辺 [2, 64, 64]。作業領域は積ごと (2 つ)
+        let build = |compact| {
+            let tensors = constants(&[&[2, 64, 64]], compact);
+            around(&[2, 1 << 21, 64], Op::MatMul, &[v(0), t(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), Some(full + 2 * 64 * 64));
+        assert_eq!(peak(build(true)), Some(full + 2 * 64 * 64 + 8192));
+
+        // 左辺の定数 [64, 64]。作業領域は値の右辺 [64, 2^22] を詰めた分
+        let build = |compact| {
+            let tensors = constants(&[&[64, 64]], compact);
+            around(&[64, 1 << 22], Op::MatMul, &[t(0), v(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), Some(full + 64 * (1 << 22)));
+        assert_eq!(peak(build(true)), Some(full + 64 * (1 << 22) + 4096));
+
+        // 1×1 の畳み込み (300 → 300 チャネル、幅 894783) と f16 のバイアス。作業領域は im2col の
+        // 行列 (k = 300) を 16 列の帯に詰めた分。重みを広げる量は、出力のチャネル × k の区間
+        // (256 で打ち切る) × 帯の数 (55924)、バイアスは要素の数
+        let w = 894_783;
+        let conv = |groups| Conv2d {
+            stride: [1, 1],
+            pad: [0; 4],
+            groups,
+            activation: Activation::Relu,
+        };
+        let build = |compact| {
+            let tensors = constants(&[&[300, 300, 1, 1], &[300]], compact);
+            let inputs = [v(0), t(0), t(1)];
+            around(&[1, 300, 1, w], Op::Conv2d(conv(1)), &inputs, tensors)
+        };
+        let base = 4 * 300 * w as u64 + 300 * 894_784;
+        assert_eq!(peak(build(false)), Some(base));
+        assert_eq!(peak(build(true)), Some(base + 300 * 256 * 55_924 + 300));
+
+        // depthwise の 3×3 (512 チャネル、バッチ 2)。作業領域はなく、重みを広げる量は
+        // 重みの要素の数 × バッチ。f32 の重みならちょうど上限に収まる
+        let build = |compact| {
+            let p = Conv2d {
+                pad: [1; 4],
+                ..conv(512)
+            };
+            let tensors = constants(&[&[512, 1, 3, 3]], compact);
+            around(&[2, 512, 1, 1 << 18], Op::Conv2d(p), &[v(0), t(0)], tensors)
+        };
+        assert_eq!(full, MAX_LIVE_ELEMENTS);
+        assert_eq!(peak(build(false)), None);
+        assert_eq!(peak(build(true)), Some(full + 512 * 9 * 2));
+
+        // 同じ定数を係数とバイアスの 2 つの枠で読む LayerNorm。広げる量は枠ごとに数える
+        let build = |compact| {
+            let tensors = constants(&[&[4096]], compact);
+            let norm = Op::LayerNorm {
+                axis: 1,
+                epsilon: 1e-5,
+            };
+            around(&[1 << 16, 4096], norm, &[v(0), t(0), t(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), None);
+        assert_eq!(peak(build(true)), Some(full + 2 * 4096));
+
+        // ほかの演算が読む定数は要素の数
+        let build = |compact| {
+            let tensors = constants(&[&[4096]], compact);
+            around(&[1 << 16, 4096], Op::Add, &[v(0), t(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), None);
+        assert_eq!(peak(build(true)), Some(full + 4096));
+    }
+
+    #[test]
+    fn a_node_whose_work_area_is_too_large_is_rejected() {
+        // 2×2 の畳み込み。作業領域は im2col の行列 (k = 4) を詰めた 4 × (出力の幅を 16 の倍数に
+        // 切り上げた数) で、1 つの値の上限 (2^28) まではよい
+        let build = |width: usize| {
+            let p = Conv2d {
+                stride: [1, 1],
+                pad: [0; 4],
+                groups: 1,
+                activation: Activation::None,
+            };
+            let tensors = vec![constant(&[1, 1, 2, 2], &halves(0, 4), false)];
+            let nodes = vec![node(Op::Conv2d(p), &[Ref::Value(0), Ref::Tensor(0)], 1)];
+            graph(&[&[1, 1, 2, width + 1], &[1, 1, 1, width]], tensors, nodes)
+        };
+        build(1 << 26).validate().unwrap();
+        let err = build((1 << 26) + 1).validate().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "node 0 (conv2d): needs {} work elements (limit {MAX_VALUE_ELEMENTS}) with ",
+                4 * ((1 << 26) + 16)
+            )
+        );
+    }
 
     #[test]
     fn broadcast_follows_numpy() {

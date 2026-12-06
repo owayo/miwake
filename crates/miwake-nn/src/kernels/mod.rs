@@ -15,6 +15,8 @@ pub(crate) mod gemm;
 pub(crate) mod layout;
 pub(crate) mod norm;
 pub(crate) mod pool;
+#[cfg(test)]
+pub(crate) mod testutil;
 
 use miwake_core::{Execution, Parallelism, parallel};
 

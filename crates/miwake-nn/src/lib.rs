@@ -71,6 +71,8 @@ mod meta;
 mod model;
 mod schema;
 mod tensor;
+#[cfg(test)]
+mod testutil;
 
 pub use exec::NodeTiming;
 pub use format::{FORMAT_MAJOR, FORMAT_MINOR};

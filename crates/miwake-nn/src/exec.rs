@@ -372,3 +372,411 @@ fn step(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use half::f16;
+    use miwake_core::Parallelism;
+
+    use super::*;
+    use crate::graph::{Activation, Constant, Conv2d, Pool2d};
+    use crate::kernels::testutil::{lcg, same_bits};
+    use crate::testutil::{constant, graph, halves, node};
+
+    const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
+
+    /// 基準の経路、可搬の速い経路、(CPU が対応していれば) AVX2 の速い経路。
+    fn kernels() -> Vec<Kernel> {
+        let mut v = vec![Kernel::Reference, Kernel::Fast { avx2: false }];
+        if Kernel::fast() == (Kernel::Fast { avx2: true }) {
+            v.push(Kernel::Fast { avx2: true });
+        }
+        v
+    }
+
+    /// 形 `shape` の、`[-1, 1)` の決まった値の入力。
+    fn input(shape: &[usize], seed: u32) -> Tensor {
+        Tensor::from_parts(shape.to_vec(), lcg(seed, shape.iter().product()))
+    }
+
+    /// 読み込みと同じ検証 (寿命と詰めた右辺の選択を含む) を済ませたグラフ。
+    fn validated(mut graph: Graph) -> Graph {
+        graph.validate().unwrap();
+        graph
+    }
+
+    /// 並列の指定だけを変えて実行する。
+    fn execute(graph: &Graph, x: &Tensor, kernel: Kernel, parallelism: Parallelism) -> Tensor {
+        let execution = Execution {
+            parallelism,
+            ..Execution::default()
+        };
+        run(graph, x, &execution, kernel, None).unwrap()
+    }
+
+    /// 形と、すべての要素のビット列が同じかどうか。
+    fn same(a: &Tensor, b: &Tensor) -> bool {
+        a.shape() == b.shape() && same_bits(a.data(), b.data())
+    }
+
+    /// `build(true)` (定数を `f16` のまま持つグラフ) が、`build(false)` (同じ値をあらかじめ `f32` に
+    /// 広げたグラフ) と、どの経路でも同じ形・同じビット列を出すことを確かめる。
+    ///
+    /// `f16` のグラフは経路ごとに新しく作る (速い経路が、先に走った基準の経路に頼らないことも見る)。
+    /// 同じグラフで 2 回実行し、2 回目 (詰めた右辺を使い回す) も同じであることを見る。
+    #[track_caller]
+    fn assert_compact_matches_expanded(build: impl Fn(bool) -> Graph, x: &Tensor) {
+        let is_float = |t: &Constant| matches!(t.data, Weights::Float(_));
+        let expanded = validated(build(false));
+        assert!(expanded.tensors.iter().all(is_float));
+        let want = execute(&expanded, x, Kernel::Reference, Parallelism::Serial);
+        for kernel in kernels() {
+            for parallelism in PARALLELISMS {
+                let at = format!("{kernel:?} {parallelism:?}");
+                assert!(
+                    same(&execute(&expanded, x, kernel, parallelism), &want),
+                    "expanded, {at}"
+                );
+                let compact = validated(build(true));
+                assert!(!compact.tensors.iter().all(is_float));
+                for round in 0..2 {
+                    let got = execute(&compact, x, kernel, parallelism);
+                    assert_eq!(got.shape(), want.shape(), "{at}");
+                    assert!(same_bits(got.data(), want.data()), "{at}, run {round}");
+                }
+            }
+        }
+    }
+
+    /// 右辺 `b` (`k × n`、行優先) を 16 列の帯ごとに並べ直したもの。帯の中は行ごとに 16 列で、
+    /// 足りない列は 0。
+    fn strips(b: &[f32], k: usize, n: usize) -> Vec<f32> {
+        let count = n.div_ceil(16);
+        let mut out = vec![0.0; count * k * 16];
+        for s in 0..count {
+            for r in 0..k {
+                for c in 0..16.min(n - s * 16) {
+                    out[(s * k + r) * 16 + c] = b[r * n + s * 16 + c];
+                }
+            }
+        }
+        out
+    }
+
+    /// 入力 `[2, 5, k]` に、定数の行列 (`[k, n]`) を順に右から掛けるグラフ。
+    fn matmul_chain(rhs: &[([usize; 2], Vec<f16>)], compact: bool) -> Graph {
+        let mut shapes = vec![vec![2, 5, rhs[0].0[0]]];
+        let mut tensors = Vec::new();
+        let mut nodes = Vec::new();
+        for (i, (shape, values)) in rhs.iter().enumerate() {
+            tensors.push(constant(shape, values, compact));
+            nodes.push(node(Op::MatMul, &[Ref::Value(i), Ref::Tensor(i)], i + 1));
+            shapes.push(vec![2, 5, shape[1]]);
+        }
+        let shapes: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+        graph(&shapes, tensors, nodes)
+    }
+
+    #[test]
+    fn the_selected_compact_matmul_operand_is_packed_once_and_the_others_are_widened() {
+        // (右辺の形の並び, 詰めた形を共有する定数の番号)。[64, 70] は 16 列の帯に端数がある。
+        // 詰めた長さは [64, 64] が 4096、[64, 70] が 5120、[70, 64] が 4480。長い方を選び、同じ長さなら
+        // 番号の大きい方を選ぶ
+        let cases: [(&[[usize; 2]], usize); 5] = [
+            (&[[64, 64]], 0),
+            (&[[64, 70]], 0),
+            (&[[64, 70], [70, 64]], 0),
+            (&[[64, 64], [64, 70]], 1),
+            (&[[64, 64], [64, 64]], 1),
+        ];
+        for (shapes, selected) in cases {
+            let rhs: Vec<([usize; 2], Vec<f16>)> = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, &[k, n])| ([k, n], halves(40 + i as u32, k * n)))
+                .collect();
+            let build = |compact| matmul_chain(&rhs, compact);
+            let x = input(&[2, 5, shapes[0][0]], 7);
+            assert_compact_matches_expanded(build, &x);
+
+            // `f32` で持つ定数は共有の対象にしない
+            let expanded = validated(build(false));
+            assert!(expanded.packed_rhs.is_none(), "{shapes:?}");
+            let want = execute(&expanded, &x, Kernel::Reference, Parallelism::Serial);
+            let ([k, n], values) = &rhs[selected];
+            let floats: Vec<f32> = values.iter().map(|v| v.to_f32()).collect();
+            let packed = strips(&floats, *k, *n);
+            let shared = |graph: &Graph| -> Option<Vec<f32>> {
+                let (id, cache) = graph.packed_rhs.as_ref().expect("an operand is selected");
+                assert_eq!(*id, selected, "{shapes:?}");
+                cache.get().cloned()
+            };
+            for kernel in kernels() {
+                let compact = validated(build(true));
+                assert!(
+                    shared(&compact).is_none(),
+                    "{shapes:?}: packed before a run"
+                );
+                let first = execute(&compact, &x, kernel, Parallelism::Auto);
+                match kernel {
+                    // 基準の経路は詰めず、広げて読む
+                    Kernel::Reference => assert!(shared(&compact).is_none(), "{shapes:?}"),
+                    // 速い経路は最初の実行で詰める
+                    Kernel::Fast { .. } => {
+                        let got = shared(&compact).expect("the first fast run packs the operand");
+                        assert!(same_bits(&got, &packed), "{shapes:?} {kernel:?}");
+                    }
+                }
+                let second = execute(&compact, &x, kernel, Parallelism::Auto);
+                assert!(same(&first, &want), "{shapes:?} {kernel:?}");
+                assert!(same(&second, &want), "{shapes:?} {kernel:?}");
+            }
+
+            // 詰めた後でも、基準の経路は元の並びの重みを読む
+            let compact = validated(build(true));
+            for kernel in [Kernel::fast(), Kernel::Reference, Kernel::fast()] {
+                let got = execute(&compact, &x, kernel, Parallelism::Serial);
+                assert!(same(&got, &want), "{shapes:?} {kernel:?}");
+                assert!(same_bits(&shared(&compact).unwrap(), &packed));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_matmul_operands_that_are_not_shared_are_widened() {
+        let matmul = |inputs: &[Ref]| vec![node(Op::MatMul, inputs, 1)];
+        let (x, t) = (Ref::Value(0), Ref::Tensor(0));
+
+        // 前の軸がある右辺 (積ごとに右辺が違う)
+        let b = halves(21, 2 * 64 * 64);
+        let build = |compact| {
+            let tensors = vec![constant(&[2, 64, 64], &b, compact)];
+            graph(&[&[2, 5, 64], &[2, 5, 64]], tensors, matmul(&[x, t]))
+        };
+        assert!(validated(build(true)).packed_rhs.is_none());
+        assert_compact_matches_expanded(build, &input(&[2, 5, 64], 8));
+
+        // 左辺の定数
+        let a = halves(22, 64 * 64);
+        let build = |compact| {
+            let tensors = vec![constant(&[64, 64], &a, compact)];
+            graph(&[&[64, 5], &[64, 5]], tensors, matmul(&[t, x]))
+        };
+        assert!(validated(build(true)).packed_rhs.is_none());
+        assert_compact_matches_expanded(build, &input(&[64, 5], 9));
+
+        // 行列の積でない演算が読む行列
+        let c = halves(23, 64 * 64);
+        let build = |compact| {
+            let tensors = vec![constant(&[64, 64], &c, compact)];
+            let nodes = vec![node(Op::Add, &[x, t], 1)];
+            graph(&[&[64, 64], &[64, 64]], tensors, nodes)
+        };
+        assert!(validated(build(true)).packed_rhs.is_none());
+        assert_compact_matches_expanded(build, &input(&[64, 64], 10));
+
+        // 行か列のない右辺
+        for (xs, ts, out) in [([5, 0], [0, 64], [5, 64]), ([5, 64], [64, 0], [5, 0])] {
+            let tensors = vec![Constant {
+                shape: ts.to_vec(),
+                data: Weights::Half(Vec::new()),
+            }];
+            let empty = validated(graph(&[&xs, &out], tensors, matmul(&[x, t])));
+            assert!(empty.packed_rhs.is_none(), "{ts:?}");
+            for kernel in kernels() {
+                let got = execute(&empty, &input(&xs, 11), kernel, Parallelism::Auto);
+                assert_eq!(got.shape(), out);
+                assert!(got.data().iter().all(|v| v.to_bits() == 0), "{ts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_packed_operand_is_limited_to_nine_mebibytes() {
+        // 詰めた長さが 2304 × 1024 = 2359296 要素 (9 MiB) までは共有し、帯が 1 つ増えると共有しない
+        for (n, shared) in [(1024, true), (1025, false)] {
+            let b = halves(31, 2304 * n);
+            let build = |compact| {
+                let tensors = vec![constant(&[2304, n], &b, compact)];
+                let nodes = vec![node(Op::MatMul, &[Ref::Value(0), Ref::Tensor(0)], 1)];
+                graph(&[&[3, 2304], &[3, n]], tensors, nodes)
+            };
+            let compact = validated(build(true));
+            assert_eq!(compact.packed_rhs.is_some(), shared, "{n} columns");
+            assert_compact_matches_expanded(build, &input(&[3, 2304], 12));
+        }
+    }
+
+    #[test]
+    fn compact_convolution_weights_match_expanded_weights() {
+        struct Case {
+            x: [usize; 4],
+            weight: [usize; 4],
+            /// バイアスがあるか。`Some(true)` ならバイアスも `f16` のまま持つ。
+            bias: Option<bool>,
+            params: Conv2d,
+            out: [usize; 4],
+        }
+        let conv = |stride, pad, groups, activation| Conv2d {
+            stride,
+            pad,
+            groups,
+            activation,
+        };
+        let (none, relu) = (Activation::None, Activation::Relu);
+        let cases = [
+            // 1×1 (入力がそのまま右辺の行列になる)
+            Case {
+                x: [1, 64, 3, 7],
+                weight: [64, 64, 1, 1],
+                bias: Some(false),
+                params: conv([1, 1], [0; 4], 1, relu),
+                out: [1, 64, 3, 7],
+            },
+            // 重みの行が k の区間 (256) をまたぎ、8 個ずつ広げた残りが出る
+            Case {
+                x: [1, 300, 2, 9],
+                weight: [16, 300, 1, 1],
+                bias: None,
+                params: conv([1, 1], [0; 4], 1, none),
+                out: [1, 16, 2, 9],
+            },
+            // 3×3 (im2col)
+            Case {
+                x: [2, 32, 5, 9],
+                weight: [16, 32, 3, 3],
+                bias: Some(false),
+                params: conv([2, 1], [1, 0, 1, 2], 1, none),
+                out: [2, 16, 3, 9],
+            },
+            // バイアスも f16 のまま
+            Case {
+                x: [1, 1, 2, 3],
+                weight: [4096, 1, 1, 1],
+                bias: Some(true),
+                params: conv([1, 1], [0; 4], 1, relu),
+                out: [1, 4096, 2, 3],
+            },
+            // depthwise (チャネルごとに重みの行を広げる)
+            Case {
+                x: [2, 512, 2, 20],
+                weight: [512, 1, 1, 8],
+                bias: None,
+                params: conv([1, 1], [0; 4], 512, none),
+                out: [2, 512, 2, 13],
+            },
+            Case {
+                x: [1, 1024, 3, 4],
+                weight: [1024, 1, 2, 2],
+                bias: Some(false),
+                params: conv([1, 2], [1, 0, 0, 1], 1024, relu),
+                out: [1, 1024, 3, 2],
+            },
+            Case {
+                x: [1, 4096, 1, 2],
+                weight: [4096, 1, 1, 1],
+                bias: Some(true),
+                params: conv([1, 1], [0; 4], 4096, none),
+                out: [1, 4096, 1, 2],
+            },
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let weight = halves(70 + i as u32, case.weight.iter().product());
+            let bias = halves(80 + i as u32, case.weight[0]);
+            let build = |compact: bool| {
+                let mut tensors = vec![constant(&case.weight, &weight, compact)];
+                let mut inputs = vec![Ref::Value(0), Ref::Tensor(0)];
+                if let Some(half) = case.bias {
+                    tensors.push(constant(&[case.weight[0]], &bias, compact && half));
+                    inputs.push(Ref::Tensor(1));
+                }
+                let nodes = vec![node(Op::Conv2d(case.params.clone()), &inputs, 1)];
+                graph(&[&case.x, &case.out], tensors, nodes)
+            };
+            assert_compact_matches_expanded(build, &input(&case.x, 90 + i as u32));
+        }
+    }
+
+    #[test]
+    fn compact_constants_are_widened_for_the_node_that_reads_them() {
+        // 最後の軸が 4096 の LayerNorm の係数とバイアス
+        let (scale, bias) = (halves(51, 4096), halves(52, 4096));
+        let (s, b) = (Ref::Tensor(0), Ref::Tensor(1));
+        let build = |compact| {
+            let norm = || Op::LayerNorm {
+                axis: 2,
+                epsilon: 1e-5,
+            };
+            let full: &[usize] = &[1, 3, 4096];
+            graph(
+                &[full, full, full, full, full, &[4096], full],
+                vec![
+                    constant(&[4096], &scale, compact),
+                    constant(&[4096], &bias, compact),
+                ],
+                vec![
+                    node(norm(), &[Ref::Value(0), s, b], 1),
+                    // 同じ定数を 2 つの枠から読む
+                    node(norm(), &[Ref::Value(1), s, s], 2),
+                    // 値の領域を引き取って、定数を足す
+                    node(Op::Add, &[Ref::Value(2), b], 3),
+                    // 定数が左
+                    node(Op::Mul, &[s, Ref::Value(3)], 4),
+                    // 両方の枠が同じ定数
+                    node(Op::Add, &[b, b], 5),
+                    node(Op::Mul, &[Ref::Value(4), Ref::Value(5)], 6),
+                ],
+            )
+        };
+        assert_compact_matches_expanded(build, &input(&[1, 3, 4096], 3));
+    }
+
+    #[test]
+    fn every_other_operator_reads_compact_constants() {
+        let values = halves(61, 4096);
+        let t = Ref::Tensor(0);
+        let pool = || Pool2d {
+            kernel: [2, 2],
+            stride: [2, 2],
+            pad: [0; 4],
+        };
+        // (定数 [1, 1, 64, 64] を読む演算, その入力, 出力の形)
+        let cases: Vec<(Op, Vec<Ref>, &[usize])> = vec![
+            (Op::Sigmoid, vec![t], &[1, 1, 64, 64]),
+            (Op::Reshape, vec![t], &[2, 32, 64]),
+            (
+                Op::Transpose {
+                    perm: vec![3, 0, 2, 1],
+                },
+                vec![t],
+                &[64, 1, 64, 1],
+            ),
+            (
+                Op::Slice {
+                    axis: 3,
+                    start: Dim::Const(1),
+                    end: Dim::Const(64),
+                    step: 3,
+                },
+                vec![t],
+                &[1, 1, 64, 21],
+            ),
+            (Op::Softmax { axis: 2 }, vec![t], &[1, 1, 64, 64]),
+            (Op::MaxPool2d(pool()), vec![t], &[1, 1, 32, 32]),
+            (Op::AvgPool2d(pool()), vec![t], &[1, 1, 32, 32]),
+            (Op::Concat { axis: 1 }, vec![t, t], &[1, 2, 64, 64]),
+        ];
+        for (op, inputs, out) in cases {
+            // 演算の結果を、同じ形の入力に足して出力にする
+            let build = |compact| {
+                let tensors = vec![constant(&[1, 1, 64, 64], &values, compact)];
+                let nodes = vec![
+                    node(op.clone(), &inputs, 1),
+                    node(Op::Add, &[Ref::Value(0), Ref::Value(1)], 2),
+                ];
+                graph(&[out, out, out], tensors, nodes)
+            };
+            assert_compact_matches_expanded(build, &input(out, 5));
+        }
+    }
+}

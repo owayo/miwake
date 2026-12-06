@@ -936,3 +936,159 @@ fn parse_provenance(field: Owned<'_>) -> Result<Provenance> {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use miwake_core::{ErrorKind, Execution};
+    use serde_json::json;
+
+    use super::*;
+    use crate::exec;
+    use crate::golden;
+    use crate::kernels::Kernel;
+    use crate::testutil::{TINY, container, halves};
+
+    /// 小さなモデルに、1 次元の定数 `[count]` (型 `dtype`、中身 `bytes`) を足したファイル。定数の先頭の
+    /// クラスの数だけの要素を切り出し、出力の softmax の手前で足す (グラフの検証が通るように)。
+    fn tiny_with_constant(dtype: &str, count: usize, bytes: &[u8]) -> Vec<u8> {
+        let (mut meta, mut payload) = container::split(TINY);
+        let offset = payload.len().next_multiple_of(64);
+        payload.resize(offset, 0);
+        payload.extend_from_slice(bytes);
+        let tensor = meta["tensors"].as_array().unwrap().len();
+        meta["tensors"].as_array_mut().unwrap().push(json!({
+            "name": "extra",
+            "dtype": dtype,
+            "shape": [count],
+            "offset": offset,
+            "length": bytes.len(),
+        }));
+        let classes = meta["recognition"]["classes"].as_array().unwrap().len();
+        let last = meta["nodes"].as_array().unwrap().len() - 1;
+        assert_eq!(meta["nodes"][last]["output"], meta["outputs"][0]);
+        let x = meta["nodes"][last]["inputs"][0]["value"].as_u64().unwrap();
+        let head = meta["values"].as_array().unwrap().len();
+        let sum = head + 1;
+        let shape = meta["values"][x as usize]["shape"].clone();
+        let values = meta["values"].as_array_mut().unwrap();
+        values.push(json!({"name": "extra.head", "shape": [classes]}));
+        values.push(json!({"name": "extra.sum", "shape": shape}));
+        let nodes = meta["nodes"].as_array_mut().unwrap();
+        nodes[last]["inputs"][0] = json!({"value": sum});
+        nodes.insert(
+            last,
+            json!({
+                "name": "extra.sum",
+                "op": "add",
+                "inputs": [{"value": x}, {"value": head}],
+                "output": sum,
+                "params": {},
+            }),
+        );
+        nodes.insert(
+            last,
+            json!({
+                "name": "extra.head",
+                "op": "slice",
+                "inputs": [{"tensor": tensor}],
+                "output": head,
+                "params": {"axis": 0, "start": 0, "end": classes, "step": 1},
+            }),
+        );
+        container::frame(meta, payload)
+    }
+
+    /// 読み込みの入口 (コンテナの検証と meta の解析) を通す。
+    fn load(file: &[u8]) -> Result<Parsed> {
+        parse(&format::parse(file)?)
+    }
+
+    /// 足した定数 (最後の定数)。
+    fn extra(parsed: &Parsed) -> &Constant {
+        parsed.graph.tensors.last().unwrap()
+    }
+
+    #[test]
+    fn f16_constants_of_4096_elements_or_more_stay_compact() {
+        let values = halves(1, 4096);
+        let f16_bytes =
+            |n: usize| -> Vec<u8> { values[..n].iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut models = Vec::new();
+        for (count, compact) in [(4095, false), (4096, true)] {
+            let parsed = load(&tiny_with_constant("f16", count, &f16_bytes(count))).unwrap();
+            let t = extra(&parsed);
+            assert_eq!(t.shape, [count]);
+            // 読み戻した値は、元の f16 の値そのもの
+            match &t.data {
+                Weights::Float(v) if !compact => {
+                    let want: Vec<u32> = values[..count]
+                        .iter()
+                        .map(|v| v.to_f32().to_bits())
+                        .collect();
+                    assert_eq!(v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+                }
+                Weights::Half(v) if compact => {
+                    let want: Vec<u16> = values.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+                }
+                _ => panic!("{count} elements are held in the wrong precision"),
+            }
+            models.push(parsed);
+        }
+        // 2 つのモデルは同じ値 (先頭の要素) を足すので、出力のビット列も同じ
+        let shape = models[0].meta.recognition().unwrap().input.shape(16);
+        let x = golden::input(7, &shape);
+        for kernel in [
+            Kernel::Reference,
+            Kernel::Fast { avx2: false },
+            Kernel::fast(),
+        ] {
+            let [a, b] = [&models[0], &models[1]]
+                .map(|m| exec::run(&m.graph, &x, &Execution::default(), kernel, None).unwrap());
+            assert_eq!(a.shape(), b.shape());
+            assert!(
+                a.data()
+                    .iter()
+                    .zip(b.data())
+                    .all(|(p, q)| p.to_bits() == q.to_bits()),
+                "{kernel:?}"
+            );
+        }
+
+        // f32 の定数は、要素の数によらず f32 で持つ
+        let floats: Vec<u8> = values
+            .iter()
+            .flat_map(|v| v.to_f32().to_le_bytes())
+            .collect();
+        let parsed = load(&tiny_with_constant("f32", 4096, &floats)).unwrap();
+        let Weights::Float(v) = &extra(&parsed).data else {
+            panic!("f32 constants are held as f32");
+        };
+        assert_eq!(v.len(), values.len());
+        assert!(
+            v.iter()
+                .zip(&values)
+                .all(|(a, b)| a.to_bits() == b.to_f32().to_bits())
+        );
+
+        // f16 のまま持つ定数でも、有限でない値は拒む
+        let tensor = container::split(TINY).0["tensors"]
+            .as_array()
+            .unwrap()
+            .len();
+        for bits in [0x7c00u16, 0xfc00, 0x7e00] {
+            // 最後の要素
+            let mut bytes = f16_bytes(4096);
+            let at = bytes.len() - 2;
+            bytes[at..].copy_from_slice(&bits.to_le_bytes());
+            let err = load(&tiny_with_constant("f16", 4096, &bytes))
+                .err()
+                .expect("a non-finite value is rejected");
+            assert_eq!(err.kind(), ErrorKind::Decode);
+            assert_eq!(
+                err.to_string(),
+                format!("invalid metadata: meta.tensors[{tensor}]: contains a non-finite value")
+            );
+        }
+    }
+}
