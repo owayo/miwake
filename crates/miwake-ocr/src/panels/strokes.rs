@@ -181,6 +181,140 @@ fn field_background(light: &Plane, x: usize, y: usize, w: usize, h: usize) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{Seen, plane, projected, seen_groups};
+
+    /// 暗い地 (20) の上の 41 × 10 の縦線の列 (240)。線の間の画素は、先頭から `low` 個が 30、残りが
+    /// `rest`。
+    fn striped(low: usize, rest: u8) -> Plane {
+        let mut between = 0;
+        let mut pixels = Vec::with_capacity(70 * 30);
+        for y in 0..30 {
+            for x in 0..70 {
+                pixels.push(if !(12..53).contains(&x) || !(8..18).contains(&y) {
+                    20
+                } else if (x - 12) % 8 < 3 {
+                    240
+                } else {
+                    between += 1;
+                    if between <= low { 30 } else { rest }
+                });
+            }
+        }
+        Plane::from_vec(70, 30, pixels)
+    }
+
+    /// 暗い地 (32) の上の、幅 `w`・高さ 12 の縦線の列 (204)。右端の列も線。
+    fn field(w: usize) -> Plane {
+        plane(128, 64, |x, y| {
+            let inside = (40..40 + w).contains(&x) && (20..32).contains(&y);
+            if inside && ((x - 40) % 8 < 3 || x + 1 == 40 + w) {
+                204
+            } else {
+                32
+            }
+        })
+    }
+
+    /// [`field`] の面 (帯の左上は `(10, 7)`) に平らな面の検出を通した後のグループ。`known` は先に
+    /// 見つかっていた行 (1 行が 1 グループ)。
+    fn read_field(w: usize, known: &[Rect]) -> Vec<Vec<Seen>> {
+        let mut groups = known.iter().map(|&rect| vec![projected(rect)]).collect();
+        collect_flat_fields(&field(w), Rect::new(10, 7, 128, 64), &mut groups).unwrap();
+        seen_groups(&groups)
+    }
+
+    /// 入力面を持たない行の [`Seen`]。
+    fn line(x: u32, y: u32, w: u32, h: u32) -> Seen {
+        ((x, y, w, h), (0, 0, 0))
+    }
+
+    /// 幅 30 の [`field`] のラベル。
+    const FIELD: Seen = ((50, 27, 30, 12), (114, 48, 0x8d5d_ab13_8738_fea5));
+
+    #[test]
+    fn the_surface_behind_strokes_is_the_lower_quartile_of_their_box() {
+        let read = |low, rest| {
+            let mut groups = Vec::new();
+            collect(&striped(low, rest), Rect::new(5, 6, 70, 30), &mut groups).unwrap();
+            seen_groups(&groups)
+        };
+        // 枠は 410 画素。小さい方から 103 番目 (410 / 4 の切り上げ) が面の明るさ。103 番目が 30 なら
+        // 行にし、線の間の明るい画素 (150) なら面が明るすぎるので捨てる
+        assert_eq!(
+            read(103, 150),
+            [vec![((17, 14, 41, 10), (51, 14, 0x8e8d_4bfc_519b_20c7))]]
+        );
+        assert!(read(102, 150).is_empty());
+        // 面は 144 まで
+        assert_eq!(
+            read(102, 144),
+            [vec![((17, 14, 41, 10), (51, 14, 0xf7b8_f785_603f_90df))]]
+        );
+        assert!(read(102, 145).is_empty());
+    }
+
+    #[test]
+    fn a_field_that_half_overlaps_known_lines_is_not_added() {
+        assert_eq!(read_field(30, &[]), [vec![FIELD]]);
+        // 同じ大きさの行と、幅 30 のうち 15 列 (ちょうど半分) が重なれば足さず、14 列なら足す
+        assert_eq!(
+            read_field(30, &[Rect::new(65, 27, 30, 12)]),
+            [vec![line(65, 27, 30, 12)]]
+        );
+        assert_eq!(
+            read_field(30, &[Rect::new(66, 27, 30, 12)]),
+            [vec![line(66, 27, 30, 12)], vec![FIELD]]
+        );
+        // 半分は、小さい方 (4 × 4) の面積で測る
+        assert_eq!(
+            read_field(30, &[Rect::new(78, 35, 4, 4)]),
+            [vec![line(78, 35, 4, 4)]]
+        );
+        assert_eq!(
+            read_field(30, &[Rect::new(79, 35, 4, 4)]),
+            [vec![line(79, 35, 4, 4)], vec![FIELD]]
+        );
+        // 2 つの行と重なる面は、どちらも置き換えない
+        let two = [Rect::new(50, 27, 10, 12), Rect::new(70, 27, 10, 12)];
+        assert_eq!(
+            read_field(30, &two),
+            [vec![line(50, 27, 10, 12)], vec![line(70, 27, 10, 12)]]
+        );
+    }
+
+    #[test]
+    fn a_field_replaces_one_enclosed_line_when_it_is_a_quarter_larger() {
+        let other = Rect::new(0, 0, 3, 3);
+        let replaced = [vec![FIELD], vec![line(0, 0, 3, 3)]];
+        // 幅 25 の行は、幅が 32 (25 × 5 / 4 の切り上げ) 以上の面で、元の位置のまま置き換える
+        let old = Rect::new(52, 27, 25, 12);
+        let kept = [vec![line(52, 27, 25, 12)], vec![line(0, 0, 3, 3)]];
+        assert_eq!(read_field(30, &[old, other]), kept);
+        assert_eq!(read_field(31, &[old, other]), kept);
+        assert_eq!(
+            read_field(32, &[old, other]),
+            [
+                vec![((50, 27, 32, 12), (120, 48, 0x558d_572f_51ed_1b15))],
+                vec![line(0, 0, 3, 3)]
+            ]
+        );
+        // 幅 24 の行は、幅 30 (24 × 5 / 4) でちょうど届く
+        assert_eq!(
+            read_field(30, &[Rect::new(52, 27, 24, 12), other]),
+            replaced
+        );
+        // 高さ 9 の行は高さ 12 (9 × 5 / 4 の切り上げ) で届き、高さ 10 の行は届かない
+        assert_eq!(read_field(30, &[Rect::new(51, 28, 29, 9), other]), replaced);
+        assert_eq!(
+            read_field(30, &[Rect::new(51, 28, 29, 10), other]),
+            [vec![line(51, 28, 29, 10)], vec![line(0, 0, 3, 3)]]
+        );
+        // 面からはみ出す行は置き換えない
+        assert_eq!(
+            read_field(30, &[Rect::new(49, 27, 20, 12), other]),
+            [vec![line(49, 27, 20, 12)], vec![line(0, 0, 3, 3)]]
+        );
+    }
 
     #[test]
     fn a_single_glyph_and_a_clipped_row_are_kept_once() {

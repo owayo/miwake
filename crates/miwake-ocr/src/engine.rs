@@ -520,9 +520,9 @@ mod tests {
     use miwake_core::{Cancel, ErrorKind, Layout, Parallelism, Rect};
 
     use super::*;
-    use crate::diagnostics::{Decoder, LineMethod, Orientation};
-    use crate::testutil::{tiny_engine, tiny_with};
-    use crate::{Direction, Mode};
+    use crate::diagnostics::{BinarizeMethod, Decoder, LineMethod, Orientation};
+    use crate::testutil::{fnv, tiny_engine, tiny_with};
+    use crate::{Charset, Direction, Mode};
 
     fn decode(text: &str, confidence: f32) -> DecodeTrace {
         DecodeTrace {
@@ -548,6 +548,412 @@ mod tests {
             }
         })
         .unwrap()
+    }
+
+    /// 明るいページに暗い面が 2 段。上の面には明るい文字列が 2 つ、下の面には文字が無い。
+    fn two_panels() -> Image {
+        Image::from_fn_u8(560, 240, Layout::Gray, |x, y, _| {
+            let upper = (16..100).contains(&y);
+            if !(40..360).contains(&x) || !(upper || (124..208).contains(&y)) {
+                return 240;
+            }
+            let caption = (60..116).contains(&x) && (x - 60) % 10 < 6 && (40..56).contains(&y);
+            let value = (250..306).contains(&x) && (x - 250) % 7 < 3 && (44..62).contains(&y);
+            if upper && (caption || value) { 245 } else { 35 }
+        })
+        .unwrap()
+    }
+
+    /// 白いページの、薄い太い縦線が 3 本の 1 行。
+    fn pale_bars() -> Image {
+        Image::from_fn_u8(240, 64, Layout::Gray, |x, y, _| {
+            if (8..16).contains(&y) && (10..50).contains(&x) && (x - 10) % 14 < 12 {
+                150
+            } else {
+                255
+            }
+        })
+        .unwrap()
+    }
+
+    /// 白いページの 6 行。行ごとに縦線の幅と間隔が違う。
+    fn six_lines() -> Image {
+        Image::from_fn_u8(200, 150, Layout::Gray, |x, y, _| {
+            let (row, offset) = (y / 24, y % 24);
+            let line = row < 6 && (6..18).contains(&offset) && (10..20 + 25 * row).contains(&x);
+            if line && (x - 10) % (6 + 3 * row) < 2 + row {
+                0
+            } else {
+                255
+            }
+        })
+        .unwrap()
+    }
+
+    /// 試験のモデルのクラスの文字を替えたエンジン。国旗 (ID 3) と空白 (ID 4) のクラスは、試験の画像の
+    /// どのフレームでも値が大きい。この 2 つに文字を割り当てると、読んだ文字列がモデルの計算の
+    /// 端数に左右されない。
+    fn relabeled(labels: &[(usize, &str)]) -> Engine {
+        let model = tiny_with(|meta| {
+            for &(id, label) in labels {
+                meta["recognition"]["classes"][id] = label.into();
+            }
+        })
+        .unwrap();
+        Engine::new(model).unwrap()
+    }
+
+    /// 国旗のクラスの文字列の先頭の文字。
+    const FLAG: &str = "\u{1f1ef}";
+
+    /// 入力の値のビット列の FNV-1a。
+    fn input_bits(input: &Tensor) -> u64 {
+        fnv(input.data().iter().flat_map(|v| v.to_bits().to_le_bytes()))
+    }
+
+    /// 行ごとの記録。結果の行が [`Engine::recognize`] の行と同じことも確かめる。
+    fn traces(engine: &Engine, image: &Image, options: &Options) -> Vec<LineTrace> {
+        let prep = engine.prepare(image, options).unwrap();
+        let result = engine.recognize(image, options).unwrap();
+        assert_eq!(result.lines.len(), prep.lines.len());
+        (0..prep.lines.len())
+            .map(|i| {
+                let trace = engine.trace_line(&prep, i, options).unwrap();
+                assert_eq!(trace.line, result.lines[i]);
+                assert_eq!(trace.line.bbox, prep.lines[i].rect);
+                assert_eq!(trace.line.confidence, trace.voted.confidence);
+                trace
+            })
+            .collect()
+    }
+
+    fn texts(traces: &[LineTrace]) -> Vec<&str> {
+        traces.iter().map(|t| t.line.text.as_str()).collect()
+    }
+
+    fn voted(traces: &[LineTrace]) -> Vec<&str> {
+        traces.iter().map(|t| t.voted.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_band_without_labels_keeps_its_projected_line() {
+        let engine = tiny_engine();
+        let image = two_panels();
+        let accurate = Options {
+            mode: Mode::Accurate,
+            ..Options::default()
+        };
+        let prep = engine.prepare(&image, &accurate).unwrap();
+        assert_eq!(
+            prep.inversion,
+            Inversion {
+                threshold: 35,
+                dark_fraction: 0.3925,
+                inverted: false
+            }
+        );
+        assert_eq!(
+            prep.binarization,
+            Binarization {
+                threshold: 35,
+                foreground_ratio: 0.3925,
+                method: BinarizeMethod::Otsu
+            }
+        );
+        let orientation = prep.orientation;
+        assert_eq!(orientation.detected, Orientation::Vertical);
+        assert!(!orientation.looks_vertical);
+        assert_eq!(orientation.used, Orientation::Horizontal);
+        // 射影は面ごとに 1 行。上の面は 2 つのラベルに分かれ、文字の無い下の面は、余白を切り詰めた
+        // 行のまま残る
+        let bands = [Rect::new(0, 16, 560, 84), Rect::new(0, 124, 560, 84)];
+        let lines = [
+            Rect::new(60, 40, 56, 16),
+            Rect::new(250, 44, 52, 18),
+            Rect::new(19, 124, 362, 84),
+        ];
+        assert_eq!(prep.layout.method, LineMethod::ColorPanels);
+        assert_eq!(prep.layout.detected, bands);
+        assert_eq!(prep.layout.after_tiny_mark, bands);
+        // 切り詰めの記録は、面に分ける前の 2 行のもの
+        assert_eq!(prep.layout.trimmed, [true, true]);
+        assert_eq!(prep.layout.lines, lines);
+        // ラベルは入力面から、残った行はページのグレーから入力を作る。値は (内容の幅, 入力の幅,
+        // 元のグレー・太らせたもの・細らせたものの入力のビット列)
+        let expected: [(usize, usize, [u64; 3]); 3] = [
+            (
+                34,
+                40,
+                [
+                    0x4e03_3348_cf2b_7925,
+                    0xea64_51c7_6cb5_7925,
+                    0xb1b3_25a0_616d_7925,
+                ],
+            ),
+            (
+                28,
+                32,
+                [
+                    0x6009_7449_014a_2a65,
+                    0x881b_4534_b345_7cc5,
+                    0xdcee_7bed_03d1_cc35,
+                ],
+            ),
+            (
+                34,
+                40,
+                [
+                    0xa618_6ff5_94b1_b465,
+                    0x02e0_f04e_c389_fca5,
+                    0xffb3_9200_154d_1ca7,
+                ],
+            ),
+        ];
+        let auto = engine.prepare(&image, &Options::default()).unwrap();
+        assert_eq!(prep.lines.len(), 3);
+        for (i, (line, (content_width, width, bits))) in prep.lines.iter().zip(expected).enumerate()
+        {
+            assert_eq!(line.rect, lines[i]);
+            assert_eq!(line.direction, Direction::Horizontal);
+            assert!(line.ruby.is_empty());
+            assert_eq!(line.content_width, content_width, "line {i}");
+            for input in &line.inputs {
+                assert_eq!(input.shape(), [1, 3, 8, width], "line {i}");
+            }
+            assert_eq!(
+                line.inputs.iter().map(input_bits).collect::<Vec<_>>(),
+                bits,
+                "line {i}"
+            );
+            // 通常の読み方の入力は、元のグレーの入力と同じ
+            assert_eq!(auto.lines[i].content_width, content_width);
+            assert_eq!(auto.lines[i].inputs, line.inputs[..1]);
+        }
+    }
+
+    #[test]
+    fn the_record_of_a_line_has_its_decodes_vote_and_position() {
+        let engine = tiny_engine();
+        let image = two_panels();
+        let once = traces(&engine, &image, &Options::default());
+        let spaced = format!("{FLAG} {FLAG}");
+        assert_eq!(texts(&once), [spaced.as_str(), FLAG, " "]);
+        let frames = [20, 16, 20];
+        for (i, trace) in once.iter().enumerate() {
+            // 出力は入力ごとに [1, 入力の幅 / 2, クラスの数]
+            assert_eq!(trace.outputs.len(), 1);
+            assert_eq!(trace.outputs[0].shape(), [1, frames[i], 5]);
+            let [decode] = trace.decodes.as_slice() else {
+                panic!("line {i} has one decode");
+            };
+            assert_eq!(decode.decoder, Decoder::Greedy);
+            assert_eq!(decode.result, decode.greedy);
+            assert!(decode.beam.is_none() && !decode.beam_used && !decode.tla_used);
+            assert_eq!(trace.vote, None);
+            assert_eq!(trace.voted, decode.result);
+            // 英数字が無いので、空白は確かめない
+            assert_eq!(
+                trace.spaces,
+                Spaces {
+                    checked: false,
+                    variant: None,
+                    before: trace.line.text.clone(),
+                    after: trace.line.text.clone()
+                }
+            );
+            assert!(!trace.small_kana.corrected);
+        }
+        let spans = |trace: &LineTrace| -> Vec<(char, usize, usize)> {
+            trace.decodes[0]
+                .spans
+                .iter()
+                .map(|s| (s.character, s.start, s.end))
+                .collect()
+        };
+        let flag = FLAG.chars().next().unwrap();
+        assert_eq!(
+            spans(&once[0]),
+            [(flag, 0, 18), (' ', 18, 19), (flag, 19, 20)]
+        );
+        assert_eq!(spans(&once[1]), [(flag, 0, 16)]);
+        assert_eq!(spans(&once[2]), [(' ', 0, 20)]);
+        // 空白だけを読んだ行は、フレームを通した集計も試す
+        assert!(once[0].decodes[0].tla.is_none() && once[1].decodes[0].tla.is_none());
+        assert_eq!(once[2].decodes[0].tla.as_ref().unwrap().text, " ");
+        // 1 文字の行だけ、ページの高さに対する行の中心を記録する
+        let centers = |traces: &[LineTrace]| -> Vec<Option<f32>> {
+            traces.iter().map(|t| t.small_kana.center).collect()
+        };
+        assert_eq!(
+            centers(&once),
+            [None, Some(53.0 / 240.0), Some(166.0 / 240.0)]
+        );
+
+        let accurate = Options {
+            mode: Mode::Accurate,
+            ..Options::default()
+        };
+        let thrice = traces(&engine, &image, &accurate);
+        let read = |trace: &LineTrace| -> Vec<String> {
+            assert_eq!(trace.outputs.len(), 3);
+            trace
+                .decodes
+                .iter()
+                .map(|d| d.result.text.replace(FLAG, "J"))
+                .collect()
+        };
+        assert_eq!(read(&thrice[0]), ["J J", "J", "J"]);
+        assert_eq!(read(&thrice[1]), ["J", "J", "J"]);
+        assert_eq!(read(&thrice[2]), [" ", " J ", "J J J"]);
+        let vote = |winner: &str, votes, fallback_to_original| {
+            Some(Vote {
+                winner: winner.into(),
+                votes,
+                fallback_to_original,
+            })
+        };
+        assert_eq!(thrice[0].vote, vote(FLAG, 2, false));
+        assert_eq!(thrice[1].vote, vote(FLAG, 3, false));
+        assert_eq!(thrice[2].vote, vote(" ", 1, true));
+        assert_eq!(texts(&thrice), [FLAG, FLAG, " "]);
+        assert_eq!(voted(&thrice), texts(&thrice));
+        // 票で 1 文字になった行にも中心が付く
+        assert_eq!(
+            centers(&thrice),
+            [Some(48.0 / 240.0), Some(53.0 / 240.0), Some(166.0 / 240.0)]
+        );
+    }
+
+    #[test]
+    fn restricted_lines_skip_spaces_kana_and_the_dictionary_but_not_the_width() {
+        // 国旗の代わりに全角の A、空白の代わりに「あ」を読むエンジン
+        let dictionary = Dictionary::parse("A\tx\nＡ\tｚ\nぁ\tＹ\n").unwrap();
+        let engine = relabeled(&[(2, "b"), (3, "Ａ"), (4, "あ")]).with_dictionary(dictionary);
+        let image = two_panels();
+        let centers = [None, Some(53.0 / 240.0), Some(166.0 / 240.0)];
+        // 文字を絞らなければ、下寄りの 1 文字の仮名を小書きにし、辞書を当て、最後に幅をそろえる。
+        // 辞書のキーは幅をそろえる前の文字列に当たるので、全角の A の規則だけが当たる。JIS の文字に
+        // 絞っても同じ
+        for charset in [Charset::Full, Charset::Jis] {
+            let options = Options {
+                charset,
+                ..Options::default()
+            };
+            let free = traces(&engine, &image, &options);
+            assert_eq!(voted(&free), ["ＡあＡ", "Ａ", "あ"], "{charset:?}");
+            assert_eq!(texts(&free), ["zあz", "z", "Y"], "{charset:?}");
+            for (trace, center) in free.iter().zip(centers) {
+                assert_eq!(trace.small_kana.center, center);
+            }
+            assert_eq!(
+                free.iter()
+                    .map(|t| t.small_kana.corrected)
+                    .collect::<Vec<_>>(),
+                [false, false, true]
+            );
+        }
+        // 文字を指定すると、小書きにも辞書にも通さない。行の中心は記録し、幅はそろえる
+        let options = Options {
+            allowed_chars: Some("Aあ".into()),
+            ..Options::default()
+        };
+        let restricted = traces(&engine, &image, &options);
+        assert_eq!(voted(&restricted), ["ＡあＡ", "Ａ", "あ"]);
+        assert_eq!(texts(&restricted), ["AあA", "A", "あ"]);
+        for (trace, center) in restricted.iter().zip(centers) {
+            assert_eq!(
+                trace.small_kana,
+                SmallKana {
+                    center,
+                    corrected: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn spaces_are_checked_on_the_first_input_that_reads_the_voted_text() {
+        // 国旗の代わりに A を読むエンジン
+        let engine = relabeled(&[(3, "A")]);
+        let spaces = |checked, variant| Spaces {
+            checked,
+            variant,
+            before: "A A".into(),
+            after: "A A".into(),
+        };
+        // 英数字が 2 字以上あれば確かめる。文字を指定したときは確かめない
+        let image = two_panels();
+        let free = traces(&engine, &image, &Options::default());
+        assert_eq!(free[0].spaces, spaces(true, Some(0)));
+        let options = Options {
+            allowed_chars: Some("A ".into()),
+            ..Options::default()
+        };
+        let restricted = traces(&engine, &image, &options);
+        assert_eq!(restricted[0].spaces, spaces(false, None));
+        // 元のグレーの入力が票と違う文字列を読んだときは、同じ文字列を読んだ最初の入力を使う
+        let options = Options {
+            mode: Mode::Accurate,
+            ..Options::default()
+        };
+        let lines = traces(&engine, &pale_bars(), &options);
+        let [line] = lines.as_slice() else {
+            panic!("the page has one line");
+        };
+        assert_eq!(line.line.bbox, Rect::new(8, 8, 44, 8));
+        assert_eq!(
+            line.decodes
+                .iter()
+                .map(|d| d.result.text.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "A A", "A A"]
+        );
+        assert_eq!(line.spaces, spaces(true, Some(1)));
+        assert_eq!(line.line.text, "A A");
+    }
+
+    #[test]
+    fn lines_are_read_in_page_order_across_batches() {
+        let engine = tiny_engine();
+        let image = six_lines();
+        // (行の幅, 内容の幅, 入力の幅, 入力のビット列)
+        let expected: [(u32, usize, usize, u64); 6] = [
+            (14, 9, 16, 0xddae_8256_d04e_7375),
+            (36, 24, 24, 0xc31a_7c6e_c941_bd25),
+            (58, 39, 40, 0xc953_f3bf_8be5_fe15),
+            (86, 57, 64, 0xe874_7388_54e1_58b5),
+            (116, 64, 64, 0x2f1c_0662_b3bc_2185),
+            (139, 64, 64, 0x0e10_cc7b_a48a_b3c5),
+        ];
+        for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+            let options = Options {
+                execution: Execution {
+                    parallelism,
+                    ..Execution::default()
+                },
+                ..Options::default()
+            };
+            let prep = engine.prepare(&image, &options).unwrap();
+            assert_eq!(prep.lines.len(), 6);
+            for (i, (line, (width, content_width, input_width, bits))) in
+                prep.lines.iter().zip(expected).enumerate()
+            {
+                assert_eq!(line.rect, Rect::new(7, 6 + 24 * i as u32, width, 12));
+                assert_eq!(line.content_width, content_width);
+                let [input] = line.inputs.as_slice() else {
+                    panic!("line {i} has one input");
+                };
+                assert_eq!(input.shape(), [1, 3, 8, input_width]);
+                assert_eq!(input_bits(input), bits, "line {i}");
+            }
+            // 同時に読む行の数 (4) より多い行も、ページの順に返す
+            let lines = traces(&engine, &image, &options);
+            let spaced = format!("{FLAG} {FLAG}");
+            assert_eq!(
+                texts(&lines),
+                [spaced.as_str(), FLAG, FLAG, FLAG, FLAG, FLAG]
+            );
+        }
     }
 
     #[test]

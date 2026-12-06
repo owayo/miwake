@@ -264,8 +264,9 @@ fn label_input(light: &Plane, xs: Range<usize>, ys: Range<usize>, background: u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Options, testutil::tiny_engine};
-    use miwake_core::Layout;
+    use crate::Options;
+    use crate::testutil::{STACKED_UNIT_LABELS, plane, seen, stacked_unit, tiny_engine};
+    use miwake_core::{Layout, PixelFormat};
 
     fn screen(labels: bool) -> Image {
         Image::from_fn_u8(384, 160, Layout::Rgb, |x, y, c| {
@@ -286,6 +287,146 @@ mod tests {
             }
         })
         .unwrap()
+    }
+
+    /// 色面の内側 (90 × 24) の先頭から `low` 画素が 26、残りが 40。40 の側に 145 の縦線の列がある。
+    fn split_surface(low: usize) -> Plane {
+        plane(108, 48, |x, y| {
+            if !(9..99).contains(&x) || !(12..36).contains(&y) {
+                200
+            } else if (60..87).contains(&x) && (x - 60) % 6 < 3 && (26..34).contains(&y) {
+                145
+            } else if (y - 12) * 90 + (x - 9) < low {
+                26
+            } else {
+                40
+            }
+        })
+    }
+
+    /// 帯 `(12, 9, 160, 48)` に [`stacked_unit`] を置いたページのグレーの値。帯の外は別の明るさ。
+    fn stacked_page(x: u32, y: u32) -> u8 {
+        if (12..172).contains(&x) && (9..57).contains(&y) {
+            stacked_unit((x - 12) as usize, (y - 9) as usize)
+        } else {
+            90
+        }
+    }
+
+    /// 灰色のページに 4 つの面。暗い面 3 つには明るい 1 行、明るい面には暗い 2 段の行がある。
+    fn controls() -> Image {
+        Image::from_fn_u8(540, 84, Layout::Gray, |x, y, _| {
+            // (左端, 面の明るさ, 文字の明るさ, 文字の行の上端, 行の高さ)
+            let surfaces: [(u32, u8, u8, &[u32], u32); 4] = [
+                (10, 35, 245, &[39], 16),
+                (150, 240, 48, &[30, 42], 8),
+                (300, 35, 245, &[30], 16),
+                (420, 35, 245, &[38], 16),
+            ];
+            for (left, surface, ink, tops, height) in surfaces {
+                if (left..left + 110).contains(&x) && (20..64).contains(&y) {
+                    let text = (left + 20..left + 80).contains(&x)
+                        && (x - left - 20) % 10 < 6
+                        && tops.iter().any(|&top| (top..top + height).contains(&y));
+                    return if text { ink } else { surface };
+                }
+            }
+            170
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_band_is_read_the_same_in_every_pixel_format() {
+        let band = Rect::new(12, 9, 160, 48);
+        let (w, h) = (200, 70);
+        let from_fn = |layout, f: &dyn Fn(u8, usize) -> u8| {
+            Image::from_fn_u8(w, h, layout, |x, y, c| f(stacked_page(x, y), c)).unwrap()
+        };
+        let packed = |sample, bytes: Vec<u8>| {
+            Image::from_packed(w, h, PixelFormat::new(sample, Layout::Gray), &bytes).unwrap()
+        };
+        let pixels = || (0..h).flat_map(|y| (0..w).map(move |x| stacked_page(x, y)));
+        // アルファのある形式では、面を半透明の灰色 (白い紙に重ねると 224)、文字を黒の濃淡で描く
+        let straight = |v: u8, c: usize| match (v, c) {
+            (224, 3) => 155,
+            (224, _) => 204,
+            (_, 3) => 255 - v,
+            _ => 0,
+        };
+        let premultiplied = |v: u8, c: usize| match (v, c) {
+            (224, 3) => 155,
+            (224, _) => 124,
+            (_, 3) => 255 - v,
+            _ => 0,
+        };
+        let images = [
+            from_fn(Layout::Gray, &|v, _| v),
+            from_fn(Layout::Rgba, &|v, c| if c == 3 { 255 } else { v }),
+            from_fn(Layout::Rgba, &straight),
+            from_fn(Layout::Rgba, &premultiplied).with_premultiplied(true),
+            packed(
+                SampleType::U16,
+                pixels()
+                    .flat_map(|v| (u16::from(v) * 257).to_ne_bytes())
+                    .collect(),
+            ),
+            packed(
+                SampleType::F32,
+                pixels()
+                    .flat_map(|v| (f32::from(v) / 255.0).to_ne_bytes())
+                    .collect(),
+            ),
+        ];
+        for image in &images {
+            let labels = labels_in_band(image, band).unwrap();
+            assert_eq!(
+                labels.iter().map(seen).collect::<Vec<_>>(),
+                STACKED_UNIT_LABELS,
+                "{:?}",
+                image.format()
+            );
+        }
+    }
+
+    #[test]
+    fn the_background_of_a_colored_panel_is_its_lower_median() {
+        let read = |low| {
+            let mut labels = Vec::new();
+            panel_labels(
+                &split_surface(low),
+                Rect::new(4, 4, 100, 40),
+                Rect::new(7, 3, 108, 48),
+                &mut labels,
+            )
+            .unwrap();
+            labels.iter().map(seen).collect::<Vec<_>>()
+        };
+        // 内側は 2160 画素。小さい方から 1080 番目が 26 なら、145 の線は面から白までの半分より明るい
+        assert_eq!(
+            read(1080),
+            [((67, 29, 27, 8), (99, 36, 0xc03a_6012_c298_7f7d))]
+        );
+        // 1080 番目が 40 なら、線は半分に届かない
+        assert!(read(1079).is_empty());
+    }
+
+    #[test]
+    fn groups_are_read_in_rows_and_their_labels_stay_together() {
+        let image = controls();
+        let labels = labels_in_band(&image, image.bounds()).unwrap();
+        // 上端が、行の最初のグループの上端 + 高さの半分 (30 + 8) までのグループが同じ行。行の中は
+        // 左から。明るい面の 2 段は、右の面の行をはさまずに続ける
+        assert_eq!(
+            labels.iter().map(|c| seen(c).0).collect::<Vec<_>>(),
+            [
+                (170, 30, 56, 8),
+                (170, 42, 56, 8),
+                (320, 30, 56, 16),
+                (440, 38, 56, 16),
+                (30, 39, 56, 16),
+            ]
+        );
     }
 
     #[test]

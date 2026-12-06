@@ -531,6 +531,34 @@ mod tests {
     }
 
     #[test]
+    fn the_three_one_percent_rules_differ_only_on_very_wide_pages() {
+        // 行の射影は f32、列の射影は f64、文字の行が複数あるかの判定は整数で 1% を計算する
+        let rows = |width: usize| (width as f32 * 0.01).max(1.0) as usize;
+        let columns = |height: usize| (height as f64 * 0.01).max(1.0) as usize;
+        let bands = |width: usize| (width / 100).max(1);
+        for (size, minimum) in [
+            (0, 1),
+            (1, 1),
+            (199, 1),
+            (200, 2),
+            (1920, 19),
+            (16_777_298, 167_772),
+        ] {
+            assert_eq!(
+                (rows(size), columns(size), bands(size)),
+                (minimum, minimum, minimum),
+                "{size}"
+            );
+        }
+        // f32 は 16,777,299 を 16,777,300 に丸めてから掛けるので、1 多い
+        let size = 16_777_299;
+        assert_eq!(
+            (rows(size), columns(size), bands(size)),
+            (167_773, 167_772, 167_772)
+        );
+    }
+
+    #[test]
     fn projection_finds_rows_and_drops_specks() {
         for height in [800, 1600] {
             let p = binary(1200, height, |x, y| {
