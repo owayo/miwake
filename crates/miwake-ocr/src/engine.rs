@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 
-use miwake_core::{Error, Execution, Image, Result, parallel};
+use miwake_core::{Error, Execution, Image, Rect, Result, parallel};
 use miwake_nn::{ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor};
 
 use crate::binarize::binarize_page;
@@ -22,7 +22,7 @@ use crate::layout::{self, Candidate, Lines};
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
 use crate::plane::Plane;
-use crate::result::{OcrResult, TextLine};
+use crate::result::{Direction, OcrResult, TextLine};
 use crate::spacing;
 
 /// 同時に認識する行の数の上限。行ごとのモデルの出力 (最大で数十 MB) を抱える数を抑える。
@@ -146,24 +146,24 @@ impl Engine {
         execution.check()?;
         let variants = variants(page.gray, options.mode);
         let mask = self.decode_mask(options);
-        let mut lines = Vec::with_capacity(page.lines.candidates.len());
-        for chunk in page.lines.candidates.chunks(LINES_IN_FLIGHT) {
+        let mut candidates = page.lines.candidates.into_iter();
+        let mut lines = Vec::with_capacity(candidates.len());
+        // 行の入力とモデルの出力を抱える数を抑えるために、行を LINES_IN_FLIGHT 個ずつ取り出して、
+        // 入力を作るところから読む
+        loop {
+            let chunk: Vec<Candidate> = candidates.by_ref().take(LINES_IN_FLIGHT).collect();
+            if chunk.is_empty() {
+                break;
+            }
             let read = parallel::try_map_collect(
                 execution.parallelism,
                 chunk,
                 || (),
                 |_, candidate| {
                     execution.check()?;
-                    let (inputs, _) = self.inputs(&variants, candidate, options.mode)?;
+                    let line = self.prepare_line(&variants, candidate, options.mode)?;
                     Ok(self
-                        .read_line(
-                            &inputs,
-                            candidate,
-                            page.height,
-                            options,
-                            mask.as_deref(),
-                            false,
-                        )?
+                        .read_line(&line, page.height, options, mask.as_deref(), false)?
                         .line)
                 },
             )?;
@@ -202,17 +202,10 @@ impl Engine {
         let lines = page
             .lines
             .candidates
-            .iter()
+            .into_iter()
             .map(|candidate| {
                 execution.check()?;
-                let (inputs, content_width) = self.inputs(&variants, candidate, options.mode)?;
-                Ok(PreparedLine {
-                    rect: candidate.rect,
-                    direction: candidate.direction,
-                    ruby: candidate.ruby.clone(),
-                    inputs,
-                    content_width,
-                })
+                self.prepare_line(&variants, candidate, options.mode)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Preparation {
@@ -247,21 +240,8 @@ impl Engine {
                 preparation.lines.len()
             ))
         })?;
-        let candidate = Candidate {
-            rect: line.rect,
-            direction: line.direction,
-            ruby: line.ruby.clone(),
-            normalized: None,
-        };
         let mask = self.decode_mask(options);
-        self.read_line(
-            &line.inputs,
-            &candidate,
-            preparation.height,
-            options,
-            mask.as_deref(),
-            true,
-        )
+        self.read_line(line, preparation.height, options, mask.as_deref(), true)
     }
 
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
@@ -277,30 +257,45 @@ impl Engine {
         }
     }
 
-    /// 行の入力 (読み方ごと) と内容の幅。
-    fn inputs(
+    /// 行の候補から、読み方ごとのモデルの入力を作る。`page` は、ページのグレーの読み方ごとの面。
+    /// 入力面を持つ候補は、ページの代わりにその面から作る。
+    fn prepare_line(
         &self,
         page: &[Plane],
-        candidate: &Candidate,
+        candidate: Candidate,
         mode: Mode,
-    ) -> Result<(Vec<Tensor>, usize)> {
+    ) -> Result<PreparedLine> {
+        let Candidate {
+            rect,
+            direction,
+            ruby,
+            normalized,
+        } = candidate;
         let local;
-        let (planes, rect) = if let Some(gray) = &candidate.normalized {
-            local = variants(gray.clone(), mode);
-            (local.as_slice(), gray.bounds())
-        } else {
-            (page, candidate.rect)
+        let (planes, area) = match normalized {
+            Some(gray) => {
+                let area = gray.bounds();
+                local = variants(gray, mode);
+                (local.as_slice(), area)
+            }
+            None => (page, rect),
         };
-        let vertical = candidate.direction == crate::Direction::Vertical;
+        let vertical = direction == Direction::Vertical;
         let mut inputs = Vec::with_capacity(planes.len());
         let mut content_width = 0;
         for plane in planes {
-            let input = line_input(plane, &rect, vertical, &self.spec)
+            let input = line_input(plane, &area, vertical, &self.spec)
                 .ok_or_else(|| Error::internal("a line rectangle has no pixels"))?;
             content_width = input.content_width;
             inputs.push(input.tensor);
         }
-        Ok((inputs, content_width))
+        Ok(PreparedLine {
+            rect,
+            direction,
+            ruby,
+            inputs,
+            content_width,
+        })
     }
 
     /// 行の入力をモデルで読み、復号し、票・空白・小書きの仮名・辞書の順に仕上げる。
@@ -308,8 +303,7 @@ impl Engine {
     /// モデルの出力 (`outputs`) は、`record` のときだけ残す (行ごとに最大で数十 MB ある)。
     fn read_line(
         &self,
-        inputs: &[Tensor],
-        candidate: &Candidate,
+        line: &PreparedLine,
         page_height: u32,
         options: &Options,
         mask: Option<&[bool]>,
@@ -322,11 +316,11 @@ impl Engine {
             beam_threshold: options.beam_threshold,
         };
         let mut outputs = Vec::new();
-        let mut decodes = Vec::with_capacity(inputs.len());
-        let mut frames = Vec::with_capacity(inputs.len());
-        for input in inputs {
+        let mut decodes = Vec::with_capacity(line.inputs.len());
+        let mut frames = Vec::with_capacity(line.inputs.len());
+        for input in &line.inputs {
             let output = self.model.run(input, &run)?;
-            frames.push(output.shape().get(1).copied().unwrap_or(0));
+            frames.push(decode::frame_count(&output));
             decodes.push(decode::decode(&output, &self.classes, decode_options));
             if record {
                 outputs.push(output);
@@ -334,62 +328,36 @@ impl Engine {
         }
         let (voted, vote) = vote(&decodes);
 
-        // 英数字の単語の間の空白は、票で選んだ文字列と同じ文字列を貪欲な復号で出した最初の入力の、
-        // 文字の位置から戻す
-        let mut text = voted.text.clone();
-        let checked = options.allowed_chars.is_none()
-            && text
-                .chars()
-                .filter(|&c| spacing::is_word_character(c))
-                .count()
-                >= 2;
-        let mut variant = None;
-        if checked {
-            for (i, (decode, input)) in decodes.iter().zip(inputs).enumerate() {
-                if decode.spans.iter().map(|s| s.character).eq(text.chars()) {
-                    text = spacing::restore_word_spaces(
-                        &text,
-                        &decode.spans,
-                        input,
-                        frames[i],
-                        &candidate.rect,
-                    );
-                    variant = Some(i);
-                    break;
-                }
-            }
-        }
-        let spaces = Spaces {
-            checked,
-            variant,
-            before: voted.text.clone(),
-            after: text.clone(),
-        };
-
-        let corrected = options
-            .allowed_chars
-            .is_none()
-            .then(|| kana::correct_small_kana(&text, &candidate.rect, page_height))
+        // 文字を指定したときは、空白・小書きの仮名・辞書を通さない
+        let free_text = options.allowed_chars.is_none();
+        let spaces = restore_spaces(
+            &voted.text,
+            &decodes,
+            &line.inputs,
+            &frames,
+            &line.rect,
+            free_text,
+        );
+        let text = spaces.after.clone();
+        // 行の中心は、小書きに直さないときも記録する
+        let corrected = free_text
+            .then(|| kana::correct_small_kana(&text, &line.rect, page_height))
             .flatten();
         let small_kana = SmallKana {
-            center: kana::line_center(&text, &candidate.rect, page_height),
+            center: kana::line_center(&text, &line.rect, page_height),
             corrected: corrected.is_some(),
         };
         let text = corrected.unwrap_or(text);
-        let text = match self
-            .dictionary
-            .as_ref()
-            .filter(|_| options.allowed_chars.is_none())
-        {
+        let text = match self.dictionary.as_ref().filter(|_| free_text) {
             Some(dictionary) => dictionary.correct(&text),
             None => text,
         };
-        let line = TextLine {
+        let result = TextLine {
             text: crate::width::normalize(&text),
-            bbox: candidate.rect,
-            direction: candidate.direction,
+            bbox: line.rect,
+            direction: line.direction,
             confidence: voted.confidence,
-            ruby: candidate.ruby.clone(),
+            ruby: line.ruby.clone(),
         };
         Ok(LineTrace {
             outputs,
@@ -398,7 +366,7 @@ impl Engine {
             voted,
             spaces,
             small_kana,
-            line,
+            line: result,
         })
     }
 }
@@ -467,6 +435,46 @@ fn variants(gray: Plane, mode: Mode) -> Vec<Plane> {
             let thinned = thin(&gray);
             vec![gray, thick, thinned]
         }
+    }
+}
+
+/// 票で選んだ文字列 `voted` の、英数字の単語の間の空白の復元。
+///
+/// `enabled` で、英数字が 2 字以上あるときに確かめる。文字の位置は、`voted` と同じ文字列を貪欲な
+/// 復号で出した最初の入力のものを使う (`frames` は入力ごとの出力のフレームの数)。そういう入力が
+/// 無ければ、文字列は変えない。
+fn restore_spaces(
+    voted: &str,
+    decodes: &[DecodeTrace],
+    inputs: &[Tensor],
+    frames: &[usize],
+    rect: &Rect,
+    enabled: bool,
+) -> Spaces {
+    let checked = enabled
+        && voted
+            .chars()
+            .filter(|&c| spacing::is_word_character(c))
+            .count()
+            >= 2;
+    let variant = checked
+        .then(|| {
+            decodes
+                .iter()
+                .position(|decode| decode.spans.iter().map(|s| s.character).eq(voted.chars()))
+        })
+        .flatten();
+    let after = match variant {
+        Some(i) => {
+            spacing::restore_word_spaces(voted, &decodes[i].spans, &inputs[i], frames[i], rect)
+        }
+        None => voted.to_owned(),
+    };
+    Spaces {
+        checked,
+        variant,
+        before: voted.to_owned(),
+        after,
     }
 }
 
@@ -970,6 +978,48 @@ mod tests {
         assert_eq!((voted.text.as_str(), voted.confidence), ("a", 0.5));
         assert!(record.unwrap().fallback_to_original);
         assert_eq!(vote(&[]).0, Decoded::default());
+    }
+
+    #[test]
+    fn spaces_are_restored_from_the_first_input_that_spells_the_voted_text() {
+        // 高さ 8・幅 64 の入力 (8 フレーム)。列 8〜15 と 48〜55 に暗い字がある
+        let mut data = vec![1.0f32; 3 * 8 * 64];
+        for y in 0..8 {
+            for x in (8..16).chain(48..56) {
+                data[y * 64 + x] = -1.0;
+            }
+        }
+        let input = Tensor::new(vec![1, 3, 8, 64], data).unwrap();
+        let inputs = [input.clone(), input];
+        let spelled = |text: &str, frames: &[usize]| DecodeTrace {
+            spans: text
+                .chars()
+                .zip(frames)
+                .map(|(character, &start)| crate::diagnostics::Span {
+                    character,
+                    start,
+                    end: start + 1,
+                })
+                .collect(),
+            ..decode(text, 0.5)
+        };
+        let rect = Rect::new(0, 0, 64, 8);
+        let restore = |voted: &str, decodes: &[DecodeTrace], enabled| {
+            let spaces = restore_spaces(voted, decodes, &inputs, &[8, 8], &rect, enabled);
+            assert_eq!(spaces.before, voted);
+            (spaces.checked, spaces.variant, spaces.after)
+        };
+        // 最初の入力は別の文字列を読んだ。2 つ目の入力の文字の位置で、広い空きに空白を入れる
+        let decodes = [spelled("a", &[1]), spelled("ab", &[1, 6])];
+        assert_eq!(restore("ab", &decodes, true), (true, Some(1), "a b".into()));
+        // どの入力も票の文字列を読んでいなければ、確かめても変えない
+        assert_eq!(
+            restore("ab", &decodes[..1], true),
+            (true, None, "ab".into())
+        );
+        // 文字を指定したときと、英数字が 2 字に満たないときは確かめない
+        assert_eq!(restore("ab", &decodes, false), (false, None, "ab".into()));
+        assert_eq!(restore("a", &decodes, true), (false, None, "a".into()));
     }
 
     #[test]

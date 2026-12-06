@@ -13,11 +13,15 @@ use miwake_nn::Tensor;
 use crate::classes::Classes;
 use crate::diagnostics::{DecodeTrace, Decoded, Decoder};
 
+/// 出力 `[1, T, C]` のフレームの数 (T)。軸が無ければ 0。
+pub(crate) fn frame_count(output: &Tensor) -> usize {
+    output.shape().get(1).copied().unwrap_or(0)
+}
+
 /// 出力 `[1, T, C]` のフレームの並び、T、C。T か C が 0 か、値が足りなければ `None`。
 fn frames(output: &Tensor) -> Option<(&[f32], usize, usize)> {
-    let shape = output.shape();
-    let t = shape.get(1).copied().unwrap_or(0);
-    let c = shape.get(2).copied().unwrap_or(0);
+    let t = frame_count(output);
+    let c = output.shape().get(2).copied().unwrap_or(0);
     if t == 0 || c == 0 {
         return None;
     }
