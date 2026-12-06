@@ -94,18 +94,17 @@ def test_roi_accepts_rects_and_tuples(screen: mw.Image, icon_a: mw.Image) -> Non
         screen.find(icon_a, roi=(0, 0, 5, 5))
 
 
-def test_masks(screen: mw.Image) -> None:
+def test_masks(screen: mw.Image, icon_a: mw.Image) -> None:
     """Transparent pixels of a template do not count unless mask="off"."""
     icon = mw.open(IMAGES / "icon_alpha.png")
     assert screen.find(icon, threshold=0.999) is not None
     assert screen.find(icon, threshold=0.999, mask="off") is None
     mask = mw.open(IMAGES / "mask.png")
-    plain = mw.open(IMAGES / "icon_a.png")
-    m = screen.find(plain, mask=mask)
+    m = screen.find(icon_a, mask=mask)
     assert m is not None
     assert (m.x, m.y) == (10, 8)
     with pytest.raises(mw.InvalidArgumentError, match="mask"):
-        screen.find(plain, mask="none")
+        screen.find(icon_a, mask="none")
 
 
 def test_template_and_matcher_properties(icon_a: mw.Image, icon_b: mw.Image) -> None:
@@ -159,9 +158,11 @@ def test_matcher_accepts_arrays_with_explicit_layout(
         matcher.find(np.zeros((64, 96, 3), np.int32))
 
 
-def test_borrowed_buffers_are_released_after_the_call(icon_a: mw.Image) -> None:
+def test_borrowed_buffers_are_released_after_the_call(
+    screen: mw.Image, icon_a: mw.Image
+) -> None:
     """A search borrows a bytearray only during the call; then it can be resized."""
-    data = bytearray(np.array(mw.open(IMAGES / "screen.png")).tobytes())
+    data = bytearray(np.array(screen).tobytes())
     array = np.frombuffer(data, np.uint8).reshape(64, 96, 3)
     matcher = mw.Matcher([icon_a])
     assert len(matcher.find_all(array)) == 2

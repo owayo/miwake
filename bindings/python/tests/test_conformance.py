@@ -81,6 +81,22 @@ def arguments(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def build(pipeline: dict[str, Any]) -> mw.Pipeline:
+    """Build a pipeline with the methods of Pipeline.
+
+    Args:
+        pipeline: Pipeline version 1 as JSON data.
+
+    Returns:
+        The pipeline with the operations in order.
+
+    """
+    built = mw.Pipeline()
+    for op in pipeline["ops"]:
+        built = getattr(built, op["op"])(**arguments(op))
+    return built
+
+
 def by_json(image: mw.Image, pipeline: dict[str, Any]) -> mw.Image:
     """Run a pipeline read with Pipeline.from_json.
 
@@ -106,10 +122,7 @@ def by_builder(image: mw.Image, pipeline: dict[str, Any]) -> mw.Image:
         The output image.
 
     """
-    built = mw.Pipeline()
-    for op in pipeline["ops"]:
-        built = getattr(built, op["op"])(**arguments(op))
-    return built.run(image)
+    return build(pipeline).run(image)
 
 
 def by_methods(image: mw.Image, pipeline: dict[str, Any]) -> mw.Image:
@@ -432,9 +445,7 @@ def test_builder_and_json_make_equal_pipelines(case: dict[str, Any]) -> None:
         from_json = mw.Pipeline.from_json(json.dumps(pipeline))
     except mw.Error:
         return
-    built = mw.Pipeline()
-    for op in pipeline["ops"]:
-        built = getattr(built, op["op"])(**arguments(op))
+    built = build(pipeline)
     assert built == from_json
     assert built.to_json() == from_json.to_json()
     assert mw.Pipeline.from_json(built.to_json()) == built
