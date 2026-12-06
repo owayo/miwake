@@ -43,7 +43,7 @@ pub fn generate(root: &Path) -> Result<Vec<File>, String> {
     let enums = crate::ops::enums();
     crate::validate::check(&ops, &enums)?;
     let cli = cli::Cli::new(&ops, &crate::ops::cli_forms())?;
-    Ok(vec![
+    let mut files = vec![
         File {
             path: "crates/miwake/src/generated/image_ext.rs",
             content: rustfmt(root, &rust::image_ext(&ops))?,
@@ -84,15 +84,21 @@ pub fn generate(root: &Path) -> Result<Vec<File>, String> {
             path: "docs/reference/cli.ja.md",
             content: cli.reference(Lang::Ja),
         },
+    ];
+    // Python 拡張は、ほかの生成物を作ってから組み立てる (ほかの生成物でも失敗するなら、そちらを
+    // 先に報告する)
+    let py = python::Bindings::new(&ops, &enums)?;
+    files.extend([
         File {
             path: python::OPS_PATH,
-            content: rustfmt(root, &python::ops(&ops, &enums)?)?,
+            content: rustfmt(root, &py.ops_rs())?,
         },
         File {
             path: python::STUB_PATH,
-            content: python::stub(&ops, &enums)?,
+            content: py.stub(),
         },
-    ])
+    ]);
+    Ok(files)
 }
 
 /// 生成した Rust を、`cargo fmt` と同じ版で整える。

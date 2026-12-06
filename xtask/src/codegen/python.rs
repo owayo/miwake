@@ -1,6 +1,7 @@
 //! Python 拡張の生成。操作の宣言から、Python のメソッドと関数 (引数の名前、既定値、省略と None
 //! の扱い、docstring) を PyO3 の転送コード (`bindings/python/src/generated/ops.rs`) にし、型
-//! スタブ (`bindings/python/python/miwake/_miwake.pyi`) を作る。
+//! スタブ (`bindings/python/python/miwake/_miwake.pyi`) を作る。どちらも、宣言から 1 度だけ
+//! 組み立てた [`Bindings`] から書く。
 //!
 //! 作るもの:
 //!
@@ -550,6 +551,21 @@ fn stub_docstring(out: &mut String, lines: &[String], indent: &str) {
     writeln!(out, "{indent}\"\"\"").unwrap();
 }
 
+/// 型スタブの関数 1 つ: 宣言と、本体にする docstring。`indent` は `def` の字下げで、docstring は
+/// それより 1 段 (4 文字) 深く書く。
+fn stub_fn(
+    out: &mut String,
+    indent: &str,
+    name: &str,
+    args: &[PyArg<'_>],
+    kind: Kind,
+    ret: &str,
+    doc: &[String],
+) {
+    stub_def(out, indent, name, &stub_params(args, kind), ret, "");
+    stub_docstring(out, doc, &format!("{indent}    "));
+}
+
 /// 戻り値の変換。
 struct Ret {
     /// Rust の関数の戻り値の型 (`PyResult` の中身)。
@@ -799,9 +815,7 @@ fn image_method(parts: &mut Parts, op: &OpSpec) -> Result<(), String> {
     .unwrap();
 
     let stub = &mut parts.image_stub;
-    let params = stub_params(&args, Kind::Method);
-    stub_def(stub, "    ", op.name, &params, ret.stub, "");
-    stub_docstring(stub, &doc, "        ");
+    stub_fn(stub, "    ", op.name, &args, Kind::Method, ret.stub, &doc);
     Ok(())
 }
 
@@ -830,15 +844,7 @@ fn module_function(parts: &mut Parts, op: &OpSpec) -> Result<(), String> {
     .unwrap();
 
     let stub = &mut parts.functions_stub;
-    stub_def(
-        stub,
-        "",
-        op.name,
-        &stub_params(&args, Kind::Plain),
-        ret.stub,
-        "",
-    );
-    stub_docstring(stub, &doc, "    ");
+    stub_fn(stub, "", op.name, &args, Kind::Plain, ret.stub, &doc);
     stub.push('\n');
     Ok(())
 }
@@ -904,9 +910,7 @@ fn pipeline_method(parts: &mut Parts, op: &OpSpec) -> Result<(), String> {
     .unwrap();
 
     let stub = &mut parts.pipeline_stub;
-    let params = stub_params(&args, Kind::Method);
-    stub_def(stub, "    ", op.name, &params, "Pipeline", "");
-    stub_docstring(stub, &doc, "        ");
+    stub_fn(stub, "    ", op.name, &args, Kind::Method, "Pipeline", &doc);
     Ok(())
 }
 
@@ -1055,9 +1059,15 @@ fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
             ret.rust
         )
         .unwrap();
-        let params = stub_params(&args, Kind::Method);
-        stub_def(&mut matcher_stub, "    ", op.name, &params, ret.stub, "");
-        stub_docstring(&mut matcher_stub, &lines, "        ");
+        stub_fn(
+            &mut matcher_stub,
+            "    ",
+            op.name,
+            &args,
+            Kind::Method,
+            ret.stub,
+            &lines,
+        );
     }
     Ok(Matching {
         template,
@@ -1186,65 +1196,8 @@ fn parts(ops: &[&OpSpec]) -> Result<Parts, String> {
     Ok(parts)
 }
 
-/// `bindings/python/src/generated/ops.rs`。
-pub fn ops(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<String, String> {
-    let parts = parts(ops)?;
-    let matching = matching(ops)?;
-    let mut out = String::new();
-    writeln!(out, "// {MARK}").unwrap();
-    out.push_str("// 元は xtask/src/ops/ の操作の宣言と、xtask/src/codegen/python.rs。\n\n");
-    out.push_str(
-        "//! 操作のメソッドと関数。引数の変換、宣言の式による Rust の引数の組み立て、GIL を\n\
-         //! 離した計算、戻り値の変換を行う。\n\n",
-    );
-    out.push_str(
-        "use pyo3::prelude::*;\n\nuse crate::convert::{self, Kw};\nuse crate::{errors, run};\n\n",
-    );
-    out.push_str("/// 列挙の名前の変換。\npub(crate) mod enums {\nuse pyo3::prelude::*;\n\n");
-    out.push_str("use crate::convert;\n\n");
-    out.push_str(&enum_fns(&used_enums(ops, enums)));
-    out.push_str("}\n\n");
-    out.push_str("/// 宣言の式 (`Build::Expr`) で Rust の引数を作る。\nmod build {\n");
-    out.push_str(&build_fns(ops));
-    out.push_str("}\n\n");
-    writeln!(
-        out,
-        "#[pymethods]\nimpl crate::image::PyImage {{\n{}}}\n",
-        parts.image
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "#[pymethods]\nimpl crate::pipeline::PyPipeline {{\n{}}}\n",
-        parts.pipeline
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "#[pymethods]\nimpl crate::matching::PyTemplate {{\n{}}}\n",
-        matching.template
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "#[pymethods]\nimpl crate::matching::PyMatcher {{\n{}}}\n",
-        matching.matcher
-    )
-    .unwrap();
-    out.push_str(&parts.functions);
-    writeln!(
-        out,
-        "/// モジュールの関数を登録する。\npub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n{}Ok(())\n}}",
-        parts.register
-    )
-    .unwrap();
-    Ok(out)
-}
-
-/// `bindings/python/python/miwake/_miwake.pyi`。
-pub fn stub(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<String, String> {
-    let parts = parts(ops)?;
-    let matching = matching(ops)?;
+/// 型スタブの、列挙の値の型の別名 (`Literal`)。1 行に収まらなければ、値を 1 行に 1 つずつ並べる。
+fn enum_aliases(enums: &[&EnumSpec]) -> String {
     let mut aliases = String::new();
     for e in enums {
         let names: Vec<String> = e.variants.iter().map(|v| py_str(v.name, '"')).collect();
@@ -1263,24 +1216,112 @@ pub fn stub(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<String, String> {
             aliases.push_str("]\n");
         }
     }
-    let mut out = String::new();
-    for line in STUB.lines() {
-        match line.trim() {
-            "#@MARK@" => writeln!(out, "# {MARK}").unwrap(),
-            "#@ENUMS@" => out.push_str(&aliases),
-            "#@IMAGE_OPS@" => out.push_str(&parts.image_stub),
-            "#@TEMPLATE_INIT@" => out.push_str(&matching.template_stub),
-            "#@MATCHER_INIT@" => out.push_str(&matching.matcher_init_stub),
-            "#@MATCHER_OPS@" => out.push_str(&matching.matcher_stub),
-            "#@PIPELINE_OPS@" => out.push_str(&parts.pipeline_stub),
-            "#@FUNCTIONS@" => out.push_str(&parts.functions_stub),
-            _ => {
-                out.push_str(line);
-                out.push('\n');
+    aliases
+}
+
+/// Python 拡張の生成物。宣言から 1 度だけ組み立て、転送コード ([`Bindings::ops_rs`]) と型スタブ
+/// ([`Bindings::stub`]) に書く。
+pub struct Bindings {
+    parts: Parts,
+    matching: Matching,
+    /// 列挙の名前の変換 (転送コードの `enums` の中身)。
+    enum_fns: String,
+    /// 宣言の式で Rust の引数を作る関数 (転送コードの `build` の中身)。
+    build_fns: String,
+    /// 列挙の値の型の別名 (型スタブの `#@ENUMS@` に入る)。
+    enum_aliases: String,
+}
+
+impl Bindings {
+    /// 操作のメソッドと関数を作り、次に `Template` と `Matcher` を作る。宣言が Python 拡張に
+    /// 合わなければ、最初に見つけた食い違いを返す。
+    pub fn new(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<Bindings, String> {
+        Ok(Bindings {
+            parts: parts(ops)?,
+            matching: matching(ops)?,
+            enum_fns: enum_fns(&used_enums(ops, enums)),
+            build_fns: build_fns(ops),
+            enum_aliases: enum_aliases(enums),
+        })
+    }
+
+    /// `bindings/python/src/generated/ops.rs`。
+    pub fn ops_rs(&self) -> String {
+        let (parts, matching) = (&self.parts, &self.matching);
+        let mut out = String::new();
+        writeln!(out, "// {MARK}").unwrap();
+        out.push_str("// 元は xtask/src/ops/ の操作の宣言と、xtask/src/codegen/python.rs。\n\n");
+        out.push_str(
+            "//! 操作のメソッドと関数。引数の変換、宣言の式による Rust の引数の組み立て、GIL を\n\
+             //! 離した計算、戻り値の変換を行う。\n\n",
+        );
+        out.push_str(
+            "use pyo3::prelude::*;\n\nuse crate::convert::{self, Kw};\nuse crate::{errors, run};\n\n",
+        );
+        out.push_str("/// 列挙の名前の変換。\npub(crate) mod enums {\nuse pyo3::prelude::*;\n\n");
+        out.push_str("use crate::convert;\n\n");
+        out.push_str(&self.enum_fns);
+        out.push_str("}\n\n");
+        out.push_str("/// 宣言の式 (`Build::Expr`) で Rust の引数を作る。\nmod build {\n");
+        out.push_str(&self.build_fns);
+        out.push_str("}\n\n");
+        writeln!(
+            out,
+            "#[pymethods]\nimpl crate::image::PyImage {{\n{}}}\n",
+            parts.image
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "#[pymethods]\nimpl crate::pipeline::PyPipeline {{\n{}}}\n",
+            parts.pipeline
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "#[pymethods]\nimpl crate::matching::PyTemplate {{\n{}}}\n",
+            matching.template
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "#[pymethods]\nimpl crate::matching::PyMatcher {{\n{}}}\n",
+            matching.matcher
+        )
+        .unwrap();
+        out.push_str(&parts.functions);
+        writeln!(
+            out,
+            "/// モジュールの関数を登録する。\npub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n{}Ok(())\n}}",
+            parts.register
+        )
+        .unwrap();
+        out
+    }
+
+    /// `bindings/python/python/miwake/_miwake.pyi`。ひな形 [`STUB`] の `#@...@` の行に、生成した
+    /// 部分を入れる。
+    pub fn stub(&self) -> String {
+        let (parts, matching) = (&self.parts, &self.matching);
+        let mut out = String::new();
+        for line in STUB.lines() {
+            match line.trim() {
+                "#@MARK@" => writeln!(out, "# {MARK}").unwrap(),
+                "#@ENUMS@" => out.push_str(&self.enum_aliases),
+                "#@IMAGE_OPS@" => out.push_str(&parts.image_stub),
+                "#@TEMPLATE_INIT@" => out.push_str(&matching.template_stub),
+                "#@MATCHER_INIT@" => out.push_str(&matching.matcher_init_stub),
+                "#@MATCHER_OPS@" => out.push_str(&matching.matcher_stub),
+                "#@PIPELINE_OPS@" => out.push_str(&parts.pipeline_stub),
+                "#@FUNCTIONS@" => out.push_str(&parts.functions_stub),
+                _ => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
             }
         }
+        out
     }
-    Ok(out)
 }
 
 /// 型スタブのひな形。`#@...@` の行に生成した部分が入る。手で書くクラスの部分の docstring は、
