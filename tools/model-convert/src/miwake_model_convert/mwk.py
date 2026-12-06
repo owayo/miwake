@@ -60,10 +60,37 @@ def crc32(data: bytes) -> int:
 # ---- 物理形式
 
 
-# v2 stores independently checked sections. IDs are stable across minor revisions.
+#: v2 のヘッダ (64 バイト): magic、版 (major, minor)、ヘッダの長さ、ファイルの長さ、
+#: セクション表の位置、セクションの数、セクション表の 1 項目の長さ、機能の印、
+#: ヘッダの CRC、セクション表の CRC、予約。
+_HEADER = struct.Struct("<4sIIIQQIIQIIQ")
+#: ヘッダの CRC の位置。CRC は、この欄を 0 にしたヘッダで計算する。
+_HEADER_CRC_AT = 48
+#: セクション表の 1 項目: 種類、印、位置、保存した長さ、展開した長さ、CRC、予約。
 _SECTION = struct.Struct("<IIQQQII")
-_FIELDS = {2: "tensors", 3: "recognition", 4: "golden", 5: "provenance"}
+#: セクションの印: 必須 (種類を知らない読み手は、ファイルを読めない)。
+_FLAG_REQUIRED = 1
+#: セクションの数の上限。
+_MAX_SECTIONS = 64
+#: 重みのほかのセクションの長さの合計の上限。
+_MAX_METADATA_LEN = 64 << 20
+#: 重みのセクションの長さの上限。
+_MAX_WEIGHTS_LEN = 4 << 30
+
+# セクションの種類 (個別に CRC を持つ)。番号は minor の版が変わっても変えない
+_GRAPH = 1
+_TENSORS = 2
+_RECOGNITION = 3
+_GOLDEN = 4
+_PROVENANCE = 5
 _WEIGHTS = 6
+#: グラフのほかの JSON のセクションと、それを入れる meta の項目。
+_FIELDS = {
+    _TENSORS: "tensors",
+    _RECOGNITION: "recognition",
+    _GOLDEN: "golden",
+    _PROVENANCE: "provenance",
+}
 
 
 def _json(value: Any) -> bytes:
@@ -73,9 +100,21 @@ def _json(value: Any) -> bytes:
 
 
 def pack(meta: dict[str, Any], payload: bytes) -> bytes:
-    """Write a v2 model in canonical order, with raw row-major weights last."""
+    """`.mwk` v2 のファイルを正準の順に書く。生の重み (行優先) は最後に置く。
+
+    Args:
+        meta: グラフの項目と、tensors・recognition・golden・provenance。
+        payload: 重みのバイト列。
+
+    Returns:
+        ファイルのバイト列。
+
+    Raises:
+        FormatError: meta に tensors がない。
+
+    """
     graph = {k: v for k, v in meta.items() if k not in _FIELDS.values()}
-    sections = [(1, _json(graph))]
+    sections = [(_GRAPH, _json(graph))]
     sections.extend(
         (kind, _json(meta[key])) for kind, key in _FIELDS.items() if key in meta
     )
@@ -90,46 +129,68 @@ def pack(meta: dict[str, Any], payload: bytes) -> bytes:
         chunks.extend((bytes(aligned - offset), section))
         directory.extend(
             _SECTION.pack(
-                kind, 1, aligned, len(section), len(section), crc32(section), 0
+                kind,
+                _FLAG_REQUIRED,
+                aligned,
+                len(section),
+                len(section),
+                crc32(section),
+                0,
             )
         )
         offset = aligned + len(section)
-    header = bytearray(HEADER_LEN)
-    struct.pack_into(
-        "<4sIIIQQIIQII",
-        header,
-        0,
-        MAGIC,
-        FORMAT_MAJOR,
-        FORMAT_MINOR,
-        HEADER_LEN,
-        offset,
-        HEADER_LEN,
-        len(sections),
-        _SECTION.size,
-        0,
-        0,
-        crc32(directory),
+    header = bytearray(
+        _HEADER.pack(
+            MAGIC,
+            FORMAT_MAJOR,
+            FORMAT_MINOR,
+            HEADER_LEN,
+            offset,
+            HEADER_LEN,
+            len(sections),
+            _SECTION.size,
+            0,  # 機能の印
+            0,  # ヘッダの CRC (下で入れる)
+            crc32(directory),
+            0,  # 予約
+        )
     )
-    struct.pack_into("<I", header, 48, crc32(header))
+    struct.pack_into("<I", header, _HEADER_CRC_AT, crc32(header))
     return b"".join((header, directory, *chunks))
 
 
 def _unpack_v2(data: bytes, minor: int) -> Container:
+    """ヘッダとセクション表、各セクションを確かめ、meta と payload を取り出す (v2)。
+
+    知らない optional のセクションも、位置・埋め草・CRC を確かめてから読み飛ばす。
+    重みのセクションは最後でなければならない。
+
+    Args:
+        data: ファイルのバイト列 (magic と版は確かめてある)。
+        minor: 版の minor。
+
+    Returns:
+        検証済みの区間。
+
+    Raises:
+        FormatError: 形式に合わない。
+
+    """
     if len(data) < HEADER_LEN:
         raise FormatError("truncated v2 header")
     header = bytearray(data[:HEADER_LEN])
+    # 先頭の magic と版は unpack が確かめてある
     size, length, directory, count, stride, features, checksum, toc_crc, reserved = (
-        struct.unpack_from("<IQQIIQIIQ", header, 12)
+        _HEADER.unpack(header)[3:]
     )
-    struct.pack_into("<I", header, 48, 0)
+    struct.pack_into("<I", header, _HEADER_CRC_AT, 0)
     if crc32(header) != checksum:
         raise FormatError("header checksum mismatch")
     if (
         size != HEADER_LEN
         or directory != HEADER_LEN
         or length != len(data)
-        or not 1 <= count <= 64
+        or not 1 <= count <= _MAX_SECTIONS
         or stride != _SECTION.size
     ):
         raise FormatError("invalid v2 file length or directory")
@@ -146,7 +207,7 @@ def _unpack_v2(data: bytes, minor: int) -> Container:
     for kind, flags, offset, stored, decoded, check, reserved in _SECTION.iter_unpack(
         toc
     ):
-        if kind in seen or flags & ~1 or reserved or stored != decoded:
+        if kind in seen or flags & ~_FLAG_REQUIRED or reserved or stored != decoded:
             raise FormatError("duplicate or invalid section")
         seen.add(kind)
         if offset != align_up(end) or offset + stored > length or any(data[end:offset]):
@@ -154,9 +215,9 @@ def _unpack_v2(data: bytes, minor: int) -> Container:
         end = offset + stored
         if kind != _WEIGHTS:
             metadata_bytes += stored
-            if metadata_bytes > 64 << 20:
+            if metadata_bytes > _MAX_METADATA_LEN:
                 raise FormatError("metadata exceeds size limit")
-        elif stored > 4 << 30:
+        elif stored > _MAX_WEIGHTS_LEN:
             raise FormatError("weight section exceeds size limit")
         raw = data[offset:end]
         if crc32(raw) != check:
@@ -165,18 +226,18 @@ def _unpack_v2(data: bytes, minor: int) -> Container:
             if len(seen) != count or end != length:
                 raise FormatError("weights must be last")
             payload = raw
-        elif kind == 1:
+        elif kind == _GRAPH:
             graph = _decode_json(raw)
             if not isinstance(graph, dict) or set(_FIELDS.values()) & graph.keys():
                 raise FormatError("invalid graph section")
             meta.update(graph)
         elif kind in _FIELDS:
             meta[_FIELDS[kind]] = _decode_json(raw)
-        elif flags & 1:
+        elif flags & _FLAG_REQUIRED:
             raise FormatError("unsupported required section")
-    if not {1, 2, _WEIGHTS} <= seen or end != length:
+    if not {_GRAPH, _TENSORS, _WEIGHTS} <= seen or end != length:
         raise FormatError("missing required section or trailing bytes")
-    return Container(2, minor, meta, payload)
+    return Container(FORMAT_MAJOR, minor, meta, payload)
 
 
 @dataclass
@@ -219,6 +280,8 @@ def unpack(data: bytes) -> Container:
         raise FormatError("not a .mwk model: the magic bytes do not match")
     if len(data) < 12:
         raise FormatError("truncated .mwk model")
+    # 版はヘッダの CRC より先に見る (将来の major でヘッダの配置が変わっても、版が
+    # 違うと報告するため)
     major, minor = struct.unpack_from("<II", data, 4)
     if major != FORMAT_MAJOR:
         raise FormatError(f"model format version {major}.{minor} is not supported")
