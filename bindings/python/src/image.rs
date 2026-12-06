@@ -111,44 +111,113 @@ fn swapped_u16(py: Python<'_>, data: &[u8], width: u32, height: u32) -> PyResult
     Ok(out.into_image())
 }
 
-/// `Image.from_pil` の、Pillow のモードの読み方。
+/// Pillow の mode のうち、そのまま読み書きできるもの: mode、並び、サンプルの型、乗算済みか。
+/// I;16 はリトルエンディアン、F はこのマシンのバイト順。
+const PIL_MODES: [(&str, Layout, SampleType, bool); 8] = [
+    ("L", Layout::Gray, SampleType::U8, false),
+    ("LA", Layout::GrayA, SampleType::U8, false),
+    ("La", Layout::GrayA, SampleType::U8, true),
+    ("RGB", Layout::Rgb, SampleType::U8, false),
+    ("RGBA", Layout::Rgba, SampleType::U8, false),
+    ("RGBa", Layout::Rgba, SampleType::U8, true),
+    ("I;16", Layout::Gray, SampleType::U16, false),
+    ("F", Layout::Gray, SampleType::F32, false),
+];
+
+/// `Image.from_pil` の、Pillow の mode の読み方。
 struct PilMode {
     layout: Layout,
     sample: SampleType,
     premultiplied: bool,
-    /// u16 のバイト列がビッグエンディアンか。
+    /// u16 のバイト列がビッグエンディアンか (u16 のときだけ使う)。
     big_endian: bool,
 }
 
-/// Pillow のモードから読み方を決める。そのまま読めないモードは `Err` で、中身は先に変換する先の
-/// モード (`None` は対応していないモード)。
-fn pil_mode(mode: &str, has_transparency: bool) -> Result<PilMode, Option<&'static str>> {
-    let mode_of = |layout, sample, premultiplied, big_endian| PilMode {
-        layout,
-        sample,
-        premultiplied,
-        big_endian,
+impl PilMode {
+    /// 乗算済みでない u8 の並び。
+    const fn u8(layout: Layout) -> PilMode {
+        PilMode {
+            layout,
+            sample: SampleType::U8,
+            premultiplied: false,
+            big_endian: false,
+        }
+    }
+
+    /// u16 のグレー。
+    const fn u16_gray(big_endian: bool) -> PilMode {
+        PilMode {
+            layout: Layout::Gray,
+            sample: SampleType::U16,
+            premultiplied: false,
+            big_endian,
+        }
+    }
+}
+
+/// `Image.from_pil` が Pillow の mode をどう読むか。
+enum PilInput {
+    /// そのまま読む。
+    Direct(PilMode),
+    /// Pillow で先に変換してから読む (変換先の mode と、その読み方)。
+    Convert(&'static str, PilMode),
+    /// 読めない mode。
+    Unsupported,
+}
+
+/// Pillow の mode と、info に transparency があるかから読み方を決める。
+fn pil_input(mode: &str, has_transparency: bool) -> PilInput {
+    match mode {
+        "I;16L" => PilInput::Direct(PilMode::u16_gray(false)),
+        "I;16B" => PilInput::Direct(PilMode::u16_gray(true)),
+        "I;16N" => PilInput::Direct(PilMode::u16_gray(cfg!(target_endian = "big"))),
+        // 情報を落とさずに広げられる mode は、先に変換する
+        "1" => PilInput::Convert("L", PilMode::u8(Layout::Gray)),
+        "P" if has_transparency => PilInput::Convert("RGBA", PilMode::u8(Layout::Rgba)),
+        "P" | "RGBX" => PilInput::Convert("RGB", PilMode::u8(Layout::Rgb)),
+        "PA" => PilInput::Convert("RGBA", PilMode::u8(Layout::Rgba)),
+        _ => match PIL_MODES.iter().find(|(m, ..)| *m == mode) {
+            Some(&(_, layout, sample, premultiplied)) => PilInput::Direct(PilMode {
+                layout,
+                sample,
+                premultiplied,
+                big_endian: false,
+            }),
+            None => PilInput::Unsupported,
+        },
+    }
+}
+
+/// `Image.to_pil` が書き出す Pillow の mode と、先に直す並び (BGR と BGRA は RGB と RGBA に
+/// 並べ替える)。Pillow に mode の無い形式は `None`。
+fn pil_output(format: PixelFormat) -> Option<(&'static str, Option<Layout>)> {
+    let (layout, reorder) = match format.layout {
+        Layout::Bgr => (Layout::Rgb, Some(Layout::Rgb)),
+        Layout::Bgra => (Layout::Rgba, Some(Layout::Rgba)),
+        layout => (layout, None),
     };
-    let native_big = cfg!(target_endian = "big");
-    Ok(match mode {
-        "L" => mode_of(Layout::Gray, SampleType::U8, false, false),
-        "LA" => mode_of(Layout::GrayA, SampleType::U8, false, false),
-        "La" => mode_of(Layout::GrayA, SampleType::U8, true, false),
-        "RGB" => mode_of(Layout::Rgb, SampleType::U8, false, false),
-        "RGBA" => mode_of(Layout::Rgba, SampleType::U8, false, false),
-        "RGBa" => mode_of(Layout::Rgba, SampleType::U8, true, false),
-        "I;16" | "I;16L" => mode_of(Layout::Gray, SampleType::U16, false, false),
-        "I;16B" => mode_of(Layout::Gray, SampleType::U16, false, true),
-        "I;16N" => mode_of(Layout::Gray, SampleType::U16, false, native_big),
-        "F" => mode_of(Layout::Gray, SampleType::F32, false, native_big),
-        // 情報を落とさずに広げられるモードは、先に変換する
-        "1" => return Err(Some("L")),
-        "P" if has_transparency => return Err(Some("RGBA")),
-        "P" => return Err(Some("RGB")),
-        "PA" => return Err(Some("RGBA")),
-        "RGBX" => return Err(Some("RGB")),
-        _ => return Err(None),
-    })
+    // アルファの無い並びは、乗算済みの印があっても同じ mode にする
+    let premultiplied = format.premultiplied && layout.has_alpha();
+    PIL_MODES
+        .iter()
+        .find(|&&(_, l, s, p)| l == layout && s == format.sample && p == premultiplied)
+        .map(|&(mode, ..)| (mode, reorder))
+}
+
+/// `PIL.Image` のモジュール。最初に使うときに import し、以後は同じものを使う。
+fn pil_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
+    static PIL: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    let pil = PIL.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("PIL.Image")
+            .map_err(|e| {
+                let err = PyImportError::new_err("Image.to_pil needs Pillow (pip install pillow)");
+                err.set_cause(py, Some(e));
+                err
+            })?
+            .unbind())
+    })?;
+    Ok(pil.bind(py))
 }
 
 #[pymethods]
@@ -206,24 +275,13 @@ impl PyImage {
     #[pyo3(text_signature = "(im)")]
     fn from_pil(im: &Bound<'_, PyAny>) -> PyResult<PyImage> {
         let py = im.py();
-        let mut im = im.clone();
-        let mut mode: String = im.getattr("mode")?.extract()?;
+        let mode: String = im.getattr("mode")?.extract()?;
         let info = im.getattr("info")?;
         let has_transparency = info.contains("transparency")?;
-        let spec = match pil_mode(&mode, has_transparency) {
-            Ok(spec) => spec,
-            Err(Some(target)) => {
-                im = im.call_method1("convert", (target,))?;
-                mode = target.to_string();
-                pil_mode(&mode, false).map_err(|_| {
-                    errors::new_err(
-                        py,
-                        miwake::ErrorKind::Internal,
-                        format!("cannot read the converted Pillow mode {mode}"),
-                    )
-                })?
-            }
-            Err(None) => {
+        let (im, spec) = match pil_input(&mode, has_transparency) {
+            PilInput::Direct(spec) => (im.clone(), spec),
+            PilInput::Convert(target, spec) => (im.call_method1("convert", (target,))?, spec),
+            PilInput::Unsupported => {
                 return Err(errors::unsupported(
                     py,
                     format!(
@@ -263,48 +321,19 @@ impl PyImage {
     /// profile is kept.
     #[pyo3(text_signature = "($self)")]
     fn to_pil<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        static PIL: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-        let pil = PIL
-            .get_or_try_init(py, || -> PyResult<_> {
-                Ok(py
-                    .import("PIL.Image")
-                    .map_err(|e| {
-                        let err = PyImportError::new_err(
-                            "Image.to_pil needs Pillow (pip install pillow)",
-                        );
-                        err.set_cause(py, Some(e));
-                        err
-                    })?
-                    .unbind())
-            })?
-            .bind(py);
+        let pil = pil_module(py)?;
         let img = &self.image;
-        let premultiplied = img.format().premultiplied;
-        let (converted, mode) = match (img.sample_type(), img.layout()) {
-            (SampleType::U8, Layout::Gray) => (None, "L"),
-            (SampleType::U8, Layout::GrayA) => (None, if premultiplied { "La" } else { "LA" }),
-            (SampleType::U8, Layout::Rgb) => (None, "RGB"),
-            (SampleType::U8, Layout::Rgba) => (None, if premultiplied { "RGBa" } else { "RGBA" }),
-            (SampleType::U8, Layout::Bgr) => (Some(Layout::Rgb), "RGB"),
-            (SampleType::U8, Layout::Bgra) => (
-                Some(Layout::Rgba),
-                if premultiplied { "RGBa" } else { "RGBA" },
-            ),
-            (SampleType::U16, Layout::Gray) => (None, "I;16"),
-            (SampleType::F32, Layout::Gray) => (None, "F"),
-            (sample, layout) => {
-                return Err(errors::unsupported(
-                    py,
-                    format!(
-                        "Pillow has no mode for {} {} images; convert with depth(type=\"u8\") \
-                         first",
-                        layout.name(),
-                        sample.name()
-                    ),
-                ));
-            }
+        let Some((mode, reorder)) = pil_output(img.format()) else {
+            return Err(errors::unsupported(
+                py,
+                format!(
+                    "Pillow has no mode for {} {} images; convert with depth(type=\"u8\") first",
+                    img.layout().name(),
+                    img.sample_type().name()
+                ),
+            ));
         };
-        let img = match converted {
+        let img = match reorder {
             Some(layout) => {
                 let src = img.clone();
                 crate::run::compute(py, move || miwake::ops::color::to_layout(&src, layout))?
