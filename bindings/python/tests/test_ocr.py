@@ -5,7 +5,7 @@ from pathlib import Path
 import miwake as mw
 import pytest
 
-MODEL = Path(__file__).resolve().parents[3] / "crates/miwake-ocr/tests/data/tiny.mwk"
+MODEL = Path(__file__).resolve().parents[3] / "crates/miwake-nn/tests/data/tiny.mwk"
 
 
 def test_ocr_model_paths_and_shared_engine(tmp_path: Path, monkeypatch) -> None:

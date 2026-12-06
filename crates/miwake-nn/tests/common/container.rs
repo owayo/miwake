@@ -1,4 +1,11 @@
-//! Read and rebuild the canonical section directory when editing test fixtures.
+//! 試験用のモデルのファイルを書き換える部品。節の目次を読んで節に分け、正規の配置で組み立て直す。
+//!
+//! miwake-nn の試験 (`common` と `real_model.rs`) と、miwake-ocr の試験 (`testutil.rs`) が `#[path]` で
+//! 取り込む。
+
+// 取り込む側ごとに使う部品が違う
+#![allow(dead_code)]
+
 use serde_json::Value;
 
 pub fn split_sections(file: &[u8]) -> Vec<(u32, Vec<u8>)> {
@@ -65,6 +72,13 @@ pub fn split(file: &[u8]) -> (Value, Vec<u8>) {
         }
     }
     (Value::Object(meta), weights)
+}
+
+/// `file` の meta (JSON の節をまとめたもの) を `edit` で書き換えたファイル。重みはそのまま。
+pub fn edit_meta(file: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let (mut meta, payload) = split(file);
+    edit(&mut meta);
+    frame(meta, payload)
 }
 
 pub fn frame(mut meta: Value, payload: Vec<u8>) -> Vec<u8> {

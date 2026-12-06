@@ -18,13 +18,10 @@ pub const TINY: &[u8] = include_bytes!("../data/tiny.mwk");
 pub const TINY_NODES: usize = 35;
 
 pub mod container;
-use container::{frame, split};
 
 /// 小さなモデルの meta を書き換えたファイル。
 pub fn tiny_with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
-    let (mut meta, payload) = split(TINY);
-    edit(&mut meta);
-    frame(meta, payload)
+    container::edit_meta(TINY, edit)
 }
 
 /// ヘッダの `at` からの欄を書き換え、ヘッダの CRC を計算し直す。
