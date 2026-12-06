@@ -30,22 +30,29 @@ where
     finish(py, outcome)
 }
 
-/// GIL を離して `f` を実行する。メインスレッドからの呼び出しでは Ctrl-C で中断できる
-/// (`cancel` は `f` の計算が見る中断の合図)。
-pub(crate) fn cancellable<T, F>(py: Python<'_>, cancel: &Cancel, f: F) -> PyResult<T>
+/// GIL を離して `f` を実行する。メインスレッドからの呼び出しでは Ctrl-C で中断できる。
+///
+/// 中断の合図はここで作って `f` に渡す (`f` はそれを計算の設定に入れる)。Ctrl-C が来たら、
+/// 同じ合図を立てる。
+pub(crate) fn cancellable<T, F>(py: Python<'_>, f: F) -> PyResult<T>
 where
-    F: FnOnce() -> miwake::Result<T> + Send,
+    F: FnOnce(Cancel) -> miwake::Result<T> + Send,
     T: Send,
 {
+    let cancel = Cancel::new();
     if !on_main_thread(py)? {
-        return compute(py, f);
+        // シグナルを受けるのはメインスレッドだけなので、この合図は立たない
+        return compute(py, move || f(cancel));
     }
     std::thread::scope(|s| {
         let waiter = std::thread::current();
-        let worker = s.spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(f));
-            waiter.unpark();
-            outcome
+        let worker = s.spawn({
+            let cancel = cancel.clone();
+            move || {
+                let outcome = catch_unwind(AssertUnwindSafe(move || f(cancel)));
+                waiter.unpark();
+                outcome
+            }
         });
         loop {
             let finished = py.detach(|| {
@@ -59,7 +66,7 @@ where
             }
             if let Err(interrupt) = py.check_signals() {
                 cancel.cancel();
-                // 計算はストリップの切れ目で止まる。結果は捨てる
+                // 計算は次の区切り (探索のストリップ、OCR の行など) で止まる。結果は捨てる
                 let _ = py.detach(|| worker.join());
                 return Err(interrupt);
             }

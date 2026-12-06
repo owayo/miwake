@@ -5,7 +5,7 @@
 //! ここには、生成したコードが呼ぶ組み立てと探索、属性、pickle を手で書く。doc コメントは
 //! Python の docstring になるので英語で書き、型スタブの docstring と同じにする。
 
-use miwake::{Cancel, MaskMode, MatchOptions, Matcher, Metric, Template};
+use miwake::{MaskMode, MatchOptions, Matcher, Metric, Template};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
@@ -192,10 +192,11 @@ impl PyMatcher {
         find: impl FnOnce(&Matcher, &miwake::Image, &MatchOptions) -> miwake::Result<T> + Send,
     ) -> PyResult<T> {
         let img = PyMatcher::borrow(image, layout)?;
-        let cancel = Cancel::new();
-        options.cancel = Some(cancel.clone());
         let matcher = &self.matcher;
-        let found = run::cancellable(py, &cancel, || find(matcher, &img, &options));
+        let found = run::cancellable(py, |cancel| {
+            options.cancel = Some(cancel);
+            find(matcher, &img, &options)
+        });
         // 借りたバッファは GIL を持って手放す
         drop(img);
         found

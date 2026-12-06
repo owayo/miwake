@@ -770,16 +770,12 @@ fn op_body(op: &OpSpec, receiver: Option<&str>) -> Result<String, String> {
         format!("Ok({call})")
     };
     let run = match cancellable {
-        Some(a) => {
-            let options = ident(a.name);
-            writeln!(
-                body,
-                "let cancel_signal = miwake::Cancel::new();\n\
-                 {options}.cancel = Some(cancel_signal.clone());"
-            )
-            .unwrap();
-            format!("run::cancellable(py, &cancel_signal, || {call})")
-        }
+        // 中断の合図は run::cancellable が作る。設定は閉じ込みが参照で使い、計算のあと GIL を
+        // 持つ側で手放す
+        Some(a) => format!(
+            "run::cancellable(py, |cancel_signal| {{\n{}.cancel = Some(cancel_signal);\n{call}\n}})",
+            ident(a.name)
+        ),
         None => format!("run::compute(py, || {call})"),
     };
     if ret.rust == "()" {

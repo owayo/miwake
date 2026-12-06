@@ -5,8 +5,7 @@
 //! 食い違わないよう UnsupportedFormatError にする。
 
 use miwake::{
-    Cancel, Image, ImageBuf, Layout, MaskMode, MatchOptions, Metric, PixelFormat, SampleType,
-    Threshold,
+    Image, ImageBuf, Layout, MaskMode, MatchOptions, Metric, PixelFormat, SampleType, Threshold,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
@@ -131,16 +130,15 @@ pub(crate) fn match_template(
         Some(m) => self::mask(m, &tpl)?,
         None => MaskMode::Off,
     };
-    let cancel = Cancel::new();
-    let options = MatchOptions {
+    let mut options = MatchOptions {
         metric,
         // score_map は閾値を読まない (すべての位置のスコアを返す)
         threshold: Threshold::Off,
         mask,
-        cancel: Some(cancel.clone()),
         ..MatchOptions::default()
     };
-    let out = run::cancellable(py, &cancel, || {
+    let out = run::cancellable(py, |cancel| {
+        options.cancel = Some(cancel);
         miwake::matching::score_map(&img, &tpl, &options)
     });
     // 借りたバッファは GIL を持って手放す

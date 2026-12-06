@@ -1428,9 +1428,8 @@ impl crate::image::PyImage {
         let mut options = build::find_options(metric, threshold, tolerance, roi, mask, deadline)
             .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let cancel_signal = miwake::Cancel::new();
-        options.cancel = Some(cancel_signal.clone());
-        let result = run::cancellable(py, &cancel_signal, || {
+        let result = run::cancellable(py, |cancel_signal| {
+            options.cancel = Some(cancel_signal);
             miwake::matching::find(receiver, &template, &options)
         })?;
         Ok(result.map(crate::types::PyMatch::single))
@@ -1519,9 +1518,8 @@ impl crate::image::PyImage {
         )
         .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let cancel_signal = miwake::Cancel::new();
-        options.cancel = Some(cancel_signal.clone());
-        let result = run::cancellable(py, &cancel_signal, || {
+        let result = run::cancellable(py, |cancel_signal| {
+            options.cancel = Some(cancel_signal);
             miwake::matching::find_all(receiver, &template, &options)
         })?;
         Ok(result
@@ -1586,9 +1584,8 @@ impl crate::image::PyImage {
         let mut options = build::score_map_options(metric, tolerance, roi, mask, deadline)
             .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let cancel_signal = miwake::Cancel::new();
-        options.cancel = Some(cancel_signal.clone());
-        let result = run::cancellable(py, &cancel_signal, || {
+        let result = run::cancellable(py, |cancel_signal| {
+            options.cancel = Some(cancel_signal);
             miwake::matching::score_map(receiver, &template, &options)
         })?;
         Ok(crate::image::PyImage::new(result))

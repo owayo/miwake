@@ -3,7 +3,6 @@
 use crate::image::PyImage;
 use crate::types::PyRect;
 use crate::{errors, run};
-use miwake::Cancel;
 use miwake::ocr::{Charset, Direction, Engine, Mode, OcrResult, Options, TextLine};
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -39,7 +38,6 @@ impl PyOcrEngine {
         beam_threshold: f32,
         allowed_chars: Option<String>,
     ) -> PyResult<PyOcrResult> {
-        let cancel = Cancel::new();
         let mut options = Options {
             mode: Mode::parse(mode).map_err(|e| errors::to_py(py, e))?,
             charset: Charset::parse(charset).map_err(|e| errors::to_py(py, e))?,
@@ -49,8 +47,11 @@ impl PyOcrEngine {
             allowed_chars,
             ..Options::default()
         };
-        options.execution.cancel = Some(cancel.clone());
-        run::cancellable(py, &cancel, || self.0.recognize(image.image(), &options)).map(PyOcrResult)
+        run::cancellable(py, |cancel| {
+            options.execution.cancel = Some(cancel);
+            self.0.recognize(image.image(), &options)
+        })
+        .map(PyOcrResult)
     }
 }
 
