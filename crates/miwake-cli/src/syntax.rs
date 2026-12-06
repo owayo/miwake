@@ -558,7 +558,8 @@ fn number(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// チャネルの指定 (Pipeline の JSON の版 1 と同じ)。
+/// チャネルの指定 (Pipeline の JSON の版 1 と同じ)。名前は [`miwake::Channels::parse_exact`] が
+/// 読める形だけを受け、読んだ文字列のまま持つ。
 fn channels(s: &str) -> Option<Val> {
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         return s
@@ -566,9 +567,7 @@ fn channels(s: &str) -> Option<Val> {
             .ok()
             .map(|m| Val::Channels(Channels::Mask(m)));
     }
-    let named = matches!(s, "color" | "all" | "alpha" | "gray")
-        || (!s.is_empty() && s.chars().all(|c| "rgbay".contains(c)));
-    named.then(|| Val::Channels(Channels::Name(s.to_string())))
+    miwake::Channels::parse_exact(s).map(|_| Val::Channels(Channels::Name(s.to_string())))
 }
 
 /// 操作のオプションの値を読む clap の値の読み手。

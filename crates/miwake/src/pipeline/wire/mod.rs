@@ -17,7 +17,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use miwake_core::{Error, Rect, Result};
-use miwake_ops::{Channels, NamedChannels};
+use miwake_ops::Channels;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::ser::{self, SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
@@ -283,40 +283,12 @@ fn not_finite<E: ser::Error>(v: f64) -> E {
 
 /// チャネルの指定 (版 1)。
 ///
-/// 文字列は `"color"`、`"all"`、`"alpha"`、`"gray"`、または `r`、`g`、`b`、`a`、`y` の組み合わせ
-/// (小文字だけ。`"r"` は並びによらず赤)。予約語を先に解釈するので、`"gray"` は文字の組み
-/// 合わせではなくグレーのチャネル。整数はメモリ上のチャネル番号のビットマスク (0〜255。
-/// 並びに無いチャネルと 0 は実行のときにエラー)。
+/// 文字列は [`Channels::parse_exact`] の形: `"color"`、`"all"`、`"alpha"`、`"gray"`、または `r`、`g`、
+/// `b`、`a`、`y` の組み合わせ (小文字だけ。`"r"` は並びによらず赤)。予約語を先に解釈するので、
+/// `"gray"` は文字の組み合わせではなくグレーのチャネル。整数はメモリ上のチャネル番号の
+/// ビットマスク (0〜255。並びに無いチャネルと 0 は実行のときにエラー)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChannelsV1(pub(crate) Channels);
-
-/// 名前と文字の対応 (書くときの順)。
-const LETTERS: [(NamedChannels, char); 5] = [
-    (NamedChannels::R, 'r'),
-    (NamedChannels::G, 'g'),
-    (NamedChannels::B, 'b'),
-    (NamedChannels::A, 'a'),
-    (NamedChannels::Y, 'y'),
-];
-
-impl ChannelsV1 {
-    /// 版 1 の文字列を読む。
-    fn parse(s: &str) -> Option<Channels> {
-        match s {
-            "color" => return Some(Channels::Color),
-            "all" => return Some(Channels::All),
-            "alpha" => return Some(Channels::Alpha),
-            "gray" => return Some(Channels::Named(NamedChannels::Y)),
-            "" => return None,
-            _ => {}
-        }
-        let mut names = NamedChannels::EMPTY;
-        for c in s.chars() {
-            names |= LETTERS.iter().find(|&&(_, l)| l == c)?.0;
-        }
-        Some(Channels::Named(names))
-    }
-}
 
 impl From<ChannelsV1> for Channels {
     fn from(v: ChannelsV1) -> Channels {
@@ -343,12 +315,7 @@ impl Serialize for ChannelsV1 {
                         "channels that select nothing cannot be written in JSON",
                     ));
                 }
-                let letters: String = LETTERS
-                    .iter()
-                    .filter(|&&(n, _)| names.contains(n))
-                    .map(|&(_, l)| l)
-                    .collect();
-                s.serialize_str(&letters)
+                s.serialize_str(&names.letters())
             }
         }
     }
@@ -369,7 +336,7 @@ impl<'de> Deserialize<'de> for ChannelsV1 {
             }
 
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ChannelsV1, E> {
-                ChannelsV1::parse(s)
+                Channels::parse_exact(s)
                     .map(ChannelsV1)
                     .ok_or_else(|| E::invalid_value(Unexpected::Str(s), &self))
             }
@@ -439,6 +406,8 @@ impl<'de> Deserialize<'de> for RectV1 {
 
 #[cfg(test)]
 mod tests {
+    use miwake_ops::NamedChannels;
+
     use super::*;
 
     #[test]
@@ -455,7 +424,11 @@ mod tests {
 
     #[test]
     fn channels_v1() {
-        let read = |s: &str| ChannelsV1::parse(s);
+        let read = |s: &str| {
+            serde_json::from_value::<ChannelsV1>(serde_json::Value::from(s))
+                .ok()
+                .map(|c| c.0)
+        };
         assert_eq!(read("color"), Some(Channels::Color));
         assert_eq!(read("gray"), Some(Channels::Named(NamedChannels::Y)));
         assert_eq!(

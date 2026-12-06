@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use miwake::{Channels, Image, MaskMode, NamedChannels, Rect};
+use miwake::{Channels, Image, MaskMode, Rect};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -238,37 +238,12 @@ pub(crate) fn rect(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Rect> {
     ))
 }
 
-/// 名前と文字の対応 (Pipeline の JSON と同じ)。
-const LETTERS: [(NamedChannels, char); 5] = [
-    (NamedChannels::R, 'r'),
-    (NamedChannels::G, 'g'),
-    (NamedChannels::B, 'b'),
-    (NamedChannels::A, 'a'),
-    (NamedChannels::Y, 'y'),
-];
-
-/// `channels` の文字列を読む (Pipeline の JSON と同じ規則)。
-fn parse_channels(s: &str) -> Option<Channels> {
-    match s {
-        "color" => return Some(Channels::Color),
-        "all" => return Some(Channels::All),
-        "alpha" => return Some(Channels::Alpha),
-        "gray" => return Some(Channels::Named(NamedChannels::Y)),
-        "" => return None,
-        _ => {}
-    }
-    let mut names = NamedChannels::EMPTY;
-    for c in s.chars() {
-        names |= LETTERS.iter().find(|&&(_, l)| l == c)?.0;
-    }
-    Some(Channels::Named(names))
-}
-
-/// 操作を当てるチャネル: 名前の文字列か、チャネルのビットマスク (0〜255)。
+/// 操作を当てるチャネル: 名前の文字列 (Pipeline の JSON と同じ [`Channels::parse_exact`] の形) か、
+/// チャネルのビットマスク (0〜255)。
 pub(crate) fn channels(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Channels> {
     if let Ok(s) = v.cast::<PyString>() {
         let s = s.to_str()?;
-        return parse_channels(s).ok_or_else(|| {
+        return Channels::parse_exact(s).ok_or_else(|| {
             errors::invalid(
                 v.py(),
                 format!(
