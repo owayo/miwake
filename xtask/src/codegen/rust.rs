@@ -10,8 +10,8 @@ use super::{
     MARK, default_expr, facade_ty, field_ty, lit_rust, pipeline_enums, ret_ty, split_first_sentence,
 };
 use crate::spec::{
-    Arg, Build, Call, EnumSpec, Facade, IMAGE, Lit, OpSpec, Param, Presence, RustTy, Ty, ident,
-    short_type,
+    Arg, Build, Call, EnumSpec, Facade, IMAGE, Lit, OpSpec, Param, Presence, Receiver, RustTy, Ty,
+    Variant, ident, short_type,
 };
 
 fn header(out: &mut String) {
@@ -123,17 +123,29 @@ fn with_args(op: &OpSpec) -> String {
         .join(", ")
 }
 
+/// 実装を呼ぶ式。関数には受け手 (`receiver`) を最初の引数に渡し、メソッドは受け手のメソッドとして
+/// 呼ぶ。受け手の無い操作はメソッドで呼ばない (検査済み)。関数の道は宣言のまま書く (facade の
+/// クレートに置く生成物の式)。
+fn call_expr(call: Call, receiver: Option<&str>, args: &[String]) -> String {
+    match call {
+        Call::Function(f) => {
+            let all: Vec<&str> = receiver
+                .into_iter()
+                .chain(args.iter().map(String::as_str))
+                .collect();
+            format!("{f}({})", all.join(", "))
+        }
+        Call::Method(m) => {
+            let receiver = receiver.expect("checked: methods have an image receiver");
+            format!("{receiver}.{m}({})", args.join(", "))
+        }
+    }
+}
+
 /// facade のメソッドの中で、実装の関数を呼ぶ式。
 fn call_facade(op: &OpSpec) -> String {
     let args: Vec<String> = op.args.iter().map(|a| ident(a.name)).collect();
-    match op.call {
-        Call::Function(f) => {
-            let mut all = vec!["self".to_string()];
-            all.extend(args);
-            format!("{f}({})", all.join(", "))
-        }
-        Call::Method(m) => format!("self.{m}({})", args.join(", ")),
-    }
+    call_expr(op.call, Some("self"), &args)
 }
 
 /// facade の `ImageExt`。
@@ -252,14 +264,7 @@ fn call_op(op: &OpSpec) -> String {
             }
         })
         .collect();
-    let call = match op.call {
-        Call::Function(f) => {
-            let mut all = vec!["img".to_string()];
-            all.extend(args);
-            format!("{f}({})", all.join(", "))
-        }
-        Call::Method(m) => format!("img.{m}({})", args.join(", ")),
-    };
+    let call = call_expr(op.call, Some("img"), &args);
     if op.returns.fallible {
         call
     } else {
@@ -485,16 +490,25 @@ fn wire_default(lit: Lit, ty: Ty) -> String {
     }
 }
 
-/// Pipeline の JSON 版 1 の型と、実行の操作との変換。
+/// Pipeline の JSON 版 1 の型と、実行の操作との変換。操作、変換、既定値、列挙、例の節を、この
+/// 順に書く。
 pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
     let pops: Vec<&OpSpec> = ops.iter().copied().filter(|o| o.pipeline).collect();
     let mut out = String::new();
     header(&mut out);
     out.push_str("use serde::{Deserialize, Serialize};\n\nuse crate::pipeline::Op;\n\n");
+    wire_ops(&mut out, &pops);
+    wire_conversions(&mut out, &pops);
+    wire_defaults(&mut out, &pops);
+    wire_enums(&mut out, &pipeline_enums(ops, enums));
+    wire_examples(&mut out, &pops);
+    out
+}
 
-    // 操作
+/// 版 1 の操作 (`OpV1`)。操作ごとに、param を JSON の型のフィールドにする。
+fn wire_ops(out: &mut String, pops: &[&OpSpec]) {
     doc_block(
-        &mut out,
+        out,
         &[
             "版 1 の操作。`op` で種類を選ぶ。".to_string(),
             "引数の無い操作も空の構造体にする (serde は値の無い variant の余分なキーを読み捨てる\n\
@@ -506,7 +520,7 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         "#[derive(Debug, Serialize, Deserialize)]\n#[serde(tag = \"op\", deny_unknown_fields)]\n\
          pub(crate) enum OpV1 {\n",
     );
-    for op in &pops {
+    for op in pops {
         writeln!(
             out,
             "#[serde(rename = \"{}\")]\n{} {{",
@@ -524,12 +538,14 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         out.push_str("},\n");
     }
     out.push_str("}\n\n");
+}
 
-    // 変換
+/// 版 1 の操作の名前 (`OpV1::name`) と、実行の操作との変換 (`into_op`、`from_op`)。
+fn wire_conversions(out: &mut String, pops: &[&OpSpec]) {
     let mut names = String::new();
     let mut into = String::new();
     let mut from = String::new();
-    for op in &pops {
+    for op in pops {
         let v = op.variant();
         // 版 1 の操作は、引数が無くても構造体
         writeln!(names, "OpV1::{v} {{ .. }} => \"{}\",", op.name).unwrap();
@@ -621,14 +637,14 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         .unwrap();
     }
     out.push_str("impl OpV1 {\n");
-    doc_block(&mut out, &["操作の名前 (`op`)。".to_string()]);
+    doc_block(out, &["操作の名前 (`op`)。".to_string()]);
     writeln!(
         out,
         "pub(crate) fn name(&self) -> &'static str {{\nmatch self {{\n{names}}}\n}}\n"
     )
     .unwrap();
     doc_block(
-        &mut out,
+        out,
         &[
             "実行の操作にする。省略した値は版 1 の既定値 (`defaults`) になっている。".to_string(),
             "失敗するのは、操作を作るときの検査 (`resize` の大きさなど) だけ。".to_string(),
@@ -639,23 +655,22 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         "pub(crate) fn into_op(self) -> miwake_core::Result<Op> {{\nOk(match self {{\n{into}}})\n}}\n"
     )
     .unwrap();
-    doc_block(
-        &mut out,
-        &["実行の操作から作る。すべての値を持つ。".to_string()],
-    );
+    doc_block(out, &["実行の操作から作る。すべての値を持つ。".to_string()]);
     writeln!(
         out,
         "pub(crate) fn from_op(op: &Op) -> OpV1 {{\nmatch op {{\n{from}}}\n}}\n}}\n"
     )
     .unwrap();
+}
 
-    // 既定値
+/// 版 1 で固定した既定値 (`defaults`)。既定値のある param ごとに、JSON の型の値を返す関数。
+fn wire_defaults(out: &mut String, pops: &[&OpSpec]) {
     doc_block(
-        &mut out,
+        out,
         &["版 1 で固定した既定値。Rust の型の既定値とは独立に決めてある。".to_string()],
     );
     out.push_str("mod defaults {\n");
-    for op in &pops {
+    for op in pops {
         for p in op.params() {
             if let Presence::Default(lit) = p.presence {
                 let ty = match p.ty {
@@ -676,10 +691,13 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         }
     }
     out.push_str("}\n\n");
+}
 
-    // 列挙
-    for e in pipeline_enums(ops, enums) {
-        doc_block(&mut out, &[e.doc.ja.to_string()]);
+/// Pipeline に載る操作が使う列挙の、JSON の型 (並びは `enums` の順) と、Rust の型との変換
+/// (両方向)。
+fn wire_enums(out: &mut String, enums: &[&EnumSpec]) {
+    for e in enums {
+        doc_block(out, &[e.doc.ja.to_string()]);
         writeln!(
             out,
             "#[derive(Clone, Copy, Debug, Serialize, Deserialize)]\npub(crate) enum {} {{",
@@ -687,49 +705,40 @@ pub fn wire_v1(ops: &[&OpSpec], enums: &[&EnumSpec]) -> String {
         )
         .unwrap();
         for var in e.variants {
-            doc_block(&mut out, &[var.doc.ja.to_string()]);
+            doc_block(out, &[var.doc.ja.to_string()]);
             writeln!(out, "#[serde(rename = \"{}\")]\n{},", var.name, var.rust).unwrap();
         }
         out.push_str("}\n\n");
-        let to_rust: Vec<String> = e
-            .variants
-            .iter()
-            .map(|var| format!("{}::{} => Self::{},", e.wire, var.rust, var.rust))
-            .collect();
-        writeln!(
-            out,
-            "impl From<{w}> for {r} {{\nfn from(v: {w}) -> Self {{\nmatch v {{\n{}\n}}\n}}\n}}\n",
-            to_rust.join("\n"),
-            w = e.wire,
-            r = e.rust
-        )
-        .unwrap();
-        let to_wire: Vec<String> = e
-            .variants
-            .iter()
-            .map(|var| format!("{}::{} => Self::{},", e.rust, var.rust, var.rust))
-            .collect();
-        writeln!(
-            out,
-            "impl From<{r}> for {w} {{\nfn from(v: {r}) -> Self {{\nmatch v {{\n{}\n}}\n}}\n}}\n",
-            to_wire.join("\n"),
-            w = e.wire,
-            r = e.rust
-        )
-        .unwrap();
+        from_impl(out, e.wire, e.rust, e.variants);
+        from_impl(out, e.rust, e.wire, e.variants);
     }
+}
 
-    // 例
+/// 同じ値を持つ 2 つの列挙の型の変換 (`impl From<from> for to`)。値は同じ名前どうしで移す。
+fn from_impl(out: &mut String, from: &str, to: &str, variants: &[Variant]) {
+    let arms: Vec<String> = variants
+        .iter()
+        .map(|var| format!("{from}::{} => Self::{},", var.rust, var.rust))
+        .collect();
+    writeln!(
+        out,
+        "impl From<{from}> for {to} {{\nfn from(v: {from}) -> Self {{\nmatch v {{\n{}\n}}\n}}\n}}\n",
+        arms.join("\n")
+    )
+    .unwrap();
+}
+
+/// リファレンスに載せる例 (試験だけで使う)。
+fn wire_examples(out: &mut String, pops: &[&OpSpec]) {
     doc_block(
-        &mut out,
+        out,
         &["リファレンスに載せる例。試験で読めることを確かめる。".to_string()],
     );
     out.push_str("#[cfg(test)]\npub(crate) const EXAMPLES: &[&str] = &[\n");
-    for op in &pops {
+    for op in pops {
         writeln!(out, "r#\"{}\"#,", op.example.expect("checked")).unwrap();
     }
     out.push_str("];\n");
-    out
 }
 
 /// 3 つの状態を持つ param の、状態から Rust の値への対応 (省略は `None`、null は `Some(None)`、
@@ -825,22 +834,17 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
         // ImageExt のメソッドは生成した転送コードのコンパイルで確かめる。それ以外 (Image の
         // メソッドと、facade に手で書いた関数) は、宣言の引数で呼べることをここで確かめる
         if op.facade != Facade::Ext {
+            let receiver = (op.receiver == Receiver::Image).then_some("img");
             let mut inputs: Vec<String> = Vec::new();
-            let mut args: Vec<String> = Vec::new();
-            if op.receiver == crate::spec::Receiver::Image {
+            if receiver.is_some() {
                 inputs.push("img: &miwake_core::Image".to_string());
-                if matches!(op.call, Call::Function(_)) {
-                    args.push("img".to_string());
-                }
             }
+            let mut args: Vec<String> = Vec::new();
             for a in op.args {
                 inputs.push(format!("{}: {}", ident(a.name), facade_ty(a.ty)));
                 args.push(ident(a.name));
             }
-            let call = match op.call {
-                Call::Function(f) => format!("{f}({})", args.join(", ")),
-                Call::Method(m) => format!("img.{m}({})", args.join(", ")),
-            };
+            let call = call_expr(op.call, receiver, &args);
             writeln!(
                 fns,
                 "pub(super) fn call({}) -> {} {{\n{call}\n}}\n",
@@ -868,12 +872,8 @@ pub fn args_check(ops: &[&OpSpec]) -> String {
 /// 既定値のある引数の確かめ (値は `Debug` の表記で比べる)。
 fn default_check(op: &OpSpec, arg: &Arg, default: &str) -> String {
     let mut s = String::new();
-    let feature = match op.feature {
-        Some(f) => format!("#[cfg(feature = \"{f}\")]\n"),
-        None => String::new(),
-    };
     let names: Vec<String> = arg.params.iter().map(|p| ident(p.name)).collect();
-    writeln!(s, "{feature}{{").unwrap();
+    writeln!(s, "{}{{", cfg(op)).unwrap();
     let default = if matches!(arg.ty, RustTy::Copy(_)) {
         writeln!(s, "let default = {default};").unwrap();
         "&default"
