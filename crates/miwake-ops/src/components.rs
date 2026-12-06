@@ -174,8 +174,28 @@ pub fn connected_components(mask: &Image, connectivity: Connectivity) -> Result<
     labels.try_reserve_exact(n).map_err(|_| too_large())?;
     labels.resize(n, 0);
 
-    // 1 回目の走査: 仮の番号を振り、隣り合う番号を併合する。併合では小さい番号を根にするので、
-    // 成分の根は、その成分の最初の画素 (走査の順) で作った番号になる
+    let mut sets = provisional_labels(mask, connectivity, &mut labels);
+    let (table, count) = sets.final_labels();
+    let components = relabel_and_measure(&mut labels, w, &table, count);
+    Ok(Labels {
+        width: w as u32,
+        height: h as u32,
+        labels,
+        components,
+    })
+}
+
+/// 1 回目の走査。前景の画素に仮の番号を振って `labels` (マスクの行を詰めた並び) に書き、隣り合う
+/// 番号を併合した集合を返す。
+///
+/// 画素は上の行から、同じ行では左から見る。併合では小さい番号を根にするので、成分の根は、その
+/// 成分の最初の画素 (走査の順) で作った番号になる。
+fn provisional_labels(
+    mask: &Image,
+    connectivity: Connectivity,
+    labels: &mut [u32],
+) -> DisjointSets {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
     let mut sets = DisjointSets::new();
     for y in 0..h {
         let row = mask.row(y as u32);
@@ -219,76 +239,76 @@ pub fn connected_components(mask: &Image, connectivity: Connectivity) -> Result<
             };
         }
     }
+    sets
+}
 
-    // 根の番号の小さい順が、成分の現れた順
-    let roots = sets.len();
-    let mut final_label = vec![0u32; roots];
-    let mut count = 0u32;
-    for p in 1..roots {
-        let root = sets.find(p as u32) as usize;
-        final_label[p] = if root == p {
-            count += 1;
-            count
-        } else {
-            final_label[root]
-        };
-    }
-
-    // 2 回目の走査: 番号を付け替え、成分ごとに集計する
-    struct Acc {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        pixels: u64,
-        sum_x: u128,
-        sum_y: u128,
-    }
-    let mut acc: Vec<Acc> = (0..count)
-        .map(|_| Acc {
-            x0: u32::MAX,
-            y0: u32::MAX,
-            x1: 0,
-            y1: 0,
-            pixels: 0,
-            sum_x: 0,
-            sum_y: 0,
-        })
-        .collect();
+/// 2 回目の走査。`labels` (幅 `w` の行を詰めた並び) の仮の番号を、表 `table` で最終の番号に
+/// 付け替え、`count` 個の成分を番号の順に集計する。
+fn relabel_and_measure(labels: &mut [u32], w: usize, table: &[u32], count: u32) -> Vec<Component> {
+    let mut tallies = vec![Tally::EMPTY; count as usize];
     for (y, row) in labels.chunks_exact_mut(w).enumerate() {
         for (x, label) in row.iter_mut().enumerate() {
             if *label == 0 {
                 continue;
             }
-            *label = final_label[*label as usize];
-            let a = &mut acc[*label as usize - 1];
-            let (x, y) = (x as u32, y as u32);
-            a.x0 = a.x0.min(x);
-            a.y0 = a.y0.min(y);
-            a.x1 = a.x1.max(x);
-            a.y1 = a.y1.max(y);
-            a.pixels += 1;
-            a.sum_x += x as u128;
-            a.sum_y += y as u128;
+            *label = table[*label as usize];
+            tallies[*label as usize - 1].add(x as u32, y as u32);
         }
     }
-    let components = acc
-        .into_iter()
-        .map(|a| Component {
-            bounds: Rect::new(a.x0, a.y0, a.x1 - a.x0 + 1, a.y1 - a.y0 + 1),
-            pixels: a.pixels,
-            centroid: (
-                a.sum_x as f64 / a.pixels as f64 + 0.5,
-                a.sum_y as f64 / a.pixels as f64 + 0.5,
+    tallies.into_iter().map(Tally::finish).collect()
+}
+
+/// 1 つの成分の整数の集計。外接矩形の端 (両端を含む)、画素の数、座標の和。
+#[derive(Clone, Copy)]
+struct Tally {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    pixels: u64,
+    sum_x: u128,
+    sum_y: u128,
+}
+
+impl Tally {
+    /// 画素を 1 つも足していない集計。
+    const EMPTY: Tally = Tally {
+        x0: u32::MAX,
+        y0: u32::MAX,
+        x1: 0,
+        y1: 0,
+        pixels: 0,
+        sum_x: 0,
+        sum_y: 0,
+    };
+
+    /// 画素 `(x, y)` を足す。
+    fn add(&mut self, x: u32, y: u32) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+        self.pixels += 1;
+        self.sum_x += x as u128;
+        self.sum_y += y as u128;
+    }
+
+    /// 成分にする。重心は、座標の和を画素の数で割ってから、画素の中心の 0.5 を足す。
+    fn finish(self) -> Component {
+        Component {
+            bounds: Rect::new(
+                self.x0,
+                self.y0,
+                self.x1 - self.x0 + 1,
+                self.y1 - self.y0 + 1,
             ),
-        })
-        .collect();
-    Ok(Labels {
-        width: w as u32,
-        height: h as u32,
-        labels,
-        components,
-    })
+            pixels: self.pixels,
+            centroid: (
+                self.sum_x as f64 / self.pixels as f64 + 0.5,
+                self.sum_y as f64 / self.pixels as f64 + 0.5,
+            ),
+        }
+    }
 }
 
 /// 仮の番号の併合 (union-find)。番号 0 は背景で、使わない。
@@ -329,6 +349,25 @@ impl DisjointSets {
         let (root, child) = if a <= b { (a, b) } else { (b, a) };
         self.parent[child as usize] = root;
         root
+    }
+
+    /// 仮の番号ごとの最終の番号の表と、成分の数を返す。
+    ///
+    /// 根の番号の小さい順 (成分の現れた順) に 1 から振る。背景の 0 は 0 のまま。
+    fn final_labels(&mut self) -> (Vec<u32>, u32) {
+        let roots = self.len();
+        let mut table = vec![0u32; roots];
+        let mut count = 0u32;
+        for p in 1..roots {
+            let root = self.find(p as u32) as usize;
+            table[p] = if root == p {
+                count += 1;
+                count
+            } else {
+                table[root]
+            };
+        }
+        (table, count)
     }
 }
 
