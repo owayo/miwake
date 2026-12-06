@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,23 +27,6 @@ MAX_SYMBOL_COMBINATIONS = 4096
 MAX_SHAPE_CHECKS = 1 << 26
 #: 行列の積で右の行列を並べ直す帯の幅 (作業領域の列はこの倍数に切り上げる)。
 PACK_WIDTH = 16
-
-#: 演算の名前と入力の数 (最小, 最大)。
-OPS: dict[str, tuple[int, int]] = {
-    "conv2d": (2, 3),
-    "max_pool2d": (1, 1),
-    "avg_pool2d": (1, 1),
-    "matmul": (2, 2),
-    "layer_norm": (3, 3),
-    "softmax": (1, 1),
-    "reshape": (1, 1),
-    "transpose": (1, 1),
-    "concat": (1, 1 << 30),
-    "slice": (1, 1),
-    "add": (2, 2),
-    "mul": (2, 2),
-    "sigmoid": (1, 1),
-}
 
 
 class GraphError(ValueError):
@@ -371,7 +355,8 @@ class Graph:
         tensor_read = [False] * len(self.tensors)
         written[self.input] = True
         for i, node in enumerate(self.nodes):
-            lo, hi = OPS[node.op]
+            rule = _RULES[node.op]
+            lo, hi = rule.arity
             if not lo <= len(node.inputs) <= hi:
                 raise GraphError(f"node {i} ({node.op}) has {len(node.inputs)} inputs")
             for slot, (kind, idx) in enumerate(node.inputs):
@@ -384,7 +369,7 @@ class Graph:
                 else:
                     tensor_read[idx] = True
                     continue
-                if node.op in ("conv2d", "layer_norm") and slot >= 1:
+                if slot in rule.constant_slots:
                     raise GraphError(
                         f"node {i}: input {slot} of {node.op} must be a tensor"
                     )
@@ -434,6 +419,44 @@ def _window(size: int, before: int, after: int, kernel: int, stride: int) -> int
     return (padded - kernel) // stride + 1
 
 
+def _window2d(
+    h: int, w: int, kernel: tuple[int, int], p: dict[str, Any]
+) -> tuple[int, int]:
+    """窓を動かす演算 (畳み込みとプーリング) の出力の高さと幅を求める。
+
+    Args:
+        h: 入力の高さ。
+        w: 入力の幅。
+        kernel: 窓の高さと幅。
+        p: ノードの params (`pad` と `stride` を読む)。
+
+    Returns:
+        出力の高さと幅。
+
+    """
+    kh, kw = kernel
+    top, left, bottom, right = p["pad"]
+    return (
+        _window(h, top, bottom, kh, p["stride"][0]),
+        _window(w, left, right, kw, p["stride"][1]),
+    )
+
+
+def _check_axis(axis: int, x: list[int]) -> None:
+    """軸が入力の軸の数より小さいことを確かめる。
+
+    Args:
+        axis: 軸。
+        x: 入力の形。
+
+    Raises:
+        GraphError: 軸が範囲の外。
+
+    """
+    if axis >= len(x):
+        raise GraphError("axis is out of range")
+
+
 def broadcast(a: list[int], b: list[int]) -> list[int]:
     """NumPy の規則で 2 つの形をそろえる。
 
@@ -476,6 +499,276 @@ def packed_len(k: int, n: int) -> int:
     return k * (-(-n // PACK_WIDTH) * PACK_WIDTH)
 
 
+def _infer_conv2d(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """畳み込み。groups=1 のときは、入力の窓を並べ直す作業領域が要る。
+
+    Returns:
+        出力の形と、作業領域の要素数。
+
+    Raises:
+        GraphError: 入力・重み・bias の形か groups が規則に合わないか、窓が
+            埋め草を足した入力より大きい。
+
+    """
+    p = node.params
+    w = g.input_shape(node.inputs[1], values)
+    if len(x) != 4 or len(w) != 4:
+        raise GraphError("conv2d needs rank-4 input and weight")
+    n, c, h, wd = x
+    m, cg, kh, kw = w
+    if len(node.inputs) == 3 and g.input_shape(node.inputs[2], values) != [m]:
+        raise GraphError("bias does not match the output channels")
+    groups = p["groups"]
+    if groups == 1:
+        if cg != c:
+            raise GraphError(
+                f"weight expects {cg} input channels but the input has {c}"
+            )
+    elif not (groups == c == m and cg == 1):
+        raise GraphError(
+            f"groups={groups} is only supported as a depthwise convolution"
+        )
+    oh, ow = _window2d(h, wd, (kh, kw), p)
+    scratch = packed_len(c * kh * kw, oh * ow) if groups == 1 else 0
+    return [n, m, oh, ow], scratch
+
+
+def _infer_pool2d(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """最大値と平均のプーリング。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: 入力が 4 次元でないか、埋め草が窓の大きさ以上か、窓が
+            埋め草を足した入力より大きい。
+
+    """
+    p = node.params
+    if len(x) != 4:
+        raise GraphError("pooling needs a rank-4 input")
+    n, c, h, wd = x
+    kh, kw = p["kernel"]
+    top, left, bottom, right = p["pad"]
+    if top >= kh or bottom >= kh or left >= kw or right >= kw:
+        raise GraphError("pooling padding must be smaller than the kernel")
+    oh, ow = _window2d(h, wd, (kh, kw), p)
+    return [n, c, oh, ow], 0
+
+
+def _infer_matmul(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """行列の積。右の行列を並べ直す作業領域が要る。
+
+    Returns:
+        出力の形と、作業領域の要素数。
+
+    Raises:
+        GraphError: 軸の数か、内側の次元か、バッチの次元が合わない。
+
+    """
+    b = g.input_shape(node.inputs[1], values)
+    if len(x) < 2 or len(b) < 2:
+        raise GraphError("matmul needs rank >= 2")
+    if x[-1] != b[-2]:
+        raise GraphError(f"inner dimensions differ: {x} x {b}")
+    if len(b) != 2 and (len(x) != len(b) or x[:-2] != b[:-2]):
+        raise GraphError(
+            "batch dimensions must match, or the right side must be a matrix: "
+            f"{x} x {b}"
+        )
+    # 右が共通の行列なら並べ直しは 1 回、そうでなければ積ごと (同時に並ぶこともある)
+    items = 1 if len(b) == 2 else math.prod(x[:-2])
+    return x[:-2] + [x[-2], b[-1]], items * packed_len(x[-1], b[-1])
+
+
+def _infer_layer_norm(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """層の正規化。形を変えない。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: 軸が範囲の外か、係数の要素数が正規化する軸の要素数と合わない。
+
+    """
+    axis = node.params["axis"]
+    _check_axis(axis, x)
+    inner = math.prod(x[axis:])
+    for slot in (1, 2):
+        if math.prod(g.input_shape(node.inputs[slot], values)) != inner:
+            raise GraphError("scale or bias does not match the normalized axes")
+    return list(x), 0
+
+
+def _infer_softmax(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """Softmax。形を変えない。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    """
+    _check_axis(node.params["axis"], x)
+    return list(x), 0
+
+
+def _infer_reshape(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """形の付け替え。出力の形は宣言のとおりで、要素数が変わらないことだけを見る。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: 要素数が変わる。
+
+    """
+    out = values[node.output]
+    if math.prod(out) != math.prod(x):
+        raise GraphError(f"cannot reshape {x} to {out}")
+    return list(out), 0
+
+
+def _infer_transpose(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """軸の並べ替え。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: perm が入力の軸の並べ替えになっていない。
+
+    """
+    perm = node.params["perm"]
+    if sorted(perm) != list(range(len(x))):
+        raise GraphError(f"perm {perm} does not match rank {len(x)}")
+    return [x[a] for a in perm], 0
+
+
+def _infer_concat(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """連結。つなぐ軸のほかは、すべての入力の形が同じでなければならない。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: 軸が範囲の外か、入力の形が連結できない。
+
+    """
+    axis = node.params["axis"]
+    _check_axis(axis, x)
+    out = list(x)
+    for ref in node.inputs[1:]:
+        s = g.input_shape(ref, values)
+        same_rest = len(s) == len(x) and all(
+            a == b for d, (a, b) in enumerate(zip(s, x, strict=True)) if d != axis
+        )
+        if not same_rest:
+            raise GraphError(f"cannot concatenate {s} with {x} on axis {axis}")
+        out[axis] += s[axis]
+    return out, 0
+
+
+def _infer_slice(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """1 つの軸の切り出し。端は記号の値を入れて求める。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    Raises:
+        GraphError: 軸が範囲の外か、切り出す範囲が軸の外にある。
+
+    """
+    p = node.params
+    axis = p["axis"]
+    _check_axis(axis, x)
+    s = Dim.from_json(p["start"]).eval(symbols)
+    e = Dim.from_json(p["end"]).eval(symbols)
+    if not 0 <= s <= e <= x[axis]:
+        raise GraphError(f"slice [{s}, {e}) is outside axis {axis} of size {x[axis]}")
+    out = list(x)
+    out[axis] = -(-(e - s) // p["step"])
+    return out, 0
+
+
+def _infer_binary(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """要素ごとの和と積。2 つの入力の形を NumPy の規則でそろえる。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    """
+    return broadcast(x, g.input_shape(node.inputs[1], values)), 0
+
+
+def _infer_same(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """形を変えない要素ごとの演算 (sigmoid)。
+
+    Returns:
+        出力の形と、作業領域の要素数 (0)。
+
+    """
+    return list(x), 0
+
+
+@dataclass(frozen=True)
+class _OpRule:
+    """演算の規則: 入力の数、テンソルを読む入力の位置、形の推論。
+
+    `infer` は (グラフ, ノード, 最初の入力の形, 値ごとの宣言された形, 記号の値) を
+    受け、出力の形と作業領域の要素数を返す。
+    """
+
+    #: 入力の数 (最小, 最大)。
+    arity: tuple[int, int]
+    infer: Callable[
+        [Graph, Node, list[int], list[list[int]], list[int]], tuple[list[int], int]
+    ]
+    #: 値ではなくテンソル (重みや係数) でなければならない入力の位置。
+    constant_slots: tuple[int, ...] = ()
+
+
+#: 演算の名前と規則。
+_RULES: dict[str, _OpRule] = {
+    "conv2d": _OpRule((2, 3), _infer_conv2d, constant_slots=(1, 2)),
+    "max_pool2d": _OpRule((1, 1), _infer_pool2d),
+    "avg_pool2d": _OpRule((1, 1), _infer_pool2d),
+    "matmul": _OpRule((2, 2), _infer_matmul),
+    "layer_norm": _OpRule((3, 3), _infer_layer_norm, constant_slots=(1, 2)),
+    "softmax": _OpRule((1, 1), _infer_softmax),
+    "reshape": _OpRule((1, 1), _infer_reshape),
+    "transpose": _OpRule((1, 1), _infer_transpose),
+    "concat": _OpRule((1, 1 << 30), _infer_concat),
+    "slice": _OpRule((1, 1), _infer_slice),
+    "add": _OpRule((2, 2), _infer_binary),
+    "mul": _OpRule((2, 2), _infer_binary),
+    "sigmoid": _OpRule((1, 1), _infer_same),
+}
+
+#: 演算の名前と入力の数 (最小, 最大)。
+OPS: dict[str, tuple[int, int]] = {op: rule.arity for op, rule in _RULES.items()}
+
+
 def infer(
     g: Graph, node: Node, values: list[list[int]], symbols: list[int]
 ) -> tuple[list[int], int]:
@@ -494,109 +787,10 @@ def infer(
         GraphError: 入力の形が演算の規則に合わない。
 
     """
+    # 最初の入力の形は、演算の規則を引く前に求める (知らない演算でも入力の誤りが先)
     x = g.input_shape(node.inputs[0], values)
-    p = node.params
-    op = node.op
-    if op == "conv2d":
-        w = g.input_shape(node.inputs[1], values)
-        if len(x) != 4 or len(w) != 4:
-            raise GraphError("conv2d needs rank-4 input and weight")
-        n, c, h, wd = x
-        m, cg, kh, kw = w
-        if len(node.inputs) == 3 and g.input_shape(node.inputs[2], values) != [m]:
-            raise GraphError("bias does not match the output channels")
-        groups = p["groups"]
-        if groups == 1:
-            if cg != c:
-                raise GraphError(
-                    f"weight expects {cg} input channels but the input has {c}"
-                )
-        elif not (groups == c == m and cg == 1):
-            raise GraphError(
-                f"groups={groups} is only supported as a depthwise convolution"
-            )
-        top, left, bottom, right = p["pad"]
-        oh = _window(h, top, bottom, kh, p["stride"][0])
-        ow = _window(wd, left, right, kw, p["stride"][1])
-        scratch = packed_len(c * kh * kw, oh * ow) if groups == 1 else 0
-        return [n, m, oh, ow], scratch
-    if op in ("max_pool2d", "avg_pool2d"):
-        if len(x) != 4:
-            raise GraphError("pooling needs a rank-4 input")
-        n, c, h, wd = x
-        kh, kw = p["kernel"]
-        top, left, bottom, right = p["pad"]
-        if top >= kh or bottom >= kh or left >= kw or right >= kw:
-            raise GraphError("pooling padding must be smaller than the kernel")
-        oh = _window(h, top, bottom, kh, p["stride"][0])
-        ow = _window(wd, left, right, kw, p["stride"][1])
-        return [n, c, oh, ow], 0
-    if op == "matmul":
-        b = g.input_shape(node.inputs[1], values)
-        if len(x) < 2 or len(b) < 2:
-            raise GraphError("matmul needs rank >= 2")
-        if x[-1] != b[-2]:
-            raise GraphError(f"inner dimensions differ: {x} x {b}")
-        if len(b) != 2 and (len(x) != len(b) or x[:-2] != b[:-2]):
-            raise GraphError(
-                "batch dimensions must match, or the right side must be a matrix: "
-                f"{x} x {b}"
-            )
-        # 右が共通の行列なら並べ直しは 1 回、そうでなければ積ごと (同時に並ぶこともある)
-        items = 1 if len(b) == 2 else math.prod(x[:-2])
-        return x[:-2] + [x[-2], b[-1]], items * packed_len(x[-1], b[-1])
-    if op == "layer_norm":
-        axis = p["axis"]
-        if axis >= len(x):
-            raise GraphError("axis is out of range")
-        inner = math.prod(x[axis:])
-        for slot in (1, 2):
-            if math.prod(g.input_shape(node.inputs[slot], values)) != inner:
-                raise GraphError("scale or bias does not match the normalized axes")
-        return list(x), 0
-    if op == "softmax":
-        if p["axis"] >= len(x):
-            raise GraphError("axis is out of range")
-        return list(x), 0
-    if op == "reshape":
-        out = values[node.output]
-        if math.prod(out) != math.prod(x):
-            raise GraphError(f"cannot reshape {x} to {out}")
-        return list(out), 0
-    if op == "transpose":
-        perm = p["perm"]
-        if sorted(perm) != list(range(len(x))):
-            raise GraphError(f"perm {perm} does not match rank {len(x)}")
-        return [x[a] for a in perm], 0
-    if op == "concat":
-        axis = p["axis"]
-        if axis >= len(x):
-            raise GraphError("axis is out of range")
-        out = list(x)
-        for ref in node.inputs[1:]:
-            s = g.input_shape(ref, values)
-            same_rest = len(s) == len(x) and all(
-                a == b for d, (a, b) in enumerate(zip(s, x, strict=True)) if d != axis
-            )
-            if not same_rest:
-                raise GraphError(f"cannot concatenate {s} with {x} on axis {axis}")
-            out[axis] += s[axis]
-        return out, 0
-    if op == "slice":
-        axis = p["axis"]
-        if axis >= len(x):
-            raise GraphError("axis is out of range")
-        s = Dim.from_json(p["start"]).eval(symbols)
-        e = Dim.from_json(p["end"]).eval(symbols)
-        if not 0 <= s <= e <= x[axis]:
-            raise GraphError(
-                f"slice [{s}, {e}) is outside axis {axis} of size {x[axis]}"
-            )
-        out = list(x)
-        out[axis] = -(-(e - s) // p["step"])
-        return out, 0
-    if op in ("add", "mul"):
-        return broadcast(x, g.input_shape(node.inputs[1], values)), 0
-    if op == "sigmoid":
-        return list(x), 0
-    raise GraphError(f"unknown operator {op!r}")
+    # 名前が文字列でない (表を引けない) ときも、知らない演算として報告する
+    rule = _RULES.get(node.op) if isinstance(node.op, str) else None
+    if rule is None:
+        raise GraphError(f"unknown operator {node.op!r}")
+    return rule.infer(g, node, x, values, symbols)
