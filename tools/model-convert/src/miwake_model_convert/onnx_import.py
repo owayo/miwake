@@ -655,6 +655,38 @@ def _data_inputs(node: onnx.NodeProto) -> list[str]:
     return [n for n in picked if n]
 
 
+def _live_nodes(graph: OnnxGraph, shapes: dict[str, list[Dim]]) -> list[onnx.NodeProto]:
+    """出力から辿れるノードを、グラフの順のまま返す。
+
+    出力から入力へ逆向きに辿り、形の計算に畳んだ値を作るノードと、出力に届かないノードを
+    落とす (形の計算にしか使わない値が消える)。
+
+    Args:
+        graph: 融合を済ませたグラフ。
+        shapes: 形の計算に畳んだ値。
+
+    Returns:
+        残すノード (`graph.nodes` の順)。
+
+    Raises:
+        ConversionError: 残すノードに、扱えない演算がある。
+
+    """
+    live_values = {graph.output_name}
+    live = []
+    for node in reversed(graph.nodes):
+        if node.output[0] in shapes or not any(o in live_values for o in node.output):
+            continue
+        if node.op_type not in DATA_INPUTS:
+            raise ConversionError(
+                f"{label(node)}: operator {node.op_type} is not supported"
+            )
+        live.append(node)
+        live_values.update(_data_inputs(node))
+    live.reverse()
+    return live
+
+
 @dataclass
 class Imported:
     """変換したグラフと、書き換えの記録。"""
@@ -692,19 +724,7 @@ def build(
         ConversionError: 扱えない演算や属性、形がある。
 
     """
-    # 出力から辿れるノードだけを残す (形の計算にしか使わない値を落とす)
-    live_values = {graph.output_name}
-    live = []
-    for node in reversed(graph.nodes):
-        if node.output[0] in shapes or not any(o in live_values for o in node.output):
-            continue
-        if node.op_type not in DATA_INPUTS:
-            raise ConversionError(
-                f"{label(node)}: operator {node.op_type} is not supported"
-            )
-        live.append(node)
-        live_values.update(_data_inputs(node))
-    live.reverse()
+    live = _live_nodes(graph, shapes)
 
     storage = np.float16 if dtype == "f16" else np.float32
     values: list[Value] = [
@@ -740,14 +760,6 @@ def build(
                 tensors.append(Tensor(name, stored))
             return ("tensor", tensor_id[name])
         raise ConversionError(f"value {name!r} is read before it is produced")
-
-    def const_ints(node: onnx.NodeProto, slot: int) -> list[int] | None:
-        if len(node.input) <= slot or not node.input[slot]:
-            return None
-        name = node.input[slot]
-        if name not in graph.consts:
-            raise ConversionError(f"{label(node)}: input {slot} must be a constant")
-        return [int(v) for v in np.ravel(graph.consts[name])]
 
     def rank(name: str) -> int:
         return probes[min(probes)][name].ndim
