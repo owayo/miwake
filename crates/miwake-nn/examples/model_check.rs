@@ -57,7 +57,7 @@ fn parse() -> Result<Args, String> {
     if args.model.is_empty() {
         return Err(
             "usage: model_check MODEL.mwk [--path auto|reference] [--threads N] [--serial] \
-                    [--bench W,...] [--iters N] [--profile]"
+                    [--bench W,...] [--iters N] [--compare OTHER.mwk] [--profile]"
                 .into(),
         );
     }
