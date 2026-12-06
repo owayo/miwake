@@ -97,21 +97,10 @@ pub(crate) fn line_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::tiny_model;
+    use crate::testutil::{plane, tiny_model};
 
     fn spec() -> InputSpec {
         tiny_model().meta().recognition().unwrap().input.clone()
-    }
-
-    fn plane(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Plane {
-        Plane::from_vec(
-            w,
-            h,
-            (0..h)
-                .flat_map(|y| (0..w).map(move |x| (x, y)))
-                .map(|(x, y)| f(x, y))
-                .collect(),
-        )
     }
 
     #[test]

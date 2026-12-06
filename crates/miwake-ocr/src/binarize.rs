@@ -283,17 +283,7 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn plane(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Plane {
-        Plane::from_vec(
-            w,
-            h,
-            (0..h)
-                .flat_map(|y| (0..w).map(move |x| (x, y)))
-                .map(|(x, y)| f(x, y))
-                .collect(),
-        )
-    }
+    use crate::testutil::plane;
 
     #[test]
     fn otsu_splits_two_levels_at_the_darker_one() {

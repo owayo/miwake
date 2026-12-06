@@ -93,8 +93,8 @@ fn argmax(frame: &[f32], mask: Option<&[bool]>) -> (usize, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testutil::*;
     use super::*;
+    use crate::testutil::{classes, one_hot};
 
     fn spans(s: &[Span]) -> Vec<(char, usize, usize)> {
         s.iter().map(|s| (s.character, s.start, s.end)).collect()

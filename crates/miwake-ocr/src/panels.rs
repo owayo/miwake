@@ -264,7 +264,7 @@ fn label_input(light: &Plane, xs: Range<usize>, ys: Range<usize>, background: u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Engine, Options, testutil::tiny_model};
+    use crate::{Options, testutil::tiny_engine};
     use miwake_core::Layout;
 
     fn screen(labels: bool) -> Image {
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn dense_projection_separates_stacked_labels_and_a_neighboring_value() {
-        let engine = Engine::new(tiny_model()).unwrap();
+        let engine = tiny_engine();
         let image = screen(true);
         let opts = Options::default();
         let prep = engine.prepare(&image, &opts).unwrap();
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn empty_color_surface_does_not_replace_the_projected_line() {
-        let engine = Engine::new(tiny_model()).unwrap();
+        let engine = tiny_engine();
         let prep = engine.prepare(&screen(false), &Options::default()).unwrap();
         assert_ne!(prep.layout.method, LineMethod::ColorPanels);
         assert_eq!(prep.lines.len(), 1);

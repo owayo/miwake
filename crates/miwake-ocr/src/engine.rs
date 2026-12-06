@@ -521,12 +521,8 @@ mod tests {
 
     use super::*;
     use crate::diagnostics::{Decoder, LineMethod, Orientation};
-    use crate::testutil::{tiny_model, tiny_with};
+    use crate::testutil::{tiny_engine, tiny_with};
     use crate::{Direction, Mode};
-
-    fn engine() -> Engine {
-        Engine::new(tiny_model()).unwrap()
-    }
 
     fn decode(text: &str, confidence: f32) -> DecodeTrace {
         DecodeTrace {
@@ -576,7 +572,7 @@ mod tests {
 
     #[test]
     fn only_supported_recognition_models_are_accepted() {
-        let engine = engine();
+        let engine = tiny_engine();
         assert_eq!(engine.classes.len(), 5);
         assert!(engine.dictionary().is_none());
         let engine = engine.with_dictionary(Dictionary::parse("a\tb\n").unwrap());
@@ -595,7 +591,7 @@ mod tests {
 
     #[test]
     fn recognize_matches_prepare_and_trace() {
-        let engine = engine();
+        let engine = tiny_engine();
         let image = two_lines();
         for mode in [Mode::Auto, Mode::Accurate] {
             for parallelism in [Parallelism::Auto, Parallelism::Serial] {
@@ -637,7 +633,7 @@ mod tests {
 
     #[test]
     fn restricted_lines_and_traces_exclude_unlisted_characters() {
-        let engine = engine().with_dictionary(Dictionary::parse("a\tb\n").unwrap());
+        let engine = tiny_engine().with_dictionary(Dictionary::parse("a\tb\n").unwrap());
         let image = two_lines();
         for allowed in ["a", "123"] {
             let options = Options {
@@ -662,7 +658,7 @@ mod tests {
 
     #[test]
     fn text_drawn_only_in_alpha_reads_as_on_white_paper() {
-        let engine = engine();
+        let engine = tiny_engine();
         let paper = two_lines();
         let ink = Image::from_fn_u8(paper.width(), paper.height(), Layout::Rgba, |x, y, c| {
             if c == 3 {
@@ -680,7 +676,7 @@ mod tests {
 
     #[test]
     fn dark_pages_give_the_same_lines_and_inputs() {
-        let engine = engine();
+        let engine = tiny_engine();
         let light = Image::from_fn_u8(1200, 32, Layout::Gray, |x, y, _| {
             if (8..20).contains(&y) && (12..130).contains(&x) && x % 20 < 9 {
                 0
@@ -708,7 +704,7 @@ mod tests {
 
     #[test]
     fn blank_pages_have_no_lines() {
-        let engine = engine();
+        let engine = tiny_engine();
         let blank = Image::from_fn_u8(96, 32, Layout::Gray, |_, _, _| 255).unwrap();
         for mode in [Mode::Auto, Mode::Accurate] {
             let options = Options {
@@ -724,7 +720,7 @@ mod tests {
 
     #[test]
     fn views_are_read_in_their_own_coordinates() {
-        let engine = engine();
+        let engine = tiny_engine();
         let image = two_lines();
         let view = image.crop(Rect::new(0, 32, 160, 32)).unwrap();
         let options = Options::default();
@@ -738,7 +734,7 @@ mod tests {
 
     #[test]
     fn invalid_options_and_cancellation_are_reported() {
-        let engine = engine();
+        let engine = tiny_engine();
         let image = two_lines();
         let options = Options {
             beam_threshold: f32::NAN,
@@ -771,7 +767,7 @@ mod tests {
     fn the_dictionary_rewrites_the_text_but_not_the_confidence() {
         let image = two_lines();
         let options = Options::default();
-        let plain = engine().recognize(&image, &options).unwrap();
+        let plain = tiny_engine().recognize(&image, &options).unwrap();
         // 辞書の置換結果にも通常の幅変換を適用する。
         let words: std::collections::BTreeSet<&str> = plain
             .lines
@@ -781,7 +777,7 @@ mod tests {
             .collect();
         let rules: String = words.iter().map(|w| format!("{w}\tＸ９ｶﾞ\n")).collect();
         let dictionary = Dictionary::parse(&rules).unwrap();
-        let corrected = engine()
+        let corrected = tiny_engine()
             .with_dictionary(dictionary)
             .recognize(&image, &options)
             .unwrap();

@@ -492,17 +492,11 @@ fn trim_horizontal_margins(binary: &Plane, mut rects: Vec<Rect>) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::plane;
 
     /// 255 の地に、`ink(x, y)` が真の画素を 0 にした二値の画像。
     fn binary(w: usize, h: usize, ink: impl Fn(usize, usize) -> bool) -> Plane {
-        Plane::from_vec(
-            w,
-            h,
-            (0..h)
-                .flat_map(|y| (0..w).map(move |x| (x, y)))
-                .map(|(x, y)| if ink(x, y) { 0 } else { 255 })
-                .collect(),
-        )
+        plane(w, h, |x, y| if ink(x, y) { 0 } else { 255 })
     }
 
     fn mask(p: &Plane) -> Image {

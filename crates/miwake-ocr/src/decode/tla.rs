@@ -77,8 +77,8 @@ pub(crate) fn decode(
 
 #[cfg(test)]
 mod tests {
-    use super::super::testutil::*;
     use super::*;
+    use crate::testutil::classes;
 
     #[test]
     fn support_across_frames_picks_a_character() {

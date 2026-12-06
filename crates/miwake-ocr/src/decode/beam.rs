@@ -321,8 +321,8 @@ fn log_sum_exp(a: f64, b: f64) -> f64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::super::testutil::*;
     use super::*;
+    use crate::testutil::{classes, one_hot};
 
     /// 定義どおりの実装 (接頭辞ごとの表を作り、すべての候補を並べ替える)。ビームを (確率の降順、
     /// 接頭辞の昇順) に並べ、その順に足す。

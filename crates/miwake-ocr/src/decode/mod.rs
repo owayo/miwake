@@ -99,29 +99,9 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-pub(crate) mod testutil {
-    use crate::classes::Classes;
-
-    /// blank (ID 0) と `chars` のクラスの表。
-    pub fn classes(chars: &[&str]) -> Classes {
-        Classes::from_labels(
-            std::iter::once(None).chain(chars.iter().map(|c| Some(*c))),
-            0,
-        )
-    }
-
-    /// フレームごとに、`ids` のクラスを `hi`、ほかを `lo` にした値。
-    pub fn one_hot(ids: &[usize], classes: usize, hi: f32, lo: f32) -> Vec<f32> {
-        ids.iter()
-            .flat_map(|&id| (0..classes).map(move |c| if c == id { hi } else { lo }))
-            .collect()
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::testutil::*;
     use super::*;
+    use crate::testutil::{classes, one_hot};
 
     fn output(values: Vec<f32>, t: usize, c: usize) -> Tensor {
         Tensor::new(vec![1, t, c], values).unwrap()
