@@ -49,6 +49,14 @@ impl Weights {
             Self::Half(v) => v.len(),
         }
     }
+
+    /// すべての値が有限かどうか。
+    pub(crate) fn all_finite(&self) -> bool {
+        match self {
+            Self::Float(v) => v.iter().all(|x| x.is_finite()),
+            Self::Half(v) => v.iter().all(|x| x.is_finite()),
+        }
+    }
 }
 
 /// A constant tensor in canonical logical order.
