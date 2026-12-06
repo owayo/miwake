@@ -7,14 +7,14 @@
 use crate::classes::Classes;
 use crate::diagnostics::Decoded;
 
-/// `data` は `[T, C]` (C = `classes`)。`mask` が偽のクラスは `-∞` として扱う。
+/// `data` は `[T, C]` (C = `class_count`)。`mask` が偽のクラスは `-∞` として扱う。
 pub(crate) fn decode(
     data: &[f32],
-    classes: usize,
-    table: &Classes,
+    class_count: usize,
+    classes: &Classes,
     mask: Option<&[bool]>,
 ) -> Decoded {
-    let blank = table.blank();
+    let blank = classes.blank();
     let value = |id: usize, v: f32| {
         if mask.is_some_and(|m| !m[id]) {
             f32::NEG_INFINITY
@@ -22,10 +22,10 @@ pub(crate) fn decode(
             v
         }
     };
-    let mut votes = vec![0.0f64; classes];
-    let mut exps = vec![0.0f64; classes];
+    let mut votes = vec![0.0f64; class_count];
+    let mut exps = vec![0.0f64; class_count];
     let mut informative = 0usize;
-    for frame in data.chunks_exact(classes) {
+    for frame in data.chunks_exact(class_count) {
         let max = frame
             .iter()
             .enumerate()
@@ -68,7 +68,7 @@ pub(crate) fn decode(
             best_vote = vote;
         }
     }
-    let Some(character) = best.and_then(|id| table.char(id)) else {
+    let Some(character) = best.and_then(|id| classes.char(id)) else {
         return Decoded::default();
     };
     let confidence = (best_vote / informative as f64).clamp(0.0, 1.0) as f32;

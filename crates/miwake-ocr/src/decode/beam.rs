@@ -44,15 +44,15 @@ enum Key {
     Extend(usize, char),
 }
 
-/// `data` は `[T, C]` (C = `classes`)。
+/// `data` は `[T, C]` (C = `class_count`)。
 pub(crate) fn decode(
     data: &[f32],
     t: usize,
-    classes: usize,
-    table: &Classes,
+    class_count: usize,
+    classes: &Classes,
     width: usize,
 ) -> Decoded {
-    if width == 0 || classes <= 1 {
+    if width == 0 || class_count <= 1 {
         return Decoded::default();
     }
     let mut beams = vec![Beam {
@@ -61,9 +61,9 @@ pub(crate) fn decode(
         blank: 0.0,
         text: f64::NEG_INFINITY,
     }];
-    let mut step = Step::new(classes);
-    for frame in data.chunks_exact(classes) {
-        beams = step.run(&beams, frame, table, width);
+    let mut step = Step::new(class_count);
+    for frame in data.chunks_exact(class_count) {
+        beams = step.run(&beams, frame, classes, width);
     }
     let Some(best) = beams.first() else {
         return Decoded::default();
@@ -76,28 +76,31 @@ pub(crate) fn decode(
 struct Step {
     /// クラスごとの Softmax の対数 (候補にならないクラスは `-∞`)。
     lp: Vec<f64>,
-    /// 候補のクラス (blank 以外で、値が有限で、文字のあるもの)。
-    candidates: Vec<usize>,
+    /// 候補のクラスとその文字 (blank 以外で、値が有限で、文字のあるもの)。ID の昇順。
+    candidates: Vec<(usize, char)>,
     /// ほかの経路と合わさりうる候補 (値の降順、同じ値なら ID の昇順)。
-    special: Vec<usize>,
+    special: Vec<(usize, char)>,
 }
 
 impl Step {
-    fn new(classes: usize) -> Step {
+    fn new(class_count: usize) -> Step {
         Step {
-            lp: vec![f64::NEG_INFINITY; classes],
-            candidates: Vec::with_capacity(classes),
+            lp: vec![f64::NEG_INFINITY; class_count],
+            candidates: Vec::with_capacity(class_count),
             special: Vec::new(),
         }
     }
 
-    fn run(&mut self, beams: &[Beam], frame: &[f32], table: &Classes, width: usize) -> Vec<Beam> {
-        let blank = table.blank();
+    fn run(&mut self, beams: &[Beam], frame: &[f32], classes: &Classes, width: usize) -> Vec<Beam> {
+        let blank = classes.blank();
         log_softmax(frame, &mut self.lp);
         self.candidates.clear();
         for (id, &lp) in self.lp.iter().enumerate() {
-            if id != blank && lp.is_finite() && table.char(id).is_some() {
-                self.candidates.push(id);
+            if id != blank
+                && lp.is_finite()
+                && let Some(ch) = classes.char(id)
+            {
+                self.candidates.push((id, ch));
             }
         }
 
@@ -119,20 +122,19 @@ impl Step {
             .collect();
         let is_special = |i: usize, id: usize, ch: char| {
             Some(ch) == beams[i].last
-                || table.shares_char(id)
+                || classes.shares_char(id)
                 || children[i].iter().any(|&(c, _)| c == ch)
         };
 
         // 合わさりうる候補は、旧エンジンと同じ順 (値の降順、同じ値なら ID の昇順) に足す
         self.special.clear();
-        for &id in &self.candidates {
-            let ch = table.char(id).unwrap_or_default();
+        for &(id, ch) in &self.candidates {
             if (0..beams.len()).any(|i| is_special(i, id, ch)) {
-                self.special.push(id);
+                self.special.push((id, ch));
             }
         }
         self.special
-            .sort_by(|&a, &b| frame[b].total_cmp(&frame[a]).then(a.cmp(&b)));
+            .sort_by(|&(a, _), &(b, _)| frame[b].total_cmp(&frame[a]).then(a.cmp(&b)));
 
         let mut stay: Vec<Option<(f64, f64)>> = vec![None; beams.len()];
         let mut extended: Vec<(usize, char, f64)> = Vec::new();
@@ -142,8 +144,7 @@ impl Step {
                 let entry = stay[i].get_or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
                 entry.0 = log_sum_exp(entry.0, lpp[i] + lp_blank);
             }
-            for &id in &self.special {
-                let ch = table.char(id).unwrap_or_default();
+            for &(id, ch) in &self.special {
                 if !is_special(i, id, ch) {
                     continue;
                 }
@@ -163,9 +164,7 @@ impl Step {
                     }
                     None => match extended.iter_mut().find(|e| e.0 == i && e.1 == ch) {
                         Some(entry) => entry.2 = log_sum_exp(entry.2, to_extension),
-                        None => {
-                            extended.push((i, ch, log_sum_exp(f64::NEG_INFINITY, to_extension)))
-                        }
+                        None => extended.push((i, ch, to_extension)),
                     },
                 }
             }
@@ -179,11 +178,10 @@ impl Step {
             }
         }
         for &(i, ch, t) in &extended {
-            top.offer(log_sum_exp(f64::NEG_INFINITY, t), Key::Extend(i, ch));
+            top.offer(t, Key::Extend(i, ch));
         }
         for i in 0..beams.len() {
-            for &id in &self.candidates {
-                let ch = table.char(id).unwrap_or_default();
+            for &(id, ch) in &self.candidates {
                 if is_special(i, id, ch) {
                     continue;
                 }
@@ -195,7 +193,8 @@ impl Step {
             .into_iter()
             .map(|(score, key)| match key {
                 Key::Stay(i) => {
-                    let (b, t) = stay[i].unwrap_or((f64::NEG_INFINITY, f64::NEG_INFINITY));
+                    // 同じ接頭辞に留まる候補は、その経路の値があるときだけ出している
+                    let (b, t) = stay[i].expect("a kept prefix has a path");
                     Beam {
                         blank: b,
                         text: t,
@@ -400,6 +399,46 @@ mod tests {
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
+    }
+
+    #[test]
+    fn candidates_keep_the_id_order_and_merging_ones_the_value_order() {
+        // 'a' を 3 つのクラス (ID 1, 3, 5) が共有する。ID 4 は文字が無い
+        let table = Classes::from_labels(
+            [
+                None,
+                Some("a"),
+                Some("b"),
+                Some("a"),
+                Some(""),
+                Some("a"),
+                Some("c"),
+            ],
+            0,
+        );
+        let frame = [0.1, 0.2, 0.9, 0.5, 0.7, 0.2, f32::NEG_INFINITY];
+        let mut step = Step::new(table.len());
+        let start = [Beam {
+            prefix: String::new(),
+            last: None,
+            blank: 0.0,
+            text: f64::NEG_INFINITY,
+        }];
+        step.run(&start, &frame, &table, 3);
+        // 候補は ID の昇順。blank、文字の無いクラス、値が有限でないクラスは入らない
+        assert_eq!(step.candidates, [(1, 'a'), (2, 'b'), (3, 'a'), (5, 'a')]);
+        // 合わさりうる候補 (ここでは文字を共有するクラス) は、フレームの値の降順、同じ値なら ID の昇順
+        assert_eq!(step.special, [(3, 'a'), (1, 'a'), (5, 'a')]);
+        // ビームの最後の文字と同じ文字のクラスも合わさる
+        let after_b = [Beam {
+            prefix: "b".into(),
+            last: Some('b'),
+            blank: f64::NEG_INFINITY,
+            text: 0.0,
+        }];
+        step.run(&after_b, &frame, &table, 3);
+        assert_eq!(step.candidates, [(1, 'a'), (2, 'b'), (3, 'a'), (5, 'a')]);
+        assert_eq!(step.special, [(2, 'b'), (3, 'a'), (1, 'a'), (5, 'a')]);
     }
 
     #[test]

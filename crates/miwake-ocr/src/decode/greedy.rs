@@ -12,20 +12,20 @@ pub(crate) struct Greedy {
     pub spans: Vec<Span>,
 }
 
-/// `data` は `[T, C]` (C = `classes`)。`mask` が偽のクラスは選ばない。
+/// `data` は `[T, C]` (C = `class_count`)。`mask` が偽のクラスは選ばない。
 pub(crate) fn decode(
     data: &[f32],
-    classes: usize,
-    table: &Classes,
+    class_count: usize,
+    classes: &Classes,
     mask: Option<&[bool]>,
 ) -> Greedy {
-    let blank = table.blank();
+    let blank = classes.blank();
     let mut text = String::new();
     let mut spans: Vec<Span> = Vec::new();
     let mut total = 0.0f32;
     let mut count = 0u32;
     let mut previous = None;
-    for (time, frame) in data.chunks_exact(classes).enumerate() {
+    for (time, frame) in data.chunks_exact(class_count).enumerate() {
         let (id, value) = argmax(frame, mask);
         if value.is_finite() {
             total += value;
@@ -34,7 +34,7 @@ pub(crate) fn decode(
         if previous == Some(id) {
             // 同じクラスの連続は 1 文字。文字の区間だけ延ばす
             if id != blank
-                && table.char(id).is_some()
+                && classes.char(id).is_some()
                 && let Some(span) = spans.last_mut()
             {
                 span.end = time + 1;
@@ -43,7 +43,7 @@ pub(crate) fn decode(
         }
         previous = Some(id);
         if id != blank
-            && let Some(character) = table.char(id)
+            && let Some(character) = classes.char(id)
         {
             text.push(character);
             spans.push(Span {
