@@ -82,3 +82,65 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::result::Result<(), Failur
             .map_err(|e| Failure::Error(Error::from(e).with_context(output_name(path))))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::ExitCode;
+
+    use clap::error::ErrorKind as ClapKind;
+
+    use crate::report::Failure;
+
+    /// コマンドラインを読んで、convert か find を実行する。
+    fn run(args: &[&str]) -> Result<ExitCode, Failure> {
+        let m = crate::command()
+            .try_get_matches_from(["miwake"].iter().chain(args).copied())
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        match m.subcommand() {
+            Some(("convert", sub)) => crate::convert::run(sub, false),
+            Some(("find", sub)) => crate::find::run(sub, false),
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    /// 標準入力を 2 度読もうとするコマンドラインは、clap の種類 ArgumentConflict の誤り。入出力
+    /// より前に見つける (先に読めば、無いファイル missing.* のエラーになる)。
+    #[test]
+    fn standard_input_twice_is_an_argument_conflict() {
+        for args in [
+            &[
+                "convert",
+                "-",
+                "out.png",
+                "--pipeline",
+                "missing.json",
+                "--pipeline",
+                "-",
+            ][..],
+            &[
+                "convert",
+                "in.png",
+                "out.png",
+                "--pipeline",
+                "missing.json",
+                "--pipeline",
+                "-",
+                "--pipeline",
+                "-",
+            ],
+            &["find", "missing.png", "-", "--mask", "-"],
+        ] {
+            match run(args) {
+                Err(Failure::Usage(e)) => {
+                    assert_eq!(e.kind(), ClapKind::ArgumentConflict, "{args:?}");
+                    let text = e.render().to_string();
+                    assert!(
+                        text.starts_with("error: only one input can be - (standard input)\n"),
+                        "{args:?}: {text}"
+                    );
+                }
+                other => panic!("{args:?}: {other:?}"),
+            }
+        }
+    }
+}

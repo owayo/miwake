@@ -201,6 +201,119 @@ fn json_summary() {
     assert!(run.stdout.is_empty());
 }
 
+/// `--json` の pipeline の数は、Pipeline の JSON と同じ綴り (往復できる最短の表記。整数の値も
+/// 小数で書く)。
+#[test]
+fn json_summary_numbers() {
+    let (dir, _) = with_input("convert_json_numbers");
+    let run = dir.run(&[
+        "convert",
+        "in.png",
+        "out.png",
+        "--json",
+        "--levels",
+        "1e-7,0.30000000000000004,1e21,-0,123456789012345680000",
+        "--gamma",
+        "2",
+        "--brightness-contrast",
+        "-0.25,.5",
+        "--threshold",
+        "1",
+    ]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        concat!(
+            r#"{"input":"in.png","output":"out.png","format":"png","width":64,"height":48,"#,
+            r#""layout":"rgb","sample":"u8","pipeline":{"version":1,"ops":["#,
+            r#"{"op":"levels","black":1e-7,"white":0.30000000000000004,"gamma":1e+21,"#,
+            r#""out_black":-0.0,"out_white":1.2345678901234568e+20,"channels":"color"},"#,
+            r#"{"op":"gamma","g":2.0,"channels":"color"},"#,
+            r#"{"op":"brightness_contrast","brightness":-0.25,"contrast":0.5,"#,
+            r#""channels":"color"},"#,
+            r#"{"op":"threshold","value":1.0,"channels":"color"}]}}"#,
+            "\n"
+        )
+    );
+}
+
+/// `--json` の input と output は、コマンドラインに書いたパスを JSON の文字列にしたもの (`\` と
+/// `"` はエスケープし、ASCII でない文字はそのまま)。標準入力は `-`。
+#[test]
+fn json_summary_paths() {
+    let (dir, img) = with_input("convert_json_paths");
+    let summary = |input: &str, output: &str| {
+        format!(
+            "{{\"input\":{input},\"output\":{output},\"format\":\"png\",\"width\":64,\
+             \"height\":48,\"layout\":\"rgb\",\"sample\":\"u8\",\
+             \"pipeline\":{{\"version\":1,\"ops\":[]}}}}\n"
+        )
+    };
+    // Windows では sub の中のファイル、ほかの OS では名前に `\` を含むファイル
+    std::fs::create_dir(dir.path("sub")).unwrap();
+    dir.image("sub\\in.png", &img);
+    let run = dir.run(&["convert", "sub\\in.png", "sub\\out.png", "--json"]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        summary(r#""sub\\in.png""#, r#""sub\\out.png""#)
+    );
+    assert!(dir.open("sub\\out.png").same_pixels(&img));
+
+    let run = dir.run(&["convert", "in.png", "画像 1.png", "--json"]);
+    run.success();
+    assert_eq!(run.stdout(), summary(r#""in.png""#, r#""画像 1.png""#));
+
+    let png = std::fs::read(dir.path("in.png")).unwrap();
+    let run = dir.run_with_input(&["convert", "-", "out.png", "--json"], &png);
+    run.success();
+    assert_eq!(run.stdout(), summary(r#""-""#, r#""out.png""#));
+
+    // `"` はファイルの名前に使える OS だけで
+    #[cfg(unix)]
+    {
+        dir.image("say \"hi\".png", &img);
+        let run = dir.run(&["convert", "say \"hi\".png", "a\"b.png", "--json"]);
+        run.success();
+        assert_eq!(
+            run.stdout(),
+            summary(r#""say \"hi\".png""#, r#""a\"b.png""#)
+        );
+    }
+}
+
+/// 要約は画像を書いた後に作る。書き出し (符号化と書き込み) に失敗したら、要約を書かずに
+/// エラーだけを書く。
+#[test]
+fn no_summary_when_writing_fails() {
+    let (dir, _) = with_input("convert_json_write_fails");
+    let run = dir.run(&["convert", "in.png", "missing/out.png", "--json", "--gray"]);
+    let error = run.error_json();
+    assert!(run.stdout.is_empty(), "{run:?}");
+    assert_eq!(error["error"]["kind"], "io");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing/out.png: "),
+        "{run:?}"
+    );
+
+    // JPEG には u16 を書けない
+    let run = dir.run(&["convert", "in.png", "out.jpg", "--json", "--depth", "u16"]);
+    let error = run.error_json();
+    assert!(run.stdout.is_empty(), "{run:?}");
+    assert_eq!(error["error"]["kind"], "unsupported_format");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("out.jpg: "),
+        "{run:?}"
+    );
+    assert!(!dir.path("out.jpg").exists());
+}
+
 /// 形式は拡張子か `--format` で決め、`--quality` と `--compression` は encode_with と同じ。
 #[test]
 fn output_format_and_encode_options() {
@@ -249,6 +362,25 @@ fn standard_input_and_output() {
     dir.run_with_input(&["convert", "in.png", "out.png", "--pipeline", "-"], recipe)
         .success();
     assert!(dir.open("out.png").same_pixels(&img.flip_horizontal()));
+
+    // 出力の `-` は、標準入力を読む入力に数えない
+    let run = dir.run_with_input(
+        &[
+            "convert",
+            "in.png",
+            "-",
+            "--format",
+            "bmp",
+            "--pipeline",
+            "-",
+        ],
+        recipe,
+    );
+    run.success();
+    assert_eq!(
+        run.stdout,
+        img.flip_horizontal().encode(FileFormat::Bmp).unwrap()
+    );
 }
 
 /// 入力は `miwake::open` と同じく読む (形式は中身で決める)。

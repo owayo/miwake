@@ -802,4 +802,234 @@ mod tests {
         );
         assert_eq!(setting("metric").parse("ssd"), Ok(Val::Name("ssd")));
     }
+
+    /// find の設定のオプション。
+    fn find_setting(name: &str) -> &'static Setting {
+        FIND.iter()
+            .find(|s| s.param.name == name)
+            .expect("a setting")
+    }
+
+    /// 空の値と空の項目。空の項目は、値を読む前に (読めない項目より先に) 1 から数えた番号で示す。
+    #[test]
+    fn empty_values_and_items() {
+        assert_eq!(
+            error("levels", " \t"),
+            "the value is empty (the items are BLACK,WHITE,GAMMA,OUT_BLACK,OUT_WHITE,CHANNELS)"
+        );
+        assert_eq!(
+            error("gray", " "),
+            "the value is empty; write --gray without = to use the defaults"
+        );
+        assert_eq!(
+            error("flip_vertical", ""),
+            "the value is empty; write --flip-vertical without = to use the defaults"
+        );
+        assert_eq!(error("crop", ",2,3,4"), "item 1 is empty");
+        assert_eq!(error("crop", "1,2,3,4,"), "item 5 is empty");
+        assert_eq!(error("crop", "1, \t,3,4"), "item 2 is empty");
+        assert_eq!(error("crop", "x,,3,4"), "item 2 is empty");
+        assert_eq!(error("levels", "black=,,"), "item 2 is empty");
+        assert_eq!(error("draw_rect", "1,2,3,4,,1"), "item 5 is empty");
+        // 設定の値
+        assert_eq!(
+            find_setting("threshold").parse(" "),
+            Err("the value is empty".to_string())
+        );
+        assert_eq!(
+            find_setting("roi").parse(" "),
+            Err("item 1 is empty".to_string())
+        );
+        assert_eq!(
+            find_setting("roi").parse("1,2,3,4,"),
+            Err("item 5 is empty".to_string())
+        );
+    }
+
+    /// 結合した項目 (`WIDTHxHEIGHT`) の部分は空にでき、空の部分は省略になる。区切りの数は
+    /// 変えられない。
+    #[test]
+    fn joined_parts_can_be_empty() {
+        assert_eq!(values("resize", "x"), [None, None, None, None, None]);
+        assert_eq!(
+            values("resize", " 16 x 9 , contain")[..3],
+            [
+                Some(Val::UInt(16)),
+                Some(Val::UInt(9)),
+                Some(Val::Name("contain"))
+            ]
+        );
+        // 空にした部分は、後から名前で書ける
+        assert_eq!(
+            values("resize", "x,width=5")[..2],
+            [Some(Val::UInt(5)), None]
+        );
+        assert_eq!(
+            error("resize", "320"),
+            "`320` is not WIDTHxHEIGHT; a part can be left empty, but `x` cannot"
+        );
+        assert_eq!(
+            error("resize", "320x240x1"),
+            "`320x240x1` is not WIDTHxHEIGHT; a part can be left empty, but `x` cannot"
+        );
+        assert_eq!(
+            error("resize", "ax-1"),
+            "`width` must be an integer from 0 to 4294967295 (got `a`)"
+        );
+        assert_eq!(
+            error("resize", "x-1"),
+            "`height` must be an integer from 0 to 4294967295 (got `-1`)"
+        );
+    }
+
+    /// 名前つきの項目は、名前、重複、空の値の順に調べる。名前つきの項目の後ろには位置の項目を
+    /// 置けない。
+    #[test]
+    fn named_item_errors() {
+        assert_eq!(
+            values("levels", " black = 0.1 , white= 0.9 ")[..3],
+            [Some(Val::Float(0.1)), Some(Val::Float(0.9)), None]
+        );
+        assert_eq!(
+            error("levels", "gama=1,gama=2"),
+            "unknown parameter `gama` (expected one of black, white, gamma, out_black, out_white, \
+             channels)"
+        );
+        assert_eq!(
+            error("levels", " = 1"),
+            "unknown parameter `` (expected one of black, white, gamma, out_black, out_white, \
+             channels)"
+        );
+        assert_eq!(
+            error("flip_vertical", "a=1"),
+            "unknown parameter `a` (--flip-vertical takes no value)"
+        );
+        assert_eq!(
+            error("flip_vertical", "1"),
+            "--flip-vertical takes no value"
+        );
+        assert_eq!(error("levels", "gamma=1,gamma=2"), "`gamma` is given twice");
+        assert_eq!(error("crop", "1,2,3,4,x=5"), "`x` is given twice");
+        assert_eq!(error("resize", "320x,width=5"), "`width` is given twice");
+        assert_eq!(
+            error("levels", "black=0.1,black="),
+            "`black` is given twice"
+        );
+        assert_eq!(error("levels", "black= ,white=1"), "`black` has no value");
+        // 名前つきの項目より後ろの位置の項目
+        assert_eq!(
+            error("levels", "gamma=1.2,0.1"),
+            "`0.1` comes after a named value; give it by name (name=value)"
+        );
+        assert_eq!(
+            error("resize", "width=5,x240"),
+            "`x240` comes after a named value; give it by name (name=value)"
+        );
+        assert_eq!(
+            error("lut", "channels=r,0,1"),
+            "`0` comes after a named value; give it by name (name=value)"
+        );
+    }
+
+    /// 矩形は続く 3 項目を取り、数と点の列は次の名前つきの項目までをすべて取る。取らなかった
+    /// 項目は次の param に進む。
+    #[test]
+    fn items_taken_by_rectangles_and_lists() {
+        let rect = |x, y, w, h| Some(Val::Rect(miwake::Rect::new(x, y, w, h)));
+        assert_eq!(
+            values("draw_rect", "1,2,3,4,5"),
+            [rect(1, 2, 3, 4), Some(Val::Floats(vec![5.0])), None]
+        );
+        assert_eq!(
+            values("draw_rect", "color=1,0,0,rect=5,6,7,8,thickness=3"),
+            [
+                rect(5, 6, 7, 8),
+                Some(Val::Floats(vec![1.0, 0.0, 0.0])),
+                Some(Val::UInt(3))
+            ]
+        );
+        let v = values("pad", "fill=0.1,0.2,0.3,left=1");
+        assert_eq!(v[0], Some(Val::UInt(1)));
+        assert_eq!(v[5], Some(Val::Floats(vec![0.1, 0.2, 0.3])));
+        assert_eq!(
+            values("pad", "1,2,3,4,constant,0.1,0.2,0.3")[4..],
+            [
+                Some(Val::Name("constant")),
+                Some(Val::Floats(vec![0.1, 0.2, 0.3]))
+            ]
+        );
+        assert_eq!(
+            values("curves", "points=0:0"),
+            [Some(Val::Points(vec![(0.0, 0.0)])), None]
+        );
+        assert_eq!(
+            error("draw_rect", "1,2,3,color=1"),
+            "`rect` needs 4 items, x,y,width,height (got 3)"
+        );
+        assert_eq!(
+            error("draw_rect", "rect=1,2,color=1"),
+            "`rect` needs 4 items, x,y,width,height (got 2)"
+        );
+        assert_eq!(
+            error("draw_rect", "rect=1,2,3,4,1,0,0"),
+            "`1` comes after a named value; give it by name (name=value)"
+        );
+        assert_eq!(
+            error("draw_rect", "1,2,3,4"),
+            "`color` is missing (the items are X,Y,WIDTH,HEIGHT,COLOR...)"
+        );
+        assert_eq!(
+            error("draw_rect", "1,2,x,4,1"),
+            "`rect` must be 4 integers x,y,width,height from 0 to 4294967295 (got `x`)"
+        );
+        assert_eq!(
+            error("pad", "1,2,3,4,edge,0.5,mode=reflect"),
+            "`mode` is given twice"
+        );
+        assert_eq!(
+            error("lut", "table=0,1,foo=2"),
+            "unknown parameter `foo` (expected one of table, channels)"
+        );
+        assert_eq!(
+            error("levels", "0,1,1,0,1,color,7"),
+            "too many values (the items are BLACK,WHITE,GAMMA,OUT_BLACK,OUT_WHITE,CHANNELS)"
+        );
+        // 設定の矩形は、ちょうど 4 項目
+        assert_eq!(
+            find_setting("roi").parse(" 10, 5 ,40,30"),
+            Ok(Val::Rect(miwake::Rect::new(10, 5, 40, 30)))
+        );
+        assert_eq!(
+            find_setting("roi").parse("1,2,3"),
+            Err("`roi` needs 4 items, x,y,width,height (got 3)".to_string())
+        );
+        assert_eq!(
+            find_setting("roi").parse("1,2,3,4,5"),
+            Err("too many items for `roi`".to_string())
+        );
+    }
+
+    /// マスクの値はパスとして空白も含めてそのまま持ち、空の値だけを拒む。`alpha` と `off` は
+    /// 空白の無いものだけ。ほかの設定の値は前後の空白を除いて読む。
+    #[test]
+    fn mask_paths_keep_their_spaces() {
+        let mask = find_setting("mask");
+        assert_eq!(
+            mask.parse(" my mask.png "),
+            Ok(Val::Text(" my mask.png ".to_string()))
+        );
+        assert_eq!(mask.parse(" "), Ok(Val::Text(" ".to_string())));
+        assert_eq!(mask.parse(""), Err("the value is empty".to_string()));
+        let text = |s: &str| Val::Text(s.to_string());
+        assert_eq!(
+            crate::input::mask_path(&text("alpha ")),
+            Some(std::path::Path::new("alpha "))
+        );
+        assert_eq!(crate::input::mask_path(&text("alpha")), None);
+        assert_eq!(crate::input::mask_path(&text("off")), None);
+        assert_eq!(
+            find_setting("threshold").parse(" 0.5 "),
+            Ok(Val::Float(0.5))
+        );
+    }
 }

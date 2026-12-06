@@ -177,6 +177,74 @@ fn command_line_errors_are_usage() {
     assert_eq!(run.error_json()["error"]["kind"], "usage");
 }
 
+/// 標準入力 (`-`) を読む入力は 1 つだけ。2 つ以上なら、ファイルを読む前に、出力の形式や値の
+/// 誤りより先に、種類 usage の誤りにする。
+#[test]
+fn only_one_input_can_be_standard_input() {
+    let (dir, _) = with_input("errors_stdin");
+    let png = std::fs::read(dir.path("in.png")).unwrap();
+    for args in [
+        // 入力の画像と、すべての --pipeline
+        &[
+            "convert",
+            "-",
+            "out.png",
+            "--pipeline",
+            "missing.json",
+            "--pipeline",
+            "-",
+        ][..],
+        &[
+            "convert",
+            "in.png",
+            "out.png",
+            "--pipeline",
+            "-",
+            "--pipeline",
+            "missing.json",
+            "--pipeline",
+            "-",
+        ],
+        &["convert", "-", "-", "--pipeline", "-"],
+        &["convert", "-", "out.tiff", "--pipeline", "-"],
+        &[
+            "convert",
+            "-",
+            "out.png",
+            "--pipeline",
+            "-",
+            "--resize",
+            "0x",
+        ],
+        // 画像、テンプレート、ファイルのマスク
+        &["find", "-", "-", "--mask", "missing.png"],
+        &["find", "missing.png", "-", "--mask", "-"],
+        &["find", "-", "missing.png", "--mask", "-"],
+        &["info", "missing.png", "-", "-"],
+    ] {
+        let run = dir.run_with_input(args, &png);
+        assert_eq!(
+            run.failure(),
+            "error[usage]: only one input can be - (standard input)",
+            "{args:?}"
+        );
+        assert!(
+            run.stderr
+                .contains(&format!("\n\nUsage: miwake {} ", args[0])),
+            "{args:?}: {run:?}"
+        );
+    }
+    let run = dir.run_with_input(&["find", "-", "-", "--json"], &png);
+    assert_eq!(
+        run.error_json(),
+        serde_json::json!({"error": {
+            "kind": "usage",
+            "message": "only one input can be - (standard input)"
+        }})
+    );
+    assert!(!dir.path("out.png").exists());
+}
+
 /// 標準出力の読み手が先に閉じたら (`| head`)、何も報告せずに終わる。終了コードは、閉じなかった
 /// ときと同じ (find の 0 と 1、info の先のファイルのエラーの 2)。
 #[test]
@@ -220,6 +288,10 @@ fn a_closed_output_is_not_reported() {
     // convert: 画像を標準出力に書く
     let run = dir.run_closed(&["convert", "-", "-", "--format", "png", "--gray"], &png);
     assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    // convert --json: 画像はファイルに書き終え、要約を書くときに読み手が閉じている
+    let run = dir.run_closed(&["convert", "-", "out.png", "--json"], &png);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{run:?}");
+    assert!(dir.open("out.png").same_pixels(&img));
 }
 
 /// 入力のエラーには入力の名前を添える。

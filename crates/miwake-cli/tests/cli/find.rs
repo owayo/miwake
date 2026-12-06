@@ -254,6 +254,60 @@ fn settings_reach_the_search() {
     );
 }
 
+/// 画像、テンプレート、マスクのファイルのどれか 1 つを標準入力 (`-`) から読める。マスクの
+/// `alpha` と `off` はファイルではないので、標準入力に数えない。
+#[test]
+fn standard_input() {
+    let (dir, _) = setup("find_stdin");
+    let mask =
+        Image::from_fn_u8(12, 9, Layout::Gray, |x, _, _| if x < 6 { 255 } else { 0 }).unwrap();
+    dir.image("mask.png", &mask);
+    let read = |name: &str| std::fs::read(dir.path(name)).unwrap();
+    for (args, input, same_as) in [
+        (
+            &["find", "-", "tpl.png", "--mask", "alpha"][..],
+            read("in.png"),
+            &["find", "in.png", "tpl.png", "--mask", "alpha"][..],
+        ),
+        (
+            &["find", "in.png", "-", "--mask", "off"],
+            read("tpl.png"),
+            &["find", "in.png", "tpl.png", "--mask", "off"],
+        ),
+        (
+            &[
+                "find",
+                "in.png",
+                "tpl.png",
+                "--mask",
+                "-",
+                "--metric",
+                "ssd",
+                "--threshold",
+                "none",
+            ],
+            read("mask.png"),
+            &[
+                "find",
+                "in.png",
+                "tpl.png",
+                "--mask",
+                "mask.png",
+                "--metric",
+                "ssd",
+                "--threshold",
+                "none",
+            ],
+        ),
+    ] {
+        let expected = dir.run(same_as);
+        expected.success();
+        let run = dir.run_with_input(args, &input);
+        run.success();
+        assert_eq!(run.stdout(), expected.stdout(), "{args:?}");
+    }
+}
+
 #[test]
 fn errors_are_exit_code_2() {
     let (dir, _) = setup("find_errors");
@@ -278,4 +332,10 @@ fn errors_are_exit_code_2() {
     // 標準入力は 1 度だけ
     let run = dir.run(&["find", "-", "-"]);
     assert!(run.failure().starts_with("error[usage]: "), "{run:?}");
+    // マスクのパスは前の空白も含めてそのまま
+    let run = dir.run(&["find", "in.png", "tpl.png", "--mask", " tpl.png"]);
+    assert!(
+        run.failure().starts_with("error[io]:  tpl.png: "),
+        "{run:?}"
+    );
 }
