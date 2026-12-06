@@ -2,8 +2,7 @@
 
 use std::sync::OnceLock;
 
-use miwake_core::{Error, Image, ImageBuf, Layout, Result, Sample, SampleType};
-use rayon::prelude::*;
+use miwake_core::{Error, Image, ImageBuf, Layout, Parallelism, Result, Sample, SampleType};
 
 /// この画素数以上の画像は、行の束ごとに並列に処理する。
 pub(crate) const PARALLEL_MIN_PIXELS: u64 = 250_000;
@@ -20,8 +19,9 @@ pub(crate) fn default_band_rows(width: u32) -> usize {
 
 /// 出力の行を `rows` 行ずつ束ねて、`f(束の最初の行, 束のバイト列)` を呼ぶ。
 ///
-/// `parallel` なら miwake のスレッドプールの中で並列に呼ぶ。`f` は、各行の結果が束の切り方に
-/// よらない作りにすること (そうすれば結果はスレッドの数で変わらない)。
+/// `parallel` なら miwake のスレッドプールの中で並列に呼ぶ (束が 1 つなら呼んだスレッドで呼ぶ)。
+/// `f` は、各行の結果が束の切り方によらない作りにすること (そうすれば結果はスレッドの数で
+/// 変わらない)。
 pub(crate) fn for_each_band<F>(buf: &mut ImageBuf, rows: usize, parallel: bool, f: F)
 where
     F: Fn(u32, &mut [u8]) + Send + Sync,
@@ -29,28 +29,26 @@ where
     // 高さで抑えてから掛ける (ストライド × 高さはバッファの大きさなので、あふれない)
     let rows = rows.clamp(1, (buf.height() as usize).max(1));
     let chunk = buf.stride() * rows;
-    let data = buf.data_mut();
-    if parallel {
-        miwake_core::parallel::install(|| {
-            data.par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(i, band)| f((i * rows) as u32, band));
-        });
-    } else {
-        for (i, band) in data.chunks_mut(chunk).enumerate() {
-            f((i * rows) as u32, band);
-        }
-    }
+    miwake_core::parallel::for_each_chunk_mut(
+        Parallelism::Auto.when(parallel),
+        buf.data_mut(),
+        chunk,
+        |i, band| f((i * rows) as u32, band),
+    );
 }
 
-/// 出力の全行を、大きさに応じて直列か並列で処理する ([`for_each_band`] の既定の切り方)。
-pub(crate) fn for_each_band_auto<F>(buf: &mut ImageBuf, f: F)
-where
-    F: Fn(u32, &mut [u8]) + Send + Sync,
-{
+/// 出力の各行で `f(行番号, 行のバイト列)` を呼ぶ。
+///
+/// 行を [`default_band_rows`] 行ずつ束ね、出力が大きければ束ごとに並列に処理する。
+pub(crate) fn for_each_row(buf: &mut ImageBuf, f: impl Fn(u32, &mut [u8]) + Sync + Send) {
     let parallel = is_large(buf.width() as u64 * buf.height() as u64);
     let rows = default_band_rows(buf.width());
-    for_each_band(buf, rows, parallel, f);
+    let stride = buf.stride();
+    for_each_band(buf, rows, parallel, |y0, band| {
+        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
+            f(y0 + i as u32, out);
+        }
+    });
 }
 
 /// 入力の各行を、同じ大きさの出力の各行に写す。`f(入力の行, 出力の行)`。
@@ -60,13 +58,51 @@ where
     D: Sample,
     F: Fn(&[S], &mut [D]) + Send + Sync,
 {
-    let stride = buf.stride();
-    for_each_band_auto(buf, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            f(cast(img.row(y0 + i as u32)), cast_mut(out));
-        }
-    });
+    for_each_row(buf, |y, out| f(cast(img.row(y)), cast_mut(out)));
 }
+
+/// 1 画素のバイト数 `$bpp` ごとに、`$n` をそのバイト数の定数にして `$body` を展開する。
+///
+/// 1、2、3、4、6、8、12 のどれでもなければ 16 とする (どの形式の 1 画素も、このどれかの大きさ)。
+macro_rules! by_pixel_bytes {
+    ($bpp:expr, $n:ident => $body:expr) => {
+        match $bpp {
+            1 => {
+                const $n: usize = 1;
+                $body
+            }
+            2 => {
+                const $n: usize = 2;
+                $body
+            }
+            3 => {
+                const $n: usize = 3;
+                $body
+            }
+            4 => {
+                const $n: usize = 4;
+                $body
+            }
+            6 => {
+                const $n: usize = 6;
+                $body
+            }
+            8 => {
+                const $n: usize = 8;
+                $body
+            }
+            12 => {
+                const $n: usize = 12;
+                $body
+            }
+            _ => {
+                const $n: usize = 16;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use by_pixel_bytes;
 
 /// バイト列をサンプルの列として読む。行の先頭はサンプルの大きさにそろっている。
 pub(crate) fn cast<T: bytemuck::Pod>(bytes: &[u8]) -> &[T] {

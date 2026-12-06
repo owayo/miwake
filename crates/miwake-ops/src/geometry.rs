@@ -134,21 +134,17 @@ pub fn pad(
     } else {
         0
     });
-    let out_stride = buf.stride();
-    pixel::for_each_band_auto(&mut buf, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(out_stride).enumerate() {
-            let y = y0 as i64 + i as i64 - top as i64;
-            let Some(sy) = source_index(y, h, mode) else {
-                out.copy_from_slice(&fill_row);
-                continue;
-            };
-            let src = img.row(sy);
-            let (l, rest) = out.split_at_mut(left as usize * bpp);
-            let (mid, r) = rest.split_at_mut(row_bytes);
-            mid.copy_from_slice(src);
-            fill_side(l, &left_map, src, &fill_px, bpp);
-            fill_side(r, &right_map, src, &fill_px, bpp);
-        }
+    pixel::for_each_row(&mut buf, |y, out| {
+        let Some(sy) = source_index(y as i64 - top as i64, h, mode) else {
+            out.copy_from_slice(&fill_row);
+            return;
+        };
+        let src = img.row(sy);
+        let (l, rest) = out.split_at_mut(left as usize * bpp);
+        let (mid, r) = rest.split_at_mut(row_bytes);
+        mid.copy_from_slice(src);
+        fill_side(l, &left_map, src, &fill_px, bpp);
+        fill_side(r, &right_map, src, &fill_px, bpp);
     });
     Ok(buf.into_image().inherit_metadata(img))
 }
@@ -294,12 +290,7 @@ fn content_box(img: &Image, extent: impl Fn(u32) -> Option<(u32, u32)> + Sync) -
 pub fn flip_vertical(img: &Image) -> Image {
     let h = img.height();
     let mut buf = ImageBuf::new_like(img);
-    let stride = buf.stride();
-    pixel::for_each_band_auto(&mut buf, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            out.copy_from_slice(img.row(h - 1 - (y0 + i as u32)));
-        }
-    });
+    pixel::for_each_row(&mut buf, |y, out| out.copy_from_slice(img.row(h - 1 - y)));
     buf.into_image().inherit_metadata(img)
 }
 
@@ -307,12 +298,7 @@ pub fn flip_vertical(img: &Image) -> Image {
 pub fn flip_horizontal(img: &Image) -> Image {
     let bpp = img.bytes_per_pixel();
     let mut buf = ImageBuf::new_like(img);
-    let stride = buf.stride();
-    pixel::for_each_band_auto(&mut buf, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            reverse_pixels(img.row(y0 + i as u32), out, bpp);
-        }
-    });
+    pixel::for_each_row(&mut buf, |y, out| reverse_pixels(img.row(y), out, bpp));
     buf.into_image().inherit_metadata(img)
 }
 
@@ -333,11 +319,8 @@ fn rotate_half(img: &Image) -> Image {
     let h = img.height();
     let bpp = img.bytes_per_pixel();
     let mut buf = ImageBuf::new_like(img);
-    let stride = buf.stride();
-    pixel::for_each_band_auto(&mut buf, |y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            reverse_pixels(img.row(h - 1 - (y0 + i as u32)), out, bpp);
-        }
+    pixel::for_each_row(&mut buf, |y, out| {
+        reverse_pixels(img.row(h - 1 - y), out, bpp)
     });
     buf.into_image().inherit_metadata(img)
 }
@@ -350,16 +333,7 @@ fn reverse_pixels(src: &[u8], out: &mut [u8], bpp: usize) {
             *o = *s;
         }
     }
-    match bpp {
-        1 => go::<1>(src, out),
-        2 => go::<2>(src, out),
-        3 => go::<3>(src, out),
-        4 => go::<4>(src, out),
-        6 => go::<6>(src, out),
-        8 => go::<8>(src, out),
-        12 => go::<12>(src, out),
-        _ => go::<16>(src, out),
-    }
+    pixel::by_pixel_bytes!(bpp, N => go::<N>(src, out))
 }
 
 /// 90 度回す。`clockwise` なら時計回り、そうでなければ反時計回り。
@@ -380,16 +354,8 @@ fn rotate_quarter(img: &Image, clockwise: bool) -> Image {
             offset,
             stride,
         };
-        match img.bytes_per_pixel() {
-            1 => geometry.band::<1>(&src, y0 as usize, band),
-            2 => geometry.band::<2>(&src, y0 as usize, band),
-            3 => geometry.band::<3>(&src, y0 as usize, band),
-            4 => geometry.band::<4>(&src, y0 as usize, band),
-            6 => geometry.band::<6>(&src, y0 as usize, band),
-            8 => geometry.band::<8>(&src, y0 as usize, band),
-            12 => geometry.band::<12>(&src, y0 as usize, band),
-            _ => geometry.band::<16>(&src, y0 as usize, band),
-        }
+        let y0 = y0 as usize;
+        pixel::by_pixel_bytes!(img.bytes_per_pixel(), N => geometry.band::<N>(&src, y0, band))
     });
     buf.into_image().inherit_metadata(img)
 }

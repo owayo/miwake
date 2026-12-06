@@ -489,18 +489,27 @@ fn nearest(src: &Image, t: &Target, same_w: bool, same_h: bool, buf: &mut ImageB
         .map(|i| index(i, t.y0, src.height(), t.virt_h, same_h))
         .collect();
     let bpp = src.bytes_per_pixel();
-    let stride = buf.stride();
     let parallel = is_large_job(src, buf);
-    pixel::for_each_band(
-        buf,
-        pixel::default_band_rows(t.out_w),
-        parallel,
-        |y0, band| {
-            for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-                pick_pixels(src.row(ys[y0 as usize + i]), &xs, out, bpp);
-            }
-        },
-    );
+    let rows = pixel::default_band_rows(t.out_w);
+    for_each_row_in_bands(buf, rows, parallel, |y, out| {
+        pick_pixels(src.row(ys[y as usize]), &xs, out, bpp)
+    });
+}
+
+/// 出力の各行で `f(行番号, 行のバイト列)` を呼ぶ ([`pixel::for_each_row`] と同じ形)。束の行数
+/// `rows` と、並列にするかどうか `parallel` を呼び出し側が決める。
+fn for_each_row_in_bands(
+    buf: &mut ImageBuf,
+    rows: usize,
+    parallel: bool,
+    f: impl Fn(u32, &mut [u8]) + Sync + Send,
+) {
+    let stride = buf.stride();
+    pixel::for_each_band(buf, rows, parallel, |y0, band| {
+        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
+            f(y0 + i as u32, out);
+        }
+    });
 }
 
 /// 行 `row` から、位置 `xs` の画素を順に集める。
@@ -511,16 +520,7 @@ fn pick_pixels(row: &[u8], xs: &[u32], out: &mut [u8], bpp: usize) {
             *o = row[x as usize];
         }
     }
-    match bpp {
-        1 => go::<1>(row, xs, out),
-        2 => go::<2>(row, xs, out),
-        3 => go::<3>(row, xs, out),
-        4 => go::<4>(row, xs, out),
-        6 => go::<6>(row, xs, out),
-        8 => go::<8>(row, xs, out),
-        12 => go::<12>(row, xs, out),
-        _ => go::<16>(row, xs, out),
-    }
+    pixel::by_pixel_bytes!(bpp, N => go::<N>(row, xs, out))
 }
 
 /// 入力か出力が大きく、並列にする価値があるかどうか。

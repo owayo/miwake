@@ -453,15 +453,12 @@ pub fn merge(planes: &[Image], layout: Layout) -> Result<Image> {
     let mut buf = ImageBuf::new_like_format(first, format)?;
     fn go<T: Sample>(planes: &[Image], buf: &mut ImageBuf) {
         let n = planes.len();
-        let stride = buf.stride();
-        pixel::for_each_band_auto(buf, |y0, band| {
-            for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-                let out: &mut [T] = pixel::cast_mut(out);
-                for (c, plane) in planes.iter().enumerate() {
-                    let src: &[T] = pixel::cast(plane.row(y0 + i as u32));
-                    for (o, &v) in out.chunks_exact_mut(n).zip(src) {
-                        o[c] = v;
-                    }
+        pixel::for_each_row(buf, |y, out| {
+            let out: &mut [T] = pixel::cast_mut(out);
+            for (c, plane) in planes.iter().enumerate() {
+                let src: &[T] = pixel::cast(plane.row(y));
+                for (o, &v) in out.chunks_exact_mut(n).zip(src) {
+                    o[c] = v;
                 }
             }
         });

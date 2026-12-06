@@ -39,20 +39,17 @@ pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Resu
     let right = clip(right_start, x1);
 
     let mut buf = ImageBuf::new_like(img);
-    let stride = buf.stride();
-    pixel::for_each_band_auto(&mut buf, |band_y0, band| {
-        for (i, out) in band.chunks_exact_mut(stride).enumerate() {
-            let y = band_y0 as u64 + i as u64;
-            out.copy_from_slice(img.row(y as u32));
-            if y < y0 || y >= y1 || y >= h {
-                continue;
-            }
-            if y < top_end || y >= bottom_start {
-                paint(out, full, &px, bpp);
-            } else {
-                paint(out, left, &px, bpp);
-                paint(out, right, &px, bpp);
-            }
+    pixel::for_each_row(&mut buf, |row, out| {
+        out.copy_from_slice(img.row(row));
+        let y = row as u64;
+        if y < y0 || y >= y1 || y >= h {
+            return;
+        }
+        if y < top_end || y >= bottom_start {
+            paint(out, full, &px, bpp);
+        } else {
+            paint(out, left, &px, bpp);
+            paint(out, right, &px, bpp);
         }
     });
     Ok(buf.into_image().inherit_metadata(img))
