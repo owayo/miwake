@@ -137,6 +137,30 @@ fn psnr(a: &[Vec<u32>], b: &[Vec<u32>]) -> f64 {
     }
 }
 
+/// decode の失敗の種類と文。
+fn decode_err(bytes: &[u8]) -> (ErrorKind, String) {
+    let err = decode(bytes, &DecodeOptions::default()).expect_err("decode should fail");
+    (err.kind(), err.to_string())
+}
+
+/// probe の失敗の種類と文。
+fn probe_err(bytes: &[u8]) -> (ErrorKind, String) {
+    let err = probe(bytes).expect_err("probe should fail");
+    (err.kind(), err.to_string())
+}
+
+/// 期待する失敗の種類と文。
+fn failure(kind: ErrorKind, message: &str) -> (ErrorKind, String) {
+    (kind, message.to_string())
+}
+
+/// 読み込んだ画像の並びと、行を詰めた画素。probe の並びが同じであることも確かめる。
+fn decoded(bytes: &[u8]) -> (Layout, Vec<u8>) {
+    let img = dec(bytes).image;
+    assert_eq!(probe(bytes).unwrap().layout, img.layout());
+    (img.layout(), img.to_packed_vec())
+}
+
 // ---- パニックの検出 ----
 
 thread_local! {
@@ -325,6 +349,65 @@ fn with_jpeg_exif(jpeg: &[u8], tiff: &[u8]) -> Vec<u8> {
     out
 }
 
+/// JPEG のセグメント (マーカー、中身の長さ + 2、中身)。
+fn jpeg_segment(marker: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xFF, marker];
+    out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// `bytes` の `at` の位置に `insert` を差し込む。
+fn splice(bytes: &[u8], at: usize, insert: &[u8]) -> Vec<u8> {
+    [&bytes[..at], insert, &bytes[at..]].concat()
+}
+
+/// 整った JPEG (エンコーダの出力) のマーカーと、その FF の位置を先頭から並べる。
+/// SOS の後ろの符号化されたデータ (FF00 と RSTn を含む) は飛ばす。
+fn jpeg_markers(bytes: &[u8]) -> Vec<(u8, usize)> {
+    let mut out = vec![(0xD8, 0)];
+    let mut pos = 2;
+    loop {
+        assert_eq!(bytes[pos], 0xFF, "no marker at {pos}");
+        let marker = bytes[pos + 1];
+        out.push((marker, pos));
+        if marker == 0xD9 {
+            return out;
+        }
+        pos += 2 + u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if marker == 0xDA {
+            while bytes[pos] != 0xFF || matches!(bytes[pos + 1], 0x00 | 0xD0..=0xD7) {
+                pos += 1;
+            }
+        }
+    }
+}
+
+/// 最初のマーカー `marker` の FF の位置。
+fn jpeg_marker(bytes: &[u8], marker: u8) -> usize {
+    let found = jpeg_markers(bytes).into_iter().find(|&(m, _)| m == marker);
+    found.unwrap_or_else(|| panic!("no marker {marker:02X}")).1
+}
+
+/// jpeg-encoder の設定を `configure` で変えて書いた、品質 90 の RGB の JPEG。
+fn jpeg_with(
+    img: &Image,
+    configure: impl FnOnce(&mut jpeg_encoder::Encoder<&mut Vec<u8>>),
+) -> Vec<u8> {
+    assert_eq!(img.layout(), Layout::Rgb);
+    let mut out = Vec::new();
+    let mut e = jpeg_encoder::Encoder::new(&mut out, 90);
+    configure(&mut e);
+    e.encode(
+        &img.to_packed_vec(),
+        img.width() as u16,
+        img.height() as u16,
+        jpeg_encoder::ColorType::Rgb,
+    )
+    .unwrap();
+    out
+}
+
 /// RIFF のチャンク (リトルエンディアン、奇数長は詰める)。
 fn riff_chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = id.to_vec();
@@ -445,6 +528,55 @@ fn bmp_info(
     }
     v.extend_from_slice(data);
     v
+}
+
+/// 大きさ `size` の DIB ヘッダ。BITMAPCOREHEADER (12) は幅と高さが 16 ビットで、圧縮の欄が無い。
+/// ほかは BITMAPINFOHEADER の並びで、幅、高さ、面の数 (1)、ビット数、圧縮のほかの欄は 0。
+fn dib_header(size: u32, width: i32, height: i32, bits: u16, compression: u32) -> Vec<u8> {
+    let mut d = size.to_le_bytes().to_vec();
+    if size == 12 {
+        d.extend_from_slice(&(width as u16).to_le_bytes());
+        d.extend_from_slice(&(height as u16).to_le_bytes());
+    } else {
+        d.extend_from_slice(&width.to_le_bytes());
+        d.extend_from_slice(&height.to_le_bytes());
+    }
+    d.extend_from_slice(&1u16.to_le_bytes());
+    d.extend_from_slice(&bits.to_le_bytes());
+    if size != 12 {
+        d.extend_from_slice(&compression.to_le_bytes());
+    }
+    d.resize(size as usize, 0);
+    d
+}
+
+/// BITMAPFILEHEADER の後ろに、DIB ヘッダ `dib`、`extra` (マスクとパレット)、画素 `data` を
+/// そのまま並べる (欠けたバイトは補わない)。画素の位置 (bfOffBits) は `extra` の直後。
+fn bmp_file(dib: &[u8], extra: &[u8], data: &[u8]) -> Vec<u8> {
+    let offset = 14 + dib.len() + extra.len();
+    let mut v = b"BM".to_vec();
+    v.extend_from_slice(&((offset + data.len()) as u32).to_le_bytes());
+    v.extend_from_slice(&[0; 4]);
+    v.extend_from_slice(&(offset as u32).to_le_bytes());
+    v.extend_from_slice(dib);
+    v.extend_from_slice(extra);
+    v.extend_from_slice(data);
+    v
+}
+
+/// `bytes` の `at` にリトルエンディアンの `value` を書く。
+fn put_u32_le(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// リトルエンディアンの u32 の並び (マスクや 32 ビットの画素)。
+fn u32s_le(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// リトルエンディアンの u16 の並び (16 ビットの画素)。
+fn u16s_le(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 fn rgb_image(w: u32, h: u32, px: &[[u8; 3]]) -> Vec<Vec<u32>> {
@@ -1164,6 +1296,310 @@ fn jpeg_unsupported_coding_is_not_a_decode_error() {
     }
 }
 
+/// EOI が見つからないときの文。
+const NO_EOI: &str = "JPEG is truncated (no EOI marker)";
+
+#[test]
+fn jpeg_scan_data_is_skipped_to_the_next_marker() {
+    let base = enc(&pattern(32, 32, Layout::Rgb), FileFormat::Jpeg);
+    let want = pixels(&dec(&base).image);
+    let sos = jpeg_marker(&base, 0xDA);
+    let scan = sos + 2 + u16::from_be_bytes([base[sos + 2], base[sos + 3]]) as usize;
+    // 符号化されたデータの中の FF00 (値が FF のバイトに詰め物の 00 を足したもの)
+    let ff00 = scan
+        + base[scan..]
+            .windows(2)
+            .position(|w| w == [0xFF, 0x00])
+            .expect("the scan data has a stuffed FF");
+    // FF00 の後ろや、FF と 00 の間で切れていれば EOI は無い。probe は EOI を見ない
+    for cut in [ff00 + 2, ff00 + 1] {
+        assert_eq!(
+            decode_err(&base[..cut]),
+            failure(ErrorKind::Decode, NO_EOI),
+            "{cut}"
+        );
+        assert_eq!(probe(&base[..cut]).unwrap().width, 32);
+    }
+    // FF と 00 の間の詰め物の FF
+    assert_eq!(pixels(&dec(&splice(&base, ff00, &[0xFF])).image), want);
+    // 00 の代わりの TEM と SOI は、符号化されたデータを終える (復号器が誤りにする)
+    let replaced = |marker: u8| {
+        let mut v = base.clone();
+        v[ff00 + 1] = marker;
+        v
+    };
+    assert_eq!(
+        decode_err(&replaced(0x01)),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Unknown marker in bit stream\""
+        )
+    );
+    assert_eq!(
+        decode_err(&replaced(0xD8)),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Marker SOI found where not expected\""
+        )
+    );
+    // 00 の代わりの EOI で終わり、その後ろは読まない
+    let early = replaced(0xD9);
+    assert_eq!(
+        pixels(&dec(&early).image),
+        pixels(&dec(&early[..ff00 + 2]).image)
+    );
+    // 符号化されたデータと EOI の間の余分なバイト
+    let eoi = base.len() - 2;
+    assert_eq!(pixels(&dec(&splice(&base, eoi, &[0x11, 0x22])).image), want);
+
+    // RST0〜7 (再開の間隔ごとに置くマーカー)
+    let img = pattern(64, 48, Layout::Rgb);
+    let want = pixels(&dec(&jpeg_with(&img, |_| {})).image);
+    let rst = jpeg_with(&img, |e| e.set_restart_interval(1));
+    let sos = jpeg_marker(&rst, 0xDA);
+    let restarts: Vec<usize> = (sos..rst.len() - 1)
+        .filter(|&i| rst[i] == 0xFF && (0xD0..=0xD7).contains(&rst[i + 1]))
+        .collect();
+    for marker in 0xD0..=0xD7 {
+        assert!(
+            restarts.iter().any(|&i| rst[i + 1] == marker),
+            "RST{}",
+            marker - 0xD0
+        );
+    }
+    assert_eq!(pixels(&dec(&rst).image), want);
+    assert_eq!(
+        decode_err(&rst[..restarts[0] + 2]),
+        failure(ErrorKind::Decode, NO_EOI)
+    );
+    // RST の前の詰め物の FF
+    assert_eq!(
+        pixels(&dec(&splice(&rst, restarts[0], &[0xFF])).image),
+        want
+    );
+}
+
+#[test]
+fn jpeg_eoi_is_found_past_every_scan() {
+    let img = pattern(64, 48, Layout::Rgb);
+    let want = pixels(&dec(&jpeg_with(&img, |_| {})).image);
+    // プログレッシブは SOS を何度も持つ
+    let prog = jpeg_with(&img, |e| e.set_progressive(true));
+    let scans: Vec<usize> = jpeg_markers(&prog)
+        .into_iter()
+        .filter(|&(m, _)| m == 0xDA)
+        .map(|(_, pos)| pos)
+        .collect();
+    assert!(scans.len() > 1, "{} scans", scans.len());
+    assert_eq!(pixels(&dec(&prog).image), want);
+    // 2 つ目の SOS の手前で切れていれば EOI は無い
+    assert_eq!(
+        decode_err(&prog[..scans[1]]),
+        failure(ErrorKind::Decode, NO_EOI)
+    );
+    // 2 つ目の SOS の長さが壊れていれば (2 未満、ファイルの外まで)、EOI まで歩けない
+    for len in [0u16, 1, 0xFFFF] {
+        let mut v = prog.clone();
+        v[scans[1] + 2..scans[1] + 4].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(
+            decode_err(&v),
+            failure(ErrorKind::Decode, NO_EOI),
+            "length {len}"
+        );
+    }
+    // 走査の間の COM の中の FFD9 は EOI ではない
+    let com = splice(&prog, scans[1], &jpeg_segment(0xFE, &[0xFF, 0xD9]));
+    assert_eq!(pixels(&dec(&com).image), want);
+    assert_eq!(
+        decode_err(&com[..com.len() - 2]),
+        failure(ErrorKind::Decode, NO_EOI)
+    );
+}
+
+#[test]
+fn jpeg_eoi_inside_segments_or_past_the_end_is_not_seen() {
+    let base = enc(&pattern(32, 32, Layout::Rgb), FileFormat::Jpeg);
+    let want = pixels(&dec(&base).image);
+    let eoi = base.len() - 2;
+    assert_eq!(base[eoi..], [0xFF, 0xD9]);
+    // APP の中の FFD9 は EOI ではない (長さで飛ばす)
+    let app = splice(&base, 2, &jpeg_segment(0xE1, &[0xFF, 0xD9, 0xFF, 0xD9]));
+    assert_eq!(pixels(&dec(&app).image), want);
+    assert_eq!(
+        decode_err(&app[..app.len() - 2]),
+        failure(ErrorKind::Decode, NO_EOI)
+    );
+    // EOI が無い、途中で切れている。probe は EOI を見ない
+    for cut in [eoi, eoi + 1] {
+        assert_eq!(
+            decode_err(&base[..cut]),
+            failure(ErrorKind::Decode, NO_EOI),
+            "{cut}"
+        );
+        assert_eq!(probe(&base[..cut]).unwrap().width, 32);
+    }
+    // EOI の前の詰め物の FF
+    assert_eq!(pixels(&dec(&splice(&base, eoi, &[0xFF, 0xFF])).image), want);
+    // EOI の代わりの COM。中の FFD9、ファイルの外までの長さ、2 未満の長さ、欠けた長さ
+    let tail = |segment: &[u8]| [&base[..eoi], segment].concat();
+    for (name, bytes) in [
+        ("FFD9 inside", tail(&jpeg_segment(0xFE, &[0xFF, 0xD9]))),
+        ("past the end", tail(&[0xFF, 0xFE, 0x00, 0x10, 0xFF, 0xD9])),
+        ("length 0", tail(&[0xFF, 0xFE, 0x00, 0x00, 0xFF, 0xD9])),
+        ("length 1", tail(&[0xFF, 0xFE, 0x00, 0x01, 0xFF, 0xD9])),
+        ("cut length", tail(&[0xFF, 0xFE, 0x00])),
+    ] {
+        assert_eq!(
+            decode_err(&bytes),
+            failure(ErrorKind::Decode, NO_EOI),
+            "{name}"
+        );
+        assert_eq!(probe(&bytes).unwrap().width, 32, "{name}");
+    }
+}
+
+#[test]
+fn jpeg_frame_type_is_checked_before_the_decoder() {
+    let base = enc(&pattern(32, 32, Layout::Rgb), FileFormat::Jpeg);
+    let want = pixels(&dec(&base).image);
+    let sof = jpeg_marker(&base, 0xC0);
+    let eoi = base.len() - 2;
+    let with_marker = |marker: u8| {
+        let mut v = base.clone();
+        v[sof + 1] = marker;
+        v
+    };
+    let coding = |n: u8| {
+        failure(
+            ErrorKind::UnsupportedFormat,
+            &format!(
+                "JPEG coding process SOF{n} (arithmetic, lossless or hierarchical) is not supported"
+            ),
+        )
+    };
+    // 非対応の方式は、EOI の欠落より先に、decode でも probe でも非対応の種別で報告する
+    for n in [3u8, 5, 9, 15] {
+        let v = with_marker(0xC0 + n);
+        for bytes in [&v[..], &v[..eoi]] {
+            assert_eq!(decode_err(bytes), coding(n), "SOF{n}");
+            assert_eq!(probe_err(bytes), coding(n), "SOF{n}");
+        }
+    }
+    // SOF1 (拡張逐次、8 ビット) は読める
+    assert_eq!(pixels(&dec(&with_marker(0xC1)).image), want);
+    // 精度は方式の後に見る
+    for precision in [0u8, 12, 16] {
+        let mut v = base.clone();
+        v[sof + 4] = precision;
+        let bits = failure(
+            ErrorKind::UnsupportedFormat,
+            &format!("{precision}-bit JPEG is not supported (only 8-bit)"),
+        );
+        assert_eq!(decode_err(&v), bits);
+        assert_eq!(probe_err(&v), bits);
+        v[sof + 1] = 0xC3;
+        assert_eq!(decode_err(&v), coding(3), "{precision}-bit SOF3");
+    }
+    // 精度の手前で切れていれば、方式だけを見て、あとは復号器に任せる
+    let not_enough = failure(
+        ErrorKind::Decode,
+        "invalid JPEG: I/O errors Not enough bytes, expected 1 but found 0\n",
+    );
+    assert_eq!(decode_err(&base[..sof + 4]), not_enough);
+    assert_eq!(probe_err(&base[..sof + 4]), not_enough);
+    assert_eq!(decode_err(&with_marker(0xC3)[..sof + 4]), coding(3));
+    // 詰め物の FF とセグメントの間の余分なバイトは飛ばして SOF を見る
+    for skipped in [&[0xFF, 0xFF][..], &[0x00, 0x11, 0x22]] {
+        assert_eq!(
+            decode_err(&splice(&with_marker(0xC3), sof, skipped)),
+            coding(3),
+            "{skipped:02X?}"
+        );
+    }
+    // 余分なバイトの後ろの SOF0 は対応する方式なので、あとは復号器に任せる (strict で誤り)
+    assert_eq!(
+        decode_err(&splice(&base, sof, &[0x00, 0x11, 0x22])),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"[strict-mode]: Extra bytes between headers\""
+        )
+    );
+    // DHT・JPG・DAC は SOF ではない
+    let before_sof = |marker: u8| splice(&base, sof, &jpeg_segment(marker, &[0, 0]));
+    assert_eq!(
+        decode_err(&before_sof(0xC4)),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Bogus Huffman table definition\""
+        )
+    );
+    assert_eq!(pixels(&dec(&before_sof(0xC8)).image), want);
+    assert_eq!(
+        decode_err(&before_sof(0xCC)),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Parsing of the following header `DAC` is not supported,cannot continue\""
+        )
+    );
+    // 長さが壊れた (2 未満、欠けた) セグメントの後ろは見ず、復号器に任せる
+    for len in [0u16, 1] {
+        let mut app = vec![0xFF, 0xE2];
+        app.extend_from_slice(&len.to_be_bytes());
+        let v = splice(&with_marker(0xC3), 2, &app);
+        let small = failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Too small app2 segment\"",
+        );
+        assert_eq!(decode_err(&v), small, "length {len}");
+        assert_eq!(probe_err(&v), small, "length {len}");
+    }
+    assert_eq!(
+        decode_err(&[0xFF, 0xD8, 0xFF, 0xE1]),
+        failure(ErrorKind::Decode, "invalid JPEG: \"Too small app1 length\"")
+    );
+    assert_eq!(
+        decode_err(&[0xFF, 0xD8, 0xFF]),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: I/O errors Not enough bytes, expected 1 but found 0\n"
+        )
+    );
+    // SOF を覆う長さのセグメントの中は見ない
+    let sof_len = u16::from_be_bytes([base[sof + 2], base[sof + 3]]) as usize;
+    let mut app = vec![0xFF, 0xE2];
+    app.extend_from_slice(&((2 + 2 + sof_len) as u16).to_be_bytes());
+    assert_eq!(
+        decode_err(&splice(&with_marker(0xC3), sof, &app)),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Error decoding SOF Marker, Number of components cannot be zero.\""
+        )
+    );
+    // EOI と SOS の後ろの SOF は見ない
+    let premature = failure(
+        ErrorKind::Decode,
+        "invalid JPEG: \"Premature End of image\"",
+    );
+    assert_eq!(
+        decode_err(&splice(&with_marker(0xC3), 2, &[0xFF, 0xD9])),
+        premature
+    );
+    assert_eq!(decode_err(&[0xFF, 0xD8, 0xFF, 0xD9]), premature);
+    let late = splice(
+        &base,
+        eoi,
+        &jpeg_segment(0xC3, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]),
+    );
+    assert_eq!(
+        decode_err(&late),
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: \"Unknown marker in bit stream\""
+        )
+    );
+    assert_eq!(probe(&late).unwrap().width, 32);
+}
+
 // ---- WebP の細部 ----
 
 #[test]
@@ -1445,6 +1881,674 @@ fn bmp_rle() {
         .unwrap_err()
         .kind(),
         ErrorKind::Decode
+    );
+}
+
+#[test]
+fn bmp_header_errors_come_in_order() {
+    let file_header = |signature: &[u8; 2], size: u32| {
+        let mut v = signature.to_vec();
+        v.extend_from_slice(&[0; 12]);
+        v.extend_from_slice(&size.to_le_bytes());
+        v
+    };
+    // BM の署名と既知の DIB の大きさは、形式の判定で見る
+    for bytes in [
+        b"BM".to_vec(),
+        file_header(b"MB", 40),
+        file_header(b"BM", 41),
+    ] {
+        assert_eq!(
+            decode_err(&bytes),
+            failure(
+                ErrorKind::UnsupportedFormat,
+                "unrecognized image data (expected PNG, JPEG, WebP or BMP)"
+            ),
+            "{bytes:?}"
+        );
+    }
+    let bmp = |size: u32, width: i32, height: i32, bits: u16, compression: u32| {
+        bmp_file(
+            &dib_header(size, width, height, bits, compression),
+            &[],
+            &[0; 16],
+        )
+    };
+    let with_offset = |mut bytes: Vec<u8>, offset: u32| {
+        put_u32_le(&mut bytes, 10, offset);
+        bytes
+    };
+    let mut masks_cut = bmp_file(&dib_header(40, 2, 2, 16, 3), &[], &[]);
+    masks_cut.extend_from_slice(&[0xFF; 10]);
+    let bitfields = bmp_file(
+        &dib_header(40, 2, 2, 16, 3),
+        &u32s_le(&[0xF800, 0x07E0, 0x001F]),
+        &[0; 16],
+    );
+    let truncated = failure(ErrorKind::Decode, "BMP header is truncated");
+    let unsupported = |message: &str| failure(ErrorKind::UnsupportedFormat, message);
+    let corrupt = |message: &str| failure(ErrorKind::Decode, message);
+    let cases = [
+        // 判定を通った後で、DIB ヘッダや、その後ろのマスクが欠けている
+        ("info header cut", file_header(b"BM", 40), truncated.clone()),
+        ("core header cut", file_header(b"BM", 12), truncated.clone()),
+        ("masks cut", masks_cut, truncated.clone()),
+        // 幅が負なら、高さが 0 でも幅を報告する
+        (
+            "negative width",
+            bmp(40, -3, 0, 24, 0),
+            corrupt("BMP width -3 is negative"),
+        ),
+        // 画素が無ければ、圧縮が未知でも、OS/2 の圧縮でも、画素の無いことを報告する
+        (
+            "no pixels",
+            bmp(40, 0, 2, 24, 7),
+            corrupt("BMP has no pixels (0x2)"),
+        ),
+        (
+            "OS/2 no pixels",
+            bmp(64, 0, 2, 24, 3),
+            corrupt("BMP has no pixels (0x2)"),
+        ),
+        // OS/2 2.x (64 バイト) の圧縮 3 以上は Windows と意味が違う
+        (
+            "OS/2 compression 3",
+            bmp(64, 2, 2, 24, 3),
+            unsupported("unsupported OS/2 BMP compression 3"),
+        ),
+        (
+            "OS/2 compression 4",
+            bmp(64, 2, 2, 24, 4),
+            unsupported("unsupported OS/2 BMP compression 4"),
+        ),
+        // 圧縮とビット数
+        (
+            "RLE8 4-bit",
+            bmp(40, 2, 2, 4, 1),
+            corrupt("BMP compression 1 does not fit 4 bits per pixel"),
+        ),
+        (
+            "bitfields 24-bit",
+            bmp(40, 2, 2, 24, 3),
+            corrupt("BMP compression 3 does not fit 24 bits per pixel"),
+        ),
+        (
+            "2-bit",
+            bmp(40, 2, 2, 2, 0),
+            unsupported("unsupported BMP bit depth 2"),
+        ),
+        (
+            "RLE4 3-bit",
+            bmp(40, 2, 2, 3, 2),
+            unsupported("unsupported BMP bit depth 3"),
+        ),
+        (
+            "JPEG",
+            bmp(40, 2, 2, 24, 4),
+            unsupported("BMP with embedded JPEG or PNG data is not supported"),
+        ),
+        (
+            "PNG",
+            bmp(40, 2, 2, 0, 5),
+            unsupported("BMP with embedded JPEG or PNG data is not supported"),
+        ),
+        (
+            "compression 7",
+            bmp(40, 2, 2, 3, 7),
+            unsupported("unsupported BMP compression 7"),
+        ),
+        // 画素の位置がヘッダを指すことは、符号化の後、パレットの前に確かめる
+        (
+            "offset 0, compression 7",
+            with_offset(bmp(40, 2, 2, 24, 7), 0),
+            unsupported("unsupported BMP compression 7"),
+        ),
+        (
+            "offset 10",
+            with_offset(bmp(40, 2, 2, 24, 0), 10),
+            corrupt("BMP pixel data offset 10 points into the header"),
+        ),
+        (
+            "offset into the masks",
+            with_offset(bitfields, 62),
+            corrupt("BMP pixel data offset 62 points into the header"),
+        ),
+        (
+            "offset 20, no palette",
+            with_offset(bmp(40, 2, 2, 8, 0), 20),
+            corrupt("BMP pixel data offset 20 points into the header"),
+        ),
+        (
+            "no palette",
+            bmp(40, 2, 2, 8, 0),
+            corrupt("BMP palette is missing"),
+        ),
+        // ヘッダの誤りは、画素数の上限より先
+        (
+            "huge, no palette",
+            bmp(40, 100_000, 100_000, 8, 0),
+            corrupt("BMP palette is missing"),
+        ),
+    ];
+    for (name, bytes, want) in &cases {
+        assert_eq!(&decode_err(bytes), want, "{name}");
+        assert_eq!(&probe_err(bytes), want, "{name}");
+    }
+    // 画素の位置と長さは、画素数の上限の後に確かめる (probe は見ない)
+    let small = DecodeOptions {
+        limit_pixels: Some(100),
+        ..Default::default()
+    };
+    let beyond = with_offset(bmp(40, 20, 20, 24, 0), 100_000);
+    let short = bmp_file(&dib_header(40, 20, 20, 24, 0), &[], &[0; 100]);
+    for bytes in [&beyond, &short] {
+        let err = decode(bytes, &small).unwrap_err();
+        assert_eq!(
+            (err.kind(), err.to_string()),
+            failure(
+                ErrorKind::LimitExceeded,
+                "image of 20x20 = 400 pixels exceeds the limit of 100 pixels"
+            )
+        );
+        assert_eq!(probe(bytes).unwrap().layout, Layout::Rgb);
+    }
+    assert_eq!(decode_err(&beyond), corrupt("BMP pixel data is missing"));
+    assert_eq!(
+        decode_err(&short),
+        corrupt("BMP pixel data is truncated (100 of 1200 bytes)")
+    );
+}
+
+/// 2 行の BMP を、上の行から (高さが負) と下の行から並べて読み、`want` になることを確かめる。
+/// 最後の行の詰め物は省き、画素が 1 バイト欠ければ誤りになることも確かめる。
+fn check_bmp_rows(
+    name: &str,
+    dib: impl Fn(i32) -> Vec<u8>,
+    extra: &[u8],
+    rows: [&[u8]; 2],
+    want: &(Layout, Vec<u8>),
+) {
+    let stride = rows[0].len().next_multiple_of(4);
+    for (height, first, last) in [(-2, rows[0], rows[1]), (2, rows[1], rows[0])] {
+        let mut data = first.to_vec();
+        data.resize(stride, 0);
+        data.extend_from_slice(last);
+        let header = dib(height);
+        let bytes = bmp_file(&header, extra, &data);
+        // 組み立てた画素は、最後の行の詰め物を含まない
+        assert_eq!(
+            bytes.len(),
+            14 + header.len() + extra.len() + stride + last.len(),
+            "{name}"
+        );
+        assert_eq!(&decoded(&bytes), want, "{name}: height {height}");
+        let need = stride + last.len();
+        assert_eq!(
+            decode_err(&bytes[..bytes.len() - 1]),
+            failure(
+                ErrorKind::Decode,
+                &format!("BMP pixel data is truncated ({} of {need} bytes)", need - 1)
+            ),
+            "{name}: height {height}"
+        );
+    }
+}
+
+#[test]
+fn bmp_rows_padding_orientation_and_masks() {
+    let info = |width: i32, bits: u16, compression: u32| {
+        move |height: i32| dib_header(40, width, height, bits, compression)
+    };
+    let gray = |levels: &[u8]| -> Vec<u8> { levels.iter().flat_map(|&v| [v * 255; 3]).collect() };
+    let palette = [
+        [30u8, 20, 10, 0],
+        [60, 50, 40, 0],
+        [90, 80, 70, 0],
+        [120, 110, 100, 0],
+    ];
+    let colors = |indices: &[usize]| -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|&i| bgr([palette[i][0], palette[i][1], palette[i][2]]))
+            .collect()
+    };
+    // 1 ビット、10x2。1 行 2 バイト + 詰め物 2 バイト
+    check_bmp_rows(
+        "1-bit",
+        info(10, 1, 0),
+        &[[0u8, 0, 0, 0], [255, 255, 255, 0]].concat(),
+        [&[0b1010_1010, 0b1000_0000], &[0b0000_0111, 0b1100_0000]],
+        &(
+            Layout::Rgb,
+            gray(&[1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]),
+        ),
+    );
+    // 4 ビット、3x2
+    check_bmp_rows(
+        "4-bit",
+        info(3, 4, 0),
+        &palette.concat(),
+        [&[0x12, 0x30], &[0x30, 0x10]],
+        &(Layout::Rgb, colors(&[1, 2, 3, 3, 0, 1])),
+    );
+    // 8 ビット、3x2
+    check_bmp_rows(
+        "8-bit",
+        info(3, 8, 0),
+        &palette.concat(),
+        [&[2, 1, 0], &[0, 3, 2]],
+        &(Layout::Rgb, colors(&[2, 1, 0, 0, 3, 2])),
+    );
+    // 16 ビットの BI_RGB は 555。最上位のビットは捨てる
+    check_bmp_rows(
+        "16-bit 555",
+        info(3, 16, 0),
+        &[],
+        [
+            &u16s_le(&[0x7C00, 0x83E0, 0x001F]),
+            &u16s_le(&[0x7FFF, 0x0000, 0x4210]),
+        ],
+        &(
+            Layout::Rgb,
+            vec![
+                255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 132, 132, 132,
+            ],
+        ),
+    );
+    // 16 ビットの BI_BITFIELDS。0 のマスクのチャネルは 0
+    check_bmp_rows(
+        "16-bit zero mask",
+        info(3, 16, 3),
+        &u32s_le(&[0xF800, 0, 0x001F]),
+        [
+            &u16s_le(&[0xFFFF, 0xF800, 0x001F]),
+            &u16s_le(&[0x0000, 0x8010, 0x07E0]),
+        ],
+        &(
+            Layout::Rgb,
+            vec![
+                255, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 0, 132, 0, 132, 0, 0, 0,
+            ],
+        ),
+    );
+    // 16 ビットの BI_ALPHABITFIELDS (1555)
+    check_bmp_rows(
+        "16-bit 1555",
+        info(2, 16, 6),
+        &u32s_le(&[0x7C00, 0x03E0, 0x001F, 0x8000]),
+        [&u16s_le(&[0xFC00, 0x7FFF]), &u16s_le(&[0x8000, 0x03E0])],
+        &(
+            Layout::Rgba,
+            vec![255, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0],
+        ),
+    );
+    // 32 ビットの BI_RGB は、4 バイト目がすべて 0 なら Rgb、どれかが 0 でなければ Rgba
+    let top = [1, 2, 3, 0, 4, 5, 6, 0];
+    check_bmp_rows(
+        "32-bit BGRX",
+        info(2, 32, 0),
+        &[],
+        [&top, &[7, 8, 9, 0, 10, 11, 12, 0]],
+        &(Layout::Rgb, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]),
+    );
+    check_bmp_rows(
+        "32-bit BGRA",
+        info(2, 32, 0),
+        &[],
+        [&top, &[7, 8, 9, 200, 10, 11, 12, 0]],
+        &(
+            Layout::Rgba,
+            vec![3, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 200, 12, 11, 10, 0],
+        ),
+    );
+    // 32 ビットの標準のマスク。アルファのマスクが 0 なら 4 バイト目は捨てる
+    let rows: [&[u8]; 2] = [&[1, 2, 3, 99, 4, 5, 6, 0], &[7, 8, 9, 0, 10, 11, 12, 255]];
+    let bgr_masks = [0x00FF_0000, 0x0000_FF00, 0x0000_00FF];
+    check_bmp_rows(
+        "32-bit standard masks",
+        info(2, 32, 3),
+        &u32s_le(&bgr_masks),
+        rows,
+        &(Layout::Rgb, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]),
+    );
+    check_bmp_rows(
+        "32-bit standard masks with alpha",
+        info(2, 32, 6),
+        &u32s_le(&[bgr_masks[0], bgr_masks[1], bgr_masks[2], 0xFF00_0000]),
+        rows,
+        &(
+            Layout::Rgba,
+            vec![3, 2, 1, 99, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 255],
+        ),
+    );
+    // 標準でないアルファのマスクは任意のマスクとして読む
+    check_bmp_rows(
+        "32-bit 4-bit alpha",
+        info(2, 32, 6),
+        &u32s_le(&[bgr_masks[0], bgr_masks[1], bgr_masks[2], 0x0F00_0000]),
+        rows,
+        &(
+            Layout::Rgba,
+            vec![3, 2, 1, 51, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 255],
+        ),
+    );
+    // 任意のマスク (メモリ上で R、G、B、A の順と、10-10-10-2)
+    check_bmp_rows(
+        "32-bit RGBA masks",
+        info(2, 32, 6),
+        &u32s_le(&[0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000]),
+        rows,
+        &(
+            Layout::Rgba,
+            vec![1, 2, 3, 99, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 255],
+        ),
+    );
+    check_bmp_rows(
+        "32-bit 10-10-10-2",
+        info(1, 32, 6),
+        &u32s_le(&[0x3FF0_0000, 0x000F_FC00, 0x0000_03FF, 0xC000_0000]),
+        [
+            &u32s_le(&[(2 << 30) | (1023 << 20) | (512 << 10)]),
+            &u32s_le(&[(3 << 30) | 1023]),
+        ],
+        &(Layout::Rgba, vec![255, 128, 0, 170, 0, 0, 255, 255]),
+    );
+
+    // BI_RGB の 32 ビットの並びは、データにある完全な画素の 4 バイト目だけで決める (probe)
+    let partial = bmp_file(
+        &dib_header(40, 2, 2, 32, 0),
+        &[],
+        &[1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9],
+    );
+    assert_eq!(probe(&partial).unwrap().layout, Layout::Rgb);
+    assert_eq!(
+        decode_err(&partial),
+        failure(
+            ErrorKind::Decode,
+            "BMP pixel data is truncated (11 of 16 bytes)"
+        )
+    );
+    let alpha = bmp_file(
+        &dib_header(40, 2, 2, 32, 0),
+        &[],
+        &[1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 5],
+    );
+    assert_eq!(probe(&alpha).unwrap().layout, Layout::Rgba);
+    assert_eq!(
+        decode_err(&alpha),
+        failure(
+            ErrorKind::Decode,
+            "BMP pixel data is truncated (12 of 16 bytes)"
+        )
+    );
+}
+
+#[test]
+fn bmp_masks_in_the_header_and_other_headers() {
+    // V2 (52) 以降はヘッダの中にマスクを持つ。アルファのマスクは V3 (56) から
+    let header = |size: u32, compression: u32, masks: &[u32]| {
+        let mut d = dib_header(size, 2, 1, 32, compression);
+        for (i, &m) in masks.iter().enumerate() {
+            put_u32_le(&mut d, 40 + i * 4, m);
+        }
+        d
+    };
+    let data = [1, 2, 3, 99, 4, 5, 6, 0];
+    let bgra = [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000];
+    // V2 は BI_ALPHABITFIELDS でも、アルファのマスクをヘッダの中からも後ろからも読まない
+    let v2 = bmp_file(&header(52, 6, &bgra[..3]), &u32s_le(&bgra[3..]), &data);
+    assert_eq!(decoded(&v2), (Layout::Rgb, vec![3, 2, 1, 6, 5, 4]));
+    // V3 の標準のマスク。アルファのマスクが 0 なら 4 バイト目は捨てる
+    let v3 = bmp_file(&header(56, 3, &bgra[..3]), &[], &data);
+    assert_eq!(decoded(&v3), (Layout::Rgb, vec![3, 2, 1, 6, 5, 4]));
+    let v3 = bmp_file(&header(56, 3, &bgra), &[], &data);
+    assert_eq!(decoded(&v3), (Layout::Rgba, vec![3, 2, 1, 99, 6, 5, 4, 0]));
+    let v3 = bmp_file(
+        &header(56, 3, &[bgra[0], bgra[1], bgra[2], 0x0F00_0000]),
+        &[],
+        &data,
+    );
+    assert_eq!(decoded(&v3), (Layout::Rgba, vec![3, 2, 1, 51, 6, 5, 4, 0]));
+    // V4 の任意のマスク
+    let v4 = bmp_file(
+        &header(
+            108,
+            3,
+            &[0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000],
+        ),
+        &[],
+        &data,
+    );
+    assert_eq!(decoded(&v4), (Layout::Rgba, vec![1, 2, 3, 99, 4, 5, 6, 0]));
+    // BITMAPCOREHEADER (12) は常に下の行から
+    let core = bmp_file(
+        &dib_header(12, 2, 2, 24, 0),
+        &[],
+        &[7, 8, 9, 10, 11, 12, 0, 0, 1, 2, 3, 4, 5, 6],
+    );
+    assert_eq!(
+        decoded(&core),
+        (Layout::Rgb, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10])
+    );
+    // OS/2 2.x (64) の BI_RGB と RLE8 は Windows と同じ
+    let os2 = bmp_file(&dib_header(64, 1, 1, 24, 0), &[], &[1, 2, 3]);
+    assert_eq!(decoded(&os2), (Layout::Rgb, vec![3, 2, 1]));
+    let os2 = bmp_file(
+        &dib_header(64, 2, 1, 8, 1),
+        &[0, 0, 255, 0, 0, 255, 0, 0],
+        &[2, 1, 0, 1],
+    );
+    assert_eq!(decoded(&os2), (Layout::Rgb, vec![0, 255, 0, 0, 255, 0]));
+}
+
+#[test]
+fn bmp_palette_reads_only_present_entries() {
+    let palette = [[30u8, 20, 10, 0], [60, 50, 40, 0], [90, 80, 70, 0]];
+    let colors = |indices: &[usize]| -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|&i| bgr([palette[i][0], palette[i][1], palette[i][2]]))
+            .collect()
+    };
+    let data = [0u8, 1, 2, 0];
+    // 色の数 (biClrUsed) が 0 なら 256 色だが、画素の位置までにある色だけを読む。無い番号は 0 番の色
+    let two = bmp_file(
+        &dib_header(40, 3, 1, 8, 0),
+        &[palette[0], palette[1]].concat(),
+        &data,
+    );
+    assert_eq!(decoded(&two), (Layout::Rgb, colors(&[0, 1, 0])));
+    // 途中で切れた色は読まない
+    let partial = bmp_file(
+        &dib_header(40, 3, 1, 8, 0),
+        &[&palette[0][..], &palette[1], &palette[2][..3]].concat(),
+        &data,
+    );
+    assert_eq!(decoded(&partial), (Layout::Rgb, colors(&[0, 1, 0])));
+    // 色の数が書かれていれば、その後ろの色は読まない。256 を超える数でも誤りにしない
+    let mut header = dib_header(40, 3, 1, 8, 0);
+    put_u32_le(&mut header, 32, 2);
+    let declared = bmp_file(&header, &palette.concat(), &data);
+    assert_eq!(decoded(&declared), (Layout::Rgb, colors(&[0, 1, 0])));
+    put_u32_le(&mut header, 32, 300);
+    let many = bmp_file(&header, &palette.concat(), &data);
+    assert_eq!(decoded(&many), (Layout::Rgb, colors(&[0, 1, 2])));
+    // 画素の位置がファイルの外なら、ファイルの終わりまでの色を読む
+    let mut beyond = bmp_file(&dib_header(40, 3, 1, 8, 0), &palette.concat(), &[]);
+    put_u32_le(&mut beyond, 10, 1000);
+    assert_eq!(probe(&beyond).unwrap().layout, Layout::Rgb);
+    assert_eq!(
+        decode_err(&beyond),
+        failure(ErrorKind::Decode, "BMP pixel data is missing")
+    );
+    // 1 色に満たなければパレットが無い
+    let tiny = bmp_file(&dib_header(40, 3, 1, 8, 0), &palette[0][..3], &data);
+    assert_eq!(
+        decode_err(&tiny),
+        failure(ErrorKind::Decode, "BMP palette is missing")
+    );
+    // RLE8 も同じ。書かれない画素も 0 番の色
+    let rle = bmp_file(
+        &dib_header(40, 3, 1, 8, 1),
+        &[palette[0], palette[1]].concat(),
+        &[1, 1, 1, 2, 0, 1],
+    );
+    assert_eq!(decoded(&rle), (Layout::Rgb, colors(&[1, 0, 0])));
+    // BITMAPCOREHEADER は 3 バイトの色で、色の数の欄が無い
+    let core = bmp_file(
+        &dib_header(12, 3, 1, 8, 0),
+        &[&palette[0][..3], &palette[1][..3], &palette[2][..3]].concat(),
+        &data,
+    );
+    assert_eq!(decoded(&core), (Layout::Rgb, colors(&[0, 1, 2])));
+}
+
+#[test]
+fn bmp_embedded_icc_out_of_range_is_ignored() {
+    // V5 のプロファイルの位置 (112) と大きさ (116)。位置は V5 ヘッダの先頭から数える
+    let v5 = |cs_type: u32, offset: u32, len: u32| {
+        let mut d = dib_header(124, 1, 1, 24, 0);
+        put_u32_le(&mut d, 56, cs_type);
+        put_u32_le(&mut d, 112, offset);
+        put_u32_le(&mut d, 116, len);
+        bmp_file(&d, &[], &[1, 2, 3, 0, 9, 8, 7])
+    };
+    // PROFILE_EMBEDDED (`MBED`)。プロファイルは画素の行の後ろの 3 バイト
+    let embedded = 0x4D42_4544;
+    let inside = v5(embedded, 124 + 4, 3);
+    let d = dec(&inside);
+    assert_eq!(d.image.icc_profile(), Some(&[9u8, 8, 7][..]));
+    assert_eq!(d.image.row(0), &[3, 2, 1]);
+    assert!(probe(&inside).unwrap().has_icc);
+    // 範囲の外、空、桁あふれする位置と大きさ、埋め込みでない色空間は、誤りにせず無視する
+    let mut v4 = dib_header(108, 1, 1, 24, 0);
+    put_u32_le(&mut v4, 56, embedded);
+    for (name, bytes) in [
+        ("1 byte past the end", v5(embedded, 124 + 4, 4)),
+        ("empty", v5(embedded, 124 + 4, 0)),
+        ("overflow", v5(embedded, u32::MAX, u32::MAX)),
+        ("sRGB", v5(0x7352_4742, 124 + 4, 3)),
+        // V4 はプロファイルの欄を持たない
+        ("V4", bmp_file(&v4, &[], &[1, 2, 3, 0, 9, 8, 7])),
+    ] {
+        let d = dec(&bytes);
+        assert!(d.image.icc_profile().is_none(), "{name}");
+        assert_eq!(d.image.row(0), &[3, 2, 1], "{name}");
+        assert!(!probe(&bytes).unwrap().has_icc, "{name}");
+    }
+}
+
+// ---- 書き出しの前提の検査 ----
+
+#[test]
+fn encoder_checks_come_in_order() {
+    let blank = |w: u32, h: u32, sample: SampleType| {
+        ImageBuf::new(w, h, PixelFormat::new(sample, Layout::Gray))
+            .unwrap()
+            .into_image()
+    };
+    let encode_err = |img: &Image, f: FileFormat, opts: &EncodeOptions| {
+        let err = encode(img, f, opts).unwrap_err();
+        (err.kind(), err.to_string())
+    };
+    let u8_only = |format: &str, sample: &str| {
+        failure(
+            ErrorKind::UnsupportedFormat,
+            &format!(
+                "{format} can only store u8 samples (got {sample}); convert with depth() first"
+            ),
+        )
+    };
+    // 品質も圧縮の強さも範囲外
+    let bad = EncodeOptions {
+        quality: Some(0),
+        compression: Some(10),
+    };
+    let none = EncodeOptions::default();
+    let wide16 = blank(65_536, 1, SampleType::U16);
+    let wide = blank(65_536, 1, SampleType::U8);
+    let tall = blank(1, 65_536, SampleType::U8);
+    // JPEG: サンプルの型、品質、大きさの順
+    assert_eq!(
+        encode_err(&wide16, FileFormat::Jpeg, &bad),
+        u8_only("JPEG", "u16")
+    );
+    assert_eq!(
+        encode_err(&blank(65_536, 1, SampleType::F32), FileFormat::Jpeg, &bad),
+        u8_only("JPEG", "f32")
+    );
+    assert_eq!(
+        encode_err(&wide, FileFormat::Jpeg, &bad),
+        failure(
+            ErrorKind::InvalidArgument,
+            "JPEG quality must be 1 to 100 (got 0)"
+        )
+    );
+    assert_eq!(
+        encode_err(&tall, FileFormat::Jpeg, &quality(101)),
+        failure(
+            ErrorKind::InvalidArgument,
+            "JPEG quality must be 1 to 100 (got 101)"
+        )
+    );
+    assert_eq!(
+        encode_err(&wide, FileFormat::Jpeg, &none),
+        failure(
+            ErrorKind::Encode,
+            "JPEG is limited to 65535x65535 pixels (got 65536x1)"
+        )
+    );
+    assert_eq!(
+        encode_err(&tall, FileFormat::Jpeg, &none),
+        failure(
+            ErrorKind::Encode,
+            "JPEG is limited to 65535x65535 pixels (got 1x65536)"
+        )
+    );
+    assert!(encode(&blank(65_535, 1, SampleType::U8), FileFormat::Jpeg, &none).is_ok());
+    // WebP: サンプルの型、大きさの順。品質と圧縮の強さは見ない
+    assert_eq!(
+        encode_err(&blank(16_385, 1, SampleType::U16), FileFormat::WebP, &bad),
+        u8_only("WebP", "u16")
+    );
+    assert_eq!(
+        encode_err(&blank(16_385, 1, SampleType::U8), FileFormat::WebP, &bad),
+        failure(
+            ErrorKind::Encode,
+            "WebP is limited to 16384x16384 pixels (got 16385x1)"
+        )
+    );
+    assert_eq!(
+        encode_err(&blank(1, 16_385, SampleType::U8), FileFormat::WebP, &bad),
+        failure(
+            ErrorKind::Encode,
+            "WebP is limited to 16384x16384 pixels (got 1x16385)"
+        )
+    );
+    assert!(encode(&blank(16_384, 1, SampleType::U8), FileFormat::WebP, &bad).is_ok());
+    // BMP: サンプルの型。辺の上限 (i32::MAX) は画素数の上限より大きく、画像を作れない
+    assert_eq!(
+        encode_err(&wide16, FileFormat::Bmp, &bad),
+        u8_only("BMP", "u16")
+    );
+    assert_eq!(
+        encode_err(&blank(4, 4, SampleType::F32), FileFormat::Bmp, &bad),
+        u8_only("BMP", "f32")
+    );
+    // PNG: サンプルの型、圧縮の強さの順
+    assert_eq!(
+        encode_err(&blank(65_536, 1, SampleType::F32), FileFormat::Png, &bad),
+        failure(
+            ErrorKind::UnsupportedFormat,
+            "PNG cannot store f32 samples; convert to u8 or u16 with depth() first"
+        )
+    );
+    assert_eq!(
+        encode_err(&wide16, FileFormat::Png, &bad),
+        failure(
+            ErrorKind::InvalidArgument,
+            "PNG compression must be 0 to 9 (got 10)"
+        )
     );
 }
 

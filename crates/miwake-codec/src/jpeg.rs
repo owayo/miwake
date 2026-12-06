@@ -425,6 +425,117 @@ mod tests {
     }
 
     #[test]
+    fn eoi_walk_handles_restarts_fill_and_broken_lengths() {
+        // SOI、中身の無い SOS、符号化されたデータ `scan`、`tail` の順に並べる
+        let file = |scan: &[u8], tail: &[u8]| {
+            [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], scan, tail].concat()
+        };
+        let eoi = [0xFF, 0xD9];
+        // FF00 と RST0〜7 は、詰め物の FF が前にあっても符号化されたデータの続き
+        for marker in [0x00, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7] {
+            for scan in [
+                &[0x12, 0xFF, marker, 0x34][..],
+                &[0x12, 0xFF, 0xFF, marker, 0x34],
+            ] {
+                let v = file(scan, &eoi);
+                assert!(has_eoi(&v), "{v:02X?}");
+                for n in 0..v.len() {
+                    assert!(!has_eoi(&v[..n]), "{:02X?}", &v[..n]);
+                }
+            }
+        }
+        // TEM と SOI は符号化されたデータを終えるが、長さを持たないので次の EOI に届く
+        for marker in [0x01, 0xD8] {
+            assert!(has_eoi(&file(&[0x12, 0xFF, marker, 0x34], &eoi)));
+        }
+        // 2 つ目の SOS の後ろの符号化されたデータも飛ばす
+        let second = [0xFF, 0xDA, 0x00, 0x02, 0xFF, 0x00, 0xFF, 0xD9];
+        assert!(has_eoi(&file(&[0x12, 0xFF, 0x00], &second)));
+        // 走査の後ろのセグメントは長さで飛ばし、中の FFD9 は EOI としない
+        let com = [0xFF, 0xFE, 0x00, 0x04, 0xFF, 0xD9];
+        assert!(has_eoi(&file(&[0x12], &[&com[..], &eoi].concat())));
+        // FFD9 が COM の中にしか無ければ EOI は無い。長さが 2 未満、ファイルの外まで、
+        // 欠けているセグメントがあれば、その先は見ない
+        for tail in [
+            &com[..],
+            &[0xFF, 0xFE, 0x00, 0x00, 0xFF, 0xD9],
+            &[0xFF, 0xFE, 0x00, 0x01, 0xFF, 0xD9],
+            &[0xFF, 0xFE, 0x00, 0x05, 0xFF, 0xD9],
+            &[0xFF, 0xFE, 0x00],
+        ] {
+            assert!(!has_eoi(&file(&[0x12], tail)), "{tail:02X?}");
+        }
+        // SOS 自体の長さも同じ
+        assert!(!has_eoi(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x01, 0xFF, 0xD9]));
+        assert!(!has_eoi(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x05, 0xFF, 0xD9]));
+        // セグメントの間の余分なバイトと、EOI の前の詰め物の FF は飛ばす
+        assert!(has_eoi(&[0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn frame_walk_stops_at_sos_eoi_and_broken_lengths() {
+        // SOI、`head`、SOF3 (可逆。非対応) の順に並べ、SOF3 まで歩くかを見る
+        let walk = |head: &[u8]| {
+            let sof3 = [
+                0xFF, 0xC3, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+            ];
+            check_frame_type(&[&[0xFF, 0xD8][..], head, &sof3].concat())
+        };
+        let lossless =
+            "JPEG coding process SOF3 (arithmetic, lossless or hierarchical) is not supported";
+        // 長さを持たないマーカー、詰め物の FF、セグメントの間の余分なバイト、長さで飛ばす
+        // セグメント (中の SOS と EOI、SOF と番号の並ぶ DHT・JPG・DAC) の先の SOF3 に届く
+        for head in [
+            &[][..],
+            &[0xFF, 0x00],
+            &[0xFF, 0x01],
+            &[0xFF, 0xD0],
+            &[0xFF, 0xD7],
+            &[0xFF, 0xD8],
+            &[0xFF, 0xFF, 0xFF],
+            &[0x12, 0x34],
+            &[0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xDA, 0xFF, 0xD9],
+            &[0xFF, 0xC4, 0x00, 0x02],
+            &[0xFF, 0xC8, 0x00, 0x02],
+            &[0xFF, 0xCC, 0x00, 0x02],
+        ] {
+            let err = walk(head).unwrap_err();
+            assert_eq!(
+                (err.kind(), err.to_string().as_str()),
+                (miwake_core::ErrorKind::UnsupportedFormat, lossless),
+                "{head:02X?}"
+            );
+        }
+        // SOS か EOI で止まる。長さが 2 未満なら止まり、復号器に任せる
+        for head in [
+            &[0xFF, 0xDA, 0x00, 0x02][..],
+            &[0xFF, 0xD9],
+            &[0xFF, 0xE1, 0x00, 0x00],
+            &[0xFF, 0xE1, 0x00, 0x01],
+        ] {
+            assert!(walk(head).is_ok(), "{head:02X?}");
+        }
+        // マーカーの手前、長さの途中、精度の手前でファイルが終わる
+        for bytes in [
+            &[0xFF, 0xD8, 0xFF][..],
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00],
+            &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11],
+        ] {
+            assert!(check_frame_type(bytes).is_ok(), "{bytes:02X?}");
+        }
+        // 精度は SOF0〜SOF2 だけで見る。方式の判定が先
+        let sof = |marker: u8, precision: u8| {
+            check_frame_type(&[0xFF, 0xD8, 0xFF, marker, 0x00, 0x11, precision])
+        };
+        assert!(sof(0xC2, 8).is_ok());
+        assert_eq!(
+            sof(0xC1, 12).unwrap_err().to_string(),
+            "12-bit JPEG is not supported (only 8-bit)"
+        );
+        assert_eq!(sof(0xC3, 12).unwrap_err().to_string(), lossless);
+    }
+
+    #[test]
     fn luma_matches_ycbcr() {
         for &(r, g, b) in &[(0, 0, 0), (255, 255, 255), (255, 0, 0), (12, 200, 99)] {
             assert_eq!(luma(r, g, b), rgb_to_ycbcr(r, g, b).0);

@@ -665,3 +665,66 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use miwake_core::ErrorKind;
+
+    use super::*;
+
+    /// decode と probe が同じ診断で失敗することを確かめ、その種類と文を返す。
+    fn first_error(b: &[u8]) -> (ErrorKind, String) {
+        let d = decode(b, &DecodeOptions::default()).expect_err("decode should fail");
+        let p = probe(b).expect_err("probe should fail");
+        assert_eq!((d.kind(), d.to_string()), (p.kind(), p.to_string()));
+        (d.kind(), d.to_string())
+    }
+
+    #[test]
+    fn signature_size_and_truncation_are_told_apart() {
+        // 署名、画素の位置 (10 バイト目、0)、DIB の大きさ (14 バイト目) を並べ、`len` バイトに
+        // 切り詰めるか 0 で伸ばす
+        let file = |signature: &[u8; 2], size: u32, len: usize| {
+            let mut v = signature.to_vec();
+            v.resize(FILE_HEADER, 0);
+            v.extend_from_slice(&size.to_le_bytes());
+            v.resize(len, 0);
+            v
+        };
+        let not_bmp = (ErrorKind::Decode, "not a BMP file".to_string());
+        let truncated = (ErrorKind::Decode, "BMP header is truncated".to_string());
+        // BM でなければ、短さや大きさより先にそれを報告する
+        assert_eq!(first_error(b""), not_bmp);
+        assert_eq!(first_error(&file(b"MB", 41, 18)), not_bmp);
+        // 画素の位置か DIB の大きさの欄が欠けている
+        assert_eq!(first_error(b"BM"), truncated);
+        assert_eq!(first_error(&file(b"BM", 40, 17)), truncated);
+        // 未知の大きさは、DIB ヘッダが欠けていても大きさを報告する
+        for size in [0, 16, 41, 128] {
+            assert_eq!(
+                first_error(&file(b"BM", size, 18)),
+                (
+                    ErrorKind::UnsupportedFormat,
+                    format!("unsupported BMP header size {size}")
+                )
+            );
+        }
+        // 既知の大きさで、DIB ヘッダが欠けている
+        for size in [12, 40, 52, 56, 64, 108, 124] {
+            let len = FILE_HEADER + size as usize - 1;
+            assert_eq!(first_error(&file(b"BM", size, len)), truncated, "{size}");
+        }
+        // 形式の判定が BMP とするのは、BM で既知の大きさを読めるものだけ
+        assert_eq!(
+            FileFormat::detect(&file(b"BM", 40, 18)),
+            Some(FileFormat::Bmp)
+        );
+        for bytes in [
+            file(b"BM", 40, 17),
+            file(b"BM", 41, 18),
+            file(b"MB", 40, 18),
+        ] {
+            assert_eq!(FileFormat::detect(&bytes), None, "{bytes:?}");
+        }
+    }
+}
