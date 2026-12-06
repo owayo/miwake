@@ -16,7 +16,7 @@ use crate::diagnostics::{
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
-use crate::input::{clip, line_input};
+use crate::input::line_input;
 use crate::kana;
 use crate::layout::{self, Candidate, Lines};
 use crate::morph::{thicken, thin};
@@ -287,10 +287,7 @@ impl Engine {
         let local;
         let (planes, rect) = if let Some(gray) = &candidate.normalized {
             local = variants(gray.clone(), mode);
-            (
-                local.as_slice(),
-                miwake_core::Rect::new(0, 0, gray.width as u32, gray.height as u32),
-            )
+            (local.as_slice(), gray.bounds())
         } else {
             (page, candidate.rect)
         };
@@ -446,10 +443,9 @@ fn analyze(image: &Image, ruby_separation: bool, record: bool) -> Result<Page> {
     let mut lines = layout::detect_lines(&binary, ruby_separation)?;
     crate::panels::refine(image, &mut lines)?;
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
-    lines.candidates.retain(|c| {
-        let (x0, y0, x1, y1) = clip(&c.rect, gray.width, gray.height);
-        x0 < x1 && y0 < y1
-    });
+    lines
+        .candidates
+        .retain(|c| c.rect.intersection(&gray.bounds()).is_some());
     Ok(Page {
         width: image.width(),
         height: image.height(),

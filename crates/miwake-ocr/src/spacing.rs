@@ -8,6 +8,7 @@ use miwake_core::Rect;
 use miwake_nn::Tensor;
 
 use crate::diagnostics::Span;
+use crate::profile::{runs, upper_median};
 
 /// 英数字 (ASCII)。
 pub(crate) fn is_word_character(c: char) -> bool {
@@ -54,6 +55,69 @@ fn identifier_boundaries(spans: &[Span]) -> Vec<bool> {
     protected
 }
 
+/// 字送り (入力の画素)。隣り合う英数字の中心の間隔の上側の中央値で、入力の高さの 9 割 (幅を詰めた
+/// 行では、その割合 `compression` を掛ける) を超えない。英数字が隣り合わないか、4 画素に満たなければ
+/// `None`。`centers` は `spans` の文字の中心の列。
+fn pitch(spans: &[Span], centers: &[f32], h: usize, compression: f32) -> Option<f32> {
+    let mut distances: Vec<f32> = spans
+        .windows(2)
+        .zip(centers.windows(2))
+        .filter(|(s, _)| is_word_character(s[0].character) && is_word_character(s[1].character))
+        .map(|(_, x)| x[1] - x[0])
+        .filter(|&d| d > 0.0)
+        .collect();
+    if distances.is_empty() {
+        return None;
+    }
+    distances.sort_by(f32::total_cmp);
+    let pitch = distances[distances.len() / 2].min(h as f32 * 0.9 * compression);
+    if pitch < 4.0 { None } else { Some(pitch) }
+}
+
+/// 列ごとの、インクが 2 画素以上あるかどうか。`channel` は入力の 1 チャネル (高さ `h`、幅 `w`)。
+/// 値が負の画素が半分より多ければ明るい文字 (正の画素がインク)、そうでなければ負の画素がインク。
+fn occupied_columns(channel: &[f32], h: usize, w: usize) -> Vec<bool> {
+    let light_on_dark = channel.iter().filter(|&&v| v < 0.0).count() > h * w / 2;
+    (0..w)
+        .map(|x| {
+            (0..h)
+                .filter(|&y| {
+                    let value = channel[y * w + x];
+                    if light_on_dark {
+                        value > 0.0
+                    } else {
+                        value < 0.0
+                    }
+                })
+                .take(2)
+                .count()
+                >= 2
+        })
+        .collect()
+}
+
+/// 普段の字間。インクのある列の連なりの間の空きの幅の、上側の中央値。行の先頭と末尾の余白は
+/// 数えない。空きが無ければ 0。
+fn usual_gap(occupied: &[bool]) -> usize {
+    let mut ink = runs(0..occupied.len(), 0, |x| occupied[x]);
+    let mut gaps = Vec::new();
+    if let Some(mut previous) = ink.next() {
+        for run in ink {
+            gaps.push(run.start - previous.end);
+            previous = run;
+        }
+    }
+    upper_median(&mut gaps).unwrap_or(0)
+}
+
+/// インクの無い列の、最も長い連なりの幅。`occupied` の両端に接する連なりも数える。
+fn longest_blank(occupied: &[bool]) -> usize {
+    runs(0..occupied.len(), 0, |x| !occupied[x])
+        .map(|run| run.len())
+        .max()
+        .unwrap_or(0)
+}
+
 /// `spans` の文字の間に、隙間の広いところだけ空白を入れた文字列。`spans` の文字は `text` と同じ
 /// であること。`frames` は出力のフレームの数、`input` はその出力の入力 (`[1, C, H, W]`)。
 pub(crate) fn restore_word_spaces(
@@ -76,57 +140,14 @@ pub(crate) fn restore_word_spaces(
         .iter()
         .map(|s| (s.start + s.end) as f32 * w as f32 / (2.0 * frames as f32))
         .collect();
-    let mut distances: Vec<f32> = spans
-        .windows(2)
-        .zip(centers.windows(2))
-        .filter(|(s, _)| is_word_character(s[0].character) && is_word_character(s[1].character))
-        .map(|(_, x)| x[1] - x[0])
-        .filter(|&d| d > 0.0)
-        .collect();
-    if distances.is_empty() {
-        return text.to_owned();
-    }
-    distances.sort_by(f32::total_cmp);
+    // 行の幅を詰めて入力にした割合 (詰めていなければ 1)
     let compression = (w as f32 * bbox.height as f32 / (bbox.width as f32 * h as f32)).min(1.0);
-    let pitch = distances[distances.len() / 2].min(h as f32 * 0.9 * compression);
-    if pitch < 4.0 {
+    let Some(pitch) = pitch(spans, &centers, h, compression) else {
         return text.to_owned();
-    }
-    // 正規化はグレーの値をすべてのチャネルに入れる
-    let channel = &data[..h * w];
-    let light_on_dark = channel.iter().filter(|&&v| v < 0.0).count() > h * w / 2;
-    let occupied: Vec<bool> = (0..w)
-        .map(|x| {
-            (0..h)
-                .filter(|&y| {
-                    let value = channel[y * w + x];
-                    if light_on_dark {
-                        value > 0.0
-                    } else {
-                        value < 0.0
-                    }
-                })
-                .take(2)
-                .count()
-                >= 2
-        })
-        .collect();
-    let mut gaps = Vec::new();
-    let mut seen_ink = false;
-    let mut run = 0usize;
-    for &ink in &occupied {
-        if ink {
-            if seen_ink && run > 0 {
-                gaps.push(run);
-            }
-            seen_ink = true;
-            run = 0;
-        } else if seen_ink {
-            run += 1;
-        }
-    }
-    gaps.sort_unstable();
-    let usual_gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0) as f32;
+    };
+    // 正規化はグレーの値をすべてのチャネルに入れるので、最初のチャネルを読む
+    let occupied = occupied_columns(&data[..h * w], h, w);
+    let usual_gap = usual_gap(&occupied) as f32;
     // 字の左右の余白を区切りと見ないように、普段の字間と文字の高さの割合のどちらよりも広い隙間を求める
     let minimum_gap = (pitch * 0.55)
         .max(usual_gap.min(pitch * 0.75) * 1.4)
@@ -143,16 +164,8 @@ pub(crate) fn restore_word_spaces(
             {
                 let left = centers[index - 1].ceil().max(0.0) as usize;
                 let right = (centers[index].floor().max(0.0) as usize).min(w);
-                let mut longest = 0;
-                let mut run = 0;
-                for &ink in occupied.get(left..right).unwrap_or_default() {
-                    if ink {
-                        run = 0;
-                    } else {
-                        run += 1;
-                        longest = longest.max(run);
-                    }
-                }
+                // 2 つの文字の中心の間。範囲が取れなければ空きは無いものとする
+                let longest = longest_blank(occupied.get(left..right).unwrap_or_default());
                 let radius = (pitch * 0.5).ceil() as usize;
                 let has_ink_near = |center: f32| {
                     let x = center.max(0.0) as usize;
@@ -310,5 +323,80 @@ mod tests {
                 plain
             );
         }
+    }
+
+    fn columns(pattern: &str) -> Vec<bool> {
+        pattern.chars().map(|c| c == '#').collect()
+    }
+
+    #[test]
+    fn the_usual_gap_ignores_the_margins_of_the_line() {
+        // 字間は 1, 3, 2。上側の中央値は 2
+        assert_eq!(usual_gap(&columns("....##.#...##..#.....")), 2);
+        // 字間が 2 つなら広い方
+        assert_eq!(usual_gap(&columns("#.#...#")), 3);
+        // インクの連なりが 1 つ以下なら 0
+        assert_eq!(usual_gap(&columns("...###....")), 0);
+        assert_eq!(usual_gap(&columns(".....")), 0);
+        assert_eq!(usual_gap(&[]), 0);
+    }
+
+    #[test]
+    fn the_longest_blank_counts_the_ends_of_the_slice() {
+        assert_eq!(longest_blank(&columns("#..#...#")), 3);
+        // 端に接する空きも数える
+        assert_eq!(longest_blank(&columns("....#..#")), 4);
+        assert_eq!(longest_blank(&columns("#..#.....")), 5);
+        assert_eq!(longest_blank(&columns(".....")), 5);
+        assert_eq!(longest_blank(&columns("###")), 0);
+        assert_eq!(longest_blank(&[]), 0);
+    }
+
+    #[test]
+    fn a_column_is_occupied_from_two_ink_pixels() {
+        // 高さ 3・幅 4。暗い文字 (負の値がインク)
+        let channel = [
+            -1.0, -1.0, 1.0, 1.0, //
+            -1.0, 1.0, 1.0, 0.0, //
+            1.0, 1.0, 1.0, 0.0,
+        ];
+        assert_eq!(
+            occupied_columns(&channel, 3, 4),
+            [true, false, false, false]
+        );
+        // 負の画素が半分より多ければ、正の値がインク。0 はどちらでもない
+        let channel = [
+            -1.0, -1.0, 1.0, 0.0, //
+            -1.0, -1.0, 1.0, 0.0, //
+            -1.0, -1.0, -1.0, 1.0,
+        ];
+        assert_eq!(
+            occupied_columns(&channel, 3, 4),
+            [false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn the_pitch_is_the_upper_median_distance_of_adjacent_word_characters() {
+        let spans: Vec<Span> = "ab,cde"
+            .chars()
+            .enumerate()
+            .map(|(i, character)| Span {
+                character,
+                start: i,
+                end: i + 1,
+            })
+            .collect();
+        // 英数字が隣り合うのは a-b、c-d、d-e。間隔は 10、30、20
+        let centers = [0.0, 10.0, 15.0, 20.0, 50.0, 70.0];
+        assert_eq!(pitch(&spans, &centers, 48, 1.0), Some(20.0));
+        // 入力の高さの 9 割 (幅を詰めた行ではその割合を掛ける) まで
+        assert_eq!(pitch(&spans, &centers, 20, 1.0), Some(20.0 * 0.9));
+        assert_eq!(pitch(&spans, &centers, 20, 0.5), Some(20.0 * 0.9 * 0.5));
+        // 4 画素に満たない字送りと、英数字が隣り合わない行は確かめない
+        assert_eq!(pitch(&spans, &centers, 4, 1.0), None);
+        assert_eq!(pitch(&spans[1..4], &centers[1..4], 48, 1.0), None);
+        // 中心が進まない組は数えない
+        assert_eq!(pitch(&spans[..2], &[10.0, 10.0], 48, 1.0), None);
     }
 }

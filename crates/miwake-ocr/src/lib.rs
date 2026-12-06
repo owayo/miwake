@@ -59,6 +59,7 @@ mod morph;
 mod options;
 mod panels;
 mod plane;
+mod profile;
 mod result;
 mod spacing;
 mod width;

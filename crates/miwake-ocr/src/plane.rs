@@ -1,6 +1,8 @@
 //! 1 チャネルの `u8` の画像 (行を詰めた並び)。前処理とレイアウトの中で使う。
 
-use miwake_core::{Image, Layout, PixelFormat, Result, SampleType};
+use std::ops::Range;
+
+use miwake_core::{Image, Layout, PixelFormat, Rect, Result, SampleType};
 
 /// 1 チャネルの `u8` の画像。添字は `y * width + x`。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +35,22 @@ impl Plane {
         &self.data[y * self.width..(y + 1) * self.width]
     }
 
+    /// 画像全体の矩形 (左上が原点)。
+    pub fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width as u32, self.height as u32)
+    }
+
+    /// 列 `xs`・行 `ys` の範囲の、値ごとの画素の数。
+    pub fn histogram(&self, xs: Range<usize>, ys: Range<usize>) -> [usize; 256] {
+        let mut histogram = [0usize; 256];
+        for y in ys {
+            for &v in &self.row(y)[xs.clone()] {
+                histogram[v as usize] += 1;
+            }
+        }
+        histogram
+    }
+
     /// 画素ごとに `f` を当てた画像。
     pub fn map(&self, f: impl Fn(u8) -> u8) -> Plane {
         Plane::from_vec(
@@ -50,5 +68,66 @@ impl Plane {
             PixelFormat::new(SampleType::U8, Layout::Gray),
             &self.data,
         )
+    }
+}
+
+/// 値ごとの画素の数 `histogram` で、小さい方から `rank` 番目 (1 始まり) の画素の値。数を値の小さい
+/// 方から足して、初めて `rank` 以上になる値。画素が `rank` 個に満たなければ `None`。
+pub(crate) fn value_at_rank(histogram: &[usize; 256], rank: usize) -> Option<u8> {
+    let mut count = 0;
+    histogram
+        .iter()
+        .position(|&n| {
+            count += n;
+            count >= rank
+        })
+        .map(|value| value as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::plane;
+
+    #[test]
+    fn the_histogram_counts_only_the_given_columns_and_rows() {
+        let p = plane(6, 4, |x, y| (x + 10 * y) as u8);
+        assert_eq!(p.bounds(), Rect::new(0, 0, 6, 4));
+        let histogram = p.histogram(1..3, 2..4);
+        for (value, &count) in histogram.iter().enumerate() {
+            assert_eq!(count, usize::from([21, 22, 31, 32].contains(&value)));
+        }
+        // 範囲が空なら、どの値も 0
+        assert_eq!(p.histogram(3..3, 0..4), [0; 256]);
+        assert_eq!(p.histogram(0..6, 4..4), [0; 256]);
+        let all = p.histogram(0..6, 0..4);
+        assert_eq!(all.iter().sum::<usize>(), 24);
+    }
+
+    #[test]
+    fn ranks_start_at_one_and_take_the_first_value_that_reaches_them() {
+        let mut histogram = [0usize; 256];
+        histogram[10] = 2;
+        histogram[20] = 1;
+        histogram[255] = 3;
+        let values: Vec<_> = (1..=7)
+            .map(|rank| value_at_rank(&histogram, rank))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                Some(10),
+                Some(10),
+                Some(20),
+                Some(255),
+                Some(255),
+                Some(255),
+                None
+            ]
+        );
+        // 6 画素の下側の中央値は 3 番目、下側の四分位は 2 番目 (6 / 4 の切り上げ)
+        assert_eq!(value_at_rank(&histogram, 6usize.div_ceil(2)), Some(20));
+        assert_eq!(value_at_rank(&histogram, 6usize.div_ceil(4)), Some(10));
+        assert_eq!(value_at_rank(&[0; 256], 1), None);
     }
 }

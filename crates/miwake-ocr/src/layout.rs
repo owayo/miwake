@@ -6,9 +6,9 @@
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
 
-use crate::binarize::has_multiple_text_rows;
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
 use crate::plane::Plane;
+use crate::profile::{column_counts, has_multiple_text_rows, row_has_ink, runs, upper_median};
 use crate::result::Direction;
 
 /// 縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
@@ -26,8 +26,20 @@ pub(crate) struct Candidate {
     pub rect: Rect,
     pub direction: Direction,
     pub ruby: Vec<Rect>,
-    /// A locally normalized line when the page grayscale does not separate its ink.
+    /// ページのグレーではインクが分かれない行の、行ごとに作り直した入力面 (明るい地に暗い文字)。
     pub normalized: Option<Plane>,
+}
+
+impl Candidate {
+    /// 入力面 `input` を持つ、横書きでルビの無いラベル。
+    pub(crate) fn label(rect: Rect, input: Plane) -> Candidate {
+        Candidate {
+            rect,
+            direction: Direction::Horizontal,
+            ruby: Vec::new(),
+            normalized: Some(input),
+        }
+    }
 }
 
 /// 行の検出の結果。
@@ -59,14 +71,8 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
     };
     let vertical = used == Orientation::Vertical;
 
-    // 連結成分のマスク (前景が 255)。要るときだけ作る
-    let mut ink: Option<Image> = None;
-    let mut ink_mask = || -> Result<Image> {
-        if ink.is_none() {
-            ink = Some(binary.map(|v| if v == 0 { 255 } else { 0 }).to_image()?);
-        }
-        Ok(ink.clone().expect("the mask was just made"))
-    };
+    // 連結成分のマスク。要るときだけ、1 度だけ作る
+    let mut mask: Option<Image> = None;
 
     // 横書きは射影を先に使い、行が見つからないときだけ連結成分を使う (連結成分は、上下に離れた画を
     // 持つ字 (ニ、三) を別の行に分けてしまう)
@@ -75,22 +81,24 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
     } else {
         let lines = lines_by_projection(binary);
         if lines.is_empty() {
-            (LineMethod::Components, lines_by_components(&ink_mask()?)?)
+            let ink = mask.insert(ink_mask(binary)?);
+            (LineMethod::Components, lines_by_components(ink)?)
         } else {
             (LineMethod::Projection, lines)
         }
     };
 
     let (after_ruby, ruby) = if ruby_separation {
-        let mask = if detected_rects.is_empty() {
-            None
-        } else {
-            Some(ink_mask()?)
-        };
         let mut splits = Vec::with_capacity(detected_rects.len());
-        for rect in &detected_rects {
-            let mask = mask.as_ref().expect("made when there are lines");
-            splits.push(separate_ruby(mask, rect, vertical)?);
+        // マスクは行があるときだけ要る。行が無くても、ルビの記録は空の列として残す
+        if !detected_rects.is_empty() {
+            let ink = match mask {
+                Some(ink) => ink,
+                None => ink_mask(binary)?,
+            };
+            for rect in &detected_rects {
+                splits.push(separate_ruby(&ink, rect, vertical)?);
+            }
         }
         (splits.iter().map(|s| s.body).collect(), Some(splits))
     } else {
@@ -153,6 +161,27 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
     })
 }
 
+/// 連結成分のマスク。二値の画像の前景 (0) を 255、背景を 0 にする。
+fn ink_mask(binary: &Plane) -> Result<Image> {
+    binary.map(|v| if v == 0 { 255 } else { 0 }).to_image()
+}
+
+/// 2 つの矩形を囲む最小の矩形。画像の中の、空でない矩形に使う。
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    Rect::new(x, y, right - x, bottom - y)
+}
+
+/// ページが 1 字しか入らない枠 (縦横比が 1/[`GLYPH_FRAME_ASPECT`] から [`GLYPH_FRAME_ASPECT`]) か。
+/// 高さ 0 のページは枠ではない。
+fn is_glyph_frame(width: u32, height: u32) -> bool {
+    height != 0
+        && (1.0 / GLYPH_FRAME_ASPECT..=GLYPH_FRAME_ASPECT).contains(&(width as f32 / height as f32))
+}
+
 /// ページが縦長 (高さが幅の [`VERTICAL_ASPECT`] 倍以上) か。
 fn looks_vertical(width: u32, height: u32) -> bool {
     height as f32 >= width as f32 * VERTICAL_ASPECT
@@ -182,13 +211,10 @@ fn detect_orientation(binary: &Plane) -> (f64, f64, Orientation) {
     let rows: Vec<f64> = (0..h)
         .map(|y| binary.row(y).iter().filter(|&&v| v == 0).count() as f64)
         .collect();
-    let mut counts = vec![0usize; w];
-    for y in 0..h {
-        for (count, &v) in counts.iter_mut().zip(binary.row(y)) {
-            *count += usize::from(v == 0);
-        }
-    }
-    let columns: Vec<f64> = counts.into_iter().map(|c| c as f64).collect();
+    let columns: Vec<f64> = column_counts(binary, |v| v == 0)
+        .into_iter()
+        .map(|c| c as f64)
+        .collect();
     let row_sharpness = profile_sharpness(&rows);
     let column_sharpness = profile_sharpness(&columns);
     if column_sharpness < 1e-9 && row_sharpness < 1e-9 {
@@ -209,6 +235,19 @@ fn detect_orientation(binary: &Plane) -> (f64, f64, Orientation) {
     (row_sharpness, column_sharpness, orientation)
 }
 
+/// 行を前景のある行と数える画素の数の下限。ページの幅の 1% (1 以上) を `f32` で計算する。
+///
+/// [`column_ink_minimum`] と [`band_ink_minimum`](crate::profile::band_ink_minimum) は計算の型が違い、
+/// とても広いページでは値が 1 違う。
+fn row_ink_minimum(width: usize) -> usize {
+    (width as f32 * 0.01).max(1.0) as usize
+}
+
+/// 列を前景のある列と数える画素の数の下限。ページの高さの 1% (1 以上) を `f64` で計算する。
+fn column_ink_minimum(height: usize) -> usize {
+    (height as f64 * 0.01).max(1.0) as usize
+}
+
 /// 行ごとの射影で横書きの行を探す。前景が幅の 1% 以上ある行の連なり (高さ 2 以上) が 1 行。
 /// 検出した行の高さの中央値の半分 (ページの高さの 1/50 を超えない、2 以上) より低い行は捨てる。
 fn lines_by_projection(binary: &Plane) -> Vec<Rect> {
@@ -216,32 +255,13 @@ fn lines_by_projection(binary: &Plane) -> Vec<Rect> {
     if h == 0 || w == 0 {
         return Vec::new();
     }
-    let minimum = (w as f32 * 0.01).max(1.0) as usize;
-    let mut lines = Vec::new();
-    let mut start = None;
-    // 最後に背景の行を 1 つ足して、下端まで続く行も同じ分岐で閉じる
-    for y in 0..=h {
-        let ink = y < h
-            && binary
-                .row(y)
-                .iter()
-                .filter(|&&v| v == 0)
-                .take(minimum)
-                .count()
-                >= minimum;
-        if ink {
-            start.get_or_insert(y);
-        } else if let Some(top) = start.take() {
-            let line_height = y - top;
-            if line_height >= 2 {
-                lines.push(Rect::new(0, top as u32, w as u32, line_height as u32));
-            }
-        }
-    }
-    if !lines.is_empty() {
-        let mut heights: Vec<u32> = lines.iter().map(|r| r.height).collect();
-        let middle = heights.len() / 2;
-        let median = *heights.select_nth_unstable(middle).1;
+    let minimum = row_ink_minimum(w);
+    let mut lines: Vec<Rect> = runs(0..h, 0, |y| row_has_ink(binary.row(y), minimum, |v| v == 0))
+        .filter(|rows| rows.len() >= 2)
+        .map(|rows| Rect::new(0, rows.start as u32, w as u32, rows.len() as u32))
+        .collect();
+    let mut heights: Vec<u32> = lines.iter().map(|r| r.height).collect();
+    if let Some(median) = upper_median(&mut heights) {
         let minimum = (h / 50).max(2).min((median as usize / 2).max(2));
         lines.retain(|r| r.height as usize >= minimum);
     }
@@ -252,53 +272,36 @@ fn lines_by_projection(binary: &Plane) -> Vec<Rect> {
 ///
 /// 外接矩形の面積がページの 1/10000 (16 以上) 未満か、半分を超える成分は捨てる。成分を上から順に、
 /// 縦の重なりが低い方の高さの半分以上ある最初の行に足し、無ければ新しい行にする。
+///
+/// 成分の番号は、最も上の行の最も左の画素の順。成分は上から並んでいるので、行も上端の順にでき、
+/// 上端が同じ行は見つけた順に並ぶ。
 fn lines_by_components(ink: &Image) -> Result<Vec<Rect>> {
     let labels = connected_components(ink, Connectivity::Eight)?;
+    debug_assert!(labels.components().is_sorted_by_key(|c| c.bounds.y));
     let total = ink.width() as u64 * ink.height() as u64;
     let min_area = (total / 10000).max(16);
     let max_area = total / 2;
-    let mut components: Vec<Rect> = labels
+    let components = labels
         .components()
         .iter()
         .map(|c| c.bounds)
-        .filter(|b| (min_area..=max_area).contains(&b.area()))
-        .collect();
-    // 番号は最も上の画素の行の順なので、すでに上から並んでいる
-    components.sort_by_key(|b| b.y);
-
-    // (左, 上, 右, 下)。右と下は含まない
-    let mut lines: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for c in &components {
-        let (top, bottom) = (c.y, c.y + c.height);
-        let (left, right) = (c.x, c.x + c.width);
-        let mut merged = false;
-        for line in &mut lines {
-            let (_, line_top, _, line_bottom) = *line;
-            let overlap_start = top.max(line_top);
-            let overlap_end = bottom.min(line_bottom);
-            if overlap_end > overlap_start {
-                let overlap = overlap_end - overlap_start;
-                let lower = (line_bottom - line_top).min(bottom - top);
-                if lower > 0 && overlap * 2 >= lower {
-                    line.0 = line.0.min(left);
-                    line.1 = line.1.min(top);
-                    line.2 = line.2.max(right);
-                    line.3 = line.3.max(bottom);
-                    merged = true;
-                    break;
-                }
-            }
-        }
-        if !merged {
-            lines.push((left, top, right, bottom));
+        .filter(|b| (min_area..=max_area).contains(&b.area()));
+    let mut lines: Vec<Rect> = Vec::new();
+    for c in components {
+        match lines.iter_mut().find(|line| shares_a_line(line, &c)) {
+            Some(line) => *line = union(*line, c),
+            None => lines.push(c),
         }
     }
-    let mut rects: Vec<Rect> = lines
-        .into_iter()
-        .map(|(l, t, r, b)| Rect::new(l, t, r - l, b - t))
-        .collect();
-    rects.sort_by_key(|r| r.y);
-    Ok(rects)
+    Ok(lines)
+}
+
+/// 2 つの矩形の縦の重なりが、低い方の高さの半分以上か。
+fn shares_a_line(a: &Rect, b: &Rect) -> bool {
+    let top = a.y.max(b.y);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    let lower = a.height.min(b.height);
+    bottom > top && lower > 0 && (bottom - top) * 2 >= lower
 }
 
 /// 列ごとの射影で縦書きの列を探す。前景が高さの 1% 以上ある列の連なり (幅がページの 1/50 以上、
@@ -308,33 +311,12 @@ fn columns(binary: &Plane) -> Vec<Rect> {
     if h == 0 || w == 0 {
         return Vec::new();
     }
-    let minimum = (h as f64 * 0.01).max(1.0) as usize;
+    let minimum = column_ink_minimum(h);
     let min_width = (w / 50).max(2);
-    let mut counts = vec![0usize; w];
-    for y in 0..h {
-        for (count, &v) in counts.iter_mut().zip(binary.row(y)) {
-            *count += usize::from(v == 0);
-        }
-    }
-    let mut spans = Vec::new();
-    let mut start = None;
-    for (x, &count) in counts.iter().enumerate() {
-        if count >= minimum {
-            start.get_or_insert(x);
-        } else if let Some(left) = start.take()
-            && x - left >= min_width
-        {
-            spans.push((left, x - left));
-        }
-    }
-    if let Some(left) = start
-        && w - left >= min_width
-    {
-        spans.push((left, w - left));
-    }
-    let mut rects: Vec<Rect> = spans
-        .into_iter()
-        .map(|(x, width)| Rect::new(x as u32, 0, width as u32, h as u32))
+    let counts = column_counts(binary, |v| v == 0);
+    let mut rects: Vec<Rect> = runs(0..w, 0, |x| counts[x] >= minimum)
+        .filter(|xs| xs.len() >= min_width)
+        .map(|xs| Rect::new(xs.start as u32, 0, xs.len() as u32, h as u32))
         .collect();
     rects.sort_by_key(|r| std::cmp::Reverse(r.x));
     rects
@@ -345,61 +327,46 @@ fn columns(binary: &Plane) -> Vec<Rect> {
 ///
 /// 成分が無いか、すべてルビなら、本文は行の矩形のまま。ルビは成分の番号の順。
 fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> {
-    let x0 = line.x.min(ink.width());
-    let y0 = line.y.min(ink.height());
-    let x1 = line.x.saturating_add(line.width).min(ink.width());
-    let y1 = line.y.saturating_add(line.height).min(ink.height());
-    let (crop_w, crop_h) = (x1 - x0, y1 - y0);
     let unchanged = RubySplit {
         body: *line,
         ruby: Vec::new(),
     };
-    if crop_w == 0 || crop_h == 0 {
+    let Some(area) = line.intersection(&ink.bounds()) else {
         return Ok(unchanged);
-    }
-    let labels = connected_components(
-        &ink.crop(Rect::new(x0, y0, crop_w, crop_h))?,
-        Connectivity::Eight,
-    )?;
-    if labels.is_empty() {
-        return Ok(unchanged);
-    }
+    };
+    let labels = connected_components(&ink.crop(area)?, Connectivity::Eight)?;
     let mut heights: Vec<u32> = labels
         .components()
         .iter()
         .map(|c| c.bounds.height)
         .collect();
-    heights.sort_unstable();
-    let median = heights[heights.len() / 2];
+    let Some(median) = upper_median(&mut heights) else {
+        return Ok(unchanged);
+    };
     let threshold = (median as f64 * 0.65) as u32;
-    let (center_x, center_y) = (crop_w / 2, crop_h / 2);
+    let (center_x, center_y) = (area.width / 2, area.height / 2);
+    // 成分の矩形は行の中の座標。ページの座標に移す
+    let on_page = |b: Rect| Rect::new(b.x + area.x, b.y + area.y, b.width, b.height);
 
     let mut ruby = Vec::new();
-    // (左, 上, 右, 下)。右と下を含む
-    let mut body: Option<(u32, u32, u32, u32)> = None;
+    let mut body: Option<Rect> = None;
     for c in labels.components() {
         let b = c.bounds;
-        let (left, top) = (b.x, b.y);
+        // 成分の中心は、右と下の端の画素の座標 (端を含む) から求める
         let (right, bottom) = (b.x + b.width - 1, b.y + b.height - 1);
         let small = b.height <= threshold;
         let outside = if vertical {
-            (left + right) / 2 > center_x
+            (b.x + right) / 2 > center_x
         } else {
-            (top + bottom) / 2 < center_y
+            (b.y + bottom) / 2 < center_y
         };
         if small && outside {
-            ruby.push(Rect::new(left + x0, top + y0, b.width, b.height));
+            ruby.push(on_page(b));
         } else {
-            body = Some(match body {
-                None => (left, top, right, bottom),
-                Some((l, t, r, bt)) => (l.min(left), t.min(top), r.max(right), bt.max(bottom)),
-            });
+            body = Some(body.map_or(b, |body| union(body, b)));
         }
     }
-    let body = match body {
-        Some((l, t, r, b)) => Rect::new(l + x0, t + y0, r - l + 1, b - t + 1),
-        None => *line,
-    };
+    let body = body.map_or(*line, on_page);
     Ok(RubySplit { body, ruby })
 }
 
@@ -413,19 +380,17 @@ fn merge_strokes_of_one_glyph(
     height: u32,
     binary: &Plane,
 ) -> Vec<Rect> {
-    if !(2..=4).contains(&rects.len()) || height == 0 || has_multiple_text_rows(binary, 0, false) {
+    if !(2..=4).contains(&rects.len())
+        || !is_glyph_frame(width, height)
+        || has_multiple_text_rows(binary, |v| v == 0)
+    {
         return rects;
     }
-    let aspect = width as f32 / height as f32;
-    if !(1.0 / GLYPH_FRAME_ASPECT..=GLYPH_FRAME_ASPECT).contains(&aspect) {
+    let Some(bounds) = rects.iter().copied().reduce(union) else {
         return rects;
-    }
-    let top = rects.iter().map(|r| r.y).min().unwrap_or(0);
-    let bottom = rects.iter().map(|r| r.y + r.height).max().unwrap_or(0);
-    let left = rects.iter().map(|r| r.x).min().unwrap_or(0);
-    let right = rects.iter().map(|r| r.x + r.width).max().unwrap_or(0);
-    if (bottom - top) as f32 / height as f32 >= GLYPH_INK_COVERAGE {
-        vec![Rect::new(left, top, right - left, bottom - top)]
+    };
+    if bounds.height as f32 / height as f32 >= GLYPH_INK_COVERAGE {
+        vec![bounds]
     } else {
         rects
     }
@@ -436,11 +401,7 @@ fn merge_strokes_of_one_glyph(
 /// 句読点のインクだけを切り出して入力の高さに引き伸ばすと、文字に見えてしまう (`.` が `a`)。
 /// 枠を残すと、記号の小ささと位置が残る。
 fn keep_frame_for_tiny_mark(rects: Vec<Rect>, width: u32, height: u32) -> Vec<Rect> {
-    if rects.len() != 1 || height == 0 {
-        return rects;
-    }
-    let aspect = width as f32 / height as f32;
-    if !(1.0 / GLYPH_FRAME_ASPECT..=GLYPH_FRAME_ASPECT).contains(&aspect) {
+    if rects.len() != 1 || !is_glyph_frame(width, height) {
         return rects;
     }
     let r = rects[0];
@@ -462,13 +423,13 @@ fn trim_horizontal_margins(binary: &Plane, mut rects: Vec<Rect>) -> Vec<Rect> {
         return rects;
     }
     for rect in &mut rects {
-        let x0 = (rect.x as usize).min(width);
-        let x1 = (rect.x.saturating_add(rect.width) as usize).min(width);
-        let y0 = (rect.y as usize).min(height);
-        let y1 = (rect.y.saturating_add(rect.height) as usize).min(height);
+        let Some(area) = rect.intersection(&binary.bounds()) else {
+            continue;
+        };
+        let (x0, x1) = (area.x as usize, area.right() as usize);
         let mut left = x1;
         let mut right = x0;
-        for y in y0..y1 {
+        for y in area.y as usize..area.bottom() as usize {
             let row = &binary.row(y)[x0..x1];
             if let Some(first) = row.iter().position(|&v| v == 0) {
                 left = left.min(x0 + first);
@@ -477,6 +438,7 @@ fn trim_horizontal_margins(binary: &Plane, mut rects: Vec<Rect>) -> Vec<Rect> {
             }
         }
         if left < right {
+            // 残す余白と、切り詰めるかどうかは、画像に収める前の行の高さで決める
             let pad = (rect.height as usize / 4).max(1);
             let left = left.saturating_sub(pad).max(x0);
             let right = right.saturating_add(pad).min(x1);
@@ -500,7 +462,7 @@ mod tests {
     }
 
     fn mask(p: &Plane) -> Image {
-        p.map(|v| if v == 0 { 255 } else { 0 }).to_image().unwrap()
+        ink_mask(p).unwrap()
     }
 
     fn spans(rects: &[Rect]) -> Vec<(u32, u32, u32, u32)> {
@@ -533,9 +495,9 @@ mod tests {
     #[test]
     fn the_three_one_percent_rules_differ_only_on_very_wide_pages() {
         // 行の射影は f32、列の射影は f64、文字の行が複数あるかの判定は整数で 1% を計算する
-        let rows = |width: usize| (width as f32 * 0.01).max(1.0) as usize;
-        let columns = |height: usize| (height as f64 * 0.01).max(1.0) as usize;
-        let bands = |width: usize| (width / 100).max(1);
+        let rows = row_ink_minimum;
+        let columns = column_ink_minimum;
+        let bands = crate::profile::band_ink_minimum;
         for (size, minimum) in [
             (0, 1),
             (1, 1),
@@ -719,5 +681,50 @@ mod tests {
         assert!(without.candidates.iter().all(|c| c.ruby.is_empty()));
         // 右の余白は行の高さの 1/4 を残して切り詰める
         assert_eq!(without.candidates[0].rect, Rect::new(0, 10, 307, 30));
+    }
+
+    #[test]
+    fn a_page_without_lines_still_records_the_ruby_separation() {
+        let blank = binary(100, 100, |_, _| false);
+        let lines = detect_lines(&blank, true).unwrap();
+        assert_eq!(lines.layout.method, LineMethod::Components);
+        assert!(lines.layout.detected.is_empty());
+        assert_eq!(lines.layout.ruby, Some(Vec::new()));
+        assert!(lines.candidates.is_empty());
+        assert!(detect_lines(&blank, false).unwrap().layout.ruby.is_none());
+    }
+
+    #[test]
+    fn a_glyph_frame_is_at_most_twice_as_long_as_it_is_wide() {
+        assert!(is_glyph_frame(40, 40));
+        assert!(is_glyph_frame(80, 40) && is_glyph_frame(40, 80));
+        assert!(!is_glyph_frame(81, 40) && !is_glyph_frame(40, 81));
+        // 高さや幅の無いページは枠ではない
+        assert!(!is_glyph_frame(40, 0) && !is_glyph_frame(0, 40) && !is_glyph_frame(0, 0));
+    }
+
+    #[test]
+    fn the_union_encloses_both_rectangles() {
+        let (a, b) = (Rect::new(10, 5, 30, 5), Rect::new(0, 15, 20, 20));
+        assert_eq!(union(a, b), Rect::new(0, 5, 40, 30));
+        assert_eq!(union(b, a), union(a, b));
+        assert_eq!(union(a, a), a);
+        // 含まれる矩形は足しても変わらない
+        assert_eq!(union(a, Rect::new(12, 6, 3, 2)), a);
+    }
+
+    #[test]
+    fn components_share_a_line_from_half_the_height_of_the_lower_one() {
+        let line = Rect::new(0, 10, 50, 20);
+        // 高さ 8 の成分は、4 行が重なれば同じ行
+        assert!(shares_a_line(&line, &Rect::new(60, 26, 9, 8)));
+        assert!(!shares_a_line(&line, &Rect::new(60, 27, 9, 8)));
+        assert!(shares_a_line(&Rect::new(60, 6, 9, 8), &line));
+        assert!(!shares_a_line(&Rect::new(60, 5, 9, 8), &line));
+        // 高さ 7 の成分は、3 行では足りない (3 × 2 < 7)
+        assert!(shares_a_line(&line, &Rect::new(60, 26, 9, 7)));
+        assert!(!shares_a_line(&line, &Rect::new(60, 27, 9, 7)));
+        // 接するだけなら別の行
+        assert!(!shares_a_line(&line, &Rect::new(60, 30, 9, 8)));
     }
 }

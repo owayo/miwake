@@ -2,6 +2,7 @@
 
 use crate::diagnostics::{Binarization, BinarizeMethod, Inversion};
 use crate::plane::Plane;
+use crate::profile::has_multiple_text_rows;
 
 /// Otsu のしきい値。この値以下が暗い側。
 fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
@@ -35,24 +36,16 @@ fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
     best
 }
 
-/// 余白のある、または複数行の、暗い地に明るい文字の画像を反転する。
+/// 余白のある、または複数行の、暗い地に明るい文字の画像か。`threshold` は Otsu のしきい値、`dark` は
+/// その暗い側の画素の数。
 ///
 /// 画像の大半 (6 割以上) と縁 (4 分の 3 以上) が Otsu の暗い側にあり、明るい画素が左右に広がって
-/// いない (左右の余白が高さの 2 倍より広い) か、明るい文字の行が複数あるときに反転する。灰色の紙の
-/// 暗い文字や、白い紙を囲む黒い枠は反転しない。
-fn invert_padded_dark_background(gray: &mut Plane, threshold: u8, dark: usize) -> Inversion {
+/// いない (左右の余白が高さの 2 倍より広い) か、明るい文字の行が複数あれば真。灰色の紙の暗い文字や、
+/// 白い紙を囲む黒い枠は偽。
+fn is_padded_dark_background(gray: &Plane, threshold: u8, dark: usize) -> bool {
     let (h, w) = (gray.height, gray.width);
-    let mut inversion = Inversion {
-        threshold,
-        dark_fraction: if gray.data.is_empty() {
-            0.0
-        } else {
-            dark as f64 / gray.data.len() as f64
-        },
-        inverted: false,
-    };
     if dark == gray.data.len() || (dark as f64) < gray.data.len() as f64 * 0.6 {
-        return inversion;
+        return false;
     }
     let mut left = w;
     let mut right = 0;
@@ -65,20 +58,43 @@ fn invert_padded_dark_background(gray: &mut Plane, threshold: u8, dark: usize) -
         }
     }
     if left >= right {
-        return inversion;
+        return false;
     }
-    if w - (right - left) <= h.saturating_mul(2) && !has_multiple_text_rows(gray, threshold, true) {
-        return inversion;
+    if w - (right - left) <= h.saturating_mul(2) && !has_multiple_text_rows(gray, |v| v > threshold)
+    {
+        return false;
     }
-    if has_dark_border(gray, threshold) {
-        for v in &mut gray.data {
-            *v = 255 - *v;
-        }
-        inversion.inverted = true;
-    }
-    inversion
+    has_dark_border(gray, threshold)
 }
 
+/// 明るい地に、地より明るい文字の画像か。`threshold` と `foreground_ratio` はいまの Otsu のしきい値と
+/// その暗い側の割合、`binary` はその二値の画像。
+///
+/// 余白の狭い 1 行の白い文字は [`is_padded_dark_background`] から外れ、Sauvola では紙だけが残る。
+/// 二値の画像に前景が無く、輝度の下半分が空で、縁と面積の大半を地が占めるときだけ真。
+fn is_pale_text_on_light(
+    gray: &Plane,
+    histogram: &[usize; 256],
+    threshold: u8,
+    foreground_ratio: f32,
+    binary: &Plane,
+) -> bool {
+    (0.60..=0.99).contains(&foreground_ratio)
+        && threshold >= 128
+        && !binary.data.contains(&0)
+        && has_pale_contrast(histogram)
+        && has_dark_border(gray, threshold)
+}
+
+/// 画素の明暗を反転する。値ごとの画素の数 `histogram` も、反転した画素のものにする。
+fn invert(gray: &mut Plane, histogram: &mut [usize; 256]) {
+    for v in &mut gray.data {
+        *v = 255 - *v;
+    }
+    histogram.reverse();
+}
+
+/// 縁の画素の 4 分の 3 以上が、しきい値以下 (暗い側) か。
 fn has_dark_border(gray: &Plane, threshold: u8) -> bool {
     let (h, w) = (gray.height, gray.width);
     let mut border = 0usize;
@@ -100,54 +116,6 @@ fn has_dark_border(gray: &Plane, threshold: u8) -> bool {
         }
     }
     (dark_border as f64) >= border as f64 * 0.75
-}
-
-/// 文字の行が複数あるか。前景の帯 (前景が幅の 1% 以上ある行の連なり) の多くに、左右に離れた
-/// 3 つ以上のインクの塊があれば真。1 字の離れた画は数えない。
-///
-/// `bright` が真なら `threshold` より明るい画素、偽なら `threshold` 以下の画素が前景。
-pub(crate) fn has_multiple_text_rows(gray: &Plane, threshold: u8, bright: bool) -> bool {
-    let (height, width) = (gray.height, gray.width);
-    let minimum = (width / 100).max(1);
-    let foreground = |v: u8| {
-        if bright {
-            v > threshold
-        } else {
-            v <= threshold
-        }
-    };
-    let mut columns = vec![false; width];
-    let mut bands = 0;
-    let mut text_bands = 0;
-    let mut in_band = false;
-    for y in 0..=height {
-        let has_ink = y < height
-            && gray
-                .row(y)
-                .iter()
-                .filter(|&&v| foreground(v))
-                .take(minimum)
-                .count()
-                == minimum;
-        if has_ink {
-            in_band = true;
-            for (column, &v) in columns.iter_mut().zip(gray.row(y)) {
-                *column |= foreground(v);
-            }
-        } else if in_band {
-            bands += 1;
-            let groups = columns
-                .iter()
-                .fold((0, false), |(n, previous), &ink| {
-                    (n + usize::from(ink && !previous), ink)
-                })
-                .0;
-            text_bands += usize::from(groups >= 3);
-            columns.fill(false);
-            in_band = false;
-        }
-    }
-    text_bands >= 2 && text_bands * 2 > bands
 }
 
 /// しきい値以下を前景 (0)、それより明るい画素を背景 (255) にする。
@@ -212,7 +180,12 @@ fn sauvola(gray: &Plane, window: usize, k: f32) -> Plane {
     Plane::from_vec(w, h, out)
 }
 
-/// 暗い背景の反転判定と二値化で、画素のヒストグラムを共用する。
+/// 暗い背景の反転と二値化。反転したときは `gray` の画素も反転する。
+///
+/// Otsu のしきい値を求め、暗い地の画像 ([`is_padded_dark_background`]) なら反転してしきい値を
+/// 求め直し、二値化する。まだ反転していなければ、明るい地の明るい文字 ([`is_pale_text_on_light`]) を
+/// 確かめ、当たれば反転して Otsu で二値化し直す。[`Inversion`] のしきい値と暗い側の割合は、どちらの
+/// 反転でも、最初に求めた値。反転の判定と二値化で、画素のヒストグラムを共用する。
 pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization) {
     let mut histogram = [0usize; 256];
     for &v in &gray.data {
@@ -227,9 +200,18 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
         )
     };
     let (mut threshold, mut foreground) = split(&histogram);
-    let mut inversion = invert_padded_dark_background(gray, threshold, foreground);
-    if inversion.inverted {
-        histogram.reverse();
+    let mut inversion = Inversion {
+        threshold,
+        dark_fraction: if pixels == 0 {
+            0.0
+        } else {
+            foreground as f64 / pixels as f64
+        },
+        inverted: false,
+    };
+    if is_padded_dark_background(gray, threshold, foreground) {
+        invert(gray, &mut histogram);
+        inversion.inverted = true;
         (threshold, foreground) = split(&histogram);
     }
     let foreground_ratio = foreground as f32 / pixels as f32;
@@ -255,20 +237,12 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
     } else {
         sauvola(gray, 15, 0.2)
     };
-    // 明るい地の白文字は余白の狭い1行だと通常の反転条件から外れ、Sauvola で紙だけが残る。
-    // 輝度の下半分が空で、縁と面積の大半を地が占めるときだけ反対の極性で文字を探す。
+    // 反対の極性で文字を探すのは、まだ反転していないときだけ
     if !inversion.inverted
-        && (0.60..=0.99).contains(&foreground_ratio)
-        && threshold >= 128
-        && !binary.data.contains(&0)
-        && has_pale_contrast(&histogram)
-        && has_dark_border(gray, threshold)
+        && is_pale_text_on_light(gray, &histogram, threshold, foreground_ratio, &binary)
     {
-        for v in &mut gray.data {
-            *v = 255 - *v;
-        }
+        invert(gray, &mut histogram);
         inversion.inverted = true;
-        histogram.reverse();
         let (threshold, foreground) = split(&histogram);
         let recovered = Binarization {
             threshold,
@@ -337,6 +311,54 @@ mod tests {
     }
 
     #[test]
+    fn the_inversion_record_keeps_the_first_threshold() {
+        let otsu = |threshold, foreground_ratio| Binarization {
+            threshold,
+            foreground_ratio,
+            method: BinarizeMethod::Otsu,
+        };
+        // 暗い地の反転。反転の記録は反転の前のしきい値と暗い側の割合、二値化の記録は反転の後のもの
+        let mut gray = plane(80, 24, |x, y| {
+            if (6..18).contains(&y) && (8..28).contains(&x) {
+                230
+            } else {
+                24
+            }
+        });
+        let (inversion, _, b) = binarize_page(&mut gray);
+        assert_eq!(
+            inversion,
+            Inversion {
+                threshold: 24,
+                dark_fraction: 1680.0 / 1920.0,
+                inverted: true
+            }
+        );
+        assert_eq!(b, otsu(25, 240.0 / 1920.0));
+        // 明るい地の明るい文字の反転でも、反転の記録は最初の値のまま。二値化の記録は、反転した
+        // 画素で求め直したしきい値
+        let mut gray = plane(96, 24, |x, y| {
+            if (5..18).contains(&y) && (8..86).contains(&x) && x % 13 < 3 {
+                250
+            } else {
+                185
+            }
+        });
+        let (inversion, binary, b) = binarize_page(&mut gray);
+        assert_eq!(
+            inversion,
+            Inversion {
+                threshold: 185,
+                dark_fraction: 2070.0 / 2304.0,
+                inverted: true
+            }
+        );
+        assert_eq!(b, otsu(5, 234.0 / 2304.0));
+        assert_eq!((gray.at(0, 0), gray.at(14, 8)), (70, 5));
+        assert_eq!(binary.data.iter().filter(|&&v| v == 0).count(), 234);
+    }
+
+    #[test]
     fn dark_paper_with_darker_text_keeps_its_polarity() {
         let mut gray = plane(80, 24, |x, y| {
             if (6..18).contains(&y) && (8..28).contains(&x) {
@@ -348,20 +370,6 @@ mod tests {
         let original = gray.clone();
         assert!(!binarize_page(&mut gray).0.inverted);
         assert_eq!(gray, original);
-    }
-
-    #[test]
-    fn rows_of_separated_ink_count_as_text_rows() {
-        // 3 つの塊の帯が 2 つ
-        let rows = plane(60, 20, |x, y| {
-            u8::from(!(((2..6).contains(&y) || (12..16).contains(&y)) && x % 20 < 5)) * 255
-        });
-        assert!(has_multiple_text_rows(&rows, 0, false));
-        // 帯が 1 つなら偽
-        let one = plane(60, 20, |x, y| {
-            u8::from(!((2..6).contains(&y) && x % 20 < 5)) * 255
-        });
-        assert!(!has_multiple_text_rows(&one, 0, false));
     }
 
     #[test]

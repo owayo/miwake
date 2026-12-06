@@ -19,17 +19,6 @@ pub(crate) struct LineInput {
     pub content_width: usize,
 }
 
-/// ページの中の矩形を画像に収めた範囲 `(x0, y0, x1, y1)` (右と下は含まない)。
-pub(crate) fn clip(rect: &Rect, width: usize, height: usize) -> (usize, usize, usize, usize) {
-    let (w, h) = (width as u32, height as u32);
-    (
-        rect.x.min(w) as usize,
-        rect.y.min(h) as usize,
-        rect.x.saturating_add(rect.width).min(w) as usize,
-        rect.y.saturating_add(rect.height).min(h) as usize,
-    )
-}
-
 /// グレー `gray` の矩形 `rect` を入力にする。`vertical` なら 90° 回す。矩形が画像に重ならなければ
 /// `None`。
 pub(crate) fn line_input(
@@ -38,11 +27,9 @@ pub(crate) fn line_input(
     vertical: bool,
     spec: &InputSpec,
 ) -> Option<LineInput> {
-    let (x0, y0, x1, y1) = clip(rect, gray.width, gray.height);
-    let (raw_w, raw_h) = (x1 - x0, y1 - y0);
-    if raw_w == 0 || raw_h == 0 {
-        return None;
-    }
+    let area = rect.intersection(&gray.bounds())?;
+    let (x0, y0) = (area.x as usize, area.y as usize);
+    let (raw_w, raw_h) = (area.width as usize, area.height as usize);
     let (crop_w, crop_h) = if vertical {
         (raw_h, raw_w)
     } else {

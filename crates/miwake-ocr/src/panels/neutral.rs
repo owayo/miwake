@@ -1,34 +1,49 @@
-//! Text on light or dark, weakly colored surfaces in a merged projection band.
+//! 色の薄い、明るい面や暗い面の上のラベル。
 
-use super::{Candidate, Direction, Plane, label_input, native_contrast_input, runs};
-use miwake_core::{Rect, Result};
-use miwake_ops::components::{Connectivity, Labels, connected_components};
 use std::ops::Range;
 
-/// Quantized luminance keeps separate controls distinct even if adjacent backgrounds
-/// have similar chroma. Inspect only bins large enough to contain a control.
+use miwake_core::{Rect, Result};
+use miwake_ops::components::{Connectivity, Labels, connected_components};
+
+use super::geometry::{is_label_sized, overlaps_half_of_smaller, page_rect};
+use super::input::{label_input, native_contrast_input};
+use super::planes::{BandPlanes, toward_white};
+use crate::layout::Candidate;
+use crate::plane::Plane;
+use crate::profile::{extent, runs};
+
+/// 面との差をそのまま入力面にする面の、地の値の上限 (これより明るい面では使わない)。
+const NATIVE_BACKGROUND_MAX: u8 = 48;
+
+/// 明るさの段ごとに、その段の画素の連結成分 (4 近傍) を面として、面ごとのラベルを 1 つのグループに
+/// して足す。先に見つかったラベルと、小さい方の面積の半分以上が重なるラベルは捨てる。
+///
+/// 明るさを段に丸めると、隣り合う面の色みが近くても、面ごとに分かれる。面が入る大きさの段だけを
+/// 調べる。暗い段 (4 未満) では明るい文字、明るい段では暗い文字を探す。
 pub(super) fn collect(
-    neutral: &[u8],
-    bins: [usize; 9],
-    light: &Plane,
-    dark: &Plane,
+    planes: &BandPlanes,
     band: Rect,
     groups: &mut Vec<Vec<Candidate>>,
 ) -> Result<()> {
-    for (bin, count) in bins.into_iter().enumerate() {
+    for (level, count) in planes.level_counts.into_iter().enumerate() {
         if count < 128 {
             continue;
         }
         let mask = Plane::from_vec(
-            light.width,
-            light.height,
-            neutral
+            planes.light.width,
+            planes.light.height,
+            planes
+                .level
                 .iter()
-                .map(|&b| if usize::from(b) == bin { 255 } else { 0 })
+                .map(|&l| if usize::from(l) == level { 255 } else { 0 })
                 .collect(),
         );
         let surfaces = connected_components(&mask.to_image()?, Connectivity::Four)?;
-        let contrast = if bin < 4 { light } else { dark };
+        let contrast = if level < 4 {
+            &planes.light
+        } else {
+            &planes.dark
+        };
         for (index, component) in surfaces.components().iter().enumerate() {
             let panel = component.bounds;
             if panel.height < 14
@@ -38,22 +53,12 @@ pub(super) fn collect(
             {
                 continue;
             }
-            let mut labels = Vec::new();
-            neutral_labels(
-                contrast,
-                &surfaces,
-                index as u32 + 1,
-                panel,
-                band,
-                &mut labels,
-            )?;
+            let mut labels = neutral_labels(contrast, &surfaces, index as u32 + 1, panel, band)?;
             labels.retain(|label| {
-                !groups.iter().flatten().any(|known| {
-                    known
-                        .rect
-                        .intersection(&label.rect)
-                        .is_some_and(|i| i.area() * 2 >= label.rect.area().min(known.rect.area()))
-                })
+                !groups
+                    .iter()
+                    .flatten()
+                    .any(|known| overlaps_half_of_smaller(&known.rect, &label.rect))
             });
             if !labels.is_empty() {
                 groups.push(labels);
@@ -63,96 +68,115 @@ pub(super) fn collect(
     Ok(())
 }
 
-/// Find rows of contrasting ink surrounded by the same connected background. Buttons
-/// and dialogs may contain several rows and independent counters separated by icons.
+/// 面 `panel` (番号 `id` の成分の外接矩形) の上のラベル。面と同じ成分に囲まれた、面より値の大きい
+/// インクの行を探す。
+///
+/// ボタンやダイアログには、複数の行や、アイコンで区切られた別々の数字が入る。インクのある列を
+/// 大きな空きで塊に、塊を行に、行を字間より広い空きでまとまりに分けてから、ラベルにする。
 fn neutral_labels(
     contrast: &Plane,
     surfaces: &Labels,
     id: u32,
     panel: Rect,
     band: Rect,
-    labels: &mut Vec<Candidate>,
-) -> Result<()> {
+) -> Result<Vec<Candidate>> {
     let left = panel.x as usize;
     let top = panel.y as usize;
     let width = panel.width as usize;
     let height = panel.height as usize;
     let (ink, bg) = foreground(contrast, surfaces, id, panel);
+    // 薄いインクのほかに、強い線も要る。そうしないと、隣のべた塗りの面が大きな 1 字に見える
+    let strong = toward_white(bg, 2);
+    let mut labels = Vec::new();
     for block in runs(1..width - 1, (height / 2).clamp(12, 32), |x| {
-        (1..height - 1).any(|y| ink[y * width + x])
+        ink.any_in_column(x, 1..height - 1)
     }) {
-        for row in runs(1..height - 1, 0, |y| {
-            ink[y * width + block.start..y * width + block.end].contains(&true)
-        }) {
+        for row in runs(1..height - 1, 0, |y| ink.any_in_row(y, block.clone())) {
+            // 高さの足りない行からは、切り詰めてもラベルが出ない
             if row.len() < 5 {
                 continue;
             }
             for group in runs(block.clone(), row.len().clamp(8, 24), |x| {
-                row.clone().any(|y| ink[y * width + x])
+                ink.any_in_column(x, row.clone())
             }) {
-                for (columns, local_rows) in split_stacked(&ink, width, group, row.clone()) {
-                    let Some((columns, rows)) = trim_ink(&ink, width, columns, local_rows) else {
+                for (columns, rows) in split_stacked(&ink, group, row.clone()) {
+                    let Some((columns, rows)) = trim_ink(&ink, columns, rows) else {
                         continue;
                     };
-                    // Require a strong stroke as well as faint ink. Otherwise a
-                    // neighboring solid surface can look like one large glyph.
-                    let strong = bg + (255 - bg) / 2;
-                    if !rows.clone().any(|y| {
-                        contrast.row(top + y)[left + columns.start..left + columns.end]
-                            .iter()
-                            .any(|&v| v > strong)
-                    }) || !has_side_margins(surfaces, id, panel, &columns, &rows)
+                    let xs = left + columns.start..left + columns.end;
+                    let ys = top + rows.start..top + rows.end;
+                    let has_strong_stroke = ys
+                        .clone()
+                        .any(|y| contrast.row(y)[xs.clone()].iter().any(|&v| v > strong));
+                    if !has_strong_stroke || !has_side_margins(surfaces, id, panel, &columns, &rows)
                     {
                         continue;
                     }
-                    let first = rows.start;
-                    let bottom = rows.end;
-                    let h = rows.len();
-                    let rect = Rect::new(
-                        band.x + panel.x + columns.start as u32,
-                        band.y + panel.y + first as u32,
-                        columns.len() as u32,
-                        h as u32,
+                    let rect = page_rect(
+                        band,
+                        Rect::new(
+                            panel.x + columns.start as u32,
+                            panel.y + rows.start as u32,
+                            columns.len() as u32,
+                            rows.len() as u32,
+                        ),
                     );
-                    let xs = left + columns.start..left + columns.end;
-                    let ys = top + first..top + bottom;
-                    let input = if h >= 14 && bg <= 48 && xs.len() >= h * 6 {
+                    let input = if prefers_native_contrast(rows.len(), columns.len(), bg) {
                         native_contrast_input(contrast, xs, ys, bg)
                     } else {
                         label_input(contrast, xs, ys, bg)?
                     };
-                    labels.push(Candidate {
-                        rect,
-                        direction: Direction::Horizontal,
-                        ruby: Vec::new(),
-                        normalized: Some(input),
-                    });
+                    labels.push(Candidate::label(rect, input));
                 }
             }
         }
     }
-    Ok(())
+    Ok(labels)
 }
 
-/// A two-line unit next to a large value shares its baseline band, but has a
-/// horizontal gutter of its own. Keep the uninterrupted digits in one field.
+/// 面の中 (面の左上が原点) の画素ごとの、インクかどうか。
+struct InkMask {
+    width: usize,
+    bits: Vec<bool>,
+}
+
+impl InkMask {
+    /// `(x, y)` がインクか。
+    fn at(&self, x: usize, y: usize) -> bool {
+        self.bits[y * self.width + x]
+    }
+
+    /// 行 `y` の列 `xs` にインクがあるか。
+    fn any_in_row(&self, y: usize, xs: Range<usize>) -> bool {
+        self.bits[y * self.width + xs.start..y * self.width + xs.end].contains(&true)
+    }
+
+    /// 列 `x` の行 `ys` にインクがあるか。
+    fn any_in_column(&self, x: usize, mut ys: Range<usize>) -> bool {
+        ys.any(|y| self.at(x, y))
+    }
+}
+
+/// まとまり `group` (行 `row` の中の列の範囲) を、上下 2 段の部分とその左右に分ける。
+///
+/// 大きな数字の隣の 2 段の単位は、数字と同じ行の帯に入るが、段の間に横の空きを持つ。字間より広い
+/// 空きで区切った部分のうち、どの行も高さ 4 以上・行の高さの 2/3 以下の 2 段以上に分かれる部分だけを
+/// 段ごとに分け、途切れない数字は 1 つのまま残す。
 fn split_stacked(
-    ink: &[bool],
-    stride: usize,
+    ink: &InkMask,
     group: Range<usize>,
     row: Range<usize>,
 ) -> Vec<(Range<usize>, Range<usize>)> {
     let mut out = Vec::new();
     let mut rest = group.start;
     for part in runs(group.clone(), (row.len() / 4).max(3), |x| {
-        row.clone().any(|y| ink[y * stride + x])
+        ink.any_in_column(x, row.clone())
     }) {
         if part.len() < row.len() || part == group {
             continue;
         }
-        let stack = runs(row.clone(), 0, |y| {
-            ink[y * stride + part.start..y * stride + part.end].contains(&true)
-        });
+        let stack: Vec<Range<usize>> =
+            runs(row.clone(), 0, |y| ink.any_in_row(y, part.clone())).collect();
         if stack.len() < 2
             || !stack
                 .iter()
@@ -172,12 +196,17 @@ fn split_stacked(
     out
 }
 
-fn foreground(contrast: &Plane, surfaces: &Labels, id: u32, panel: Rect) -> (Vec<bool>, u8) {
+/// 面のインクと、面の地の明るさ。
+///
+/// 地は、番号 `id` の成分の画素の最頻値 (同じ数なら高い方)。インクは、行でも列でも成分の画素に
+/// はさまれた位置にある、地から白までの 1/3 より明るい画素。面の上端と下端の行は見ない。
+fn foreground(contrast: &Plane, surfaces: &Labels, id: u32, panel: Rect) -> (InkMask, u8) {
     let left = panel.x as usize;
     let top = panel.y as usize;
     let width = panel.width as usize;
     let height = panel.height as usize;
     let mut hist = [0usize; 256];
+    // 行ごと・列ごとの、成分の画素の最初から最後までの範囲
     let mut rows = vec![width..0; height];
     let mut cols = vec![height..0; width];
     for (y, row) in rows.iter_mut().enumerate() {
@@ -196,38 +225,31 @@ fn foreground(contrast: &Plane, surfaces: &Labels, id: u32, panel: Rect) -> (Vec
         }
     }
     let bg = hist.iter().enumerate().max_by_key(|&(_, n)| n).unwrap().0 as u8;
-    // Antialiasing can leave an entire punctuation mark lighter than the body
-    // of a glyph. Include the outer strokes when finding the line bounds.
-    let threshold = bg + (255 - bg) / 3;
-    let mut ink = vec![false; width * height];
+    // にじみで、句読点の全体が字の芯より薄くなることがある。行の範囲は、外側の薄い線も入れて決める
+    let threshold = toward_white(bg, 3);
+    let mut bits = vec![false; width * height];
     for y in 1..height - 1 {
         for x in rows[y].clone() {
-            ink[y * width + x] = cols[x].contains(&y) && contrast.at(left + x, top + y) > threshold;
+            bits[y * width + x] =
+                cols[x].contains(&y) && contrast.at(left + x, top + y) > threshold;
         }
     }
-    (ink, bg)
+    (InkMask { width, bits }, bg)
 }
 
+/// 列 `columns`・行 `rows` の範囲を、インクのある行と列に切り詰める。インクが無いか、切り詰めた
+/// 範囲がラベルの大きさに足りなければ `None`。
 fn trim_ink(
-    ink: &[bool],
-    width: usize,
+    ink: &InkMask,
     columns: Range<usize>,
-    local_rows: Range<usize>,
+    rows: Range<usize>,
 ) -> Option<(Range<usize>, Range<usize>)> {
-    let mut ys = local_rows
-        .filter(|&y| ink[y * width + columns.start..y * width + columns.end].contains(&true));
-    let first = ys.next()?;
-    let bottom = ys.next_back().unwrap_or(first) + 1;
-    let h = bottom - first;
-    let mut occupied = columns.filter(|&x| (first..bottom).any(|y| ink[y * width + x]));
-    let x0 = occupied.next()?;
-    let columns = x0..occupied.next_back().unwrap_or(x0) + 1;
-    if h < 5 || columns.len() < 3 || columns.len() < h / 3 {
-        return None;
-    }
-    Some((columns, first..bottom))
+    let rows = extent(rows, |y| ink.any_in_row(y, columns.clone()))?;
+    let columns = extent(columns, |x| ink.any_in_column(x, rows.clone()))?;
+    is_label_sized(columns.len(), rows.len()).then_some((columns, rows))
 }
 
+/// ラベルの左右の 4 列に、同じ面 (番号 `id` の成分) が見える行が、ラベルの行の半分以上あるか。
 fn has_side_margins(
     surfaces: &Labels,
     id: u32,
@@ -247,6 +269,11 @@ fn has_side_margins(
     side_background * 2 >= rows.len()
 }
 
+/// 面との差をそのまま入力面にするか。高さ 14 以上の、暗い面の上の、高さの 6 倍以上の幅の行。
+fn prefers_native_contrast(height: usize, width: usize, bg: u8) -> bool {
+    height >= 14 && bg <= NATIVE_BACKGROUND_MAX && width >= height * 6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,18 +289,25 @@ mod tests {
     ) -> Vec<Vec<Candidate>> {
         let light = plane(w, h, gray);
         let dark = light.map(|v| 255 - v);
-        let neutral: Vec<u8> = light
+        let level: Vec<u8> = light
             .data
             .iter()
             .map(|&v| ((u16::from(v) + 16) / 32) as u8)
             .collect();
-        let mut bins = [0usize; 9];
-        for &bin in &neutral {
-            bins[bin as usize] += 1;
+        let mut level_counts = [0usize; 9];
+        for &step in &level {
+            level_counts[step as usize] += 1;
         }
+        let planes = BandPlanes {
+            saturated: light.map(|_| 0),
+            light,
+            dark,
+            level,
+            level_counts,
+        };
         let band = Rect::new(origin.0, origin.1, w as u32, h as u32);
         let mut groups = known;
-        collect(&neutral, bins, &light, &dark, band, &mut groups).unwrap();
+        collect(&planes, band, &mut groups).unwrap();
         groups
     }
 

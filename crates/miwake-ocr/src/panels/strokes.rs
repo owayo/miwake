@@ -1,13 +1,27 @@
-//! Isolate bright strokes when a texture or gradient breaks up the control surface.
+//! 面の模様や階調で面の成分が途切れた所の、明るい線の行と、平らな面の上の行。
 
-use super::{Candidate, Direction, Plane, label_input, native_contrast_input};
 use miwake_core::{Rect, Result};
 use miwake_ops::components::{Connectivity, Labels, connected_components};
 
+use super::geometry::{overlaps_half_of_smaller, page_rect};
+use super::input::{label_input, native_contrast_input};
+use crate::layout::Candidate;
+use crate::plane::{Plane, value_at_rank};
+use crate::profile::upper_median;
+
+/// 明るい線の画素と見る明るさの下限。線の成分を作るときと、枠の中の線の画素を数えるときに使う。
+const BRIGHT_STROKE_MIN: u8 = 208;
+/// 同じ行の線の成分をつなぐ、横の空きの上限。
+const STROKE_JOIN_GAP: usize = 9;
+/// 明るい線の背後の面と見る明るさの上限。
+const STROKE_BACKGROUND_MAX: u8 = 144;
+/// 平らな面の上のインクと見る明るさの下限。
 const FIELD_INK: u8 = 144;
 
+/// `threshold` 以上の画素を、同じ行の中で `gap` 以下の空きを埋めてつないだ連結成分 (8 近傍)。
+///
+/// 隣り合う線は横につながり、間に空の行がある上下のラベルは分かれたまま残る。
 fn joined_strokes(light: &Plane, threshold: u8, gap: usize) -> Result<Labels> {
-    // Join neighboring strokes horizontally. A clear scanline still separates stacked labels.
     let mut mask = light.map(|v| if v >= threshold { 255 } else { 0 });
     for row in mask.data.chunks_exact_mut(light.width) {
         let mut previous = None;
@@ -25,8 +39,10 @@ fn joined_strokes(light: &Plane, threshold: u8, gap: usize) -> Result<Labels> {
     connected_components(&mask.to_image()?, Connectivity::Eight)
 }
 
+/// 明るい線をつないだ成分のうち、暗めの面の上の横長の行を、1 行ずつのグループにして足す。
+/// 面の検出器が何も見つけなかった帯に使う。
 pub(super) fn collect(light: &Plane, band: Rect, groups: &mut Vec<Vec<Candidate>>) -> Result<()> {
-    let components = joined_strokes(light, 208, 9)?;
+    let components = joined_strokes(light, BRIGHT_STROKE_MIN, STROKE_JOIN_GAP)?;
     for component in components.components() {
         let r = component.bounds;
         let (w, h) = (r.width as usize, r.height as usize);
@@ -41,47 +57,34 @@ pub(super) fn collect(light: &Plane, band: Rect, groups: &mut Vec<Vec<Candidate>
         }
         let xs = r.x as usize..r.right() as usize;
         let ys = r.y as usize..r.bottom() as usize;
-        let mut histogram = [0usize; 256];
-        for y in ys.clone() {
-            for &v in &light.row(y)[xs.clone()] {
-                histogram[v as usize] += 1;
-            }
-        }
-        let ink: usize = histogram[208..].iter().sum();
+        let histogram = light.histogram(xs.clone(), ys.clone());
+        let ink: usize = histogram[usize::from(BRIGHT_STROKE_MIN)..].iter().sum();
         if ink * 12 < w * h || ink * 2 > w * h {
             continue;
         }
-        // Estimate the backing surface from the darker quarter of the line.
-        // Antialiased strokes of a bold label can cover more than half its box.
-        let mut count = 0;
-        let bg = histogram
-            .iter()
-            .position(|&n| {
-                count += n;
-                count * 4 >= w * h
-            })
-            .unwrap() as u8;
-        if bg > 144 {
+        // 背後の面の明るさは、枠の中の下側の四分位で見積もる。太い字のにじんだ線は、枠の半分より
+        // 広いことがある
+        let bg = value_at_rank(&histogram, (w * h).div_ceil(4)).unwrap();
+        if bg > STROKE_BACKGROUND_MAX {
             continue;
         }
-        groups.push(vec![Candidate {
-            rect: Rect::new(band.x + r.x, band.y + r.y, r.width, r.height),
-            direction: Direction::Horizontal,
-            ruby: Vec::new(),
-            normalized: Some(native_contrast_input(light, xs, ys, bg)),
-        }]);
+        let input = native_contrast_input(light, xs, ys, bg);
+        groups.push(vec![Candidate::label(page_rect(band, r), input)]);
     }
     Ok(())
 }
 
-/// A flat field can meet an adjoining surface of similar color, leaving no closed
-/// background component. Use the background around the ink to recover its bounds.
+/// 平らな面の上のインクの行を足す。先に見つかった行と重なる行は足さないが、途中で切れた 1 行を
+/// 含む行は、その行と置き換える。
+///
+/// 平らな面は、隣の似た色の面とつながって、閉じた成分にならないことがある。インクをつないだ成分の
+/// まわりの地の色から、行の範囲を決める。
 pub(super) fn collect_flat_fields(
     light: &Plane,
     band: Rect,
     groups: &mut Vec<Vec<Candidate>>,
 ) -> Result<()> {
-    let components = joined_strokes(light, FIELD_INK, 9)?;
+    let components = joined_strokes(light, FIELD_INK, STROKE_JOIN_GAP)?;
     for component in components.components() {
         let r = component.bounds;
         let (x, y, w, h) = (
@@ -101,17 +104,17 @@ pub(super) fn collect_flat_fields(
         {
             continue;
         }
-        let rect = Rect::new(band.x + r.x, band.y + r.y, r.width, r.height);
-        let mut overlaps = groups.iter_mut().flatten().filter(|line| {
-            rect.intersection(&line.rect)
-                .is_some_and(|i| i.area() * 2 >= line.rect.area().min(rect.area()))
-        });
+        let rect = page_rect(band, r);
+        let mut overlaps = groups
+            .iter_mut()
+            .flatten()
+            .filter(|line| overlaps_half_of_smaller(&rect, &line.rect));
         let existing = overlaps.next();
         if overlaps.next().is_some() {
             continue;
         }
-        // Keep an existing complete line. Replace a truncated line only when the
-        // new field encloses it and recovers at least a quarter of one dimension.
+        // 欠けていない行は残す。途中で切れた行は、新しい行がそれを含み、幅か高さを 1/4 以上
+        // 広げるときだけ置き換える
         if let Some(old) = &existing {
             let extends_line = w >= (old.rect.width as usize * 5).div_ceil(4)
                 || h >= (old.rect.height as usize * 5).div_ceil(4);
@@ -122,12 +125,7 @@ pub(super) fn collect_flat_fields(
         let Some(bg) = field_background(light, x, y, w, h) else {
             continue;
         };
-        let candidate = Candidate {
-            rect,
-            direction: Direction::Horizontal,
-            ruby: Vec::new(),
-            normalized: Some(label_input(light, x..x + w, y..y + h, bg)?),
-        };
+        let candidate = Candidate::label(rect, label_input(light, x..x + w, y..y + h, bg)?);
         if let Some(old) = existing {
             *old = candidate;
         } else {
@@ -137,19 +135,20 @@ pub(super) fn collect_flat_fields(
     Ok(())
 }
 
-// Check the ring outside the strokes. One side can be next to a separator.
+/// インクの枠 (`x`, `y`, `w`, `h`) のまわりの地の明るさ。平らな面の上の行でなければ `None`。
+///
+/// 地は、枠の 2 画素外の輪の明るさの上側の中央値 (輪の 1 辺は区切りの線に接していてもよい)。地が
+/// 暗めで、輪の 3/4 以上が地に近いこと。枠のすぐ左か右に、枠の高さの 1/4 を超える行でインクが続く
+/// なら、語の一部なので行にしない。枠の中のインクは 1/12 以上、3/4 以下。
 fn field_background(light: &Plane, x: usize, y: usize, w: usize, h: usize) -> Option<u8> {
     let mut border: Vec<u8> = (x..x + w)
         .flat_map(|xx| [light.at(xx, y - 2), light.at(xx, y + h + 1)])
         .chain((y..y + h).flat_map(|yy| [light.at(x - 2, yy), light.at(x + w + 1, yy)]))
         .collect();
-    let middle = border.len() / 2;
-    let bg = *border.select_nth_unstable(middle).1;
+    let bg = upper_median(&mut border)?;
     if bg > 110 || border.iter().filter(|&&v| v.abs_diff(bg) <= 18).count() * 4 < border.len() * 3 {
         return None;
     }
-    // Do not treat fragments of a word as separate fields when there is
-    // more ink immediately beside them at the same baseline.
     let gap = (h / 2).clamp(3, 10);
     let neighbors = [
         x.saturating_sub(gap)..x,
@@ -181,6 +180,7 @@ fn field_background(light: &Plane, x: usize, y: usize, w: usize, h: usize) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Direction;
     use crate::testutil::{Seen, plane, projected, seen_groups};
 
     /// 暗い地 (20) の上の 41 × 10 の縦線の列 (240)。線の間の画素は、先頭から `low` 個が 30、残りが
