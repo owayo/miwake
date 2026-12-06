@@ -12,7 +12,7 @@ use miwake_core::{Execution, Result, parallel};
 
 use super::Kernel;
 use super::gemm::{self, Gemm, Im2col, Matrix, Rhs, relu};
-use crate::graph::{Activation, Conv2d};
+use crate::op::{Activation, Conv2d};
 
 /// 畳み込みの引数。形は `[N, C, H, W]`、重みは `[M, C / groups, kh, kw]`。
 pub(crate) struct ConvArgs<'a> {

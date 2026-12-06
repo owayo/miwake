@@ -3,13 +3,7 @@
 use miwake_core::{Execution, Result, parallel};
 
 use super::Kernel;
-use crate::graph::Pool2d;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PoolKind {
-    Max,
-    Avg,
-}
+use crate::op::{Pool2d, PoolKind};
 
 /// 最大値は、窓を `(ky, kx)` の順に見て、それまでの最大より大きい値で置き換える (同じ値なら先のまま)。
 /// 平均は、同じ順に足した和を、入力の中にある位置の数で割る。

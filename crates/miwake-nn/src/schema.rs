@@ -9,15 +9,13 @@ use miwake_core::{Error, Result};
 use serde_json::{Map, Value};
 
 use crate::format::{self, ALIGN, Container};
-use crate::graph::{
-    Activation, Constant, Conv2d, Graph, MAX_RANK, MAX_VALUE_ELEMENTS, Node, Op, Pool2d, Ref,
-    Weights,
-};
+use crate::graph::{Constant, Graph, MAX_RANK, MAX_VALUE_ELEMENTS, Node, Ref, Weights};
 use crate::meta::{
     ClassTable, ColorConversion, ConverterInfo, Dim, GoldenRecord, GoldenSpec, InputSpec,
     ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
     SourceFile, Symbol, Tolerance, ValueSpec,
 };
+use crate::op::{Activation, Binary, Conv2d, Op, Pool2d, PoolKind};
 
 /// 窓・ストライド・埋め草の上限 (あふれの心配をなくすため)。
 const MAX_WINDOW: u64 = 1 << 16;
@@ -548,16 +546,17 @@ fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
             })
         }
         name @ ("max_pool2d" | "avg_pool2d") => {
+            let kind = if name == "max_pool2d" {
+                PoolKind::Max
+            } else {
+                PoolKind::Avg
+            };
             let pool = Pool2d {
                 kernel: pair(&p.req("kernel")?, 1)?,
                 stride: pair(&p.req("stride")?, 1)?,
                 pad: fixed::<4>(&p.req("pad")?, 0)?,
             };
-            if name == "max_pool2d" {
-                Op::MaxPool2d(pool)
-            } else {
-                Op::AvgPool2d(pool)
-            }
+            Op::Pool2d(kind, pool)
         }
         "matmul" => Op::MatMul,
         "layer_norm" => {
@@ -606,8 +605,8 @@ fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
                 step
             },
         },
-        "add" => Op::Add,
-        "mul" => Op::Mul,
+        "add" => Op::Binary(Binary::Add),
+        "mul" => Op::Binary(Binary::Mul),
         "sigmoid" => Op::Sigmoid,
         other => {
             return Err(Error::unsupported(format!(

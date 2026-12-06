@@ -4,12 +4,11 @@ use std::time::{Duration, Instant};
 
 use miwake_core::{Error, Execution, Result};
 
-use crate::graph::{Graph, Node, Op, Ref, Weights, elements};
+use crate::graph::{Graph, Node, Ref, Weights, elements};
 use crate::kernels::conv::{self, ConvArgs};
-use crate::kernels::elementwise::{self, Binary};
-use crate::kernels::pool::{self, PoolKind};
-use crate::kernels::{Kernel, gemm, layout, norm};
+use crate::kernels::{Kernel, elementwise, gemm, layout, norm, pool};
 use crate::meta::Dim;
+use crate::op::Op;
 use crate::tensor::Tensor;
 
 /// ノードごとの実行時間 ([`crate::Model::run_profiled`])。
@@ -232,12 +231,7 @@ fn step(
             elementwise::sigmoid(&mut buf, parallelism);
             return Ok(buf);
         }
-        Op::Add | Op::Mul => {
-            let op = if node.op == Op::Add {
-                Binary::Add
-            } else {
-                Binary::Mul
-            };
+        Op::Binary(op) => {
             for slot in [0, 1] {
                 if input_shape(slot) != out_shape {
                     continue;
@@ -251,7 +245,7 @@ fn step(
                         data(graph, regs, expanded, other)?,
                         shape(graph, shapes, other),
                     );
-                    elementwise::binary_assign(op, &mut acc, out_shape, b, parallelism);
+                    elementwise::binary_assign(*op, &mut acc, out_shape, b, parallelism);
                     return Ok(acc);
                 }
             }
@@ -291,15 +285,10 @@ fn step(
             };
             conv::conv2d(&args, &mut out, execution, kernel)?;
         }
-        Op::MaxPool2d(p) | Op::AvgPool2d(p) => {
-            let kind = if matches!(node.op, Op::MaxPool2d(_)) {
-                PoolKind::Max
-            } else {
-                PoolKind::Avg
-            };
+        Op::Pool2d(kind, p) => {
             let (x, xs) = arg(0)?;
             pool::pool2d(
-                kind,
+                *kind,
                 x,
                 rank4(xs)?,
                 p,
@@ -360,13 +349,8 @@ fn step(
                 .ok_or_else(|| Error::internal("slice start is out of range"))?;
             layout::slice(x, xs, *axis, start, *step, &mut out, out_shape);
         }
-        Op::Add | Op::Mul => {
-            let op = if node.op == Op::Add {
-                Binary::Add
-            } else {
-                Binary::Mul
-            };
-            elementwise::binary(op, arg(0)?, arg(1)?, &mut out, out_shape, parallelism);
+        Op::Binary(op) => {
+            elementwise::binary(*op, arg(0)?, arg(1)?, &mut out, out_shape, parallelism);
         }
         Op::Reshape | Op::Sigmoid => unreachable!("handled above"),
     }
@@ -379,8 +363,9 @@ mod tests {
     use miwake_core::Parallelism;
 
     use super::*;
-    use crate::graph::{Activation, Constant, Conv2d, Pool2d};
+    use crate::graph::Constant;
     use crate::kernels::testutil::{lcg, same_bits};
+    use crate::op::{Activation, Binary, Conv2d, Pool2d, PoolKind};
     use crate::testutil::{constant, graph, halves, node};
 
     const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
@@ -569,7 +554,7 @@ mod tests {
         let c = halves(23, 64 * 64);
         let build = |compact| {
             let tensors = vec![constant(&[64, 64], &c, compact)];
-            let nodes = vec![node(Op::Add, &[x, t], 1)];
+            let nodes = vec![node(Op::Binary(Binary::Add), &[x, t], 1)];
             graph(&[&[64, 64], &[64, 64]], tensors, nodes)
         };
         assert!(validated(build(true)).packed_rhs.is_none());
@@ -719,12 +704,12 @@ mod tests {
                     // 同じ定数を 2 つの枠から読む
                     node(norm(), &[Ref::Value(1), s, s], 2),
                     // 値の領域を引き取って、定数を足す
-                    node(Op::Add, &[Ref::Value(2), b], 3),
+                    node(Op::Binary(Binary::Add), &[Ref::Value(2), b], 3),
                     // 定数が左
-                    node(Op::Mul, &[s, Ref::Value(3)], 4),
+                    node(Op::Binary(Binary::Mul), &[s, Ref::Value(3)], 4),
                     // 両方の枠が同じ定数
-                    node(Op::Add, &[b, b], 5),
-                    node(Op::Mul, &[Ref::Value(4), Ref::Value(5)], 6),
+                    node(Op::Binary(Binary::Add), &[b, b], 5),
+                    node(Op::Binary(Binary::Mul), &[Ref::Value(4), Ref::Value(5)], 6),
                 ],
             )
         };
@@ -762,8 +747,8 @@ mod tests {
                 &[1, 1, 64, 21],
             ),
             (Op::Softmax { axis: 2 }, vec![t], &[1, 1, 64, 64]),
-            (Op::MaxPool2d(pool()), vec![t], &[1, 1, 32, 32]),
-            (Op::AvgPool2d(pool()), vec![t], &[1, 1, 32, 32]),
+            (Op::Pool2d(PoolKind::Max, pool()), vec![t], &[1, 1, 32, 32]),
+            (Op::Pool2d(PoolKind::Avg, pool()), vec![t], &[1, 1, 32, 32]),
             (Op::Concat { axis: 1 }, vec![t, t], &[1, 2, 64, 64]),
         ];
         for (op, inputs, out) in cases {
@@ -772,7 +757,7 @@ mod tests {
                 let tensors = vec![constant(&[1, 1, 64, 64], &values, compact)];
                 let nodes = vec![
                     node(op.clone(), &inputs, 1),
-                    node(Op::Add, &[Ref::Value(0), Ref::Value(1)], 2),
+                    node(Op::Binary(Binary::Add), &[Ref::Value(0), Ref::Value(1)], 2),
                 ];
                 graph(&[out, out, out], tensors, nodes)
             };

@@ -69,6 +69,7 @@ mod graph;
 mod kernels;
 mod meta;
 mod model;
+mod op;
 mod schema;
 mod tensor;
 #[cfg(test)]

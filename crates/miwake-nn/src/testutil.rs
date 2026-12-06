@@ -2,9 +2,10 @@
 
 use half::f16;
 
-use crate::graph::{Constant, Graph, Node, Op, Ref, Weights};
+use crate::graph::{Constant, Graph, Node, Ref, Weights};
 use crate::kernels::testutil::lcg;
 use crate::meta::{Dim, ValueSpec};
+use crate::op::Op;
 
 /// 試験用のモデルのファイルを組み立てる部品 (結合試験と同じもの)。
 #[path = "../tests/common/container.rs"]

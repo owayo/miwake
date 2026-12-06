@@ -3,12 +3,7 @@
 use miwake_core::{Parallelism, parallel};
 
 use super::{for_rows, row_offset};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Binary {
-    Add,
-    Mul,
-}
+use crate::op::Binary;
 
 impl Binary {
     /// `a + b` か `a × b`。どちらも可換なので、左右を入れ替えても結果のビット列は同じ。

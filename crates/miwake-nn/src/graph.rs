@@ -7,6 +7,7 @@ use miwake_core::{Error, Result};
 
 use crate::kernels::gemm;
 use crate::meta::{Dim, Symbol, ValueSpec};
+use crate::op::{Conv2d, Op, Pool2d};
 
 /// 値とテンソルの軸の数の上限。
 pub(crate) const MAX_RANK: usize = 8;
@@ -25,96 +26,6 @@ pub(crate) const MAX_SHAPE_CHECKS: u64 = 1 << 26;
 pub(crate) enum Ref {
     Value(usize),
     Tensor(usize),
-}
-
-/// 畳み込みの後に掛ける活性化。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Activation {
-    None,
-    Relu,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Conv2d {
-    /// `[縦, 横]`。
-    pub stride: [usize; 2],
-    /// `[上, 左, 下, 右]`。
-    pub pad: [usize; 4],
-    pub groups: usize,
-    pub activation: Activation,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Pool2d {
-    /// `[縦, 横]`。
-    pub kernel: [usize; 2],
-    pub stride: [usize; 2],
-    /// `[上, 左, 下, 右]`。
-    pub pad: [usize; 4],
-}
-
-/// 演算。意味は `docs/model-format.md` の「演算」の節。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Op {
-    Conv2d(Conv2d),
-    MaxPool2d(Pool2d),
-    AvgPool2d(Pool2d),
-    MatMul,
-    LayerNorm {
-        axis: usize,
-        epsilon: f32,
-    },
-    Softmax {
-        axis: usize,
-    },
-    Reshape,
-    Transpose {
-        perm: Vec<usize>,
-    },
-    Concat {
-        axis: usize,
-    },
-    Slice {
-        axis: usize,
-        start: Dim,
-        end: Dim,
-        step: usize,
-    },
-    Add,
-    Mul,
-    Sigmoid,
-}
-
-impl Op {
-    /// meta での名前。
-    pub(crate) fn name(&self) -> &'static str {
-        match self {
-            Op::Conv2d(_) => "conv2d",
-            Op::MaxPool2d(_) => "max_pool2d",
-            Op::AvgPool2d(_) => "avg_pool2d",
-            Op::MatMul => "matmul",
-            Op::LayerNorm { .. } => "layer_norm",
-            Op::Softmax { .. } => "softmax",
-            Op::Reshape => "reshape",
-            Op::Transpose { .. } => "transpose",
-            Op::Concat { .. } => "concat",
-            Op::Slice { .. } => "slice",
-            Op::Add => "add",
-            Op::Mul => "mul",
-            Op::Sigmoid => "sigmoid",
-        }
-    }
-
-    /// 入力の数の範囲。
-    fn arity(&self) -> (usize, usize) {
-        match self {
-            Op::Conv2d(_) => (2, 3),
-            Op::LayerNorm { .. } => (3, 3),
-            Op::MatMul | Op::Add | Op::Mul => (2, 2),
-            Op::Concat { .. } => (1, usize::MAX),
-            _ => (1, 1),
-        }
-    }
 }
 
 pub(crate) struct Node {
@@ -261,13 +172,7 @@ impl Graph {
                     }
                 }
             }
-            // 重みと係数は定数に限る (読み込み時に並べ替えや検証ができるように)
-            let constant_slots: &[usize] = match node.op {
-                Op::Conv2d(_) => &[1, 2],
-                Op::LayerNorm { .. } => &[1, 2],
-                _ => &[],
-            };
-            for &slot in constant_slots {
+            for &slot in node.op.constant_slots() {
                 if let Some(Ref::Value(_)) = node.inputs.get(slot) {
                     return Err(Error::decode(format!(
                         "{}: input {slot} of {} must be a tensor",
@@ -372,29 +277,39 @@ impl Graph {
                 self.nodes.len() + self.values.len()
             )));
         }
+        for symbols in self.symbol_combinations() {
+            self.check_shapes_for(&symbols)?;
+        }
+        Ok(())
+    }
+
+    /// 記号が取りうる値のすべての組。値はそれぞれ小さい順で、最後の記号が最も速く変わる。
+    fn symbol_combinations(&self) -> impl Iterator<Item = Vec<i64>> {
         let lists: Vec<Vec<i64>> = self
             .symbols
             .iter()
             .map(|s| s.values().map(|v| v as i64).collect())
             .collect();
-        let mut index = vec![0usize; lists.len()];
-        loop {
-            let symbols: Vec<i64> = index.iter().zip(&lists).map(|(&i, l)| l[i]).collect();
-            self.check_shapes_for(&symbols)?;
-            // 次の組へ (最後の記号から数える)
+        let mut index = Some(vec![0usize; lists.len()]);
+        std::iter::from_fn(move || {
+            let current = index.as_mut()?;
+            let symbols = current.iter().zip(&lists).map(|(&i, l)| l[i]).collect();
+            // 次の組へ (最後の記号から数え、一巡したら終わり)
             let mut k = lists.len();
             loop {
                 if k == 0 {
-                    return Ok(());
-                }
-                k -= 1;
-                index[k] += 1;
-                if index[k] < lists[k].len() {
+                    index = None;
                     break;
                 }
-                index[k] = 0;
+                k -= 1;
+                current[k] += 1;
+                if current[k] < lists[k].len() {
+                    break;
+                }
+                current[k] = 0;
             }
-        }
+            Some(symbols)
+        })
     }
 
     fn check_shapes_for(&self, symbols: &[i64]) -> Result<()> {
@@ -515,92 +430,12 @@ impl Graph {
         let plain = |shape: Vec<usize>| Ok(Inferred { shape, scratch: 0 });
         match &node.op {
             Op::Conv2d(p) => {
-                let w = shape(1);
-                let [n, c, h, wd] = rank4(x, "input")?;
-                let [m, cg, kh, kw] = rank4(w, "weight")?;
-                if let Some(&b) = node.inputs.get(2) {
-                    let b = self.input_shape(b, values);
-                    if b != [m] {
-                        return Err(format!(
-                            "bias shape {b:?} does not match {m} output channels"
-                        ));
-                    }
-                }
-                if p.groups == 1 {
-                    if cg != c {
-                        return Err(format!(
-                            "weight expects {cg} input channels but the input has {c}"
-                        ));
-                    }
-                } else if !(p.groups == c && m == c && cg == 1) {
-                    return Err(format!(
-                        "groups={} is only supported as a depthwise convolution \
-                         (groups = input channels = output channels, weight [C, 1, kh, kw])",
-                        p.groups
-                    ));
-                }
-                let out_h = window_out(h, p.pad[0], p.pad[2], kh, p.stride[0])?;
-                let out_w = window_out(wd, p.pad[1], p.pad[3], kw, p.stride[1])?;
-                let scratch = if p.groups == 1 {
-                    let k = (c as u64)
-                        .saturating_mul(kh as u64)
-                        .saturating_mul(kw as u64);
-                    gemm::packed_len(k, (out_h as u64).saturating_mul(out_w as u64))
-                } else {
-                    0
-                };
-                Ok(Inferred {
-                    shape: vec![n, m, out_h, out_w],
-                    scratch,
-                })
+                let bias = node.inputs.get(2).map(|&b| self.input_shape(b, values));
+                infer_conv2d(p, x, shape(1), bias)
             }
-            Op::MaxPool2d(p) | Op::AvgPool2d(p) => {
-                let [n, c, h, w] = rank4(x, "input")?;
-                let [kh, kw] = p.kernel;
-                if p.pad[0] >= kh || p.pad[2] >= kh || p.pad[1] >= kw || p.pad[3] >= kw {
-                    return Err("pooling padding must be smaller than the kernel".into());
-                }
-                let out_h = window_out(h, p.pad[0], p.pad[2], kh, p.stride[0])?;
-                let out_w = window_out(w, p.pad[1], p.pad[3], kw, p.stride[1])?;
-                plain(vec![n, c, out_h, out_w])
-            }
-            Op::MatMul => {
-                let b = shape(1);
-                let (ra, rb) = (x.len(), b.len());
-                if ra < 2 || rb < 2 {
-                    return Err(format!("matmul needs rank >= 2 (got {x:?} x {b:?})"));
-                }
-                let (m, k) = (x[ra - 2], x[ra - 1]);
-                let (k2, n) = (b[rb - 2], b[rb - 1]);
-                if k != k2 {
-                    return Err(format!("inner dimensions differ: {x:?} x {b:?}"));
-                }
-                if rb != 2 && (ra != rb || x[..ra - 2] != b[..rb - 2]) {
-                    return Err(format!(
-                        "batch dimensions must match, or the right side must be a matrix: {x:?} x {b:?}"
-                    ));
-                }
-                // 右が共通の行列なら並べ直しは 1 回、そうでなければ積ごと (同時に並ぶこともある)
-                let items = if rb == 2 { 1 } else { elements(&x[..ra - 2]) };
-                let mut out = x[..ra - 2].to_vec();
-                out.extend([m, n]);
-                Ok(Inferred {
-                    shape: out,
-                    scratch: items.saturating_mul(gemm::packed_len(k as u64, n as u64)),
-                })
-            }
-            Op::LayerNorm { axis, .. } => {
-                let inner = axis_ok(x, *axis).map(|_| x[*axis..].iter().product::<usize>())?;
-                for (slot, what) in [(1, "scale"), (2, "bias")] {
-                    let count: usize = shape(slot).iter().product();
-                    if count != inner {
-                        return Err(format!(
-                            "{what} has {count} elements but the normalized axes have {inner}"
-                        ));
-                    }
-                }
-                plain(x.to_vec())
-            }
+            Op::Pool2d(_, p) => infer_pool2d(p, x),
+            Op::MatMul => infer_matmul(x, shape(1)),
+            Op::LayerNorm { axis, .. } => infer_layer_norm(x, *axis, shape(1), shape(2)),
             Op::Softmax { axis } => {
                 axis_ok(x, *axis)?;
                 plain(x.to_vec())
@@ -621,49 +456,14 @@ impl Graph {
                 }
                 plain(perm.iter().map(|&p| x[p]).collect())
             }
-            Op::Concat { axis } => {
-                axis_ok(x, *axis)?;
-                let mut out = x.to_vec();
-                for slot in 1..node.inputs.len() {
-                    let s = shape(slot);
-                    let same_rest = s.len() == x.len()
-                        && s.iter()
-                            .zip(x)
-                            .enumerate()
-                            .all(|(d, (a, b))| d == *axis || a == b);
-                    if !same_rest {
-                        return Err(format!(
-                            "cannot concatenate {s:?} with {x:?} on axis {axis}"
-                        ));
-                    }
-                    out[*axis] = out[*axis]
-                        .checked_add(s[*axis])
-                        .ok_or("concatenated axis overflows")?;
-                }
-                plain(out)
-            }
+            Op::Concat { axis } => infer_concat(*axis, x, (1..node.inputs.len()).map(shape)),
             Op::Slice {
                 axis,
                 start,
                 end,
                 step,
-            } => {
-                axis_ok(x, *axis)?;
-                let size = x[*axis] as i64;
-                let (s, e) = match (start.eval(symbols), end.eval(symbols)) {
-                    (Some(s), Some(e)) => (s, e),
-                    _ => return Err("slice bounds overflow".into()),
-                };
-                if !(0 <= s && s <= e && e <= size) {
-                    return Err(format!(
-                        "slice [{s}, {e}) is outside axis {axis} of size {size}"
-                    ));
-                }
-                let mut out = x.to_vec();
-                out[*axis] = ((e - s) as usize).div_ceil(*step);
-                plain(out)
-            }
-            Op::Add | Op::Mul => plain(broadcast(x, shape(1))?),
+            } => infer_slice(x, *axis, start, end, *step, symbols),
+            Op::Binary(_) => plain(broadcast(x, shape(1))?),
             Op::Sigmoid => plain(x.to_vec()),
         }
     }
@@ -673,6 +473,169 @@ struct Inferred {
     shape: Vec<usize>,
     /// 作業領域の要素数 (行列の積で B を並べ直す領域)。
     scratch: u64,
+}
+
+/// 畳み込みの出力の形と、im2col の行列を詰める作業領域 (depthwise は 0)。
+fn infer_conv2d(
+    p: &Conv2d,
+    x: &[usize],
+    w: &[usize],
+    bias: Option<&[usize]>,
+) -> InferResult<Inferred> {
+    let [n, c, h, wd] = rank4(x, "input")?;
+    let [m, cg, kh, kw] = rank4(w, "weight")?;
+    if let Some(b) = bias
+        && b != [m]
+    {
+        return Err(format!(
+            "bias shape {b:?} does not match {m} output channels"
+        ));
+    }
+    if p.groups == 1 {
+        if cg != c {
+            return Err(format!(
+                "weight expects {cg} input channels but the input has {c}"
+            ));
+        }
+    } else if !(p.groups == c && m == c && cg == 1) {
+        return Err(format!(
+            "groups={} is only supported as a depthwise convolution \
+             (groups = input channels = output channels, weight [C, 1, kh, kw])",
+            p.groups
+        ));
+    }
+    let [out_h, out_w] = window2d([h, wd], [kh, kw], p.stride, p.pad)?;
+    let scratch = if p.groups == 1 {
+        let k = (c as u64)
+            .saturating_mul(kh as u64)
+            .saturating_mul(kw as u64);
+        gemm::packed_len(k, (out_h as u64).saturating_mul(out_w as u64))
+    } else {
+        0
+    };
+    Ok(Inferred {
+        shape: vec![n, m, out_h, out_w],
+        scratch,
+    })
+}
+
+/// プーリングの出力の形。
+fn infer_pool2d(p: &Pool2d, x: &[usize]) -> InferResult<Inferred> {
+    let [n, c, h, w] = rank4(x, "input")?;
+    let [kh, kw] = p.kernel;
+    if p.pad[0] >= kh || p.pad[2] >= kh || p.pad[1] >= kw || p.pad[3] >= kw {
+        return Err("pooling padding must be smaller than the kernel".into());
+    }
+    let [out_h, out_w] = window2d([h, w], p.kernel, p.stride, p.pad)?;
+    Ok(Inferred {
+        shape: vec![n, c, out_h, out_w],
+        scratch: 0,
+    })
+}
+
+/// 行列の積 `a × b` の出力の形と、右辺を詰める作業領域。
+fn infer_matmul(a: &[usize], b: &[usize]) -> InferResult<Inferred> {
+    let (ra, rb) = (a.len(), b.len());
+    if ra < 2 || rb < 2 {
+        return Err(format!("matmul needs rank >= 2 (got {a:?} x {b:?})"));
+    }
+    let (m, k) = (a[ra - 2], a[ra - 1]);
+    let (k2, n) = (b[rb - 2], b[rb - 1]);
+    if k != k2 {
+        return Err(format!("inner dimensions differ: {a:?} x {b:?}"));
+    }
+    if rb != 2 && (ra != rb || a[..ra - 2] != b[..rb - 2]) {
+        return Err(format!(
+            "batch dimensions must match, or the right side must be a matrix: {a:?} x {b:?}"
+        ));
+    }
+    // 右が共通の行列なら並べ直しは 1 回、そうでなければ積ごと (同時に並ぶこともある)
+    let items = if rb == 2 { 1 } else { elements(&a[..ra - 2]) };
+    let mut out = a[..ra - 2].to_vec();
+    out.extend([m, n]);
+    Ok(Inferred {
+        shape: out,
+        scratch: items.saturating_mul(gemm::packed_len(k as u64, n as u64)),
+    })
+}
+
+/// LayerNorm の出力の形 (入力と同じ)。係数とバイアスの要素数は、正規化する軸の要素数と同じ。
+fn infer_layer_norm(
+    x: &[usize],
+    axis: usize,
+    scale: &[usize],
+    bias: &[usize],
+) -> InferResult<Inferred> {
+    let inner = axis_ok(x, axis).map(|_| x[axis..].iter().product::<usize>())?;
+    for (what, shape) in [("scale", scale), ("bias", bias)] {
+        let count: usize = shape.iter().product();
+        if count != inner {
+            return Err(format!(
+                "{what} has {count} elements but the normalized axes have {inner}"
+            ));
+        }
+    }
+    Ok(Inferred {
+        shape: x.to_vec(),
+        scratch: 0,
+    })
+}
+
+/// `x` に `rest` を順に `axis` でつないだ形。
+fn infer_concat<'a>(
+    axis: usize,
+    x: &[usize],
+    rest: impl Iterator<Item = &'a [usize]>,
+) -> InferResult<Inferred> {
+    axis_ok(x, axis)?;
+    let mut out = x.to_vec();
+    for s in rest {
+        let same_rest = s.len() == x.len()
+            && s.iter()
+                .zip(x)
+                .enumerate()
+                .all(|(d, (a, b))| d == axis || a == b);
+        if !same_rest {
+            return Err(format!(
+                "cannot concatenate {s:?} with {x:?} on axis {axis}"
+            ));
+        }
+        out[axis] = out[axis]
+            .checked_add(s[axis])
+            .ok_or("concatenated axis overflows")?;
+    }
+    Ok(Inferred {
+        shape: out,
+        scratch: 0,
+    })
+}
+
+/// `x` の `axis` を `[start, end)` から `step` おきに切り出した形。
+fn infer_slice(
+    x: &[usize],
+    axis: usize,
+    start: &Dim,
+    end: &Dim,
+    step: usize,
+    symbols: &[i64],
+) -> InferResult<Inferred> {
+    axis_ok(x, axis)?;
+    let size = x[axis] as i64;
+    let (s, e) = match (start.eval(symbols), end.eval(symbols)) {
+        (Some(s), Some(e)) => (s, e),
+        _ => return Err("slice bounds overflow".into()),
+    };
+    if !(0 <= s && s <= e && e <= size) {
+        return Err(format!(
+            "slice [{s}, {e}) is outside axis {axis} of size {size}"
+        ));
+    }
+    let mut out = x.to_vec();
+    out[axis] = ((e - s) as usize).div_ceil(step);
+    Ok(Inferred {
+        shape: out,
+        scratch: 0,
+    })
 }
 
 pub(crate) fn node_label(i: usize, node: &Node) -> String {
@@ -717,6 +680,19 @@ fn window_out(
     Ok((padded - kernel) / stride + 1)
 }
 
+/// 2 次元の窓の出力の大きさ `[縦, 横]` (縦から確かめる)。`pad` は `[上, 左, 下, 右]`。
+fn window2d(
+    size: [usize; 2],
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    pad: [usize; 4],
+) -> InferResult<[usize; 2]> {
+    Ok([
+        window_out(size[0], pad[0], pad[2], kernel[0], stride[0])?,
+        window_out(size[1], pad[1], pad[3], kernel[1], stride[1])?,
+    ])
+}
+
 /// numpy の規則で 2 つの形を揃える。
 pub(crate) fn broadcast(a: &[usize], b: &[usize]) -> InferResult<Vec<usize>> {
     let rank = a.len().max(b.len());
@@ -743,6 +719,7 @@ mod tests {
     use miwake_core::ErrorKind;
 
     use super::*;
+    use crate::op::{Activation, Binary, PoolKind};
     use crate::testutil::{constant, graph, halves, node};
 
     /// 検証が報告する、同時に要る要素の数。上限以内で検証が通れば `None`。
@@ -774,8 +751,8 @@ mod tests {
                 node(Op::Sigmoid, &[v(0)], 1),
                 node(Op::Sigmoid, &[v(0)], 2),
                 node(op, inputs, 3),
-                node(Op::Add, &[v(1), v(2)], 4),
-                node(Op::Add, &[v(4), v(3)], 5),
+                node(Op::Binary(Binary::Add), &[v(1), v(2)], 4),
+                node(Op::Binary(Binary::Add), &[v(4), v(3)], 5),
             ],
         )
     }
@@ -868,7 +845,8 @@ mod tests {
         // ほかの演算が読む定数は要素の数
         let build = |compact| {
             let tensors = constants(&[&[4096]], compact);
-            around(&[1 << 16, 4096], Op::Add, &[v(0), t(0)], tensors)
+            let add = Op::Binary(Binary::Add);
+            around(&[1 << 16, 4096], add, &[v(0), t(0)], tensors)
         };
         assert_eq!(peak(build(false)), None);
         assert_eq!(peak(build(true)), Some(full + 4096));
@@ -898,6 +876,208 @@ mod tests {
                 "node 0 (conv2d): needs {} work elements (limit {MAX_VALUE_ELEMENTS}) with ",
                 4 * ((1 << 26) + 16)
             )
+        );
+    }
+
+    #[test]
+    fn each_operator_reports_the_first_mismatch_it_checks() {
+        /// 入力 `x` (値 0) と、形 `tensors` の定数を順に読む 1 つのノードのグラフ (出力は [1]) を
+        /// 検証したときの誤りの、ノードと記号の値を除いた部分。
+        fn first(x: &[usize], op: Op, tensors: &[&[usize]]) -> String {
+            let prefix = format!("node 0 ({}): ", op.name());
+            let mut inputs = vec![Ref::Value(0)];
+            inputs.extend((0..tensors.len()).map(Ref::Tensor));
+            let nodes = vec![node(op, &inputs, 1)];
+            let mut g = graph(&[x, &[1]], constants(tensors, false), nodes);
+            let message = g.validate().unwrap_err().to_string();
+            message
+                .strip_prefix(&prefix)
+                .and_then(|m| m.strip_suffix(" (with )"))
+                .unwrap_or_else(|| panic!("{message}"))
+                .to_string()
+        }
+        // 食い違いが複数あっても、演算の規則が先に確かめる 1 つだけを報告する
+        let conv = |groups| {
+            Op::Conv2d(Conv2d {
+                stride: [1, 1],
+                pad: [0; 4],
+                groups,
+                activation: Activation::None,
+            })
+        };
+        let pool = Op::Pool2d(
+            PoolKind::Max,
+            Pool2d {
+                kernel: [4, 4],
+                stride: [1, 1],
+                pad: [4, 0, 0, 0],
+            },
+        );
+        let norm = |axis| Op::LayerNorm {
+            axis,
+            epsilon: 1e-5,
+        };
+        let slice = |axis, start, end| Op::Slice {
+            axis,
+            start,
+            end,
+            step: 1,
+        };
+        // 記号の表にない記号 (評価できない)
+        let unknown = Dim::Expr {
+            symbol: 0,
+            mul: 1,
+            add: 0,
+            div: 1,
+        };
+        let add = Op::Binary(Binary::Add);
+
+        // 畳み込み: 入力と重みの軸の数、バイアス、groups、縦の窓 (横も合わない) の順
+        let x = [1, 2, 3, 3];
+        assert_eq!(
+            first(&[1, 2, 3], conv(1), &[&[4, 2, 1]]),
+            "input must have rank 4, not [1, 2, 3]"
+        );
+        assert_eq!(
+            first(&x, conv(1), &[&[4, 2, 1], &[3]]),
+            "weight must have rank 4, not [4, 2, 1]"
+        );
+        assert_eq!(
+            first(&x, conv(1), &[&[4, 3, 5, 6], &[3]]),
+            "bias shape [3] does not match 4 output channels"
+        );
+        assert_eq!(
+            first(&x, conv(1), &[&[4, 3, 5, 6]]),
+            "weight expects 3 input channels but the input has 2"
+        );
+        assert_eq!(
+            first(&x, conv(2), &[&[4, 1, 5, 6]]),
+            "groups=2 is only supported as a depthwise convolution \
+             (groups = input channels = output channels, weight [C, 1, kh, kw])"
+        );
+        assert_eq!(
+            first(&x, conv(1), &[&[4, 2, 5, 6]]),
+            "the window 5 is larger than the padded input 3"
+        );
+
+        // プーリング: 軸の数、埋め草、窓の順
+        assert_eq!(
+            first(&[1, 1, 1], pool.clone(), &[]),
+            "input must have rank 4, not [1, 1, 1]"
+        );
+        assert_eq!(
+            first(&[1, 1, 1, 1], pool, &[]),
+            "pooling padding must be smaller than the kernel"
+        );
+
+        // 行列の積: 軸の数、内側の次元、前の軸の順
+        assert_eq!(
+            first(&[3], Op::MatMul, &[&[3, 4]]),
+            "matmul needs rank >= 2 (got [3] x [3, 4])"
+        );
+        assert_eq!(
+            first(&[2, 2, 3], Op::MatMul, &[&[3, 4, 5]]),
+            "inner dimensions differ: [2, 2, 3] x [3, 4, 5]"
+        );
+        assert_eq!(
+            first(&[2, 2, 3], Op::MatMul, &[&[3, 3, 5]]),
+            "batch dimensions must match, or the right side must be a matrix: \
+             [2, 2, 3] x [3, 3, 5]"
+        );
+
+        // LayerNorm: 軸、係数、バイアスの順
+        assert_eq!(
+            first(&[2, 3], norm(2), &[&[2], &[4]]),
+            "axis 2 is out of range for [2, 3]"
+        );
+        assert_eq!(
+            first(&[2, 3], norm(1), &[&[2], &[4]]),
+            "scale has 2 elements but the normalized axes have 3"
+        );
+        assert_eq!(
+            first(&[2, 3], norm(1), &[&[3], &[4]]),
+            "bias has 4 elements but the normalized axes have 3"
+        );
+
+        assert_eq!(
+            first(&[2, 3], Op::Softmax { axis: 2 }, &[]),
+            "axis 2 is out of range for [2, 3]"
+        );
+        assert_eq!(
+            first(&[2, 3], Op::Reshape, &[]),
+            "cannot reshape [2, 3] (6 elements) to [1] (1 elements)"
+        );
+        let perm = vec![1, 0, 2];
+        assert_eq!(
+            first(&[2, 3], Op::Transpose { perm }, &[]),
+            "perm [1, 0, 2] does not match rank 2"
+        );
+
+        // 連結: 軸、合わない入力 (先に読むもの) の順
+        assert_eq!(
+            first(&[2, 3], Op::Concat { axis: 2 }, &[&[3, 3]]),
+            "axis 2 is out of range for [2, 3]"
+        );
+        assert_eq!(
+            first(&[2, 3], Op::Concat { axis: 1 }, &[&[3, 3], &[2]]),
+            "cannot concatenate [3, 3] with [2, 3] on axis 1"
+        );
+
+        // 切り出し: 軸、端の評価、範囲の順
+        assert_eq!(
+            first(&[2, 3], slice(2, Dim::Const(5), unknown), &[]),
+            "axis 2 is out of range for [2, 3]"
+        );
+        assert_eq!(
+            first(&[2, 3], slice(1, Dim::Const(5), unknown), &[]),
+            "slice bounds overflow"
+        );
+        assert_eq!(
+            first(&[2, 3], slice(1, Dim::Const(2), Dim::Const(1)), &[]),
+            "slice [2, 1) is outside axis 1 of size 3"
+        );
+
+        assert_eq!(
+            first(&[2, 3], add, &[&[3, 2]]),
+            "shapes [2, 3] and [3, 2] cannot be broadcast"
+        );
+    }
+
+    #[test]
+    fn symbol_values_are_tried_in_order_with_the_last_symbol_changing_fastest() {
+        // 入力 [A, B] (A は 1〜2、B は 1〜3) のシグモイドの出力を `declared` と宣言したグラフで、
+        // 検証が報告する誤り。報告されるのは、宣言と合わない最初の組
+        let sym = |symbol| Dim::Expr {
+            symbol,
+            mul: 1,
+            add: 0,
+            div: 1,
+        };
+        let check = |declared: [Dim; 2]| {
+            let symbol = |name: &str, max| Symbol {
+                name: name.into(),
+                min: 1,
+                max,
+                multiple_of: 1,
+            };
+            let nodes = vec![node(Op::Sigmoid, &[Ref::Value(0)], 1)];
+            let mut g = graph(&[&[1, 1], &[1, 1]], Vec::new(), nodes);
+            g.symbols = vec![symbol("A", 2), symbol("B", 3)];
+            g.values[0].dims = vec![sym(0), sym(1)];
+            g.values[1].dims = declared.to_vec();
+            g.validate().unwrap_err().to_string()
+        };
+        // [1, 1] と合うのは最初の組 (A=1, B=1) だけ。次に試すのは B を 1 つ進めた組
+        assert_eq!(
+            check([Dim::Const(1), Dim::Const(1)]),
+            "node 0 (sigmoid): the output shape is [1, 2] but the model declares [1, 1] \
+             (with A=1, B=2)"
+        );
+        // [1, B] と合うのは A=1 の組。B を最後まで進めてから、A を進めて B を最初に戻す
+        assert_eq!(
+            check([Dim::Const(1), sym(1)]),
+            "node 0 (sigmoid): the output shape is [2, 1] but the model declares [1, 1] \
+             (with A=2, B=1)"
         );
     }
 
