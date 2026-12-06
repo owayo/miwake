@@ -107,6 +107,7 @@ impl Prepared {
 }
 
 /// 画像のチャネルの位置と、対応するテンプレートのチャネルの位置の組 (画像の位置の昇順)。
+/// 組の数が照合するチャネルの数で、グレーどうしなら 1、カラーどうしなら 3 (アルファは入らない)。
 fn slot_map(img: Layout, tpl: Layout) -> Result<Vec<(usize, usize)>> {
     if img.color_channels() != tpl.color_channels() {
         return Err(Error::invalid(format!(

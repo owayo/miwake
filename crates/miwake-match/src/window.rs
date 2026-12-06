@@ -284,7 +284,8 @@ pub(crate) struct RowSums {
     acc_q: Vec<u64>,
 }
 
-/// 画素の並び (`cpp`) と照合するチャネルの数 (`c`) を定数にして呼び分ける。
+/// 画素の並び (`cpp`) と照合するチャネルの数 (`c`) を定数にして呼び分ける。照合するチャネルは、グレーの
+/// 並びなら 1、カラーの並びなら 3 (アルファは照合しない) なので、組み合わせはこの 4 つだけ。
 macro_rules! dispatch_layout {
     ($cpp:expr, $c:expr, $f:ident ( $($arg:expr),* )) => {
         match ($cpp, $c) {
@@ -292,7 +293,6 @@ macro_rules! dispatch_layout {
             (2, 1) => $f::<2, 1>($($arg),*),
             (3, 3) => $f::<3, 3>($($arg),*),
             (4, 3) => $f::<4, 3>($($arg),*),
-            (4, 4) => $f::<4, 4>($($arg),*),
             (cpp, c) => unreachable!("unsupported layout: {cpp} samples, {c} matched"),
         }
     };

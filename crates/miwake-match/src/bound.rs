@@ -43,7 +43,7 @@ pub(crate) const MAX_PIXELS: usize = 65536;
 /// ブロックの一辺の上限 (箱和が `f32` で厳密である条件より十分小さい)。
 pub(crate) const MAX_BLOCK: usize = 64;
 /// tap のカーネルが一度に受け持つ位置の数。行の長さはこの倍数に切り上げて計算する。
-pub(crate) const LANES: usize = 32;
+const LANES: usize = 32;
 
 /// `R_I²` の計算の打ち消しに備えて足す余裕 (`Q_I` に対する比)。
 const MARGIN: f64 = 1.0 / (1u64 << 48) as f64;
@@ -425,7 +425,6 @@ impl BlockPlan {
 
     /// 出力の行 `y` の各位置の上界とキーを `scr.work` に書く。`y` は [`BlockPlan::start`] の `ys` から
     /// 1 ずつ増やして渡す。`sums` は同じ行の窓の和。
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn row(
         &self,
         img: &Image,
@@ -507,7 +506,7 @@ impl BlockPlan {
     }
 }
 
-/// [`BlockPlan::box_row`] の本体。画素の並びと照合するチャネルの数を定数にし、チャネルごとの
+/// [`BlockPlan::add_box_row`] の本体。画素の並びと照合するチャネルの数を定数にし、チャネルごとの
 /// 足し引きを 1 つのループに並べる。
 fn box_row_impl<const CPP: usize, const C: usize>(
     plan: &BlockPlan,
@@ -614,7 +613,7 @@ pub(crate) fn keys_scalar(inp: &RowIn, wk: &mut RowWork) {
     keys_by_c(inp, wk)
 }
 
-/// 窓の和の幅 (`u32` か `u64`) と、照合するチャネルの数を定数にして [`keys_body`] を呼び分ける。
+/// 窓の和の幅 (`u32` か `u64`) と、照合するチャネルの数 (1 か 3) を定数にして [`keys_body`] を呼び分ける。
 #[inline(always)]
 fn keys_by_c(inp: &RowIn, wk: &mut RowWork) {
     match inp.sums {
@@ -628,7 +627,6 @@ fn keys_by_c_of<T: SumElem>(inp: &RowIn, s: &[T], q: &[T], wk: &mut RowWork) {
     match inp.c {
         1 => keys_body::<1, T>(inp, s, q, wk),
         3 => keys_body::<3, T>(inp, s, q, wk),
-        4 => keys_body::<4, T>(inp, s, q, wk),
         c => unreachable!("unsupported number of matched channels: {c}"),
     }
 }

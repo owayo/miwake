@@ -1,4 +1,5 @@
-//! スコアの計算。すべての経路 (基準実装・直接計算・枝刈り) がここの関数でスコアを出す。
+//! スコアの計算。すべての経路 (基準実装・直接計算・枝刈り) がここの関数でスコアを出す
+//! (整数の画像の `exact` だけは式が無く、各経路が一致なら 1、不一致なら 0 をそのまま返す)。
 //!
 //! 整数の画像では、積和 P と窓の和 S・二乗和 Q を整数で求め、ここで決まった順の演算で `f64` にする。
 //! IEEE 754 の四則と平方根は正しく丸められるので、どの CPU でも同じビット列になる。
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::metric::Metric;
 
-/// 照合に使うチャネルの最大数 (RGB の 3。アルファは照合しない)。
+/// チャネルごとの値を持つ配列の容量。実際に照合するのは最大 3 チャネル (RGB。アルファは照合しない)。
 pub(crate) const MAX_C: usize = 4;
 
 /// テンプレートの統計 (整数の画像)。
@@ -63,7 +64,7 @@ impl TStats {
 /// `di` と `dt` を固定すると `a` について単調なので、`a` の上限を渡せばスコアの上限になる。
 /// [`corr_score`] はこれと同じ値を返す (試験で確かめる)。
 #[cfg(test)]
-pub(crate) fn zncc_from(a: i128, di: i128, dt: i128) -> f64 {
+fn zncc_from(a: i128, di: i128, dt: i128) -> f64 {
     if di <= 0 || dt <= 0 {
         return 0.0;
     }
@@ -81,7 +82,7 @@ fn zncc_parts(a: f64, di: f64, dt: f64) -> f64 {
 ///
 /// 整数の画像では積和が負にならないので 0〜1。上のクランプは丸めの誤差で 1 を超えた分を切るだけ。
 #[inline]
-pub(crate) fn ncc_from(p: u64, qi: u64, qt: u64) -> f64 {
+fn ncc_from(p: u64, qi: u64, qt: u64) -> f64 {
     let den = ((qi as f64) * (qt as f64)).sqrt();
     if den == 0.0 {
         return 0.0;
@@ -141,13 +142,13 @@ pub(crate) fn corr_score(metric: Metric, p: u64, s: &[u64; MAX_C], q: u64, t: &T
 
 /// 差の二乗和 `Q_I - 2P + Q_T` (整数)。
 #[inline]
-pub(crate) fn ssd_from(p: u64, qi: u64, qt: u64) -> u128 {
+fn ssd_from(p: u64, qi: u64, qt: u64) -> u128 {
     (qi as u128 + qt as u128) - 2 * p as u128
 }
 
 /// `ssd / sqrt(Q_I Q_T)`。分母が 0 なら 1 (OpenCV と同じ)。
 #[inline]
-pub(crate) fn ssd_normed_from(ssd: u128, qi: u64, qt: u64) -> f64 {
+fn ssd_normed_from(ssd: u128, qi: u64, qt: u64) -> f64 {
     let den = ((qi as f64) * (qt as f64)).sqrt();
     if den == 0.0 {
         return 1.0;
@@ -163,6 +164,13 @@ pub(crate) fn sad_score(metric: Metric, sad: u64, t: &TStats) -> f64 {
         Metric::SadNormed => 1.0 - sad as f64 / (t.max as f64 * t.m as f64 * t.c as f64),
         _ => unreachable!("not an absolute-difference metric"),
     }
+}
+
+/// `pixel` のスコア (整数の画像) `1 - diff / max`。`diff` は窓の中の要素の差の絶対値の最大、`max` は
+/// サンプルの最大値 (255 か 65535)。どちらも `f64` に直してから (この変換は厳密) 割り、1 から引く。
+#[inline]
+pub(crate) fn pixel_score(diff: u64, max: u64) -> f64 {
+    1.0 - diff as f64 / max as f64
 }
 
 /// テンプレートの統計 (`f32` の画像)。

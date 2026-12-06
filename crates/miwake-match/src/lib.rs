@@ -202,7 +202,13 @@ pub struct MatchReport {
 }
 
 impl MatchReport {
+    /// 1 枚のテンプレートの報告 `other` を取り込む。位置と候補の数は足す。`path`・`block`・`simd` は
+    /// `other` の値に置き換える (複数のテンプレートを順に取り込むと、最後のテンプレートの値が残る)。
+    /// `elapsed` には触れない (入口が全体の所要時間を入れる)。
     fn absorb(&mut self, other: &MatchReport) {
+        self.path = other.path;
+        self.block = other.block;
+        self.simd = other.simd;
         self.positions += other.positions;
         self.bounded += other.bounded;
         self.pruned += other.pruned;
@@ -298,9 +304,6 @@ impl Matcher {
                 Some(&self.prepared[i]),
             )?;
             report.absorb(&rep);
-            report.path = rep.path;
-            report.block = rep.block;
-            report.simd = rep.simd;
             for c in out.cands {
                 if best.is_none_or(|(b, _)| select::better(&c, &b)) {
                     best = Some((c, (t.image.width(), t.image.height())));
@@ -343,9 +346,6 @@ impl Matcher {
                 Some(&self.prepared[i]),
             )?;
             report.absorb(&rep);
-            report.path = rep.path;
-            report.block = rep.block;
-            report.simd = rep.simd;
             cands.extend(out.cands);
         }
         let kept = nms(cands, &dims, opts.max_overlap, opts.limit, stop)?;

@@ -111,11 +111,38 @@ fn cut(img: &Image, rect: Rect, rng: &mut Rng, noise: usize) -> Image {
     Image::from_packed(t.width(), t.height(), t.format(), &bytes).unwrap()
 }
 
+/// 積和の指標 ([`Metric::ALL`] のうち積和から求まるもの、同じ順)。
+const CORR: [Metric; 6] = {
+    let mut out = [Metric::Zncc; 6];
+    let (mut i, mut n) = (0, 0);
+    while i < Metric::ALL.len() {
+        if Metric::ALL[i].is_correlation() {
+            out[n] = Metric::ALL[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == out.len());
+    out
+};
+
+/// テンプレートの準備。中断も期限も無しで、成功するはずの入力に使う (失敗や中断を試す箇所は
+/// [`Prepared::new`] を直接呼ぶ)。
+fn prepared(
+    image: &Image,
+    template: &Image,
+    mask: &MaskMode,
+    metric: Metric,
+    tolerance: f64,
+) -> Prepared {
+    Prepared::new(image, template, mask, metric, tolerance, Stop::default()).unwrap()
+}
+
 #[test]
 fn score_map_with_color_runs_matches_direct_in_every_pixel() {
     for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Bgra] {
-        // Vary alpha independently. Compare both signed changes in each channel
-        // across nonzero ROI origins, tile boundaries, and short right-hand tails.
+        // アルファは色と無関係に変える。各チャネルの増える変化と減る変化の両方を、原点が 0 でない ROI、
+        // タイルの境目、右端の短い端数をまたいで比べる
         let image = Image::from_fn_u8(350, 44, layout, |x, y, c| {
             if Some(c) == layout.alpha_index() {
                 return (x ^ y) as u8;
@@ -130,16 +157,8 @@ fn score_map_with_color_runs_matches_direct_in_every_pixel() {
                 mask: MaskMode::Off,
                 ..MatchOptions::default()
             };
-            let prepared = Prepared::new(
-                &image,
-                &template,
-                &opts.mask,
-                opts.metric,
-                0.0,
-                Stop::default(),
-            )
-            .unwrap();
-            let edges = edge_map::TemplateEdges::new(&prepared, Stop::default())
+            let prep = prepared(&image, &template, &opts.mask, opts.metric, 0.0);
+            let edges = edge_map::TemplateEdges::new(&prep, Stop::default())
                 .unwrap()
                 .expect("sparse template");
             assert!(
@@ -147,7 +166,7 @@ fn score_map_with_color_runs_matches_direct_in_every_pixel() {
                     .unwrap()
                     .is_some()
             );
-            for metric in Metric::ALL.into_iter().filter(|m| m.is_correlation()) {
+            for metric in CORR {
                 let auto = MatchOptions {
                     metric,
                     ..opts.clone()
@@ -209,15 +228,7 @@ fn reference_scores(image: &Image, template: &Image, opts: &MatchOptions) -> (Ve
         Some(r) => image.crop(r).unwrap(),
         None => image.clone(),
     };
-    let prep = Prepared::new(
-        &area,
-        template,
-        &opts.mask,
-        opts.metric,
-        opts.tolerance,
-        Stop::default(),
-    )
-    .unwrap();
+    let prep = prepared(&area, template, &opts.mask, opts.metric, opts.tolerance);
     let nx = area.width() as usize - prep.w + 1;
     (reference::score_map(&area, &prep, opts.metric), nx)
 }
@@ -929,10 +940,6 @@ fn rgb_square_sum_beyond_u32_finds_itself() {
 /// マスク (アルファとマスクの画像) で有効な画素を減らしたテンプレート、上の市松模様を見る。
 #[test]
 fn square_sums_near_u32_limit_match_reference() {
-    let corr: Vec<Metric> = Metric::ALL
-        .into_iter()
-        .filter(|m| m.is_correlation())
-        .collect();
     let blocks = [None, Some(4)];
     // 有効な画素が 22,017 (123×179) と 22,018 (202×109) のテンプレート
     for (layout, tw, th) in [
@@ -943,7 +950,7 @@ fn square_sums_near_u32_limit_match_reference() {
     ] {
         let img = near_max(tw + 1, th + 1, layout);
         let t = img.crop(Rect::new(1, 1, tw, th)).unwrap().copy();
-        for &metric in &corr {
+        for metric in CORR {
             let base = MatchOptions {
                 metric,
                 limit: Some(3),
@@ -972,7 +979,7 @@ fn square_sums_near_u32_limit_match_reference() {
         })
         .unwrap();
         let mask = Image::from_fn_u8(150, 150, Layout::Gray, |x, y, _| (!off(x, y)) as u8).unwrap();
-        for &metric in &corr {
+        for metric in CORR {
             for mask in [MaskMode::Alpha, MaskMode::Image(mask.clone())] {
                 let base = MatchOptions {
                     metric,
@@ -987,7 +994,7 @@ fn square_sums_near_u32_limit_match_reference() {
     // 市松模様 (二乗和は 22,104 画素あたりから u32 を超える)
     let img = checker(161, 161, Layout::Rgb);
     let t = img.crop(Rect::new(1, 1, 160, 160)).unwrap().copy();
-    for &metric in &corr {
+    for metric in CORR {
         let base = MatchOptions {
             metric,
             limit: Some(3),
@@ -1042,10 +1049,6 @@ fn assert_bound_in_tile(
 /// 下回らず、上界のキーは `corr_score` と同じビット列になる。境目の 22,017 も見る。
 #[test]
 fn bound_holds_when_square_sums_exceed_u32() {
-    let corr: Vec<Metric> = Metric::ALL
-        .into_iter()
-        .filter(|m| m.is_correlation())
-        .collect();
     let kernel_sets = [Kernels::select(), Kernels::scalar()];
     let mut cases: Vec<(Image, Image, MaskMode)> = Vec::new();
     for (layout, tw, th) in [
@@ -1067,7 +1070,7 @@ fn bound_holds_when_square_sums_exceed_u32() {
     .unwrap();
     cases.push((img, t, MaskMode::Image(mask)));
     for (ci, (img, t, mask)) in cases.iter().enumerate() {
-        let prep = Prepared::new(img, t, mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+        let prep = prepared(img, t, mask, Metric::Ncc, 0.0);
         let (nx, ny) = (
             (img.width() - t.width() + 1) as usize,
             (img.height() - t.height() + 1) as usize,
@@ -1075,7 +1078,7 @@ fn bound_holds_when_square_sums_exceed_u32() {
         for mb in [1usize, 4, 16] {
             let plan = BlockPlan::new(&prep, mb);
             for (ki, ks) in kernel_sets.iter().enumerate() {
-                let metric = corr[(ci + mb + ki) % corr.len()];
+                let metric = CORR[(ci + mb + ki) % CORR.len()];
                 for tile in [(0, 0, nx, ny), (1, 1, nx - 1, ny - 1)] {
                     assert_bound_in_tile(
                         img,
@@ -1097,10 +1100,6 @@ fn bound_holds_when_square_sums_exceed_u32() {
 #[test]
 fn bound_is_an_upper_bound_everywhere() {
     let mut rng = Rng(2024);
-    let corr: Vec<Metric> = Metric::ALL
-        .into_iter()
-        .filter(|m| m.is_correlation())
-        .collect();
     let kernel_sets = [Kernels::select(), Kernels::scalar()];
     for case in 0..60 {
         let kind = [Kind::Ternary, Kind::Noise, Kind::Flat][case % 3];
@@ -1127,7 +1126,7 @@ fn bound_is_an_upper_bound_everywhere() {
         for mb in 1..=6usize {
             let plan = BlockPlan::new(&prep, mb);
             for (ki, ks) in kernel_sets.iter().enumerate() {
-                let metric = corr[(case + mb + ki) % corr.len()];
+                let metric = CORR[(case + mb + ki) % CORR.len()];
                 for &tile in &tiles {
                     assert_bound_in_tile(
                         &img,
@@ -1151,7 +1150,7 @@ fn window_sums_match_direct_sums() {
     fn check<S: crate::window::IntSample>(img: &Image, t: &Image, label: &str) {
         let cpp = img.channels();
         for mask in [MaskMode::Off, MaskMode::Alpha] {
-            let prep = Prepared::new(img, t, &mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+            let prep = prepared(img, t, &mask, Metric::Ncc, 0.0);
             let c = prep.c();
             let nx = (img.width() - t.width() + 1) as usize;
             let ny = (img.height() - t.height() + 1) as usize;
@@ -1215,7 +1214,7 @@ fn window_sums_match_direct_sums() {
     let (tw, th) = (260u32, 255u32);
     let img = make_u8(&mut rng, tw + 3, th + 2, Layout::Rgb, Kind::Noise);
     let t = make_u8(&mut rng, tw, th, Layout::Rgba, Kind::Ternary);
-    let prep = Prepared::new(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0, Stop::default()).unwrap();
+    let prep = prepared(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0);
     assert!(!fits_u32(&prep));
     check::<u8>(&img, &t, "large");
 }
@@ -1236,7 +1235,7 @@ fn narrow_sums_switch_at_the_u32_limit() {
                     .unwrap(),
             )
         };
-        let prep = Prepared::new(&img, &t, &mask, Metric::Ncc, 0.0, Stop::default()).unwrap();
+        let prep = prepared(&img, &t, &mask, Metric::Ncc, 0.0);
         // 窓の和の数え方も、同じ判定に従う
         let mut sums = RowSums::default();
         sums.start::<u8>(&img, &prep, 0, 0, 1);
@@ -1267,7 +1266,7 @@ fn narrow_sums_switch_at_the_u32_limit() {
         &mut rng,
     );
     let t = img.crop(Rect::new(0, 0, 2, 2)).unwrap().copy();
-    let prep = Prepared::new(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0, Stop::default()).unwrap();
+    let prep = prepared(&img, &t, &MaskMode::Off, Metric::Ncc, 0.0);
     assert!(!fits_u32(&prep));
 }
 
@@ -1354,7 +1353,7 @@ fn matcher_reuses_preparation_and_still_checks_each_frame() {
     let opts = MatchOptions::default();
     let matcher = Matcher::new([template.clone()]).unwrap();
     let stop = Stop::default();
-    let prepared = |matcher: &Matcher, frame: &Image, opts: &MatchOptions| {
+    let cached = |matcher: &Matcher, frame: &Image, opts: &MatchOptions| {
         matcher.prepared[0]
             .get(
                 frame,
@@ -1366,7 +1365,7 @@ fn matcher_reuses_preparation_and_still_checks_each_frame() {
             )
             .unwrap()
     };
-    let first = prepared(&matcher, &image, &opts);
+    let first = cached(&matcher, &image, &opts);
     assert!(first.default_plan.get().is_none());
     let other_frame = make_u8(&mut rng, 50, 35, Layout::Rgb, Kind::Noise);
     assert_eq!(
@@ -1380,7 +1379,7 @@ fn matcher_reuses_preparation_and_still_checks_each_frame() {
     );
     assert!(Arc::ptr_eq(
         &first,
-        &prepared(&matcher.clone(), &other_frame, &opts)
+        &cached(&matcher.clone(), &other_frame, &opts)
     ));
 
     let small = image.crop(Rect::new(0, 0, 3, 3)).unwrap();
@@ -1398,7 +1397,7 @@ fn matcher_reuses_preparation_and_still_checks_each_frame() {
         matcher.find(&bgr, &opts).unwrap(),
         find(&bgr, &template, &opts).unwrap()
     );
-    assert!(!Arc::ptr_eq(&first, &prepared(&matcher, &bgr, &opts)));
+    assert!(!Arc::ptr_eq(&first, &cached(&matcher, &bgr, &opts)));
 }
 
 #[test]
@@ -1654,15 +1653,7 @@ fn every_stage_checks_for_a_stop() {
     }
 
     // 探索 (経路と取り出し方のすべて)
-    let prep = Prepared::new(
-        &img,
-        &t,
-        &MaskMode::Alpha,
-        Metric::Zncc,
-        0.0,
-        Stop::default(),
-    )
-    .unwrap();
+    let prep = prepared(&img, &t, &MaskMode::Alpha, Metric::Zncc, 0.0);
     let plan = BlockPlan::new(&prep, 4);
     for route in [Route::Reference, Route::Direct, Route::Pruned] {
         for mode in [Mode::Best, Mode::All, Mode::Map] {
@@ -1764,10 +1755,9 @@ fn scalar_kernels_give_the_same_results() {
         ..MatchOptions::default()
     };
     let fast = find_all(&img, &t, &opts).unwrap();
-    let prev = simd::set_level(Some(simd::SimdLevel::Scalar)).unwrap();
+    simd::set_level(Some(simd::SimdLevel::Scalar)).unwrap();
     let slow = find_all(&img, &t, &opts);
     simd::set_level(None).unwrap();
-    let _ = prev;
     assert_eq!(hits(&fast), hits(&slow.unwrap()));
 }
 

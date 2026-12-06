@@ -112,7 +112,7 @@ impl Metric {
     }
 
     /// 既定のしきい値。`None` の指標は、しきい値の指定が必須。
-    /// Auto chooses the threshold after inspecting the template.
+    /// `auto` は、テンプレートを見て指標を決めてから、その指標の既定値を使う (ここでは `None` を返す)。
     pub const fn default_threshold(self) -> Option<f64> {
         match self {
             Metric::Zncc | Metric::Ncc | Metric::SadNormed => Some(0.8),

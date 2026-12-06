@@ -13,8 +13,10 @@ use crate::kernels::{self, Kernels, Win};
 use crate::metric::Metric;
 use crate::prep::Prepared;
 use crate::reference;
-use crate::score::{AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, sad_score};
-use crate::select::{Cand, better};
+use crate::score::{
+    AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, pixel_score, sad_score,
+};
+use crate::select::{Cand, offer_best};
 use crate::stop::Stop;
 use crate::window::{IntSample, RowSums};
 
@@ -268,8 +270,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
                     y: v.y,
                     tpl: job.tpl,
                 };
-                if best.is_none_or(|b| better(&c, &b)) {
-                    best = Some(c);
+                if offer_best(&mut best, c) {
                     bar.fetch_max(key);
                 }
             }
@@ -295,9 +296,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
         counts.bounded += t.counts.bounded;
         counts.evaluated += t.counts.evaluated;
         for c in t.cands {
-            if best.is_none_or(|b| better(&c, &b)) {
-                best = Some(c);
-            }
+            offer_best(&mut best, c);
         }
     }
     counts.pruned = counts.positions.saturating_sub(counts.evaluated);
@@ -339,9 +338,7 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         out.counts.add(&t.counts);
         if job.mode == Mode::Best {
             for c in t.cands {
-                if best.is_none_or(|b| better(&c, &b)) {
-                    best = Some(c);
-                }
+                offer_best(&mut best, c);
             }
         } else {
             out.cands.extend(t.cands);
@@ -446,8 +443,7 @@ impl<'a, 'm> Sink<'a, 'm> {
                     tpl: self.job.tpl,
                 };
                 if self.job.mode == Mode::Best {
-                    if self.best.is_none_or(|b| better(&c, &b)) {
-                        self.best = Some(c);
+                    if offer_best(&mut self.best, c) {
                         self.bar.fetch_max(key);
                     }
                 } else {
@@ -581,8 +577,51 @@ fn max_of(v: &[f64]) -> f64 {
         .fold(f64::NEG_INFINITY, |m, &x| m.max(x))
 }
 
+/// 窓の中の、要素の差の絶対値の最大。差が `limit` を超える要素があれば、そこで打ち切って `None`。
+/// `x0` は窓の左上の要素の位置。マスクがあれば、マスクの内側の画素の、照合するチャネルだけを見る。
+#[inline]
+fn max_diff_win<S: Elem>(job: &Job<'_>, x0: usize, y: usize, limit: u64) -> Option<u64> {
+    let prep = job.prep;
+    let mut largest = 0;
+    // テンプレートと行の長さは、マスクなしとマスクつきの走査がそれぞれ取る。先にまとめて取ると、両方の走査に
+    // またがって生きる値になり、内側のループでテンプレートの位置をスタックから読み直すコードになる
+    if prep.bmask.is_none() {
+        let row_len = prep.row_len();
+        for (dy, target) in S::template(prep).chunks_exact(row_len).enumerate() {
+            let row = &S::row(job.img, y + dy)[x0..x0 + row_len];
+            for (&a, &b) in row.iter().zip(target) {
+                let diff = a.get().abs_diff(b.get());
+                if diff > limit {
+                    return None;
+                }
+                largest = largest.max(diff);
+            }
+        }
+        return Some(largest);
+    }
+    let template = S::template(prep);
+    let row_len = prep.row_len();
+    for (dy, runs) in prep.runs.iter().enumerate() {
+        let row = S::row(job.img, y + dy);
+        for &(left, right) in runs {
+            for dx in left..right {
+                for &channel in &prep.act {
+                    let k = dx * prep.cpp + channel;
+                    let diff = row[x0 + k].get().abs_diff(template[dy * row_len + k].get());
+                    if diff > limit {
+                        return None;
+                    }
+                    largest = largest.max(diff);
+                }
+            }
+        }
+    }
+    Some(largest)
+}
+
 /// 位置 (x, y) を厳密に評価する。`s` はチャネルごとの窓の和、`q` は二乗和の全チャネルの合計
-/// (積和の指標のときだけ使う)。`sad` が `sad_limit` を超えた時点で打ち切ったら `None`。
+/// (積和の指標のときだけ使う)。差 (`sad`・`sad_normed` は差の絶対値の和、`pixel` は要素の差の最大) が
+/// `difference_limit` を超えた時点で打ち切ったら `None`。
 #[inline]
 fn eval_int<S: Elem>(
     job: &Job,
@@ -598,42 +637,8 @@ fn eval_int<S: Elem>(
         Metric::Sad | Metric::SadNormed => {
             S::sad_win(job, x0, y, difference_limit).map(|sad| sad_score(job.metric, sad, &prep.ts))
         }
-        Metric::Pixel => {
-            let template = S::template(prep);
-            let mut largest = 0;
-            let row_len = prep.row_len();
-            if prep.bmask.is_none() {
-                for (dy, target) in template.chunks_exact(row_len).enumerate() {
-                    let row = &S::row(job.img, y + dy)[x0..x0 + row_len];
-                    for (&a, &b) in row.iter().zip(target) {
-                        let diff = a.get().abs_diff(b.get());
-                        if diff > difference_limit {
-                            return None;
-                        }
-                        largest = largest.max(diff);
-                    }
-                }
-                return Some(1.0 - largest as f64 / prep.ts.max as f64);
-            }
-            for (dy, runs) in prep.runs.iter().enumerate() {
-                let row = S::row(job.img, y + dy);
-                for &(left, right) in runs {
-                    for dx in left..right {
-                        for &channel in &prep.act {
-                            let k = dx * prep.cpp + channel;
-                            let diff = row[x0 + k]
-                                .get()
-                                .abs_diff(template[dy * prep.row_len() + k].get());
-                            if diff > difference_limit {
-                                return None;
-                            }
-                            largest = largest.max(diff);
-                        }
-                    }
-                }
-            }
-            Some(1.0 - largest as f64 / prep.ts.max as f64)
-        }
+        Metric::Pixel => max_diff_win::<S>(job, x0, y, difference_limit)
+            .map(|diff| pixel_score(diff, prep.ts.max)),
         Metric::Exact => Some(if S::within_win(job, x0, y) { 1.0 } else { 0.0 }),
         _ => Some(corr_score(
             job.metric,
@@ -645,14 +650,15 @@ fn eval_int<S: Elem>(
     }
 }
 
-/// Largest SAD or maximum channel difference that can still meet the score threshold.
+/// キーが `bar` に届く、差の最大 (`sad`・`sad_normed` は差の絶対値の和、`pixel` は要素の差の最大)。
+/// どの差でも届くなら `u64::MAX`、差が 0 でも届かないなら `None`。
 fn difference_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
     if bar == f64::NEG_INFINITY {
         return Some(u64::MAX);
     }
     let ok = |difference: u64| {
         let score = if metric == Metric::Pixel {
-            1.0 - difference as f64 / ts.max as f64
+            pixel_score(difference, ts.max)
         } else {
             sad_score(metric, difference, ts)
         };
@@ -669,7 +675,7 @@ fn difference_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
     if ok(max_difference) {
         return Some(u64::MAX);
     }
-    // ok(lo) かつ !ok(hi) を保つ二分探索 (キーは sad について単調に減る)
+    // ok(lo) かつ !ok(hi) を保つ二分探索 (キーは差について単調に減る)
     let (mut lo, mut hi) = (0u64, max_difference);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -682,7 +688,8 @@ fn difference_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
     Some(lo)
 }
 
-/// Evaluate adjacent output positions together so the inner loop can use SIMD.
+/// 出力の行 `y` の、`x` から並ぶ `errors.len()` 個の位置について、要素の差の絶対値の最大を `errors` に
+/// 入れる (`errors` の初期値との最大を取る)。隣り合う位置をまとめて比べ、内側のループを SIMD にしやすくする。
 fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]) {
     let p = job.prep;
     for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
@@ -707,6 +714,8 @@ fn tile_int<S: Elem>(
     collect: bool,
     part: MapPart<'_>,
 ) -> Result<TileOut> {
+    // 1 段目 (`collect`) は、2 段目までの最良 (`lead`) がまだ無いときにだけ呼ぶ
+    debug_assert!(!collect || job.lead.is_none());
     let prep = job.prep;
     let Tile { xs, ys, tw, th } = t;
     let c = prep.c();
@@ -755,7 +764,7 @@ fn tile_int<S: Elem>(
                 pixel_row_u8::<3>(job, xs, y, errors);
             }
             for (xx, &diff) in errors.iter().enumerate() {
-                sink.put(xs + xx, y, 1.0 - f64::from(diff) / 255.0);
+                sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
             }
             counts.evaluated += tw as u64;
             continue;
@@ -831,7 +840,7 @@ fn tile_int<S: Elem>(
                 if row_max < b0 {
                     continue;
                 }
-                if collect && row_max < kth && job.lead.is_none() {
+                if collect && row_max < kth {
                     rest = rest.max(row_max);
                     continue;
                 }

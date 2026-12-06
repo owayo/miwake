@@ -6,7 +6,7 @@ use miwake_core::{Image, SampleType};
 
 use crate::metric::Metric;
 use crate::prep::Prepared;
-use crate::score::{MAX_C, WStatsF, corr_score, float_score, sad_score};
+use crate::score::{MAX_C, WStatsF, corr_score, float_score, pixel_score, sad_score};
 
 /// 位置 (x, y) のスコア。
 pub(crate) fn score_at(img: &Image, prep: &Prepared, metric: Metric, x: usize, y: usize) -> f64 {
@@ -61,7 +61,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
         }
     }
     match metric {
-        Metric::Pixel => 1.0 - max_abs as f64 / prep.ts.max as f64,
+        Metric::Pixel => pixel_score(max_abs, prep.ts.max),
         Metric::Sad | Metric::SadNormed => sad_score(metric, sad, &prep.ts),
         Metric::Exact => {
             if max_abs <= prep.tol_int {

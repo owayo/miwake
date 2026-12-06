@@ -51,6 +51,19 @@ pub(crate) fn better(a: &Cand, b: &Cand) -> bool {
     order(a, b) == Ordering::Less
 }
 
+/// 暫定の最良 `best` に `candidate` を出す。`best` が空か、`candidate` の方が良ければ ([`better`])
+/// 入れ替えて `true` を返す。しきい値は見ない (候補を作る側が先に確かめる)。共有する暫定の最良のキーを
+/// 上げるのは、`true` が返ったときに呼び出し側が行う。
+#[inline]
+pub(crate) fn offer_best(best: &mut Option<Cand>, candidate: Cand) -> bool {
+    if best.is_none_or(|b| better(&candidate, &b)) {
+        *best = Some(candidate);
+        true
+    } else {
+        false
+    }
+}
+
 /// 良い順に並べ、貪欲な NMS をかけ、`limit` 件で打ち切る。
 ///
 /// 良い順に確定し、確定済みとの IoU が `max_overlap` を超えるものを落とす (等しいものは残す)。
