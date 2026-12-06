@@ -594,6 +594,110 @@ fn f32_scores_outside_the_nominal_range_follow_the_definitions() {
     assert_eq!(found(-1.0), [(0, 1.0), (1, 0.0), (2, -1.0)]);
 }
 
+/// 整数の画像の `pixel` は `1 - 最大の要素の差 / 型の最大値` (`f64` で割り、1 から引く)。`score_map` は
+/// その値を `f32` に丸める。同じスコアの位置は y → x の順に並ぶ。
+///
+/// 経路ごとの基準実装との比較は、両方が同じ向きに変わると気づけない。ここは値そのもの (ビット列) を
+/// 固定する。位置ごとの計算の分かれ目 (`u8` をまとめて比べる計算、1 位置ずつの計算、マスクつき、
+/// `u16`) をすべて通す。
+#[test]
+fn integer_pixel_scores_and_tie_order_are_fixed() {
+    let gray = |v: &[u8]| {
+        Image::from_fn_u8(v.len() as u32, 1, Layout::Gray, |x, _, _| v[x as usize]).unwrap()
+    };
+    // どの組も、差が 0 (x=0)、最大の差が 1/4 強 (x=1)、差が 0 (x=2) の 3 つの位置を持つ
+    let rgb = Image::from_fn_u8(4, 1, Layout::Rgb, |x, _, c| {
+        if x % 2 == 0 { 0 } else { [10, 64, 20][c] }
+    })
+    .unwrap();
+    let masked = gray(&[0, 64, 0, 64, 7]);
+    let wide = gray(&[0, 64, 0, 64, 0, 64, 0]);
+    let cases: [(&str, Image, Image, MaskMode, f64); 5] = [
+        // テンプレートが 4 画素以下の `u8`: 検出も全位置のスコアも、まとめて比べる計算を通る
+        (
+            "u8",
+            gray(&[0, 64, 0, 64]),
+            gray(&[0, 64]),
+            MaskMode::Alpha,
+            1.0 - 64.0 / 255.0,
+        ),
+        // 5 画素以上: 検出は 1 位置ずつの計算を通る
+        (
+            "u8 wide",
+            wide.clone(),
+            wide.crop(Rect::new(0, 0, 5, 1)).unwrap().copy(),
+            MaskMode::Alpha,
+            1.0 - 64.0 / 255.0,
+        ),
+        // 画素の中の最大の要素の差 (10・64・20 の 64) で決まる
+        (
+            "u8 rgb",
+            rgb.clone(),
+            rgb.crop(Rect::new(0, 0, 2, 1)).unwrap().copy(),
+            MaskMode::Alpha,
+            1.0 - 64.0 / 255.0,
+        ),
+        // マスクで除いた画素 (テンプレートの 200) は差に入らない
+        (
+            "u8 masked",
+            masked,
+            gray(&[0, 64, 200]),
+            MaskMode::Image(gray(&[1, 1, 0])),
+            1.0 - 64.0 / 255.0,
+        ),
+        (
+            "u16",
+            gray_u16(&[0, 16448, 0, 16448]),
+            gray_u16(&[0, 16448]),
+            MaskMode::Alpha,
+            1.0 - 16448.0 / 65535.0,
+        ),
+    ];
+    // 式の値そのもの (丸めの向きまで含めて固定する)
+    assert_eq!((1.0 - 64.0 / 255.0f64).to_bits(), 0x3fe7_f7f7_f7f7_f7f8);
+    assert_eq!(((1.0 - 64.0 / 255.0f64) as f32).to_bits(), 0x3f3f_bfc0);
+    assert_eq!(
+        (1.0 - 16448.0 / 65535.0f64).to_bits(),
+        0x3fe7_f7f7_f7f7_f7f8
+    );
+    let one = 1.0f64.to_bits();
+    for (name, img, t, mask, low) in &cases {
+        for path in [Path::Reference, Path::Direct, Path::Auto, Path::Pruned] {
+            let o = MatchOptions {
+                metric: Metric::Pixel,
+                threshold: Threshold::Off,
+                mask: mask.clone(),
+                max_overlap: 1.0,
+                path,
+                ..MatchOptions::default()
+            };
+            let map = score_map(img, t, &o).unwrap();
+            assert_eq!(map.row_f32(0), [1.0, *low as f32, 1.0], "{name} {path:?}");
+            // 同点の x=0 と x=2 は左から。しきい値なしなので全位置が並ぶ
+            assert_eq!(
+                hits(&find_all(img, t, &o).unwrap()),
+                [(0, 0, one, 0), (2, 0, one, 0), (1, 0, low.to_bits(), 0)],
+                "{name} {path:?}"
+            );
+            assert_eq!(
+                hits(&find(img, t, &o).unwrap().into_iter().collect::<Vec<_>>()),
+                [(0, 0, one, 0)],
+                "{name} {path:?}"
+            );
+            // しきい値はスコアと比べる (ちょうどの値は検出、それより上は外れる)
+            let xs = |threshold: f64| -> Vec<u32> {
+                let o = MatchOptions {
+                    threshold: Threshold::Value(threshold),
+                    ..o.clone()
+                };
+                find_all(img, t, &o).unwrap().iter().map(|m| m.x).collect()
+            };
+            assert_eq!(xs(*low), [0, 2, 1], "{name} {path:?}");
+            assert_eq!(xs(low.next_up()), [0, 2], "{name} {path:?}");
+        }
+    }
+}
+
 #[test]
 fn u16_and_f32_match_reference() {
     let mut rng = Rng(77);
