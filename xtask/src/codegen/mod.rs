@@ -74,7 +74,7 @@ pub fn generate(root: &Path) -> Result<Vec<File>, String> {
         },
         File {
             path: "crates/miwake-cli/src/generated/options.rs",
-            content: rustfmt(root, &cli.options_rs()?)?,
+            content: rustfmt(root, &cli.options_rs())?,
         },
         File {
             path: "docs/reference/cli.md",
