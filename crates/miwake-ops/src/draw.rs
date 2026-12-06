@@ -171,4 +171,90 @@ mod tests {
             draw_rect(&img, Rect::new(100, 200, 700, 500), &[1.0, 0.0, 0.5], 9).unwrap()
         });
     }
+
+    /// チャネルごと (メモリ上の順) の色 `[0.25, 1, 0, 0.5]` と、それを書いた 1 画素。
+    fn frame_color(format: PixelFormat) -> (Vec<f64>, Vec<u8>) {
+        let n = format.channels();
+        let px = match format.sample {
+            SampleType::U8 => [64u8, 255, 0, 128][..n].to_vec(),
+            SampleType::U16 => [16384u16, 65535, 0, 32768][..n]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            SampleType::F32 => [0.25f32, 1.0, 0.0, 0.5][..n]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+        };
+        ([0.25, 1.0, 0.0, 0.5][..n].to_vec(), px)
+    }
+
+    /// `draw_rect` の結果を画素ごとに確かめる。矩形の中で、どれかの辺から `thickness` 画素以内の
+    /// 画素だけが色に置き換わり、ほかは入力のまま。
+    fn assert_frame(out: &Image, img: &Image, rect: Rect, thickness: u32, px: &[u8], what: &str) {
+        assert_eq!((out.width(), out.height()), (img.width(), img.height()));
+        assert_eq!(out.format(), img.format(), "{what}");
+        let t = thickness as u64;
+        let (x0, y0) = (rect.x as u64, rect.y as u64);
+        let (x1, y1) = (x0 + rect.width as u64, y0 + rect.height as u64);
+        for row in 0..img.height() {
+            for col in 0..img.width() {
+                let (x, y) = (col as u64, row as u64);
+                let inside = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                let on_frame =
+                    inside && (x - x0 < t || x1 - 1 - x < t || y - y0 < t || y1 - 1 - y < t);
+                let want = if on_frame {
+                    px
+                } else {
+                    testutil::pixel_at(img, col, row)
+                };
+                assert_eq!(
+                    testutil::pixel_at(out, col, row),
+                    want,
+                    "{what} at ({col}, {row})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frames_replace_exact_pixels_on_every_format() {
+        let frames = [
+            (Rect::new(2, 1, 8, 6), 2),
+            (Rect::new(0, 0, 13, 9), 1),
+            // 右下にはみ出す矩形、塗りつぶしになる太さ、画像の外の矩形
+            (Rect::new(9, 5, 20, 20), 3),
+            (Rect::new(3, 3, 5, 4), 9),
+            (Rect::new(40, 40, 3, 3), 1),
+            (Rect::new(u32::MAX - 2, 1, u32::MAX, u32::MAX), u32::MAX),
+        ];
+        for format in testutil::all_formats() {
+            let img = testutil::noise(13, 9, format, 51);
+            let (color, px) = frame_color(format);
+            for src in [img.clone(), testutil::strided(&img)] {
+                for (rect, thickness) in frames {
+                    let out = draw_rect(&src, rect, &color, thickness).unwrap();
+                    let what = format!("{format:?} {rect} thickness {thickness}");
+                    assert_frame(&out, &img, rect, thickness, &px, &what);
+                }
+            }
+        }
+        // 行の束をいくつもまたぐ大きさ (400x500 は直列、600x500 は並列)
+        for (w, h) in [(400, 500), (600, 500)] {
+            for format in [
+                PixelFormat::new(SampleType::U8, Layout::Bgr),
+                PixelFormat::new(SampleType::U16, Layout::Rgba),
+                PixelFormat::new(SampleType::F32, Layout::GrayA),
+            ] {
+                let img = testutil::noise(w, h, format, 52);
+                let (color, px) = frame_color(format);
+                let rect = Rect::new(37, 101, 300, 350);
+                let run = || draw_rect(&img, rect, &color, 60).unwrap();
+                let one = testutil::with_threads(1, run);
+                let eight = testutil::with_threads(8, run);
+                assert!(one.same_pixels(&eight));
+                assert_frame(&one, &img, rect, 60, &px, &format!("{w}x{h} {format:?}"));
+            }
+        }
+    }
 }

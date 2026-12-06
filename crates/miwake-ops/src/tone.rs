@@ -619,6 +619,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::NamedChannels;
     use crate::testutil::{self, bytes, noise_u8, values_f32, values_u16};
 
     fn ramp() -> Image {
@@ -1212,6 +1213,157 @@ mod tests {
         testutil::assert_thread_invariant(|| normalize(&img, Channels::All).unwrap());
         let u = testutil::noise_u16(1000, 1000, Layout::Gray, 10);
         testutil::assert_thread_invariant(|| gamma(&u, 2.2, Channels::Color).unwrap());
+    }
+
+    /// 操作を、チャネルの指定 1 つについて引数ごとに当てた結果の列を作る関数。
+    type ChannelOp<'a> = dyn Fn(&Image, Channels) -> Vec<Result<Image>> + 'a;
+
+    /// 画像 `inputs` のそれぞれに、チャネルの指定 `channels` ごとに `op` を当てた結果のダイジェスト
+    /// ([`testutil::digest_results`])。
+    fn digest_per_channel(inputs: &[Image], channels: &[Channels], op: &ChannelOp<'_>) -> u64 {
+        testutil::digest_results(inputs, |img| {
+            channels.iter().flat_map(|&ch| op(img, ch)).collect()
+        })
+    }
+
+    /// どの画素も同じ値の画像。色は 0.8、アルファは 0.4 で、乗算済みの印を付けると色がアルファを
+    /// 超える (引き伸ばさないときに、入力をそのまま返すことが結果に出る)。
+    fn uniform(format: PixelFormat) -> Image {
+        let alpha = format.layout.alpha_index();
+        let v = |c: usize| if Some(c) == alpha { 0.4 } else { 0.8 };
+        let layout = format.layout;
+        match format.sample {
+            SampleType::U8 => {
+                Image::from_fn_u8(5, 3, layout, |_, _, c| u8::from_unit(v(c))).unwrap()
+            }
+            SampleType::U16 => testutil::from_fn_u16(5, 3, layout, |_, _, c| u16::from_unit(v(c))),
+            SampleType::F32 => testutil::from_fn_f32(5, 3, layout, |_, _, c| v(c) as f32),
+        }
+    }
+
+    /// すべての形式と乗算済みの印の有無で、端の値を混ぜた画像と一様な画像、その切り出したビューに
+    /// 当てた結果 (画素、形式、ICC、エラーの種別と文) を、チャネルの指定 (エラーになる組を含む) と
+    /// 引数 (エラーになるものを含む) の組ごとに固定する。行の束をいくつもまたぐ大きさは、色の
+    /// チャネルについて、1 スレッドと 8 スレッドで同じことも確かめる。
+    #[test]
+    fn results_are_pinned_on_every_format() {
+        let mut small = testutil::every_kind_of_image(9, 7, 91);
+        for format in testutil::all_formats() {
+            small.push(uniform(format));
+            small.push(uniform(format).with_premultiplied(true));
+        }
+        // 300x400 は直列で 2 束、600x500 は並列
+        let large = [
+            (300, 400, SampleType::U8, Layout::Rgba, true),
+            (600, 500, SampleType::U16, Layout::Gray, false),
+            (600, 500, SampleType::F32, Layout::Bgra, true),
+        ]
+        .map(|(w, h, sample, layout, premultiplied)| {
+            testutil::noise_with_edges(w, h, PixelFormat::new(sample, layout), 92)
+                .with_premultiplied(premultiplied)
+        });
+        let channels = [
+            Channels::Color,
+            Channels::All,
+            Channels::Alpha,
+            Channels::Named(NamedChannels::R | NamedChannels::B),
+            Channels::Named(NamedChannels::Y),
+            Channels::Mask(0b10),
+        ];
+        let levels_params = [
+            Levels {
+                black: 0.1,
+                white: 0.8,
+                gamma: 1.7,
+                out_black: 0.05,
+                out_white: 0.9,
+            },
+            Levels {
+                out_black: 1.0,
+                out_white: 0.0,
+                ..Levels::default()
+            },
+            Levels {
+                black: 0.2,
+                white: 0.2,
+                ..Levels::default()
+            },
+        ];
+        let curve_points: [&[(f64, f64)]; 3] = [
+            &[(0.0, 0.1), (0.3, 0.5), (1.0, 0.9)],
+            &[(0.0, 1.0), (1.0, 0.0)],
+            &[(0.5, 0.5)],
+        ];
+        let tables: [&[f64]; 3] = [&[1.0, 0.0, 1.0], &[0.2, 0.9, 0.4, 0.7, 0.1], &[0.5]];
+        let table_u8: [u8; 256] = std::array::from_fn(|i| testutil::hash(i as u32, 0, 0, 93) as u8);
+        let ops: [(&str, &ChannelOp<'_>); 12] = [
+            ("levels", &|img, ch| {
+                levels_params.iter().map(|p| levels(img, p, ch)).collect()
+            }),
+            ("gamma", &|img, ch| {
+                [2.2, 1.0, 0.45, 0.0].map(|g| gamma(img, g, ch)).into()
+            }),
+            ("brightness_contrast", &|img, ch| {
+                [
+                    (0.1, 0.3),
+                    (-0.2, -0.5),
+                    (0.25, 0.0),
+                    (0.0, 1.0),
+                    (1.5, 0.0),
+                ]
+                .map(|(b, c)| brightness_contrast(img, b, c, ch))
+                .into()
+            }),
+            ("curves", &|img, ch| {
+                curve_points.map(|pts| curves(img, pts, ch)).into()
+            }),
+            ("auto_level", &|img, ch| vec![auto_level(img, ch)]),
+            ("contrast_stretch", &|img, ch| {
+                [(0.1, 0.2), (0.6, 0.5)]
+                    .map(|(b, w)| contrast_stretch(img, b, w, ch))
+                    .into()
+            }),
+            ("normalize", &|img, ch| vec![normalize(img, ch)]),
+            ("invert", &|img, ch| vec![invert(img, ch)]),
+            ("threshold", &|img, ch| {
+                [0.5, f64::NAN].map(|v| threshold(img, v, ch)).into()
+            }),
+            ("posterize", &|img, ch| {
+                [4, 2, 1].map(|l| posterize(img, l, ch)).into()
+            }),
+            ("lut", &|img, ch| tables.map(|t| lut(img, t, ch)).into()),
+            ("lut_u8", &|img, ch| vec![lut_u8(img, &table_u8, ch)]),
+        ];
+        let got: Vec<(&str, u64)> = ops
+            .iter()
+            .map(|&(name, op)| {
+                let color = [Channels::Color];
+                let one = testutil::with_threads(1, || digest_per_channel(&large, &color, op));
+                let eight = testutil::with_threads(8, || digest_per_channel(&large, &color, op));
+                assert_eq!(one, eight, "{name} differs between 1 and 8 threads");
+                let mut d = testutil::Digest::new();
+                d.count(digest_per_channel(&small, &channels, op));
+                d.count(one);
+                (name, d.finish())
+            })
+            .collect();
+        testutil::assert_digests(
+            &got,
+            &[
+                ("levels", 0x55F1EC48566A0E27),
+                ("gamma", 0x5CAD6E069834C856),
+                ("brightness_contrast", 0x178385DD3B7BC143),
+                ("curves", 0x031D32E9F7B130C3),
+                ("auto_level", 0xD557613546AC6581),
+                ("contrast_stretch", 0x887429051EA76297),
+                ("normalize", 0x251BAA3EB21F64CD),
+                ("invert", 0x53FA71E40A7600BE),
+                ("threshold", 0xFBF05F0EC3BD17AB),
+                ("posterize", 0x1AFF1E45BD7EB244),
+                ("lut", 0x601210393E3088DB),
+                ("lut_u8", 0x2317BE0039A9BBEC),
+            ],
+        );
     }
 
     proptest! {

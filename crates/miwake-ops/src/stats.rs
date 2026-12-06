@@ -488,4 +488,151 @@ mod tests {
         let eight = testutil::with_threads(8, || stats(&f).unwrap());
         assert_eq!(one, eight);
     }
+
+    /// 桁 (1e-3 から 3e7) と符号の違う値。所々に、数えない NaN を混ぜる。
+    fn mixed(x: u32, y: u32, c: usize) -> f32 {
+        let h = testutil::hash(x, y, c as u32, 111);
+        if h.is_multiple_of(53) {
+            return f32::NAN;
+        }
+        let scale = [1e-3, 0.37, 12.5, 4096.0, 1.5e6, 3.0e7][(h % 6) as usize];
+        let v = (scale * (1.0 + ((h >> 8) % 1000) as f64 / 1000.0)) as f32;
+        if h & 0x80 != 0 { -v } else { v }
+    }
+
+    /// 行を詰めた順に 1 つの和へ足した、チャネル `c` の平均 (束に分けない計算)。
+    fn plain_mean(img: &Image, c: usize) -> f64 {
+        let (mut sum, mut count) = (0.0f64, 0u64);
+        for y in 0..img.height() {
+            for v in img.row_f32(y).iter().skip(c).step_by(img.channels()) {
+                if !v.is_nan() {
+                    sum += *v as f64;
+                    count += 1;
+                }
+            }
+        }
+        sum / count as f64
+    }
+
+    /// 束の境目をまたぐ大きさの、桁と符号の違う値を混ぜた `f32` の画像で、平均と標準偏差のビットを
+    /// 固定する。どちらも束の切り方と足す順で末尾のビットが変わるので、束は画像の大きさだけで決め、
+    /// 束の中は行・画素・チャネルの順、束の部分和は束の順に足す。
+    #[test]
+    fn float_means_and_deviations_are_pinned_across_bands() {
+        // チャネルごとの (平均, 標準偏差) のビット
+        type Bits = [(u64, u64); 2];
+        // 300x500 は直列で 3 束 (218 行ずつ)、700x400 は並列で 5 束 (93 行ずつ)、70000x4 は並列で
+        // 1 行ずつの束 (65536 / 幅 が 0 になる)
+        const WANT: [((u32, u32), Bits); 3] = [
+            (
+                (300, 500),
+                [
+                    (0x40E1_F756_32AD_CEC8, 0x4171_D999_F35C_8F45),
+                    (0x40DC_B2F2_DE53_D46D, 0x4171_EC10_95D1_7900),
+                ],
+            ),
+            (
+                (700, 400),
+                [
+                    (0x40BE_A7E8_9CFC_24D7, 0x4171_D74A_7784_FDB0),
+                    (0x40D2_839C_0036_524F, 0x4171_E60D_52BE_2DAD),
+                ],
+            ),
+            (
+                (70_000, 4),
+                [
+                    (0xC0CC_109F_2BCD_1061, 0x4171_E08B_8AF0_2050),
+                    (0xC0E0_98A0_869D_D1FD, 0x4171_DED3_01E1_09A5),
+                ],
+            ),
+        ];
+        let mut order_matters = false;
+        for ((w, h), want) in WANT {
+            let img = testutil::from_fn_f32(w, h, Layout::GrayA, mixed);
+            let bits = |s: Vec<ChannelStats>| -> Vec<(u64, u64)> {
+                s.iter()
+                    .map(|c| (c.mean.to_bits(), c.stddev.to_bits()))
+                    .collect()
+            };
+            let one = bits(testutil::with_threads(1, || stats(&img).unwrap()));
+            let eight = bits(testutil::with_threads(8, || stats(&img).unwrap()));
+            assert_eq!(one, eight, "{w}x{h}");
+            assert_eq!(one, want, "{w}x{h}");
+            order_matters |= (0..2).any(|c| plain_mean(&img, c).to_bits() != want[c].0);
+        }
+        // 足す順を 1 つの和にすると、どこかで末尾のビットが変わる (この試験が順の違いを見分けられる)
+        assert!(order_matters);
+    }
+
+    /// すべての形式で、端の値 (`f32` は ±∞ と NaN を含む) を混ぜた画像とその切り出したビューの
+    /// ヒストグラム (ビンの数と度数、エラーの文) と統計 (5 つの値のビット) を固定する。行の束を
+    /// いくつもまたぐ大きさは、1 スレッドと 8 スレッドで同じことも確かめる。
+    #[test]
+    fn histograms_and_stats_are_pinned_on_every_format() {
+        let small = testutil::every_kind_of_image(9, 7, 101);
+        // 300x400 は直列で 2 束、600x500 は並列
+        let large = [
+            (300, 400, SampleType::U8, Layout::Rgb),
+            (600, 500, SampleType::U16, Layout::GrayA),
+            (600, 500, SampleType::F32, Layout::Rgba),
+        ]
+        .map(|(w, h, sample, layout)| {
+            testutil::noise_with_edges(w, h, PixelFormat::new(sample, layout), 102)
+        });
+        let histograms = |img: &Image| {
+            let mut d = testutil::Digest::new();
+            for bins in [1, 3, 256, 1000, 65536, 0, MAX_BINS + 1] {
+                match histogram(img, bins) {
+                    Ok(h) => {
+                        d.count(h.bins as u64);
+                        for k in h.counts.iter().flatten() {
+                            d.count(*k);
+                        }
+                    }
+                    Err(e) => d.text(&format!("{:?}: {e}", e.kind())),
+                }
+            }
+            d.finish()
+        };
+        let channel_stats = |img: &Image| {
+            let mut d = testutil::Digest::new();
+            for s in stats(img).unwrap() {
+                for v in [s.min, s.max, s.mean, s.stddev, s.median] {
+                    d.float(v);
+                }
+            }
+            d.finish()
+        };
+        // 1 枚の画像の結果のダイジェストを作る関数
+        type Measure = dyn Fn(&Image) -> u64;
+        let digest = |inputs: &[Image], f: &Measure| {
+            let mut d = testutil::Digest::new();
+            for img in inputs {
+                let packed = f(img);
+                assert_eq!(packed, f(&testutil::strided(img)));
+                d.count(packed);
+            }
+            d.finish()
+        };
+        let ops: [(&str, &Measure); 2] = [("histogram", &histograms), ("stats", &channel_stats)];
+        let got: Vec<(&str, u64)> = ops
+            .iter()
+            .map(|&(name, f)| {
+                let one = testutil::with_threads(1, || digest(&large, f));
+                let eight = testutil::with_threads(8, || digest(&large, f));
+                assert_eq!(one, eight, "{name} differs between 1 and 8 threads");
+                let mut d = testutil::Digest::new();
+                d.count(digest(&small, f));
+                d.count(one);
+                (name, d.finish())
+            })
+            .collect();
+        testutil::assert_digests(
+            &got,
+            &[
+                ("histogram", 0xD835D6EF8A590BA9),
+                ("stats", 0x886D19F157A14E4D),
+            ],
+        );
+    }
 }

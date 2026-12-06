@@ -542,6 +542,81 @@ mod tests {
         }
     }
 
+    /// 基準の番号 (幅 `w` の行を詰めた並び) から、番号の順に成分の外接矩形・画素の数・重心を数える。
+    fn reference_components(labels: &[u32], w: u32) -> Vec<Component> {
+        let count = labels.iter().copied().max().unwrap_or(0) as usize;
+        // (x0, y0, x1, y1, 画素の数, x の和, y の和)
+        let mut acc = vec![(u32::MAX, u32::MAX, 0, 0, 0u64, 0u128, 0u128); count];
+        for (i, &label) in labels.iter().enumerate() {
+            if label == 0 {
+                continue;
+            }
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let a = &mut acc[label as usize - 1];
+            a.0 = a.0.min(x);
+            a.1 = a.1.min(y);
+            a.2 = a.2.max(x);
+            a.3 = a.3.max(y);
+            a.4 += 1;
+            a.5 += x as u128;
+            a.6 += y as u128;
+        }
+        acc.into_iter()
+            .map(|(x0, y0, x1, y1, pixels, sum_x, sum_y)| Component {
+                bounds: Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1),
+                pixels,
+                // 画素の中心の平均。座標の和を整数で取ってから割り、0.5 を足す
+                centroid: (
+                    sum_x as f64 / pixels as f64 + 0.5,
+                    sum_y as f64 / pixels as f64 + 0.5,
+                ),
+            })
+            .collect()
+    }
+
+    /// 番号の画像と成分の一覧 (番号の順、外接矩形、画素の数、重心のビット) が、幅優先の塗りつぶしの
+    /// 答えから数えたものと一致する。前景の割合の違う乱数のマスクと、併合の多い形 (市松模様、
+    /// 最後の行でつながる櫛、斜めの線) を、詰めた画像と切り出したビューで試す。
+    #[test]
+    fn components_match_a_flood_fill_measure() {
+        let mut masks: Vec<Image> = [8u32, 35, 50, 62, 90]
+            .iter()
+            .enumerate()
+            .map(|(i, &density)| {
+                let (seed, i) = (300 + i as u32, i as u32);
+                Image::from_fn_u8(61 + 13 * i, 37 + 7 * i, Layout::Gray, |x, y, _| {
+                    if hash(x, y, 0, seed) % 100 < density {
+                        1 + (hash(x, y, 1, seed) % 255) as u8
+                    } else {
+                        0
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        // `on` が真の画素を前景にした `w`x`h` のマスク
+        let shape = |w: u32, h: u32, on: fn(u32, u32) -> bool| {
+            Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| if on(x, y) { 255 } else { 0 }).unwrap()
+        };
+        masks.push(shape(23, 17, |x, y| (x + y) % 2 == 0));
+        masks.push(shape(31, 12, |x, y| x % 2 == 0 || y == 11));
+        masks.push(shape(20, 20, |x, y| {
+            x + y == 19 || x + y == 25 || (x == 0 && y > 10)
+        }));
+        for m in &masks {
+            for connectivity in [Connectivity::Four, Connectivity::Eight] {
+                let want = reference(m, connectivity);
+                let components = reference_components(&want, m.width());
+                for src in [m.clone(), testutil::strided(m)] {
+                    let l = connected_components(&src, connectivity).unwrap();
+                    let what = format!("{}x{} {connectivity:?}", m.width(), m.height());
+                    assert_eq!(l.as_slice(), want, "{what}");
+                    assert_eq!(l.components(), components, "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn other_formats_are_rejected_and_names_parse() {
         for format in [

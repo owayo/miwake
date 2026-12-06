@@ -529,6 +529,179 @@ mod tests {
         }
     }
 
+    /// 余白の位置 `i` (画像の座標) に写す入力の位置を、式を使わずに端から 1 歩ずつ歩いて求める。
+    fn walk(i: i64, len: u32, mode: PadMode) -> Option<u32> {
+        let n = len as i64;
+        if (0..n).contains(&i) {
+            return Some(i as u32);
+        }
+        match mode {
+            PadMode::Constant => None,
+            PadMode::Edge => Some(if i < 0 { 0 } else { len - 1 }),
+            PadMode::Reflect => {
+                // 近い方の端から外へ出た歩数だけ、端で向きを変えながら中を歩く
+                let (mut pos, mut dir, steps) = if i < 0 {
+                    (0, 1, -i)
+                } else {
+                    (n - 1, -1, i - (n - 1))
+                };
+                for _ in 0..steps {
+                    if !(0..n).contains(&(pos + dir)) {
+                        dir = -dir;
+                    }
+                    if (0..n).contains(&(pos + dir)) {
+                        pos += dir;
+                    }
+                }
+                Some(pos as u32)
+            }
+        }
+    }
+
+    /// `fill = [0.25]` を書いた 1 画素 (色は 4 分の 1、アルファは最大)。
+    fn quarter_pixel(format: PixelFormat) -> Vec<u8> {
+        let alpha = format.layout.alpha_index();
+        (0..format.channels())
+            .flat_map(|c| {
+                let opaque = Some(c) == alpha;
+                match format.sample {
+                    SampleType::U8 => vec![if opaque { 255 } else { 64 }],
+                    SampleType::U16 => (if opaque { 65535u16 } else { 16384 })
+                        .to_ne_bytes()
+                        .to_vec(),
+                    SampleType::F32 => (if opaque { 1.0f32 } else { 0.25 }).to_ne_bytes().to_vec(),
+                }
+            })
+            .collect()
+    }
+
+    /// `pad` の結果を、画素ごとに歩いて求めた入力の位置と比べる。
+    fn assert_padded(out: &Image, img: &Image, pads: [u32; 4], mode: PadMode, what: &str) {
+        let [left, top, right, bottom] = pads;
+        let (w, h) = (img.width(), img.height());
+        assert_eq!(
+            (out.width(), out.height()),
+            (w + left + right, h + top + bottom),
+            "{what}"
+        );
+        assert_eq!(out.format(), img.format(), "{what}");
+        let fill = quarter_pixel(img.format());
+        let xs: Vec<Option<u32>> = (0..out.width() as i64)
+            .map(|x| walk(x - left as i64, w, mode))
+            .collect();
+        for y in 0..out.height() {
+            let sy = walk(y as i64 - top as i64, h, mode);
+            for x in 0..out.width() {
+                let want = match (xs[x as usize], sy) {
+                    (Some(sx), Some(sy)) => testutil::pixel_at(img, sx, sy),
+                    _ => &fill[..],
+                };
+                assert_eq!(testutil::pixel_at(out, x, y), want, "{what} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn pad_matches_a_walked_reference_on_every_format() {
+        const MODES: [PadMode; 3] = [PadMode::Constant, PadMode::Edge, PadMode::Reflect];
+        for format in testutil::all_formats() {
+            let img = testutil::noise(7, 5, format, 31);
+            for src in [img.clone(), testutil::strided(&img)] {
+                for mode in MODES {
+                    // 画像より大きい余白 (負の座標と、幅・高さを超える座標) と、片側だけの余白
+                    for pads in [[4, 9, 11, 3], [0, 0, 2, 1], [0, 6, 0, 0], [15, 0, 0, 0]] {
+                        let [left, top, right, bottom] = pads;
+                        let out = pad(&src, left, top, right, bottom, mode, &[0.25]).unwrap();
+                        let what = format!("{format:?} {mode:?} {pads:?}");
+                        assert_padded(&out, &img, pads, mode, &what);
+                    }
+                }
+            }
+        }
+        // 出力が行の束をいくつもまたぐ大きさ (310x689 は直列、610x789 は並列)
+        for (w, h) in [(300, 400), (600, 500)] {
+            for format in [
+                PixelFormat::new(SampleType::U8, Layout::Rgb),
+                PixelFormat::new(SampleType::U16, Layout::Bgr),
+                PixelFormat::new(SampleType::F32, Layout::Rgba),
+            ] {
+                let img = testutil::noise(w, h, format, 32);
+                for mode in MODES {
+                    let run = || pad(&img, 3, 130, 7, 159, mode, &[0.25]).unwrap();
+                    let one = testutil::with_threads(1, run);
+                    let eight = testutil::with_threads(8, run);
+                    assert!(one.same_pixels(&eight));
+                    let what = format!("{w}x{h} {format:?} {mode:?}");
+                    assert_padded(&one, &img, [3, 130, 7, 159], mode, &what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flips_and_rotations_match_a_per_pixel_reference_on_every_format() {
+        let check = |src: &Image, img: &Image, what: &str| {
+            let (w, h) = (img.width(), img.height());
+            let named = |op: &str| format!("{op} {what}");
+            testutil::assert_pixels_from(
+                &flip_vertical(src),
+                img,
+                (w, h),
+                |x, y| (x, h - 1 - y),
+                &named("flip_vertical"),
+            );
+            testutil::assert_pixels_from(
+                &flip_horizontal(src),
+                img,
+                (w, h),
+                |x, y| (w - 1 - x, y),
+                &named("flip_horizontal"),
+            );
+            testutil::assert_pixels_from(
+                &rotate90(src, 2),
+                img,
+                (w, h),
+                |x, y| (w - 1 - x, h - 1 - y),
+                &named("rotate 180"),
+            );
+            // 時計回りは out[y][x] = in[h - 1 - x][y]、反時計回りは out[y][x] = in[x][w - 1 - y]
+            testutil::assert_pixels_from(
+                &rotate90(src, 1),
+                img,
+                (h, w),
+                |x, y| (y, h - 1 - x),
+                &named("rotate 90"),
+            );
+            testutil::assert_pixels_from(
+                &rotate90(src, 3),
+                img,
+                (h, w),
+                |x, y| (w - 1 - y, x),
+                &named("rotate 270"),
+            );
+        };
+        for format in testutil::all_formats() {
+            let img = testutil::noise(11, 6, format, 41);
+            check(&img, &img, &format!("{format:?}"));
+            check(&testutil::strided(&img), &img, &format!("{format:?} view"));
+        }
+        // 行の束をいくつもまたぐ大きさ (400x500 は直列、600x500 は並列)
+        for (w, h) in [(400, 500), (600, 500)] {
+            for format in [
+                PixelFormat::new(SampleType::U8, Layout::GrayA),
+                PixelFormat::new(SampleType::U16, Layout::Rgb),
+                PixelFormat::new(SampleType::F32, Layout::Bgra),
+            ] {
+                let img = testutil::noise(w, h, format, 42);
+                for threads in [1, 8] {
+                    testutil::with_threads(threads, || {
+                        check(&img, &img, &format!("{w}x{h} {format:?} {threads} threads"));
+                    });
+                }
+            }
+        }
+    }
+
     #[test]
     fn pad_u16_and_f32() {
         let img =

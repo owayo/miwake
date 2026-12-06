@@ -1831,6 +1831,55 @@ mod tests {
         assert_eq!(r.icc_profile(), Some(&[4u8][..]));
     }
 
+    /// 最近傍の結果を、画素ごとに `floor((i + 0.5) × 入力 / 出力)` の位置の入力の画素と比べる。
+    fn assert_nearest(out: &Image, img: &Image, (w, h): (u32, u32), what: &str) {
+        let (sw, sh) = (img.width() as u64, img.height() as u64);
+        let pick = |i: u32, src: u64, dst: u32| {
+            ((2 * i as u64 + 1) * src / (2 * dst as u64)).min(src - 1) as u32
+        };
+        testutil::assert_pixels_from(
+            out,
+            img,
+            (w, h),
+            |x, y| (pick(x, sw, w), pick(y, sh, h)),
+            what,
+        );
+    }
+
+    #[test]
+    fn nearest_matches_a_per_pixel_reference_on_every_format() {
+        for format in testutil::all_formats() {
+            let img = testutil::noise(23, 17, format, 61);
+            for src in [img.clone(), testutil::strided(&img)] {
+                // 縮小、拡大、片方の軸だけ、1 画素
+                for size in [(7, 5), (60, 40), (23, 50), (9, 17), (50, 3), (1, 1)] {
+                    let out = resize_exact(&src, size.0, size.1, Filter::Nearest).unwrap();
+                    assert_nearest(&out, &img, size, &format!("{format:?} -> {size:?}"));
+                }
+            }
+        }
+        // 行の束をいくつもまたぐ出力。入力か出力のどちらかが大きければ並列にする
+        for (from, to) in [
+            ((61, 47), (400, 500)),
+            ((61, 47), (600, 500)),
+            ((700, 400), (300, 450)),
+            ((700, 400), (9, 7)),
+        ] {
+            for format in [
+                PixelFormat::new(SampleType::U8, Layout::Rgb),
+                PixelFormat::new(SampleType::U16, Layout::Bgra),
+                PixelFormat::new(SampleType::F32, Layout::Rgb),
+            ] {
+                let img = testutil::noise(from.0, from.1, format, 62);
+                let run = || resize_exact(&img, to.0, to.1, Filter::Nearest).unwrap();
+                let one = testutil::with_threads(1, run);
+                let eight = testutil::with_threads(8, run);
+                assert!(one.same_pixels(&eight));
+                assert_nearest(&one, &img, to, &format!("{format:?} {from:?} -> {to:?}"));
+            }
+        }
+    }
+
     #[test]
     fn parse_names() {
         assert_eq!(Fit::parse("Cover").unwrap(), Fit::Cover);

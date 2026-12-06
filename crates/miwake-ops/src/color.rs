@@ -845,6 +845,77 @@ mod tests {
         testutil::assert_thread_invariant(|| to_layout(&img, Layout::Rgb).unwrap());
     }
 
+    /// 操作ごとの結果の列を作る関数。
+    type Op = dyn Fn(&Image) -> Vec<Result<Image>>;
+
+    /// すべての形式と乗算済みの印の有無で、端の値 (透明、負、NaN のアルファを含む) を混ぜた画像と
+    /// その切り出したビューに当てた結果 (画素、形式、ICC、エラー) を固定する。行の束をいくつも
+    /// またぐ大きさは、1 スレッドと 8 スレッドで同じことも確かめる。
+    #[test]
+    fn results_are_pinned_on_every_format() {
+        let small = testutil::every_kind_of_image(9, 7, 81);
+        // 300x400 は直列で 2 束、600x500 は並列
+        let large = [
+            (300, 400, SampleType::U8, Layout::Rgba, true),
+            (600, 500, SampleType::U16, Layout::Bgra, false),
+            (600, 500, SampleType::F32, Layout::GrayA, true),
+        ]
+        .map(|(w, h, sample, layout, premultiplied)| {
+            testutil::noise_with_edges(w, h, PixelFormat::new(sample, layout), 82)
+                .with_premultiplied(premultiplied)
+        });
+        let ops: [(&str, &Op); 7] = [
+            ("gray", &|img| {
+                [GrayWeights::Bt601, GrayWeights::Bt709, GrayWeights::Average]
+                    .map(|w| gray(img, w))
+                    .into()
+            }),
+            ("to_layout", &|img| {
+                Layout::ALL.map(|l| to_layout(img, l)).into()
+            }),
+            ("premultiply", &|img| vec![premultiply(img)]),
+            ("unpremultiply", &|img| vec![unpremultiply(img)]),
+            ("depth", &|img| {
+                [SampleType::U8, SampleType::U16, SampleType::F32]
+                    .map(|s| depth(img, s))
+                    .into()
+            }),
+            // 範囲外の番号も含む
+            ("channel", &|img| {
+                (0..=img.channels()).map(|i| channel(img, i)).collect()
+            }),
+            ("split_merge", &|img| {
+                let planes = split(img);
+                let merged = merge(&planes, img.layout());
+                planes.into_iter().map(Ok).chain([merged]).collect()
+            }),
+        ];
+        let got: Vec<(&str, u64)> = ops
+            .iter()
+            .map(|&(name, op)| {
+                let one = testutil::with_threads(1, || testutil::digest_results(&large, op));
+                let eight = testutil::with_threads(8, || testutil::digest_results(&large, op));
+                assert_eq!(one, eight, "{name} differs between 1 and 8 threads");
+                let mut d = testutil::Digest::new();
+                d.count(testutil::digest_results(&small, op));
+                d.count(one);
+                (name, d.finish())
+            })
+            .collect();
+        testutil::assert_digests(
+            &got,
+            &[
+                ("gray", 0x008BA7234E487FF3),
+                ("to_layout", 0x914ED294F3CBCF2E),
+                ("premultiply", 0xAE58F659E40486BD),
+                ("unpremultiply", 0xB9B9C0908E62DFB0),
+                ("depth", 0xD81685405A3E0F92),
+                ("channel", 0xB973A14CABD24CBA),
+                ("split_merge", 0xA992B88647A54B11),
+            ],
+        );
+    }
+
     proptest! {
         #[test]
         fn layout_round_trips(seed in any::<u32>(), from in 0usize..6, to in 0usize..6) {
