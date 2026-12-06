@@ -254,23 +254,14 @@ impl Engine {
             normalized: None,
         };
         let mask = self.decode_mask(options);
-        let read = self.read_line(
+        self.read_line(
             &line.inputs,
             &candidate,
             preparation.height,
             options,
             mask.as_deref(),
             true,
-        )?;
-        Ok(LineTrace {
-            outputs: read.outputs,
-            decodes: read.decodes,
-            vote: read.vote,
-            voted: read.voted,
-            spaces: read.spaces,
-            small_kana: read.small_kana,
-            line: read.line,
-        })
+        )
     }
 
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
@@ -316,6 +307,8 @@ impl Engine {
     }
 
     /// 行の入力をモデルで読み、復号し、票・空白・小書きの仮名・辞書の順に仕上げる。
+    ///
+    /// モデルの出力 (`outputs`) は、`record` のときだけ残す (行ごとに最大で数十 MB ある)。
     fn read_line(
         &self,
         inputs: &[Tensor],
@@ -324,7 +317,7 @@ impl Engine {
         options: &Options,
         mask: Option<&[bool]>,
         record: bool,
-    ) -> Result<LineRead> {
+    ) -> Result<LineTrace> {
         let run = run_options(&options.execution);
         let decode_options = DecodeOptions {
             mask,
@@ -401,7 +394,7 @@ impl Engine {
             confidence: voted.confidence,
             ruby: candidate.ruby.clone(),
         };
-        Ok(LineRead {
+        Ok(LineTrace {
             outputs,
             decodes,
             vote,
@@ -429,18 +422,6 @@ fn run_options(execution: &Execution) -> RunOptions {
         execution: execution.clone(),
         ..RunOptions::default()
     }
-}
-
-/// 1 行の認識の途中の値。
-struct LineRead {
-    /// モデルの出力 (記録するときだけ)。
-    outputs: Vec<Tensor>,
-    decodes: Vec<DecodeTrace>,
-    vote: Option<Vote>,
-    voted: Decoded,
-    spaces: Spaces,
-    small_kana: SmallKana,
-    line: TextLine,
 }
 
 /// ページの前処理とレイアウト。
