@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use miwake::prelude::*;
 use miwake::{
-    ChannelStats, ErrorKind, Histogram, ImageBuf, MaskMode, Match, MatchOptions, Matcher, Metric,
-    PixelFormat, Template, Threshold,
+    ChannelStats, Histogram, ImageBuf, MaskMode, Match, MatchOptions, Matcher, Metric, PixelFormat,
+    Template, Threshold,
 };
 use serde_json::{Map, Value, json};
 
@@ -547,21 +547,6 @@ fn run(case: &Value) -> miwake::Result<Value> {
     }
 }
 
-/// エラーの種類の名前 (snake_case)。
-fn kind_name(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::InvalidArgument => "invalid_argument",
-        ErrorKind::UnsupportedFormat => "unsupported_format",
-        ErrorKind::Decode => "decode",
-        ErrorKind::Encode => "encode",
-        ErrorKind::LimitExceeded => "limit_exceeded",
-        ErrorKind::Io => "io",
-        ErrorKind::TimeLimit => "time_limit",
-        ErrorKind::Cancelled => "cancelled",
-        ErrorKind::Internal => "internal",
-    }
-}
-
 /// ケースの結果 (期待値の形)。miwake のエラーは `{"error": 種類}`。
 fn outcome(case: &Value) -> Value {
     let what = format!("case {}", name(case));
@@ -572,7 +557,7 @@ fn outcome(case: &Value) -> Value {
     );
     match run(case) {
         Ok(v) => v,
-        Err(e) => json!({"error": kind_name(e.kind())}),
+        Err(e) => json!({"error": e.kind().name()}),
     }
 }
 

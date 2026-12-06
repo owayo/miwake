@@ -48,21 +48,6 @@ pub(crate) fn usage_error(subcommand: &str, kind: ClapKind, message: impl Displa
     Failure::Usage(sub.error(kind, message))
 }
 
-/// ライブラリのエラーの種類の名前。
-pub(crate) fn kind_name(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::InvalidArgument => "invalid_argument",
-        ErrorKind::UnsupportedFormat => "unsupported_format",
-        ErrorKind::Decode => "decode",
-        ErrorKind::Encode => "encode",
-        ErrorKind::LimitExceeded => "limit_exceeded",
-        ErrorKind::Io => "io",
-        ErrorKind::TimeLimit => "time_limit",
-        ErrorKind::Cancelled => "cancelled",
-        ErrorKind::Internal => "internal",
-    }
-}
-
 /// clap がコマンドラインを受け付けなかったときの報告。`--help` と `--version` は標準出力に
 /// 書いて成功で終わる。
 pub(crate) fn clap_error(e: &clap::Error, json: bool) -> ExitCode {
@@ -119,10 +104,11 @@ pub(crate) fn panicked(payload: &(dyn Any + Send), json: bool) -> ExitCode {
         format!("panicked: {what}")
     });
     let message = format!("{what}; this is a bug in miwake");
+    let kind = ErrorKind::Internal.name();
     if json {
-        write_err(&json_error("internal", None, &message));
+        write_err(&json_error(kind, None, &message));
     } else {
-        write_err(&format!("error[internal]: {message}\n"));
+        write_err(&format!("error[{kind}]: {message}\n"));
     }
     ExitCode::from(ERROR)
 }
@@ -133,7 +119,7 @@ pub(crate) fn file_error(e: &Error, path: &Path, json: bool) {
     if json {
         error(e, Some(&path.to_string_lossy()), true);
     } else {
-        let kind = kind_name(e.kind());
+        let kind = e.kind().name();
         write_err(&format!(
             "error[{kind}]: {}: {e}\n",
             crate::input::input_name(path)
@@ -160,7 +146,7 @@ fn usage(e: &clap::Error, json: bool) {
 
 /// ライブラリのエラー。
 fn error(e: &Error, path: Option<&str>, json: bool) {
-    let kind = kind_name(e.kind());
+    let kind = e.kind().name();
     if json {
         write_err(&json_error(kind, path, &e.to_string()));
     } else {

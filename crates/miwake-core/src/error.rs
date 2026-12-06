@@ -60,6 +60,26 @@ pub enum ErrorKind {
     Internal,
 }
 
+impl ErrorKind {
+    /// 名前 (`invalid_argument` / `unsupported_format` / `decode` / `encode` / `limit_exceeded` /
+    /// `io` / `time_limit` / `cancelled` / `internal`)。
+    ///
+    /// コマンドのエラーの表示と、言語の間の適合試験の期待値に現れる。
+    pub const fn name(self) -> &'static str {
+        match self {
+            ErrorKind::InvalidArgument => "invalid_argument",
+            ErrorKind::UnsupportedFormat => "unsupported_format",
+            ErrorKind::Decode => "decode",
+            ErrorKind::Encode => "encode",
+            ErrorKind::LimitExceeded => "limit_exceeded",
+            ErrorKind::Io => "io",
+            ErrorKind::TimeLimit => "time_limit",
+            ErrorKind::Cancelled => "cancelled",
+            ErrorKind::Internal => "internal",
+        }
+    }
+}
+
 impl Error {
     /// エラーの種類を返す。
     pub fn kind(&self) -> ErrorKind {
