@@ -6,7 +6,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::error::ErrorKind as ClapKind;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use miwake::codec::ImageInfo;
 use miwake::{Error, Result};
@@ -52,13 +51,7 @@ struct InfoJson<'a> {
 /// 実行する。
 pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, Failure> {
     let files: Vec<&PathBuf> = m.get_many("files").expect("clap requires it").collect();
-    if input::stdin_twice(files.iter().map(|p| p.as_path())) {
-        return Err(report::usage_error(
-            "info",
-            ClapKind::ArgumentConflict,
-            "only one input can be - (standard input)",
-        ));
-    }
+    input::only_one_stdin("info", files.iter().map(|p| p.as_path()))?;
 
     let mut failed = false;
     let mut found: Vec<(String, ImageInfo)> = Vec::new();

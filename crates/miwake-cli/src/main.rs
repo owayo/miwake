@@ -1,5 +1,5 @@
 //! コマンド `miwake`。画像の変換 (`convert`)、テンプレートの探索 (`find`)、画像ファイルの情報
-//! (`info`)。
+//! (`info`)、画像の文字の認識 (`recognize`)。
 //!
 //! 使い方は `docs/reference/cli.md` にある。`convert` の操作のオプションと `find` の設定は、
 //! `cargo xtask codegen` が操作の宣言から生成した表 (`generated/options.rs`) から作る。
@@ -72,8 +72,7 @@ fn run(args: Vec<OsString>, json: bool) -> ExitCode {
         Err(e) => return report::clap_error(&e, json),
     };
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
-    let json = sub.get_flag("json")
-        || (name == "recognize" && sub.get_one::<String>("format").is_some_and(|f| f == "json"));
+    let json = sub.get_flag("json") || (name == "recognize" && recognize::wants_json(sub));
     let result = match name {
         "convert" => convert::run(sub, json),
         "find" => find::run(sub, json),

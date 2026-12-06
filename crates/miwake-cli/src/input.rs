@@ -3,6 +3,7 @@
 use std::io::Read as _;
 use std::path::Path;
 
+use clap::error::ErrorKind as ClapKind;
 use miwake::matching::MaskMode;
 use miwake::{Error, Image, Result};
 
@@ -68,9 +69,20 @@ pub(crate) fn mask(v: &Val) -> Result<MaskMode> {
     }
 }
 
-/// 標準入力を 2 度以上読もうとしているか。
-pub(crate) fn stdin_twice<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
-    paths.into_iter().filter(|p| is_std(p)).count() > 1
+/// 入力のパスのうち 2 つ以上が標準入力 (`-`) なら、コマンドラインの誤り (clap の
+/// `ArgumentConflict`) にする。入出力の前に、入力のパスだけを渡して呼ぶ (出力の `-` は標準出力)。
+pub(crate) fn only_one_stdin<'a>(
+    subcommand: &str,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> std::result::Result<(), Failure> {
+    if paths.into_iter().filter(|p| is_std(p)).count() > 1 {
+        return Err(crate::report::usage_error(
+            subcommand,
+            ClapKind::ArgumentConflict,
+            "only one input can be - (standard input)",
+        ));
+    }
+    Ok(())
 }
 
 /// 書き出す。`-` なら標準出力。エラーには出力の名前を添える。
@@ -85,11 +97,32 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::result::Result<(), Failur
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::ExitCode;
 
     use clap::error::ErrorKind as ClapKind;
 
     use crate::report::Failure;
+
+    /// 標準入力に数えるのは `-` だけ。誤りには、渡したサブコマンドの使い方を添える。
+    #[test]
+    fn only_a_dash_is_standard_input() {
+        let check = |names: &[&str]| super::only_one_stdin("info", names.iter().map(Path::new));
+        assert!(check(&[]).is_ok());
+        assert!(check(&["-", "a.png", "./-", "--"]).is_ok());
+        match check(&["a.png", "-", "-"]) {
+            Err(Failure::Usage(e)) => {
+                assert_eq!(e.kind(), ClapKind::ArgumentConflict);
+                assert_eq!(
+                    e.render().to_string(),
+                    "error: only one input can be - (standard input)\n\n\
+                     Usage: miwake info [OPTIONS] <FILE>...\n\n\
+                     For more information, try '--help'.\n"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 
     /// コマンドラインを読んで、convert か find を実行する。
     fn run(args: &[&str]) -> Result<ExitCode, Failure> {

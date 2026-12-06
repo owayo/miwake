@@ -303,18 +303,16 @@ impl OpOption {
     }
 
     /// 値を読む。param ごとの値 (省略したものは `None`) を返す。`text` が [`NO_VALUE`] なら
-    /// 値を書かなかった回 (`--gray`) で、どの param も既定値。
+    /// 値を書かなかった回 (`--gray`) で、どの param も既定値。誤りは、空の値と空の項目、前の
+    /// 項目から順に項目ごと、必須の param の順に調べ、最初の 1 つを返す。
     pub(crate) fn parse(&self, text: &str) -> Result<Vec<Option<Val>>, String> {
         let items: Vec<&str> = if text == NO_VALUE {
             Vec::new()
         } else if text.trim().is_empty() {
             return Err(self.empty_value());
         } else {
-            text.split(',').map(str::trim).collect()
+            split_items(text)?
         };
-        if let Some(i) = items.iter().position(|s| s.is_empty()) {
-            return Err(format!("item {} is empty", i + 1));
-        }
         let mut values: Vec<Option<Val>> = vec![None; self.params.len()];
         let mut slot = 0;
         let mut named = false;
@@ -326,31 +324,7 @@ impl OpOption {
             let rest = &rest[..rest.iter().take_while(|s| !s.contains('=')).count()];
             if let Some((name, first)) = item.split_once('=') {
                 named = true;
-                let name = name.trim();
-                let Some(p) = self.params.iter().position(|p| p.name == name) else {
-                    let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
-                    return Err(if self.params.is_empty() {
-                        format!(
-                            "unknown parameter `{name}` (--{} takes no value)",
-                            self.long
-                        )
-                    } else {
-                        format!(
-                            "unknown parameter `{name}` (expected one of {})",
-                            names.join(", ")
-                        )
-                    });
-                };
-                if values[p].is_some() {
-                    return Err(format!("`{name}` is given twice"));
-                }
-                let first = first.trim();
-                if first.is_empty() {
-                    return Err(format!("`{name}` has no value"));
-                }
-                let (val, used) = read(&self.params[p], first, rest)?;
-                values[p] = Some(val);
-                i += 1 + used;
+                i += 1 + self.read_named(name, first, rest, &mut values)?;
                 continue;
             }
             if named {
@@ -374,29 +348,84 @@ impl OpOption {
                     i += 1 + used;
                 }
                 Some(&Slot::Joined(ps, sep)) => {
-                    let parts: Vec<&str> = item.split(sep).collect();
-                    if parts.len() != ps.len() {
-                        let meta: Vec<String> = ps
-                            .iter()
-                            .map(|&p| self.params[p].name.to_ascii_uppercase())
-                            .collect();
-                        return Err(format!(
-                            "`{item}` is not {}; a part can be left empty, but `{sep}` cannot",
-                            meta.join(&sep.to_string())
-                        ));
-                    }
-                    for (&p, part) in ps.iter().zip(parts) {
-                        let part = part.trim();
-                        if !part.is_empty() {
-                            values[p] = Some(scalar(&self.params[p], part)?);
-                        }
-                    }
+                    self.read_joined(item, ps, sep, &mut values)?;
                     i += 1;
                 }
             }
             slot += 1;
         }
-        for (p, v) in self.params.iter().zip(&values) {
+        self.check_required(&values)?;
+        Ok(values)
+    }
+
+    /// 名前つきの項目 `name=first` を読み、`values` に入れる。名前と値は前後の空白を除いて
+    /// 読む。矩形と列は続く項目 `rest` も取るので、使った続く項目の数を返す。
+    fn read_named(
+        &self,
+        name: &str,
+        first: &str,
+        rest: &[&str],
+        values: &mut [Option<Val>],
+    ) -> Result<usize, String> {
+        let name = name.trim();
+        let Some(p) = self.params.iter().position(|p| p.name == name) else {
+            return Err(if self.params.is_empty() {
+                format!(
+                    "unknown parameter `{name}` (--{} takes no value)",
+                    self.long
+                )
+            } else {
+                let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
+                format!(
+                    "unknown parameter `{name}` (expected one of {})",
+                    names.join(", ")
+                )
+            });
+        };
+        if values[p].is_some() {
+            return Err(format!("`{name}` is given twice"));
+        }
+        let first = first.trim();
+        if first.is_empty() {
+            return Err(format!("`{name}` has no value"));
+        }
+        let (val, used) = read(&self.params[p], first, rest)?;
+        values[p] = Some(val);
+        Ok(used)
+    }
+
+    /// 文字 `sep` でつないだ 1 項目 (resize の `320x240`) を、param の組 `params` に読む。
+    /// 空の部分は省略のまま残す。
+    fn read_joined(
+        &self,
+        item: &str,
+        params: &[usize],
+        sep: char,
+        values: &mut [Option<Val>],
+    ) -> Result<(), String> {
+        let parts: Vec<&str> = item.split(sep).collect();
+        if parts.len() != params.len() {
+            let meta: Vec<String> = params
+                .iter()
+                .map(|&p| self.params[p].name.to_ascii_uppercase())
+                .collect();
+            return Err(format!(
+                "`{item}` is not {}; a part can be left empty, but `{sep}` cannot",
+                meta.join(&sep.to_string())
+            ));
+        }
+        for (&p, part) in params.iter().zip(parts) {
+            let part = part.trim();
+            if !part.is_empty() {
+                values[p] = Some(scalar(&self.params[p], part)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// 必須の param がすべてあるか。無ければ、宣言の順で最初のものを示す。
+    fn check_required(&self, values: &[Option<Val>]) -> Result<(), String> {
+        for (p, v) in self.params.iter().zip(values) {
             if p.required && v.is_none() {
                 return Err(format!(
                     "`{}` is missing (the items are {})",
@@ -404,8 +433,18 @@ impl OpOption {
                 ));
             }
         }
-        Ok(values)
+        Ok(())
     }
+}
+
+/// 値を `,` で項目に分け、項目の前後の空白を除く。空の項目があれば、その番号 (1 から) を
+/// 示す誤りにする。
+fn split_items(text: &str) -> Result<Vec<&str>, String> {
+    let items: Vec<&str> = text.split(',').map(str::trim).collect();
+    if let Some(i) = items.iter().position(|s| s.is_empty()) {
+        return Err(format!("item {} is empty", i + 1));
+    }
+    Ok(items)
 }
 
 impl Setting {
@@ -428,10 +467,7 @@ impl Setting {
         let p = &self.param;
         match p.ty {
             Ty::Rect | Ty::F64List | Ty::Points => {
-                let items: Vec<&str> = text.split(',').map(str::trim).collect();
-                if let Some(i) = items.iter().position(|s| s.is_empty()) {
-                    return Err(format!("item {} is empty", i + 1));
-                }
+                let items = split_items(text)?;
                 let (val, used) = read(p, items[0], &items[1..])?;
                 if used + 1 != items.len() {
                     return Err(format!("too many items for `{}`", p.name));

@@ -91,17 +91,12 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
     let input_path: &PathBuf = m.get_one("input").expect("clap requires it");
     let output: &PathBuf = m.get_one("output").expect("clap requires it");
     let pipelines = m.get_many::<PathBuf>("pipeline").into_iter().flatten();
-    if input::stdin_twice(
+    input::only_one_stdin(
+        "convert",
         std::iter::once(input_path)
             .chain(pipelines)
             .map(PathBuf::as_path),
-    ) {
-        return Err(report::usage_error(
-            "convert",
-            ClapKind::ArgumentConflict,
-            "only one input can be - (standard input)",
-        ));
-    }
+    )?;
     let (format, encode) = options::save(m)?;
     let format = output_format(output, format, json)?;
     // 値の誤りは、画像を読む前に見つける

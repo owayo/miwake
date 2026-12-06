@@ -6,7 +6,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::error::ErrorKind as ClapKind;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use miwake::ImageExt as _;
 use miwake::matching::Match;
@@ -78,13 +77,7 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> Result<ExitCode, Failure> {
     let template_path: &PathBuf = m.get_one("template").expect("clap requires it");
     let mask_path = setting(m, "mask").and_then(input::mask_path);
     let inputs = [image_path.as_path(), template_path.as_path()];
-    if input::stdin_twice(inputs.into_iter().chain(mask_path)) {
-        return Err(report::usage_error(
-            "find",
-            ClapKind::ArgumentConflict,
-            "only one input can be - (standard input)",
-        ));
-    }
+    input::only_one_stdin("find", inputs.into_iter().chain(mask_path))?;
 
     let image = input::image(image_path)?;
     let template = input::image(template_path)?;

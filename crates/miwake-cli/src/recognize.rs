@@ -60,6 +60,13 @@ pub(crate) fn command() -> Command {
         )
 }
 
+/// `--format json` で、結果とエラーを JSON で書くように指定したか。clap がコマンドラインを
+/// 読めた後の値で決める。
+pub(crate) fn wants_json(args: &ArgMatches) -> bool {
+    args.get_one::<String>("format")
+        .is_some_and(|format| format == "json")
+}
+
 pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Failure> {
     let mut opts = Options {
         mode: Mode::parse(args.get_one::<String>("mode").expect("default"))?,
@@ -85,4 +92,26 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
         report::print(&format!("{}\n", page.full_text()))?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--format json` だけを見る (`--json` は main が見る)。
+    #[test]
+    fn json_by_format() {
+        let wants = |args: &[&str]| {
+            let line = [&["miwake", "recognize", "in.png"][..], args].concat();
+            let m = crate::command()
+                .try_get_matches_from(line)
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            wants_json(m.subcommand_matches("recognize").unwrap())
+        };
+        assert!(wants(&["--format", "json"]));
+        assert!(wants(&["--format=json"]));
+        assert!(!wants(&["--format", "text"]));
+        assert!(!wants(&[]));
+        assert!(!wants(&["--json"]));
+    }
 }
