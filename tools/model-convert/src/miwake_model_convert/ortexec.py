@@ -170,6 +170,20 @@ def session(model: onnx.ModelProto | bytes) -> ort.InferenceSession:
     return ort.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
 
 
+def session_for(graph: Graph, width: int) -> ort.InferenceSession:
+    """幅を決めた `.mwk` のグラフのセッションを作る。
+
+    Args:
+        graph: `.mwk` のグラフ。
+        width: 幅 (記号の値)。
+
+    Returns:
+        セッション。
+
+    """
+    return session(to_onnx(graph, [width]))
+
+
 def run(sess: ort.InferenceSession, x: np.ndarray) -> np.ndarray:
     """1 入力 1 出力のモデルを実行する。
 

@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from miwake_model_convert.graph import Graph
+
 f32 = np.float32
 
 
@@ -33,6 +35,15 @@ class Tolerance:
 
         """
         return f32(self.abs) + f32(self.rel) * abs(f32(expected))
+
+    def to_json(self) -> dict[str, float]:
+        """Meta の表現にする。
+
+        Returns:
+            `{"abs", "rel"}`。
+
+        """
+        return {"abs": self.abs, "rel": self.rel}
 
 
 def lcg_input(seed: int, shape: list[int]) -> np.ndarray:
@@ -57,6 +68,35 @@ def lcg_input(seed: int, shape: list[int]) -> np.ndarray:
         state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
         out[i] = np.float32((state >> 8) / 16777216.0 * 2.0 - 1.0)
     return out.reshape(shape)
+
+
+def input_for(graph: Graph, seed: int, width: int) -> np.ndarray:
+    """幅を決めたグラフの入力の形で、検証用の入力を作る。
+
+    Args:
+        graph: `.mwk` のグラフ。
+        seed: 乱数の種 (32 bit)。
+        width: 幅 (記号の値)。
+
+    Returns:
+        float32 の配列。
+
+    """
+    return lcg_input(seed, graph.shapes([width])[graph.input])
+
+
+def argmax_changes(original: np.ndarray, converted: np.ndarray) -> np.ndarray:
+    """2 つの `[1, T, C]` の出力で、1 位のクラスが違うフレームの位置を返す。
+
+    Args:
+        original: 元の ONNX の出力。
+        converted: 変換したグラフの出力。
+
+    Returns:
+        フレームの番号 (小さい順)。
+
+    """
+    return np.flatnonzero(np.argmax(original[0], -1) != np.argmax(converted[0], -1))
 
 
 def top2(row: np.ndarray) -> list[tuple[int, float]]:

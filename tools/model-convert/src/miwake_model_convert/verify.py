@@ -68,8 +68,8 @@ def verify(
 
     for rec in meta["golden"]["records"]:
         width = rec["width"]
-        sess = ortexec.session(ortexec.to_onnx(graph, [width]))
-        x = golden.lcg_input(rec["seed"], graph.shapes([width])[graph.input])
+        sess = ortexec.session_for(graph, width)
+        x = golden.input_for(graph, rec["seed"], width)
         y = ortexec.run(sess, x)
         res = golden.check(rec, y, tol)
         status = "ok" if res.mismatches == 0 else "NG"
@@ -80,7 +80,7 @@ def verify(
         ok &= res.mismatches == 0
         if original is not None:
             y0 = ortexec.run(original, x)
-            changed = int(np.count_nonzero(np.argmax(y0[0], -1) != np.argmax(y[0], -1)))
+            changed = golden.argmax_changes(y0, y).size
             diff = float(np.max(np.abs(y0 - y)))
             status = "ok" if changed == 0 else "NG"
             log(

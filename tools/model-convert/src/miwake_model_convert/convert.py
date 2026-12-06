@@ -63,7 +63,7 @@ class Options:
             "probe_widths": self.probe_widths,
             "golden_widths": self.golden_widths,
             "seed": self.seed,
-            "tolerance": {"abs": self.tolerance.abs, "rel": self.tolerance.rel},
+            "tolerance": self.tolerance.to_json(),
             "golden_reference": f"onnxruntime {ort.__version__} "
             "CPUExecutionProvider, graph optimizations disabled, 1 thread",
         }
@@ -87,8 +87,6 @@ def _golden(
     graph: Graph,
     original: ort.InferenceSession,
     options: Options,
-    channels: int,
-    height: int,
     log: Callable[[str], None],
 ) -> list[dict[str, Any]]:
     """Golden を記録し、元の ONNX と argmax が一致することを確かめる。
@@ -97,8 +95,6 @@ def _golden(
         graph: 変換したグラフ。
         original: 元の ONNX のセッション。
         options: オプション。
-        channels: 入力のチャネル数。
-        height: 入力の高さ。
         log: 経過を書く関数。
 
     Returns:
@@ -113,17 +109,18 @@ def _golden(
     for width in options.golden_widths:
         if not graph.symbols[0].accepts(width):
             raise ConversionError(f"golden width {width} is not accepted by the model")
-        sess = ortexec.session(ortexec.to_onnx(graph, [width]))
+        # 種を変えて試すあいだ、同じ幅のセッションを使い回す
+        sess = ortexec.session_for(graph, width)
         for k in range(options.seed_tries):
             seed = (options.seed + k) & 0xFFFFFFFF
-            x = golden.lcg_input(seed, [1, channels, height, width])
+            x = golden.input_for(graph, seed, width)
             y = ortexec.run(sess, x)
             rec = golden.record(seed, width, y, options.tolerance)
             if rec is None:
                 continue
             # 変換の確認: 元の ONNX (float32 の重み) と順位が変わらないこと
             y0 = ortexec.run(original, x)
-            changed = np.flatnonzero(np.argmax(y0[0], -1) != np.argmax(y[0], -1))
+            changed = golden.argmax_changes(y0, y)
             if changed.size:
                 raise ConversionError(
                     f"width {width} seed {seed}: the converted model changes the "
@@ -229,9 +226,7 @@ def convert(
         )
 
     original = ortexec.session(model)
-    records = _golden(
-        graph, original, options, onnx_graph.channels, onnx_graph.height, log
-    )
+    records = _golden(graph, original, options, log)
 
     graph_part, payload = mwk.graph_meta(graph)
     meta: dict[str, Any] = {
@@ -251,10 +246,7 @@ def convert(
             "classes": charset.labels,
         },
         "golden": {
-            "tolerance": {
-                "abs": options.tolerance.abs,
-                "rel": options.tolerance.rel,
-            },
+            "tolerance": options.tolerance.to_json(),
             "records": records,
         },
         "provenance": {
