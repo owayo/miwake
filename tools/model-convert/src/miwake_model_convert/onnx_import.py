@@ -699,6 +699,312 @@ class Imported:
     layernorms: int = 0
 
 
+class _Builder:
+    """生きているノードを順に `.mwk` の演算にし、値とテンソルに番号を付ける。
+
+    番号は初めて現れた順に付ける。値は、グラフの入力が 0 で、あとは足したノードの
+    出力の順。テンソルは、ノードの入力として初めて参照した順 (`ref`)。
+    """
+
+    def __init__(
+        self,
+        graph: OnnxGraph,
+        probes: Probes,
+        shapes: dict[str, list[Dim]],
+        relus: set[str],
+        dtype: str,
+        width: Symbol,
+    ) -> None:
+        """グラフの入力の値だけがある状態から始める。
+
+        Args:
+            graph: 融合を済ませたグラフ。
+            probes: 幅ごとの実測値。
+            shapes: 形の計算に畳んだ値。
+            relus: ReLU を取り込んだ畳み込みの出力。
+            dtype: 重みを保存する型 (f16 か f32)。
+            width: 幅の記号。
+
+        """
+        self.graph = graph
+        self.probes = probes
+        self.shapes = shapes
+        self.relus = relus
+        self.dtype = dtype
+        self.storage = np.float16 if dtype == "f16" else np.float32
+        self.width = width
+        self.values: list[Value] = [
+            Value(
+                graph.input_name,
+                [
+                    Dim(const=1),
+                    Dim(const=graph.channels),
+                    Dim(const=graph.height),
+                    Dim.symbol(0),
+                ],
+            )
+        ]
+        self.value_id = {graph.input_name: 0}
+        self.tensors: list[Tensor] = []
+        self.tensor_id: dict[str, int] = {}
+        self.nodes: list[Node] = []
+
+    def ref(self, name: str) -> tuple[str, int]:
+        """入力の名前を、値かテンソルの参照にする。
+
+        定数は、初めて参照したときに保存する型にしてテンソルに足し、番号を付ける。
+
+        Args:
+            name: 値か定数の名前。
+
+        Returns:
+            `("value", 番号)` か `("tensor", 番号)`。
+
+        Raises:
+            ConversionError: 定数が浮動小数点数でないか、保存する型に収まらない。
+                または、値がまだ作られていない。
+
+        """
+        if name in self.value_id:
+            return ("value", self.value_id[name])
+        if name in self.graph.consts:
+            if name not in self.tensor_id:
+                array = self.graph.consts[name]
+                if array.dtype.kind != "f":
+                    raise ConversionError(f"constant {name!r} is not a float tensor")
+                stored = array.astype(self.storage)
+                if not np.all(np.isfinite(stored)):
+                    raise ConversionError(
+                        f"constant {name!r} does not fit in {self.dtype}; "
+                        "use --dtype f32"
+                    )
+                self.tensor_id[name] = len(self.tensors)
+                self.tensors.append(Tensor(name, stored))
+            return ("tensor", self.tensor_id[name])
+        raise ConversionError(f"value {name!r} is read before it is produced")
+
+    def rank(self, name: str) -> int:
+        """値の軸の数を返す。
+
+        Args:
+            name: 値の名前。
+
+        Returns:
+            最も狭い幅で測った値の軸の数。
+
+        """
+        return self.probes[min(self.probes)][name].ndim
+
+    def src_dims(self, node: onnx.NodeProto) -> list[Dim]:
+        """ノードの最初の入力の形を返す。
+
+        Args:
+            node: ノード。
+
+        Returns:
+            最初の入力 (足した値) の形。
+
+        """
+        # 定数だけを読むノードは畳んであるので、最初の入力は必ず値
+        return self.values[self.value_id[node.input[0]]].dims
+
+    def axis_of(self, node: onnx.NodeProto, axis: int, name: str) -> int:
+        """軸の番号を、値の軸の数で確かめて 0 以上にする。
+
+        Args:
+            node: 軸を指定したノード。
+            axis: 軸 (負なら後ろから数える)。
+            name: 軸を数える値の名前。
+
+        Returns:
+            0 以上の軸の番号。
+
+        Raises:
+            ConversionError: 軸が範囲の外。
+
+        """
+        r = self.rank(name)
+        if not -r <= axis < r:
+            raise ConversionError(f"{label(node)}: axis {axis} is out of range")
+        return axis % r
+
+    def add(self, node: onnx.NodeProto) -> None:
+        """ノードを `.mwk` の演算にして足し、出力の値に次の番号を付ける。
+
+        入力は、データとして読む入力 (`DATA_INPUTS`) を先に、重みや係数の定数を後に
+        参照する。テンソルの番号はこの順で決まる。
+
+        Args:
+            node: 出力から辿れるノード (グラフの順に渡す)。
+
+        Raises:
+            ConversionError: 扱えない演算や属性、形がある。
+
+        """
+        graph = self.graph
+        op = node.op_type
+        name = label(node)
+        if len([o for o in node.output if o]) != 1:
+            raise ConversionError(f"{name}: only single-output operators are supported")
+        params: dict[str, Any] = {}
+        inputs = [self.ref(i) for i in _data_inputs(node)]
+        if op == "Conv":
+            weight = node.input[1]
+            if weight not in graph.consts or graph.consts[weight].ndim != 4:
+                raise ConversionError(f"{name}: the weight must be a rank-4 constant")
+            # kernel_shape は省略でき、そのときは重みの形から決まる
+            kernel = [int(k) for k in graph.consts[weight].shape[2:]]
+            if list(attr(node, "kernel_shape", kernel)) != kernel:
+                raise ConversionError(f"{name}: kernel_shape does not match the weight")
+            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
+                raise ConversionError(f"{name}: dilated convolutions are not supported")
+            inputs.append(self.ref(weight))
+            if len(node.input) > 2 and node.input[2]:
+                if node.input[2] not in graph.consts:
+                    raise ConversionError(f"{name}: the bias must be a constant")
+                inputs.append(self.ref(node.input[2]))
+            params = {
+                **_window_params(node, kernel, self.src_dims(node), self.width),
+                "groups": int(attr(node, "group", 1)),
+                "activation": "relu" if node.output[0] in self.relus else "none",
+            }
+            mwk_op = "conv2d"
+        elif op in ("MaxPool", "AveragePool"):
+            # storage_order は 2 つ目の出力 (位置) にしか効かないので見ない
+            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
+                raise ConversionError(f"{name}: dilated pooling is not supported")
+            kernel = [int(k) for k in attr(node, "kernel_shape", [])]
+            params = {
+                "kernel": kernel,
+                **_window_params(node, kernel, self.src_dims(node), self.width),
+            }
+            if (
+                op == "AveragePool"
+                and attr(node, "count_include_pad", 0)
+                and any(params["pad"])
+            ):
+                raise ConversionError(f"{name}: count_include_pad=1 is not supported")
+            mwk_op = "max_pool2d" if op == "MaxPool" else "avg_pool2d"
+        elif op == "MatMul":
+            mwk_op = "matmul"
+        elif op == "LayerNormalization":
+            for slot in (1, 2):
+                if len(node.input) <= slot or node.input[slot] not in graph.consts:
+                    raise ConversionError(f"{name}: scale and bias must be constants")
+                inputs.append(self.ref(node.input[slot]))
+            params = {
+                "axis": self.axis_of(node, int(attr(node, "axis", -1)), node.input[0]),
+                "epsilon": float(np.float32(attr(node, "epsilon", 1e-5))),
+            }
+            mwk_op = "layer_norm"
+        elif op == "Softmax":
+            r = self.rank(node.input[0])
+            axis = self.axis_of(
+                node,
+                int(attr(node, "axis", 1 if graph.opset < 13 else -1)),
+                node.input[0],
+            )
+            # opset 12 までの Softmax は axis 以降を平らにして正規化するので、
+            # 最後の軸に限る
+            if graph.opset < 13 and axis != r - 1:
+                raise ConversionError(
+                    f"{name}: Softmax before opset 13 must use the last axis"
+                )
+            params = {"axis": axis}
+            mwk_op = "softmax"
+        elif op in ("Reshape", "Squeeze", "Unsqueeze"):
+            for extra in node.input[1:]:
+                if extra and extra not in graph.consts and extra not in self.shapes:
+                    raise ConversionError(
+                        f"{name}: the target shape depends on the data"
+                    )
+            mwk_op = "reshape"
+        elif op == "Transpose":
+            r = self.rank(node.input[0])
+            perm = attr(node, "perm", list(range(r - 1, -1, -1)))
+            params = {"perm": [int(p) for p in perm]}
+            mwk_op = "transpose"
+        elif op == "Concat":
+            params = {
+                "axis": self.axis_of(node, int(attr(node, "axis")), node.input[0])
+            }
+            mwk_op = "concat"
+        elif op == "Slice":
+            params = self.slice_params(node)
+            mwk_op = "slice"
+        elif op in ("Add", "Mul", "Sigmoid"):
+            mwk_op = op.lower()
+        else:
+            # DATA_INPUTS にあってここで扱わない演算 (表と変換のずれ) を通さない
+            raise ConversionError(f"{name}: operator {op} is not supported")
+        out = node.output[0]
+        self.value_id[out] = len(self.values)
+        self.values.append(Value(out, _dims_of(out, self.probes)))
+        self.nodes.append(Node(name, mwk_op, inputs, self.value_id[out], params))
+
+    def slice_params(self, node: onnx.NodeProto) -> dict[str, Any]:
+        """Slice を 1 つの軸の `[start, end)` と step にする。
+
+        端は幅ごとに正規化してから、次元の式に当てはめる。
+
+        Args:
+            node: Slice のノード。
+
+        Returns:
+            slice の params。
+
+        Raises:
+            ConversionError: 対応しない形の Slice。
+
+        """
+        graph = self.graph
+        name = label(node)
+        if graph.opset < 10:
+            raise ConversionError(f"{name}: Slice before opset 10 is not supported")
+
+        def bound(slot: int) -> list[Dim]:
+            src = node.input[slot]
+            if src in self.shapes:
+                return self.shapes[src]
+            if src in graph.consts:
+                return [Dim(const=int(v)) for v in np.ravel(graph.consts[src])]
+            raise ConversionError(f"{name}: the slice bounds depend on the data")
+
+        starts, ends = bound(1), bound(2)
+        r = self.rank(node.input[0])
+        axes = (
+            [int(v) for v in np.ravel(graph.consts[node.input[3]])]
+            if len(node.input) > 3 and node.input[3]
+            else list(range(len(starts)))
+        )
+        steps = (
+            [int(v) for v in np.ravel(graph.consts[node.input[4]])]
+            if len(node.input) > 4 and node.input[4]
+            else [1] * len(starts)
+        )
+        if not (len(axes) == len(starts) == len(ends) == len(steps) == 1):
+            raise ConversionError(f"{name}: only single-axis slices are supported")
+        if steps[0] < 1:
+            raise ConversionError(f"{name}: only positive steps are supported")
+        axis = axes[0] % r
+        begin, stop = {}, {}
+        for w in sorted(self.probes):
+            n = self.probes[w][node.input[0]].shape[axis]
+            s, e = starts[0].eval([w]), ends[0].eval([w])
+            s = min(max(s + n if s < 0 else s, 0), n)
+            e = min(max(e + n if e < 0 else e, 0), n)
+            begin[w], stop[w] = s, max(e, s)
+        start_dim, end_dim = fit_dim(begin), fit_dim(stop)
+        if start_dim is None or end_dim is None:
+            raise ConversionError(f"{name}: the slice bounds are not linear in W")
+        return {
+            "axis": axis,
+            "start": start_dim.to_json(),
+            "end": end_dim.to_json(),
+            "step": steps[0],
+        }
+
+
 def build(
     graph: OnnxGraph,
     probes: Probes,
@@ -725,230 +1031,21 @@ def build(
 
     """
     live = _live_nodes(graph, shapes)
-
-    storage = np.float16 if dtype == "f16" else np.float32
-    values: list[Value] = [
-        Value(
-            graph.input_name,
-            [
-                Dim(const=1),
-                Dim(const=graph.channels),
-                Dim(const=graph.height),
-                Dim.symbol(0),
-            ],
-        )
-    ]
-    value_id = {graph.input_name: 0}
-    tensors: list[Tensor] = []
-    tensor_id: dict[str, int] = {}
-    nodes: list[Node] = []
-
-    def ref(name: str) -> tuple[str, int]:
-        if name in value_id:
-            return ("value", value_id[name])
-        if name in graph.consts:
-            if name not in tensor_id:
-                array = graph.consts[name]
-                if array.dtype.kind != "f":
-                    raise ConversionError(f"constant {name!r} is not a float tensor")
-                stored = array.astype(storage)
-                if not np.all(np.isfinite(stored)):
-                    raise ConversionError(
-                        f"constant {name!r} does not fit in {dtype}; use --dtype f32"
-                    )
-                tensor_id[name] = len(tensors)
-                tensors.append(Tensor(name, stored))
-            return ("tensor", tensor_id[name])
-        raise ConversionError(f"value {name!r} is read before it is produced")
-
-    def rank(name: str) -> int:
-        return probes[min(probes)][name].ndim
-
-    def src_dims(node: onnx.NodeProto) -> list[Dim]:
-        # 定数だけを読むノードは畳んであるので、最初の入力は必ず値
-        return values[value_id[node.input[0]]].dims
-
-    def axis_of(node: onnx.NodeProto, axis: int, name: str) -> int:
-        r = rank(name)
-        if not -r <= axis < r:
-            raise ConversionError(f"{label(node)}: axis {axis} is out of range")
-        return axis % r
-
+    builder = _Builder(graph, probes, shapes, relus, dtype, width)
     for node in live:
-        op = node.op_type
-        name = label(node)
-        if len([o for o in node.output if o]) != 1:
-            raise ConversionError(f"{name}: only single-output operators are supported")
-        params: dict[str, Any] = {}
-        inputs = [ref(i) for i in _data_inputs(node)]
-        if op == "Conv":
-            weight = node.input[1]
-            if weight not in graph.consts or graph.consts[weight].ndim != 4:
-                raise ConversionError(f"{name}: the weight must be a rank-4 constant")
-            # kernel_shape は省略でき、そのときは重みの形から決まる
-            kernel = [int(k) for k in graph.consts[weight].shape[2:]]
-            if list(attr(node, "kernel_shape", kernel)) != kernel:
-                raise ConversionError(f"{name}: kernel_shape does not match the weight")
-            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
-                raise ConversionError(f"{name}: dilated convolutions are not supported")
-            inputs.append(ref(weight))
-            if len(node.input) > 2 and node.input[2]:
-                if node.input[2] not in graph.consts:
-                    raise ConversionError(f"{name}: the bias must be a constant")
-                inputs.append(ref(node.input[2]))
-            params = {
-                **_window_params(node, kernel, src_dims(node), width),
-                "groups": int(attr(node, "group", 1)),
-                "activation": "relu" if node.output[0] in relus else "none",
-            }
-            mwk_op = "conv2d"
-        elif op in ("MaxPool", "AveragePool"):
-            # storage_order は 2 つ目の出力 (位置) にしか効かないので見ない
-            if list(attr(node, "dilations", [1, 1])) != [1, 1]:
-                raise ConversionError(f"{name}: dilated pooling is not supported")
-            kernel = [int(k) for k in attr(node, "kernel_shape", [])]
-            params = {
-                "kernel": kernel,
-                **_window_params(node, kernel, src_dims(node), width),
-            }
-            if (
-                op == "AveragePool"
-                and attr(node, "count_include_pad", 0)
-                and any(params["pad"])
-            ):
-                raise ConversionError(f"{name}: count_include_pad=1 is not supported")
-            mwk_op = "max_pool2d" if op == "MaxPool" else "avg_pool2d"
-        elif op == "MatMul":
-            mwk_op = "matmul"
-        elif op == "LayerNormalization":
-            for slot in (1, 2):
-                if len(node.input) <= slot or node.input[slot] not in graph.consts:
-                    raise ConversionError(f"{name}: scale and bias must be constants")
-                inputs.append(ref(node.input[slot]))
-            params = {
-                "axis": axis_of(node, int(attr(node, "axis", -1)), node.input[0]),
-                "epsilon": float(np.float32(attr(node, "epsilon", 1e-5))),
-            }
-            mwk_op = "layer_norm"
-        elif op == "Softmax":
-            r = rank(node.input[0])
-            axis = axis_of(
-                node,
-                int(attr(node, "axis", 1 if graph.opset < 13 else -1)),
-                node.input[0],
-            )
-            # opset 12 までの Softmax は axis 以降を平らにして正規化するので、
-            # 最後の軸に限る
-            if graph.opset < 13 and axis != r - 1:
-                raise ConversionError(
-                    f"{name}: Softmax before opset 13 must use the last axis"
-                )
-            params = {"axis": axis}
-            mwk_op = "softmax"
-        elif op in ("Reshape", "Squeeze", "Unsqueeze"):
-            for extra in node.input[1:]:
-                if extra and extra not in graph.consts and extra not in shapes:
-                    raise ConversionError(
-                        f"{name}: the target shape depends on the data"
-                    )
-            mwk_op = "reshape"
-        elif op == "Transpose":
-            r = rank(node.input[0])
-            perm = attr(node, "perm", list(range(r - 1, -1, -1)))
-            params = {"perm": [int(p) for p in perm]}
-            mwk_op = "transpose"
-        elif op == "Concat":
-            params = {"axis": axis_of(node, int(attr(node, "axis")), node.input[0])}
-            mwk_op = "concat"
-        elif op == "Slice":
-            params = _slice_params(node, graph, probes, shapes)
-            mwk_op = "slice"
-        elif op in ("Add", "Mul", "Sigmoid"):
-            mwk_op = op.lower()
-        else:
-            raise ConversionError(f"{name}: operator {op} is not supported")
-        out = node.output[0]
-        value_id[out] = len(values)
-        values.append(Value(out, _dims_of(out, probes)))
-        nodes.append(Node(name, mwk_op, inputs, value_id[out], params))
-
-    if graph.output_name not in value_id or value_id[graph.output_name] == 0:
+        builder.add(node)
+    # 番号 0 はグラフの入力 (入力をそのまま出力にするグラフも通さない)
+    output = builder.value_id.get(graph.output_name, 0)
+    if output == 0:
         raise ConversionError("the graph output is not produced by an operator")
     return Graph(
         symbols=[width],
-        values=values,
-        tensors=tensors,
-        nodes=nodes,
+        values=builder.values,
+        tensors=builder.tensors,
+        nodes=builder.nodes,
         input=0,
-        output=value_id[graph.output_name],
+        output=output,
     )
-
-
-def _slice_params(
-    node: onnx.NodeProto, graph: OnnxGraph, probes: Probes, shapes: dict[str, list[Dim]]
-) -> dict[str, Any]:
-    """Slice を 1 つの軸の `[start, end)` と step にする。
-
-    端は幅ごとに正規化してから、次元の式に当てはめる。
-
-    Args:
-        node: Slice のノード。
-        graph: グラフ。
-        probes: 幅ごとの実測値。
-        shapes: 形の計算から決まる値の次元。
-
-    Returns:
-        slice の params。
-
-    Raises:
-        ConversionError: 対応しない形の Slice。
-
-    """
-    name = label(node)
-    if graph.opset < 10:
-        raise ConversionError(f"{name}: Slice before opset 10 is not supported")
-
-    def bound(slot: int) -> list[Dim]:
-        src = node.input[slot]
-        if src in shapes:
-            return shapes[src]
-        if src in graph.consts:
-            return [Dim(const=int(v)) for v in np.ravel(graph.consts[src])]
-        raise ConversionError(f"{name}: the slice bounds depend on the data")
-
-    starts, ends = bound(1), bound(2)
-    r = probes[min(probes)][node.input[0]].ndim
-    axes = (
-        [int(v) for v in np.ravel(graph.consts[node.input[3]])]
-        if len(node.input) > 3 and node.input[3]
-        else list(range(len(starts)))
-    )
-    steps = (
-        [int(v) for v in np.ravel(graph.consts[node.input[4]])]
-        if len(node.input) > 4 and node.input[4]
-        else [1] * len(starts)
-    )
-    if not (len(axes) == len(starts) == len(ends) == len(steps) == 1):
-        raise ConversionError(f"{name}: only single-axis slices are supported")
-    if steps[0] < 1:
-        raise ConversionError(f"{name}: only positive steps are supported")
-    axis = axes[0] % r
-    begin, stop = {}, {}
-    for w in sorted(probes):
-        n = probes[w][node.input[0]].shape[axis]
-        s, e = starts[0].eval([w]), ends[0].eval([w])
-        s = min(max(s + n if s < 0 else s, 0), n)
-        e = min(max(e + n if e < 0 else e, 0), n)
-        begin[w], stop[w] = s, max(e, s)
-    start_dim, end_dim = fit_dim(begin), fit_dim(stop)
-    if start_dim is None or end_dim is None:
-        raise ConversionError(f"{name}: the slice bounds are not linear in W")
-    return {
-        "axis": axis,
-        "start": start_dim.to_json(),
-        "end": end_dim.to_json(),
-        "step": steps[0],
-    }
 
 
 def import_onnx(
