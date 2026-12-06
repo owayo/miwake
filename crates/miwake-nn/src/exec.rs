@@ -2,13 +2,13 @@
 
 use std::time::{Duration, Instant};
 
-use miwake_core::{Error, Execution, Result};
+use miwake_core::{Error, Execution, Parallelism, Result};
 
 use crate::graph::{Graph, Node, Ref, Weights, elements};
 use crate::kernels::conv::{self, ConvArgs};
-use crate::kernels::{Kernel, elementwise, gemm, layout, norm, pool};
+use crate::kernels::{Kernel, elementwise, gemm, layout, norm, pool, widen};
 use crate::meta::Dim;
-use crate::op::Op;
+use crate::op::{Binary, Conv2d, Op};
 use crate::tensor::Tensor;
 
 /// ノードごとの実行時間 ([`crate::Model::run_profiled`])。
@@ -44,9 +44,16 @@ pub(crate) fn run(
     for (i, node) in graph.nodes.iter().enumerate() {
         execution.check()?;
         let started = timings.is_some().then(Instant::now);
-        let out = step(
-            graph, i, node, &mut regs, &shapes, &symbols, execution, kernel,
-        )?;
+        let step = Step {
+            graph,
+            index: i,
+            node,
+            shapes: &shapes,
+            symbols: &symbols,
+            execution,
+            kernel,
+        };
+        let out = step.run(&mut regs)?;
         regs[node.output] = Some(out);
         for &v in &graph.frees[i] {
             regs[v] = None;
@@ -113,248 +120,349 @@ fn bind(graph: &Graph, shape: &[usize]) -> Result<Vec<i64>> {
         .collect()
 }
 
+/// このノードの間だけ `f32` に広げた定数 (テンソルの番号と値)。
 type Expanded = [(usize, Vec<f32>)];
 
-fn data<'a>(
+/// 1 つのノードの実行。グラフと、実行の条件 (値の形、記号の値、中断、経路) を借りる。
+struct Step<'a> {
     graph: &'a Graph,
-    regs: &'a Registers,
-    expanded: &'a Expanded,
-    r: Ref,
-) -> Result<&'a [f32]> {
-    match r {
-        Ref::Value(v) => regs[v]
-            .as_deref()
-            .ok_or_else(|| Error::internal(format!("value {v} is not available"))),
-        Ref::Tensor(t) => match &graph.tensors[t].data {
-            Weights::Float(v) => Ok(v),
-            Weights::Half(_) => expanded
-                .iter()
-                .find(|(id, _)| *id == t)
-                .map(|(_, v)| v.as_slice())
-                .ok_or_else(|| Error::internal("missing expanded constant")),
-        },
+    /// ノードの番号 (実行の順)。
+    index: usize,
+    node: &'a Node,
+    /// 値ごとの形。
+    shapes: &'a [Vec<usize>],
+    symbols: &'a [i64],
+    execution: &'a Execution,
+    kernel: Kernel,
+}
+
+impl<'a> Step<'a> {
+    /// ノードを実行し、出力の値を返す。
+    fn run(&self, regs: &mut Registers) -> Result<Vec<f32>> {
+        let packed = self.packed_rhs();
+        let expanded = self.widen_constants(packed.is_some());
+        let expanded = expanded.as_slice();
+        let out_shape = self.out_shape();
+        match &self.node.op {
+            // 入力の領域をそのまま使える演算
+            Op::Reshape => self.take_or_copy(0, regs, expanded),
+            Op::Sigmoid => {
+                let mut buf = self.take_or_copy(0, regs, expanded)?;
+                elementwise::sigmoid(&mut buf, self.parallelism());
+                Ok(buf)
+            }
+            Op::Binary(op) => self.binary(*op, regs, expanded),
+            // 出力を確保する演算
+            Op::Conv2d(p) => self.conv2d(p, regs, expanded),
+            Op::MatMul => self.matmul(packed, regs, expanded),
+            Op::Pool2d(kind, p) => {
+                let mut out = self.output();
+                let (x, xs) = self.arg(regs, expanded, 0)?;
+                pool::pool2d(
+                    *kind,
+                    x,
+                    rank4(xs)?,
+                    p,
+                    &mut out,
+                    rank4(out_shape)?,
+                    self.execution,
+                    self.kernel,
+                )?;
+                Ok(out)
+            }
+            Op::LayerNorm { axis, epsilon } => {
+                let mut out = self.output();
+                let (x, xs) = self.arg(regs, expanded, 0)?;
+                let inner: usize = xs[*axis..].iter().product();
+                let (gamma, _) = self.arg(regs, expanded, 1)?;
+                let (beta, _) = self.arg(regs, expanded, 2)?;
+                norm::layer_norm(
+                    x,
+                    inner,
+                    *epsilon,
+                    gamma,
+                    beta,
+                    &mut out,
+                    self.execution,
+                    self.kernel,
+                )?;
+                Ok(out)
+            }
+            Op::Softmax { axis } => {
+                let mut out = self.output();
+                let (x, xs) = self.arg(regs, expanded, 0)?;
+                let inner: usize = xs[axis + 1..].iter().product();
+                norm::softmax(x, xs[*axis], inner, &mut out, self.execution, self.kernel)?;
+                Ok(out)
+            }
+            Op::Transpose { perm } => {
+                let mut out = self.output();
+                let (x, xs) = self.arg(regs, expanded, 0)?;
+                layout::transpose(x, xs, perm, &mut out, out_shape, self.parallelism());
+                Ok(out)
+            }
+            Op::Concat { axis } => {
+                let mut out = self.output();
+                let parts = (0..self.node.inputs.len())
+                    .map(|slot| self.arg(regs, expanded, slot))
+                    .collect::<Result<Vec<_>>>()?;
+                layout::concat(&parts, *axis, &mut out, out_shape);
+                Ok(out)
+            }
+            Op::Slice {
+                axis, start, step, ..
+            } => {
+                let mut out = self.output();
+                let (x, xs) = self.arg(regs, expanded, 0)?;
+                let start = start
+                    .eval(self.symbols)
+                    .and_then(|s| usize::try_from(s).ok())
+                    .ok_or_else(|| Error::internal("slice start is out of range"))?;
+                layout::slice(x, xs, *axis, start, *step, &mut out, out_shape);
+                Ok(out)
+            }
+        }
+    }
+
+    /// 行列の積の右辺が、詰めた形を共有する定数なら、その詰めた値。最初に使うときに詰め、
+    /// 呼び出しの間で共有する。
+    fn packed_rhs(&self) -> Option<&'a [f32]> {
+        let graph = self.graph;
+        match (
+            &self.node.op,
+            self.node.inputs.get(1),
+            &graph.packed_rhs,
+            self.kernel,
+        ) {
+            (Op::MatMul, Some(Ref::Tensor(id)), Some((selected, cache)), Kernel::Fast { .. })
+                if id == selected =>
+            {
+                let t = &graph.tensors[*id];
+                let Weights::Half(values) = &t.data else {
+                    unreachable!("only compact matrices are cached")
+                };
+                let packed = cache.get_or_init(|| {
+                    gemm::pack_half_rhs(values, t.shape[0], t.shape[1], self.kernel)
+                });
+                Some(packed.as_slice())
+            }
+            _ => None,
+        }
+    }
+
+    /// このノードが読む大きい `f16` の定数を、このノードの間だけ `f32` に広げる (重みそのものは
+    /// 書き換えないので、同時に走る呼び出しが共有できる)。畳み込みの重みは畳み込みが使う分だけを
+    /// 自分で広げ、詰めた右辺 (`packed`) は詰めた値を使うので、ここでは広げない。
+    fn widen_constants(&self, packed: bool) -> Vec<(usize, Vec<f32>)> {
+        let mut expanded: Vec<(usize, Vec<f32>)> = Vec::new();
+        for (slot, &input) in self.node.inputs.iter().enumerate() {
+            if slot == 1 && (matches!(self.node.op, Op::Conv2d(_)) || packed) {
+                continue;
+            }
+            if let Ref::Tensor(t) = input
+                && let Weights::Half(values) = &self.graph.tensors[t].data
+                && !expanded.iter().any(|(id, _)| *id == t)
+            {
+                expanded.push((t, widen::to_vec(values, self.kernel)));
+            }
+        }
+        expanded
+    }
+
+    /// 畳み込み。`f16` の重みは広げずに渡す (畳み込みが使う分だけを自分で広げる)。
+    fn conv2d(&self, p: &Conv2d, regs: &Registers, expanded: &Expanded) -> Result<Vec<f32>> {
+        let mut out = self.output();
+        let (x, xs) = self.arg(regs, expanded, 0)?;
+        let weight = match self.node.inputs[1] {
+            Ref::Tensor(t) if let Weights::Half(values) = &self.graph.tensors[t].data => {
+                gemm::Matrix::Half(values)
+            }
+            _ => gemm::Matrix::Float(self.arg(regs, expanded, 1)?.0),
+        };
+        let ws = self.shape(1);
+        let bias = match self.node.inputs.get(2) {
+            Some(_) => Some(self.data(regs, expanded, 2)?),
+            None => None,
+        };
+        let args = ConvArgs {
+            x,
+            x_shape: rank4(xs)?,
+            weight,
+            w_shape: rank4(ws)?,
+            bias,
+            params: p,
+            out_shape: rank4(self.out_shape())?,
+        };
+        conv::conv2d(&args, &mut out, self.execution, self.kernel)?;
+        Ok(out)
+    }
+
+    /// 行列の積。右辺の詰めた値 `packed` があれば、それを使う。
+    fn matmul(
+        &self,
+        packed: Option<&[f32]>,
+        regs: &Registers,
+        expanded: &Expanded,
+    ) -> Result<Vec<f32>> {
+        let mut out = self.output();
+        let (a, a_shape) = self.arg(regs, expanded, 0)?;
+        if let Some(packed) = packed {
+            let dims = self.shape(1);
+            let g = gemm::Gemm {
+                m: a.len() / dims[0],
+                n: dims[1],
+                k: dims[0],
+                a: gemm::Matrix::Float(a),
+                b: gemm::Rhs::Packed(packed),
+                bias: None,
+                relu: false,
+            };
+            gemm::gemm(
+                &g,
+                &mut out,
+                self.execution,
+                self.kernel,
+                self.parallelism(),
+            )?;
+        } else {
+            let (b, b_shape) = self.arg(regs, expanded, 1)?;
+            gemm::matmul(
+                a,
+                a_shape,
+                b,
+                b_shape,
+                &mut out,
+                self.execution,
+                self.kernel,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// 要素ごとの演算。出力と同じ形の入力の領域を引き取れるなら、そこに書く (枠 0、1 の順に
+    /// 試す)。引き取れなければ出力を確保する。
+    fn binary(&self, op: Binary, regs: &mut Registers, expanded: &Expanded) -> Result<Vec<f32>> {
+        let out_shape = self.out_shape();
+        for slot in [0, 1] {
+            if self.shape(slot) != out_shape {
+                continue;
+            }
+            if let Some(v) = self.takeable(slot) {
+                let mut acc = take(regs, v)?;
+                let b = self.arg(regs, expanded, 1 - slot)?;
+                elementwise::binary_assign(op, &mut acc, out_shape, b, self.parallelism());
+                return Ok(acc);
+            }
+        }
+        let mut out = self.output();
+        elementwise::binary(
+            op,
+            self.arg(regs, expanded, 0)?,
+            self.arg(regs, expanded, 1)?,
+            &mut out,
+            out_shape,
+            self.parallelism(),
+        );
+        Ok(out)
+    }
+
+    /// 枠 `slot` の入力の値。`f16` の定数は `expanded` に広げたものを読む。
+    fn data<'r>(
+        &self,
+        regs: &'r Registers,
+        expanded: &'r Expanded,
+        slot: usize,
+    ) -> Result<&'r [f32]>
+    where
+        'a: 'r,
+    {
+        match self.node.inputs[slot] {
+            Ref::Value(v) => regs[v].as_deref().ok_or_else(|| unavailable(v)),
+            Ref::Tensor(t) => match &self.graph.tensors[t].data {
+                Weights::Float(v) => Ok(v),
+                Weights::Half(_) => expanded
+                    .iter()
+                    .find(|(id, _)| *id == t)
+                    .map(|(_, v)| v.as_slice())
+                    .ok_or_else(|| Error::internal("missing expanded constant")),
+            },
+        }
+    }
+
+    /// 枠 `slot` の入力の形。
+    fn shape(&self, slot: usize) -> &'a [usize] {
+        self.graph.input_shape(self.node.inputs[slot], self.shapes)
+    }
+
+    /// 枠 `slot` の入力の値と形。
+    fn arg<'r>(
+        &self,
+        regs: &'r Registers,
+        expanded: &'r Expanded,
+        slot: usize,
+    ) -> Result<(&'r [f32], &'a [usize])>
+    where
+        'a: 'r,
+    {
+        Ok((self.data(regs, expanded, slot)?, self.shape(slot)))
+    }
+
+    /// 枠 `slot` の入力の領域を出力に使えるなら、その値の番号。値で、このノードが最後の読み手で、
+    /// 同じ値をほかの枠で読まないこと。
+    fn takeable(&self, slot: usize) -> Option<usize> {
+        let inputs = &self.node.inputs;
+        match inputs[slot] {
+            Ref::Value(v)
+                if self.graph.last_use[v] == self.index
+                    && inputs.iter().filter(|&&r| r == Ref::Value(v)).count() == 1 =>
+            {
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
+    /// 枠 `slot` の入力の領域を引き取るか、写しを作る。
+    fn take_or_copy(
+        &self,
+        slot: usize,
+        regs: &mut Registers,
+        expanded: &Expanded,
+    ) -> Result<Vec<f32>> {
+        match self.takeable(slot) {
+            Some(v) => take(regs, v),
+            None => Ok(self.data(regs, expanded, slot)?.to_vec()),
+        }
+    }
+
+    /// 出力の形。
+    fn out_shape(&self) -> &'a [usize] {
+        &self.shapes[self.node.output]
+    }
+
+    /// 0 で埋めた、出力の大きさの領域。
+    fn output(&self) -> Vec<f32> {
+        vec![0.0f32; elements(self.out_shape()) as usize]
+    }
+
+    /// この経路で演算の内側のループに使う並列。
+    fn parallelism(&self) -> Parallelism {
+        self.kernel.parallelism(self.execution)
     }
 }
 
-fn shape<'a>(graph: &'a Graph, shapes: &'a [Vec<usize>], r: Ref) -> &'a [usize] {
-    match r {
-        Ref::Value(v) => &shapes[v],
-        Ref::Tensor(t) => &graph.tensors[t].shape,
-    }
+/// 値 `v` の領域を引き取る。
+fn take(regs: &mut Registers, v: usize) -> Result<Vec<f32>> {
+    regs[v].take().ok_or_else(|| unavailable(v))
+}
+
+/// 読むはずの値がないときの誤り (検証済みのグラフでは起きない)。
+fn unavailable(v: usize) -> Error {
+    Error::internal(format!("value {v} is not available"))
 }
 
 fn rank4(shape: &[usize]) -> Result<[usize; 4]> {
     <[usize; 4]>::try_from(shape).map_err(|_| Error::internal("expected a rank-4 shape"))
-}
-
-/// 入力の枠 `slot` の領域を出力に使えるなら、その値の番号。値で、このノードが最後の読み手で、
-/// 同じ値をほかの枠で読まないこと。
-fn takeable(graph: &Graph, i: usize, node: &Node, slot: usize) -> Option<usize> {
-    match node.inputs[slot] {
-        Ref::Value(v)
-            if graph.last_use[v] == i
-                && node.inputs.iter().filter(|&&r| r == Ref::Value(v)).count() == 1 =>
-        {
-            Some(v)
-        }
-        _ => None,
-    }
-}
-
-/// 入力の領域を引き取るか、写しを作る。
-fn take_or_copy(
-    graph: &Graph,
-    i: usize,
-    node: &Node,
-    slot: usize,
-    regs: &mut Registers,
-    expanded: &Expanded,
-) -> Result<Vec<f32>> {
-    match takeable(graph, i, node, slot) {
-        Some(v) => regs[v]
-            .take()
-            .ok_or_else(|| Error::internal(format!("value {v} is not available"))),
-        None => Ok(data(graph, regs, expanded, node.inputs[slot])?.to_vec()),
-    }
-}
-
-fn step(
-    graph: &Graph,
-    i: usize,
-    node: &Node,
-    regs: &mut Registers,
-    shapes: &[Vec<usize>],
-    symbols: &[i64],
-    execution: &Execution,
-    kernel: Kernel,
-) -> Result<Vec<f32>> {
-    let parallelism = kernel.parallelism(execution);
-    // 行列積の右辺が、詰めた形を共有する定数なら、それを使う (最初に使うときに詰め、呼び出しの間で共有する)
-    let packed_rhs = match (&node.op, node.inputs.get(1), &graph.packed_rhs, kernel) {
-        (Op::MatMul, Some(Ref::Tensor(id)), Some((selected, cache)), Kernel::Fast { .. })
-            if id == selected =>
-        {
-            let t = &graph.tensors[*id];
-            let Weights::Half(values) = &t.data else {
-                unreachable!("only compact matrices are cached")
-            };
-            Some(cache.get_or_init(|| gemm::pack_half_rhs(values, t.shape[0], t.shape[1], kernel)))
-        }
-        _ => None,
-    };
-    // このノードが読む大きい `f16` の定数を、このノードの間だけ `f32` に広げる (重みそのものは
-    // 書き換えないので、同時に走る呼び出しが共有できる)。畳み込みの重みは畳み込みが使う分だけを
-    // 自分で広げ、詰めた右辺は上で用意してあるので、ここでは広げない
-    let mut temporary = Vec::new();
-    for (slot, &input) in node.inputs.iter().enumerate() {
-        if slot == 1 && (matches!(node.op, Op::Conv2d(_)) || packed_rhs.is_some()) {
-            continue;
-        }
-        if let Ref::Tensor(t) = input
-            && let Weights::Half(values) = &graph.tensors[t].data
-            && !temporary.iter().any(|(id, _)| *id == t)
-        {
-            let mut wide = vec![0.0; values.len()];
-            gemm::widen(values, &mut wide, kernel);
-            temporary.push((t, wide));
-        }
-    }
-    let expanded = temporary.as_slice();
-    let out_shape = shapes[node.output].as_slice();
-    let input_shape = |slot: usize| shape(graph, shapes, node.inputs[slot]);
-
-    // 入力の領域をそのまま使える演算
-    match &node.op {
-        Op::Reshape => return take_or_copy(graph, i, node, 0, regs, expanded),
-        Op::Sigmoid => {
-            let mut buf = take_or_copy(graph, i, node, 0, regs, expanded)?;
-            elementwise::sigmoid(&mut buf, parallelism);
-            return Ok(buf);
-        }
-        Op::Binary(op) => {
-            for slot in [0, 1] {
-                if input_shape(slot) != out_shape {
-                    continue;
-                }
-                if let Some(v) = takeable(graph, i, node, slot) {
-                    let mut acc = regs[v]
-                        .take()
-                        .ok_or_else(|| Error::internal(format!("value {v} is not available")))?;
-                    let other = node.inputs[1 - slot];
-                    let b = (
-                        data(graph, regs, expanded, other)?,
-                        shape(graph, shapes, other),
-                    );
-                    elementwise::binary_assign(*op, &mut acc, out_shape, b, parallelism);
-                    return Ok(acc);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let mut out = vec![0.0f32; elements(out_shape) as usize];
-    let arg = |slot: usize| -> Result<(&[f32], &[usize])> {
-        Ok((
-            data(graph, regs, expanded, node.inputs[slot])?,
-            input_shape(slot),
-        ))
-    };
-    match &node.op {
-        Op::Conv2d(p) => {
-            let (x, xs) = arg(0)?;
-            let weight = match node.inputs[1] {
-                Ref::Tensor(t) if let Weights::Half(values) = &graph.tensors[t].data => {
-                    gemm::Matrix::Half(values)
-                }
-                _ => gemm::Matrix::Float(arg(1)?.0),
-            };
-            let ws = input_shape(1);
-            let bias = match node.inputs.get(2) {
-                Some(&r) => Some(data(graph, regs, expanded, r)?),
-                None => None,
-            };
-            let args = ConvArgs {
-                x,
-                x_shape: rank4(xs)?,
-                weight,
-                w_shape: rank4(ws)?,
-                bias,
-                params: p,
-                out_shape: rank4(out_shape)?,
-            };
-            conv::conv2d(&args, &mut out, execution, kernel)?;
-        }
-        Op::Pool2d(kind, p) => {
-            let (x, xs) = arg(0)?;
-            pool::pool2d(
-                *kind,
-                x,
-                rank4(xs)?,
-                p,
-                &mut out,
-                rank4(out_shape)?,
-                execution,
-                kernel,
-            )?;
-        }
-        Op::MatMul => {
-            let (a, a_shape) = arg(0)?;
-            if let Some(packed) = packed_rhs {
-                let dims = input_shape(1);
-                let g = gemm::Gemm {
-                    m: a.len() / dims[0],
-                    n: dims[1],
-                    k: dims[0],
-                    a: gemm::Matrix::Float(a),
-                    b: gemm::Rhs::Packed(packed),
-                    bias: None,
-                    relu: false,
-                };
-                gemm::gemm(&g, &mut out, execution, kernel, parallelism)?;
-            } else {
-                let (b, b_shape) = arg(1)?;
-                gemm::matmul(a, a_shape, b, b_shape, &mut out, execution, kernel)?;
-            }
-        }
-        Op::LayerNorm { axis, epsilon } => {
-            let (x, xs) = arg(0)?;
-            let inner: usize = xs[*axis..].iter().product();
-            let (gamma, _) = arg(1)?;
-            let (beta, _) = arg(2)?;
-            norm::layer_norm(x, inner, *epsilon, gamma, beta, &mut out, execution, kernel)?;
-        }
-        Op::Softmax { axis } => {
-            let (x, xs) = arg(0)?;
-            let inner: usize = xs[axis + 1..].iter().product();
-            norm::softmax(x, xs[*axis], inner, &mut out, execution, kernel)?;
-        }
-        Op::Transpose { perm } => {
-            let (x, xs) = arg(0)?;
-            layout::transpose(x, xs, perm, &mut out, out_shape, parallelism);
-        }
-        Op::Concat { axis } => {
-            let parts = (0..node.inputs.len())
-                .map(arg)
-                .collect::<Result<Vec<_>>>()?;
-            layout::concat(&parts, *axis, &mut out, out_shape);
-        }
-        Op::Slice {
-            axis, start, step, ..
-        } => {
-            let (x, xs) = arg(0)?;
-            let start = start
-                .eval(symbols)
-                .and_then(|s| usize::try_from(s).ok())
-                .ok_or_else(|| Error::internal("slice start is out of range"))?;
-            layout::slice(x, xs, *axis, start, *step, &mut out, out_shape);
-        }
-        Op::Binary(op) => {
-            elementwise::binary(*op, arg(0)?, arg(1)?, &mut out, out_shape, parallelism);
-        }
-        Op::Reshape | Op::Sigmoid => unreachable!("handled above"),
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

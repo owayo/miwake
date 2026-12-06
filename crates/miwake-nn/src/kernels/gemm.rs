@@ -13,52 +13,7 @@ use std::ops::Range;
 
 use miwake_core::{Execution, Parallelism, Result, parallel};
 
-use super::{Kernel, SharedOut};
-
-/// Widen a contiguous panel with a single CPU dispatch for the whole slice.
-pub(crate) fn widen(src: &[half::f16], dst: &mut [f32], kernel: Kernel) {
-    assert_eq!(src.len(), dst.len());
-    #[cfg(target_arch = "x86_64")]
-    if matches!(kernel, Kernel::Fast { avx2: true }) && std::arch::is_x86_feature_detected!("f16c")
-    {
-        // SAFETY: F16C is available and both slices have the same length.
-        unsafe { widen_x86(src, dst) };
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    if matches!(kernel, Kernel::Fast { .. })
-        && matches!(
-            miwake_core::simd::level(),
-            miwake_core::simd::SimdLevel::Neon | miwake_core::simd::SimdLevel::NeonDot
-        )
-    {
-        use half::slice::HalfFloatSliceExt;
-        src.convert_to_f32_slice(dst);
-        return;
-    }
-    let _ = kernel;
-    for (v, out) in src.iter().zip(dst) {
-        *out = crate::format::f16_to_f32(v.to_bits());
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "f16c")]
-unsafe fn widen_x86(src: &[half::f16], dst: &mut [f32]) {
-    use std::arch::x86_64::{_mm_loadu_si128, _mm256_cvtph_ps, _mm256_storeu_ps};
-    let (input, tail) = src.as_chunks::<8>();
-    let (output, rest) = dst.as_chunks_mut::<8>();
-    for (a, b) in input.iter().zip(output) {
-        // SAFETY: the arrays contain exactly 16 input and 32 output bytes.
-        unsafe {
-            let bits = _mm_loadu_si128(a.as_ptr().cast());
-            _mm256_storeu_ps(b.as_mut_ptr(), _mm256_cvtph_ps(bits));
-        }
-    }
-    for (a, b) in tail.iter().zip(rest) {
-        *b = a.to_f32();
-    }
-}
+use super::{Kernel, SharedOut, widen};
 
 /// A dense matrix stored in logical row order.
 #[derive(Clone, Copy)]
@@ -81,13 +36,13 @@ impl Matrix<'_> {
             Self::Half(v) => Cow::Owned(
                 v[range]
                     .iter()
-                    .map(|x| crate::format::f16_to_f32(x.to_bits()))
+                    .map(|x| widen::scalar(x.to_bits()))
                     .collect(),
             ),
         }
     }
 
-    /// Borrow the f32 panel or widen just the half values used by this task.
+    /// `f32` ならそのまま借り、`f16` ならこのタスクが使う区間だけを `scratch` に広げる。
     fn panel<'a>(
         &'a self,
         stride: usize,
@@ -103,7 +58,7 @@ impl Matrix<'_> {
                 scratch.resize(rows.len() * kc, 0.0);
                 for (row, dst) in rows.zip(scratch.chunks_exact_mut(kc)) {
                     let start = row * stride + pc;
-                    widen(&v[start..start + kc], dst, kernel);
+                    widen::slice(&v[start..start + kc], dst, kernel);
                 }
                 (scratch, kc)
             }
@@ -117,7 +72,7 @@ pub(crate) fn pack_half_rhs(values: &[half::f16], k: usize, n: usize, kernel: Ke
         let j = strip * NR;
         let cols = NR.min(n - j);
         for (r, dst) in block.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-            widen(
+            widen::slice(
                 &values[r * n + j..r * n + j + cols],
                 &mut dst[..cols],
                 kernel,
@@ -863,10 +818,7 @@ mod tests {
         let halves: Vec<_> = (0..m * k)
             .map(|i| half::f16::from_bits([1, 0x8000, 0x3c00, 0xbe00, 0x0200][i % 5]))
             .collect();
-        let floats: Vec<_> = halves
-            .iter()
-            .map(|v| crate::format::f16_to_f32(v.to_bits()))
-            .collect();
+        let floats: Vec<_> = halves.iter().map(|v| widen::scalar(v.to_bits())).collect();
         let b = lcg(17, k * n);
         let dense = Gemm {
             m,

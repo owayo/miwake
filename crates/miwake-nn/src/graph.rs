@@ -416,7 +416,8 @@ impl Graph {
             .collect()
     }
 
-    fn input_shape<'a>(&'a self, r: Ref, values: &'a [Vec<usize>]) -> &'a [usize] {
+    /// 入力 `r` の形。値の形は `values` から、定数の形はテンソルから取る。
+    pub(crate) fn input_shape<'a>(&'a self, r: Ref, values: &'a [Vec<usize>]) -> &'a [usize] {
         match r {
             Ref::Value(v) => &values[v],
             Ref::Tensor(t) => &self.tensors[t].shape,

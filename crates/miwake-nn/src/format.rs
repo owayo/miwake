@@ -256,30 +256,6 @@ impl<'de> Visitor<'de> for UniqueKeysVisitor {
     }
 }
 
-/// IEEE 754 の半精度を単精度に広げる。すべてのビット列で正確 (丸めは起きない)。
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
-    let sign = (bits >> 15) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let frac = (bits & 0x3ff) as u32;
-    let out = match exp {
-        0 if frac == 0 => sign << 31,
-        0 => {
-            // 非正規化数を正規化し、仮数を動かした分を指数に入れる
-            let mut e = 0i32;
-            let mut f = frac;
-            while f & 0x400 == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            let exp32 = (127 - 15 + e + 1) as u32;
-            (sign << 31) | (exp32 << 23) | ((f & 0x3ff) << 13)
-        }
-        0x1f => (sign << 31) | (0xff << 23) | (frac << 13),
-        _ => (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13),
-    };
-    f32::from_bits(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,30 +265,6 @@ mod tests {
         // CRC-32/ISO-HDLC の検査値 (zlib.crc32 と同じ)
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
-    }
-
-    #[test]
-    fn f16_all_bit_patterns_match_reference_arithmetic() {
-        for bits in 0..=u16::MAX {
-            let sign = if bits & 0x8000 == 0 { 1.0f64 } else { -1.0 };
-            let exponent = i32::from((bits >> 10) & 0x1f);
-            let fraction = f64::from(bits & 0x3ff);
-            let expected = match exponent {
-                0 => sign * fraction * 2.0f64.powi(-24),
-                31 if fraction == 0.0 => sign * f64::INFINITY,
-                31 => {
-                    assert!(f16_to_f32(bits).is_nan());
-                    continue;
-                }
-                _ => sign * (1.0 + fraction / 1024.0) * 2.0f64.powi(exponent - 15),
-            };
-            assert_eq!(
-                f16_to_f32(bits).to_bits(),
-                (expected as f32).to_bits(),
-                "{bits:#06x}"
-            );
-        }
-        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]

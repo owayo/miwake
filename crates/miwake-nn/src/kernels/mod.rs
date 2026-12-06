@@ -17,6 +17,7 @@ pub(crate) mod norm;
 pub(crate) mod pool;
 #[cfg(test)]
 pub(crate) mod testutil;
+pub(crate) mod widen;
 
 use miwake_core::{Execution, Parallelism, parallel};
 

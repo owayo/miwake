@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::format::{self, ALIGN, Container};
 use crate::graph::{Constant, Graph, MAX_RANK, MAX_VALUE_ELEMENTS, Node, Ref, Weights};
+use crate::kernels::widen;
 use crate::meta::{
     ClassTable, ColorConversion, ConverterInfo, Dim, GoldenRecord, GoldenSpec, InputSpec,
     ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
@@ -453,7 +454,7 @@ fn parse_tensors(field: Owned<'_>, data: &[u8]) -> Result<Vec<Constant>> {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|&b| format::f16_to_f32(u16::from_le_bytes(b)))
+                    .map(|&b| widen::scalar(u16::from_le_bytes(b)))
                     .collect()
             } else {
                 bytes
