@@ -1356,7 +1356,14 @@ fn matcher_reuses_preparation_and_still_checks_each_frame() {
     let stop = Stop::default();
     let prepared = |matcher: &Matcher, frame: &Image, opts: &MatchOptions| {
         matcher.prepared[0]
-            .get(frame, &template, &MaskMode::Alpha, opts, stop)
+            .get(
+                frame,
+                &template,
+                &MaskMode::Alpha,
+                opts.metric,
+                opts.tolerance,
+                stop,
+            )
             .unwrap()
     };
     let first = prepared(&matcher, &image, &opts);

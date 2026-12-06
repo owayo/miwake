@@ -468,10 +468,10 @@ fn search(
     let owned;
     let shared;
     let data = if let Some(cache) = cache {
-        shared = cache.get(&area, template, mask, opts, stop)?;
+        shared = cache.get(&area, template, mask, opts.metric, opts.tolerance, stop)?;
         shared.as_ref()
     } else {
-        owned = TemplateData::new(&area, template, mask, opts, stop)?;
+        owned = TemplateData::new(&area, template, mask, opts.metric, opts.tolerance, stop)?;
         &owned
     };
     let prep = &data.pixels;

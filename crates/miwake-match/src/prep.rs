@@ -5,9 +5,15 @@ use miwake_core::{Error, Image, Layout, Result, SampleType};
 use crate::metric::Metric;
 use crate::score::{MAX_C, TStats, TStatsF};
 use crate::stop::Stop;
+use crate::window::IntSample;
 
 /// テンプレートの画素数の上限。整数の和と積和が `u64` に収まる範囲。
 pub(crate) const MAX_TEMPLATE_PIXELS: u64 = 1 << 26;
+
+/// 行ごとの、マスクの内側の連続区間 `[a, b)` (画素の位置)。
+type RowRuns = Vec<Vec<(usize, usize)>>;
+/// チャネルごとの合計 (照合するチャネルの順)。
+type ChannelSums = [u64; MAX_C];
 
 /// マスクの指定。
 #[derive(Clone, Debug, Default)]
@@ -36,14 +42,15 @@ pub(crate) struct Prepared {
     /// 画素ごとのマスク (1 = 照合する)。長さ w*h。
     pub mask: Vec<u8>,
     /// 行ごとの、マスクの内側の連続区間 `[a, b)` (画素の位置)。
-    pub runs: Vec<Vec<(usize, usize)>>,
+    pub runs: RowRuns,
     /// 要素ごとのマスク (照合する要素は 0xFF、ほかは 0)。長さ h*w*cpp。すべて照合するなら `None`。
     pub bmask: Option<Vec<u8>>,
     /// テンプレートの値。画像と同じインターリーブで、照合しない位置 (アルファ、マスクの外) は 0。長さ h*w*cpp。
     pub t8: Vec<u8>,
     pub t16: Vec<u16>,
     pub tf: Vec<f32>,
-    /// 整数の画像のテンプレートの統計。
+    /// 整数の画像のテンプレートの統計。`m` (照合する画素の数) だけは、`f32` の画像でも入れる
+    /// ([`Prepared::m`])。
     pub ts: TStats,
     /// `f32` の画像のテンプレートの統計。
     pub tsf: TStatsF,
@@ -53,12 +60,13 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    /// Count only visible pixels. RGB channels have separate means in ZNCC.
+    /// `auto` を、テンプレートに合う指標に決める (ほかの指標はそのまま返す)。画素はマスクの内側だけを
+    /// 数える。分散は ZNCC と同じく、チャネルごとの平均からのずれで見る。
     pub(crate) fn resolve_metric(&self, metric: Metric) -> Metric {
         if metric != Metric::Auto {
             return metric;
         }
-        // Compare mean per-channel variance in normalized sample units.
+        // チャネルごとの分散の平均を、サンプルの最大値を 1 とした単位で比べる
         let m = self.m() as f64;
         let c = self.c() as f64;
         let low_contrast = match self.sample {
@@ -77,7 +85,9 @@ impl Prepared {
         self.act.len()
     }
 
-    /// 照合する画素の数。
+    /// 照合する画素の数 (マスクの内側)。サンプルの型によらず `ts.m` から読む。[`Prepared::new`] は、
+    /// 値と統計を求める前に、全サンプル共通の有効な画素の数を `ts.m` に初期化する (`f32` の画像では、
+    /// `ts` のほかの欄は初期値のままで、使わない)。
     pub(crate) fn m(&self) -> u64 {
         self.ts.m
     }
@@ -174,6 +184,9 @@ impl Prepared {
     /// テンプレートを準備する。テンプレートは大きい (画素数の上限は [`MAX_TEMPLATE_PIXELS`]) ことがあるので、
     /// 中断と期限は、引数を確かめた後、テンプレートをなめる処理の行ごとに確かめる。テンプレートの中身による
     /// 誤り (マスクが空、`zncc` で分散が 0) を返す前にも確かめる。
+    ///
+    /// 画素のマスク ([`pixel_mask`])、内側の連なりと画素の数 ([`mask_runs`])、要素のマスク
+    /// ([`element_mask`])、値と統計 ([`int_values`] か [`f32_values`]) の順に求める。
     pub(crate) fn new(
         image: &Image,
         template: &Image,
@@ -192,72 +205,10 @@ impl Prepared {
         let act: Vec<usize> = map.iter().map(|m| m.0).collect();
         let c = act.len();
         let cpp = image.channels();
-        let tcpp = template.channels();
 
-        // マスク
         stop.check()?;
-        let mut mask = vec![1u8; w * h];
-        match mask_mode {
-            MaskMode::Off => {}
-            MaskMode::Alpha => {
-                if let Some(ai) = template.layout().alpha_index() {
-                    for y in 0..h {
-                        stop.check()?;
-                        for x in 0..w {
-                            let on = match sample {
-                                SampleType::U8 => template.row(y as u32)[x * tcpp + ai] != 0,
-                                SampleType::U16 => template.row_u16(y as u32)[x * tcpp + ai] != 0,
-                                SampleType::F32 => template.row_f32(y as u32)[x * tcpp + ai] > 0.0,
-                            };
-                            mask[y * w + x] = on as u8;
-                        }
-                    }
-                }
-            }
-            MaskMode::Image(mimg) => {
-                if mimg.width() as usize != w || mimg.height() as usize != h {
-                    return Err(Error::invalid(format!(
-                        "mask of {}x{} does not match the template of {w}x{h}",
-                        mimg.width(),
-                        mimg.height()
-                    )));
-                }
-                let mc = mimg.channels();
-                for y in 0..h {
-                    stop.check()?;
-                    for x in 0..w {
-                        let on = match mimg.sample_type() {
-                            SampleType::U8 => mimg.row(y as u32)[x * mc] != 0,
-                            SampleType::U16 => mimg.row_u16(y as u32)[x * mc] != 0,
-                            SampleType::F32 => mimg.row_f32(y as u32)[x * mc] > 0.0,
-                        };
-                        mask[y * w + x] = on as u8;
-                    }
-                }
-            }
-        }
-        // 内側の連なりと、内側の画素の数
-        let mut runs = Vec::with_capacity(h);
-        let mut m = 0u64;
-        for y in 0..h {
-            stop.check()?;
-            let row = &mask[y * w..(y + 1) * w];
-            let mut out = Vec::new();
-            let mut x = 0;
-            while x < w {
-                if row[x] == 0 {
-                    x += 1;
-                    continue;
-                }
-                let a = x;
-                while x < w && row[x] != 0 {
-                    x += 1;
-                }
-                out.push((a, x));
-                m += (x - a) as u64;
-            }
-            runs.push(out);
-        }
+        let mask = pixel_mask(template, mask_mode, stop)?;
+        let (runs, m) = mask_runs(&mask, w, h, stop)?;
         // 中断と期限は、テンプレートの中身による誤りよりも先 (入口と同じ順)
         stop.check()?;
         if m == 0 {
@@ -265,27 +216,18 @@ impl Prepared {
         }
         let masked = m != (w * h) as u64;
         let bmask = if masked || c != cpp {
-            let mut bm = vec![0u8; h * w * cpp];
-            for y in 0..h {
-                stop.check()?;
-                for p in y * w..(y + 1) * w {
-                    if mask[p] != 0 {
-                        for &slot in &act {
-                            bm[p * cpp + slot] = 0xFF;
-                        }
-                    }
-                }
-            }
-            Some(bm)
+            Some(element_mask(&mask, w, h, cpp, &act, stop)?)
         } else {
             None
         };
 
+        // 値と統計は、この後でサンプルの型ごとに入れる。有効な画素の数 `m` はどの型でも使うので、
+        // ここで `ts.m` に入れておく ([`Prepared::m`] が読む)
         let mut prep = Prepared {
             w,
             h,
             cpp,
-            act: act.clone(),
+            act,
             sample,
             masked,
             mask,
@@ -308,26 +250,11 @@ impl Prepared {
 
         match sample {
             SampleType::U8 | SampleType::U16 => {
-                let mut s = [0u64; MAX_C];
-                let mut q = [0u64; MAX_C];
-                let mut vals = vec![0u16; h * w * cpp];
-                for y in 0..h {
-                    stop.check()?;
-                    for x in 0..w {
-                        if prep.mask[y * w + x] == 0 {
-                            continue;
-                        }
-                        for (k, &(islot, tslot)) in map.iter().enumerate() {
-                            let v = match sample {
-                                SampleType::U8 => template.row(y as u32)[x * tcpp + tslot] as u16,
-                                _ => template.row_u16(y as u32)[x * tcpp + tslot],
-                            };
-                            vals[(y * w + x) * cpp + islot] = v;
-                            s[k] += v as u64;
-                            q[k] += v as u64 * v as u64;
-                        }
-                    }
-                }
+                let (vals, s, q) = if sample == SampleType::U8 {
+                    int_values::<u8>(template, &prep, &map, stop)?
+                } else {
+                    int_values::<u16>(template, &prep, &map, stop)?
+                };
                 prep.ts = TStats::new(c, m, s, q, sample_max(sample));
                 prep.tol_int = int_tolerance(tolerance, sample_max(sample));
                 stop.check()?;
@@ -335,6 +262,7 @@ impl Prepared {
                     return Err(zero_variance());
                 }
                 if sample == SampleType::U8 {
+                    // 分散の検査の後で `u8` に詰め直す。ここでも行ごとに中断と期限を確かめる
                     let rl = w * cpp;
                     let mut t8 = Vec::with_capacity(vals.len());
                     for y in 0..h {
@@ -347,49 +275,11 @@ impl Prepared {
                 }
             }
             SampleType::F32 => {
-                let mut vals = vec![0f32; h * w * cpp];
-                let mut sum = [0f64; MAX_C];
-                for y in 0..h {
-                    stop.check()?;
-                    let row = template.row_f32(y as u32);
-                    for x in 0..w {
-                        if prep.mask[y * w + x] == 0 {
-                            continue;
-                        }
-                        for (k, &(islot, tslot)) in map.iter().enumerate() {
-                            let v = row[x * tcpp + tslot];
-                            vals[(y * w + x) * cpp + islot] = v;
-                            sum[k] += v as f64;
-                        }
-                    }
-                }
-                let mut mean = [0f64; MAX_C];
-                for k in 0..c {
-                    mean[k] = sum[k] / m as f64;
-                }
-                let (mut var_sum, mut q_total) = (0f64, 0f64);
-                for y in 0..h {
-                    stop.check()?;
-                    for p in y * w..(y + 1) * w {
-                        if prep.mask[p] == 0 {
-                            continue;
-                        }
-                        for (k, &islot) in act.iter().enumerate() {
-                            let v = vals[p * cpp + islot] as f64;
-                            var_sum += (v - mean[k]) * (v - mean[k]);
-                            q_total += v * v;
-                        }
-                    }
-                }
-                prep.tsf = TStatsF {
-                    c,
-                    m: m as f64,
-                    mean,
-                    var_sum,
-                    q_total,
-                };
+                let (vals, tsf) = f32_values(template, &prep, &map, stop)?;
+                prep.tsf = tsf;
                 prep.tf = vals;
                 stop.check()?;
+                let var_sum = prep.tsf.var_sum;
                 if metric == Metric::Zncc && (var_sum.is_nan() || var_sum <= 0.0) {
                     return Err(zero_variance());
                 }
@@ -397,6 +287,188 @@ impl Prepared {
         }
         Ok(prep)
     }
+}
+
+/// 画素ごとのマスク (1 = 照合する)。長さ w*h。行ごとに中断と期限を確かめる。
+///
+/// アルファはテンプレートのアルファ、マスクの画像は最初のチャネルで決める。整数のサンプルは 0 でなければ、
+/// `f32` は 0 より大きければ照合する。型は、判定に使う画像のもの (マスクの画像なら、その画像自身の型で、
+/// テンプレートの型と違ってよい)。
+fn pixel_mask(template: &Image, mode: &MaskMode, stop: Stop<'_>) -> Result<Vec<u8>> {
+    let (w, h) = (template.width() as usize, template.height() as usize);
+    let mut mask = vec![1u8; w * h];
+    // 判定に使う画像と、そのチャネル
+    let (src, ch) = match mode {
+        MaskMode::Off => return Ok(mask),
+        MaskMode::Alpha => match template.layout().alpha_index() {
+            Some(ai) => (template, ai),
+            None => return Ok(mask),
+        },
+        MaskMode::Image(mimg) => {
+            if mimg.width() as usize != w || mimg.height() as usize != h {
+                return Err(Error::invalid(format!(
+                    "mask of {}x{} does not match the template of {w}x{h}",
+                    mimg.width(),
+                    mimg.height()
+                )));
+            }
+            (mimg, 0)
+        }
+    };
+    let cpp = src.channels();
+    for y in 0..h {
+        stop.check()?;
+        for x in 0..w {
+            let on = match src.sample_type() {
+                SampleType::U8 => src.row(y as u32)[x * cpp + ch] != 0,
+                SampleType::U16 => src.row_u16(y as u32)[x * cpp + ch] != 0,
+                SampleType::F32 => src.row_f32(y as u32)[x * cpp + ch] > 0.0,
+            };
+            mask[y * w + x] = on as u8;
+        }
+    }
+    Ok(mask)
+}
+
+/// 行ごとのマスクの内側の連なりと、内側の画素の数。行ごとに中断と期限を確かめる。
+fn mask_runs(mask: &[u8], w: usize, h: usize, stop: Stop<'_>) -> Result<(RowRuns, u64)> {
+    let mut runs = Vec::with_capacity(h);
+    let mut m = 0u64;
+    for y in 0..h {
+        stop.check()?;
+        let row = &mask[y * w..(y + 1) * w];
+        let mut out = Vec::new();
+        let mut x = 0;
+        while x < w {
+            if row[x] == 0 {
+                x += 1;
+                continue;
+            }
+            let a = x;
+            while x < w && row[x] != 0 {
+                x += 1;
+            }
+            out.push((a, x));
+            m += (x - a) as u64;
+        }
+        runs.push(out);
+    }
+    Ok((runs, m))
+}
+
+/// 要素ごとのマスク (マスクの内側の画素の、照合するチャネル `act` は 0xFF、ほかは 0)。長さ h*w*cpp。
+/// 行ごとに中断と期限を確かめる。
+fn element_mask(
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    cpp: usize,
+    act: &[usize],
+    stop: Stop<'_>,
+) -> Result<Vec<u8>> {
+    let mut bm = vec![0u8; h * w * cpp];
+    for y in 0..h {
+        stop.check()?;
+        for p in y * w..(y + 1) * w {
+            if mask[p] != 0 {
+                for &slot in act {
+                    bm[p * cpp + slot] = 0xFF;
+                }
+            }
+        }
+    }
+    Ok(bm)
+}
+
+/// 整数のテンプレートの値を画像の並びに展開したもの (長さ h*w*cpp、照合しない位置は 0。`u8` も `u16` で
+/// 返す) と、チャネルごとの和と二乗和 (`map` の順)。行ごとに中断と期限を確かめる。
+///
+/// `map` は画像とテンプレートのチャネルの位置の組 ([`slot_map`])。`prep` は寸法とマスクまで入っていること。
+fn int_values<T: IntSample>(
+    template: &Image,
+    prep: &Prepared,
+    map: &[(usize, usize)],
+    stop: Stop<'_>,
+) -> Result<(Vec<u16>, ChannelSums, ChannelSums)> {
+    let (w, h, cpp) = (prep.w, prep.h, prep.cpp);
+    let tcpp = template.channels();
+    let mut s = [0u64; MAX_C];
+    let mut q = [0u64; MAX_C];
+    let mut vals = vec![0u16; h * w * cpp];
+    for y in 0..h {
+        stop.check()?;
+        let row = T::row(template, y);
+        for x in 0..w {
+            if prep.mask[y * w + x] == 0 {
+                continue;
+            }
+            for (k, &(islot, tslot)) in map.iter().enumerate() {
+                let v = row[x * tcpp + tslot].get();
+                vals[(y * w + x) * cpp + islot] = v as u16;
+                s[k] += v;
+                q[k] += v * v;
+            }
+        }
+    }
+    Ok((vals, s, q))
+}
+
+/// `f32` のテンプレートの値を画像の並びに展開したもの (長さ h*w*cpp、照合しない位置は 0) と、統計。
+///
+/// 1 回目の走査で値とチャネルごとの和を、2 回目で平均を引いた二乗和と二乗和を求める。浮動小数の和は
+/// 足す順でビット列が変わるので、どちらも行 → 画素 → チャネルの順に足す。どちらの走査も、行ごとに中断と
+/// 期限を確かめる。`map` と `prep` は [`int_values`] と同じ。
+fn f32_values(
+    template: &Image,
+    prep: &Prepared,
+    map: &[(usize, usize)],
+    stop: Stop<'_>,
+) -> Result<(Vec<f32>, TStatsF)> {
+    let (w, h, cpp) = (prep.w, prep.h, prep.cpp);
+    let (c, m) = (prep.c(), prep.m());
+    let tcpp = template.channels();
+    let mut vals = vec![0f32; h * w * cpp];
+    let mut sum = [0f64; MAX_C];
+    for y in 0..h {
+        stop.check()?;
+        let row = template.row_f32(y as u32);
+        for x in 0..w {
+            if prep.mask[y * w + x] == 0 {
+                continue;
+            }
+            for (k, &(islot, tslot)) in map.iter().enumerate() {
+                let v = row[x * tcpp + tslot];
+                vals[(y * w + x) * cpp + islot] = v;
+                sum[k] += v as f64;
+            }
+        }
+    }
+    let mut mean = [0f64; MAX_C];
+    for k in 0..c {
+        mean[k] = sum[k] / m as f64;
+    }
+    let (mut var_sum, mut q_total) = (0f64, 0f64);
+    for y in 0..h {
+        stop.check()?;
+        for p in y * w..(y + 1) * w {
+            if prep.mask[p] == 0 {
+                continue;
+            }
+            for (k, &islot) in prep.act.iter().enumerate() {
+                let v = vals[p * cpp + islot] as f64;
+                var_sum += (v - mean[k]) * (v - mean[k]);
+                q_total += v * v;
+            }
+        }
+    }
+    let stats = TStatsF {
+        c,
+        m: m as f64,
+        mean,
+        var_sum,
+        q_total,
+    };
+    Ok((vals, stats))
 }
 
 fn zero_variance() -> Error {
