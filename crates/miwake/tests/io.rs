@@ -128,8 +128,7 @@ fn the_pixel_limit_is_checked_before_decoding() {
 
 #[test]
 fn saved_files_open_again() {
-    let dir = std::env::temp_dir().join(format!("miwake-io-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let img = Image::from_fn_u8(9, 7, Layout::Rgba, |x, y, c| {
         (x * 25 + y * 9 + c as u32 * 3) as u8
     })
@@ -139,7 +138,7 @@ fn saved_files_open_again() {
         ("a.bmp", FileFormat::Bmp),
         ("a.webp", FileFormat::WebP),
     ] {
-        let path = dir.join(name);
+        let path = dir.path().join(name);
         img.save(&path).unwrap();
         assert_eq!(miwake::probe_file(&path).unwrap().format, format);
         let back = miwake::open(&path).unwrap();
@@ -148,7 +147,7 @@ fn saved_files_open_again() {
         assert!(gray.same_pixels(&img.gray().unwrap()), "{name}");
     }
     // JPEG は非可逆なので、大きさと並びだけ
-    let path = dir.join("a.jpg");
+    let path = dir.path().join("a.jpg");
     let rgb = img.to(Layout::Rgb).unwrap();
     rgb.save_with(
         &path,
@@ -164,7 +163,8 @@ fn saved_files_open_again() {
         (back.width(), back.height(), back.layout()),
         (9, 7, Layout::Rgb)
     );
-    let missing = miwake::open(dir.join("missing.png")).unwrap_err();
+    let missing = miwake::open(dir.path().join("missing.png")).unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::Io);
-    std::fs::remove_dir_all(&dir).unwrap();
+    // 片付けの失敗も試験の失敗にする (drop では無視される)
+    dir.close().unwrap();
 }

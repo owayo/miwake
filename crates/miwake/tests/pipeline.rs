@@ -1,8 +1,11 @@
 //! Pipeline: 実行の結果が、同じ操作を即時のメソッドで順に呼んだものと画素まで同じであること、
 //! エラーに操作の位置と名前が付くこと、JSON で往復しても同じ Pipeline に戻ること。
 
+mod common;
+
 use std::collections::BTreeSet;
 
+use common::identical;
 use miwake::pipeline::JSON_SCHEMA_V1;
 use miwake::prelude::*;
 use miwake::{
@@ -10,11 +13,6 @@ use miwake::{
     TargetSize,
 };
 use proptest::prelude::*;
-
-/// 形式 (乗算済みの印と色空間を含む)、大きさ、画素、ICC プロファイルがすべて同じ。
-fn identical(a: &Image, b: &Image) -> bool {
-    a.format() == b.format() && a.same_pixels(b) && a.icc_profile() == b.icc_profile()
-}
 
 /// 操作を即時のメソッドで当てる。Pipeline の実行 ([`Op::apply`]) とは別に、手で書いた対応。
 fn immediate(img: &Image, op: &Op) -> miwake::Result<Image> {

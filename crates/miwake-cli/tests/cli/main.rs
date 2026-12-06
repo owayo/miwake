@@ -10,28 +10,28 @@ mod info;
 mod recognize;
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use miwake::prelude::*;
 
 /// 試験ごとの一時ディレクトリ。終わったら消す。
-pub struct Dir(PathBuf);
+pub struct Dir(tempfile::TempDir);
 
 impl Dir {
-    /// 試験の名前のディレクトリを空にして作る。
+    /// 名前が `miwake-cli-<試験の名前>-` で始まる空のディレクトリを、ビルドの一時ディレクトリ
+    /// (`CARGO_TARGET_TMPDIR`) に作る。
     pub fn new(name: &str) -> Dir {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("miwake-cli")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Dir(path)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("miwake-cli-{name}-"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        Dir(dir)
     }
 
     /// ディレクトリの中のファイル。
     pub fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.0.path().join(name)
     }
 
     /// 画像を書き出す (形式は拡張子で決まる)。
@@ -69,7 +69,7 @@ impl Dir {
     fn spawn(&self, args: &[&str], input: &[u8], close_stdout: bool) -> Run {
         let mut child = Command::new(env!("CARGO_BIN_EXE_miwake"))
             .args(args)
-            .current_dir(&self.0)
+            .current_dir(self.0.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -91,12 +91,6 @@ impl Dir {
             stdout: out.stdout,
             stderr: String::from_utf8(out.stderr).expect("errors are UTF-8"),
         }
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -165,5 +159,14 @@ pub fn with_input(name: &str) -> (Dir, Image) {
     let dir = Dir::new(name);
     let img = pattern(64, 48, 0);
     dir.image("in.png", &img);
+    (dir, img)
+}
+
+/// [`with_input`] の `in.png` に、その (20, 10) から切り出したテンプレート `tpl.png` (12x9) と、
+/// どこにも無いテンプレート `other.png` (12x9) を足したディレクトリ。
+pub fn with_templates(name: &str) -> (Dir, Image) {
+    let (dir, img) = with_input(name);
+    dir.image("tpl.png", &img.crop(Rect::new(20, 10, 12, 9)).unwrap());
+    dir.image("other.png", &pattern(12, 9, 7));
     (dir, img)
 }

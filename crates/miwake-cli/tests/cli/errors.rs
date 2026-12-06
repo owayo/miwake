@@ -1,6 +1,6 @@
 //! エラーの書き方、種類、終了コード。
 
-use crate::with_input;
+use crate::{with_input, with_templates};
 
 /// 値の意味の誤りは、ライブラリと同じ種類と文に、オプションを添える。
 #[test]
@@ -249,13 +249,8 @@ fn only_one_input_can_be_standard_input() {
 /// ときと同じ (find の 0 と 1、info の先のファイルのエラーの 2)。
 #[test]
 fn a_closed_output_is_not_reported() {
-    let (dir, img) = with_input("errors_closed");
+    let (dir, img) = with_templates("errors_closed");
     let png = std::fs::read(dir.path("in.png")).unwrap();
-    dir.image(
-        "tpl.png",
-        &img.crop(miwake::Rect::new(20, 10, 12, 9)).unwrap(),
-    );
-    dir.image("other.png", &crate::pattern(12, 9, 7));
 
     // find: 見つかれば 0、見つからなければ 1 (人向けでも JSON でも)
     for (template, code) in [("tpl.png", 0), ("other.png", 1)] {

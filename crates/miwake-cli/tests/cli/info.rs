@@ -2,13 +2,12 @@
 
 use miwake::prelude::*;
 
-use crate::{Dir, pattern};
+use crate::{Dir, pattern, with_input};
 
 /// RGB の PNG `in.png` (64x48)、グレーとアルファの PNG `ga.png` (8x4)、JPEG の `photo.jpg`
 /// (40x30)、画像でない `bad.png` を置いたディレクトリ。
 fn setup(name: &str) -> Dir {
-    let dir = Dir::new(name);
-    dir.image("in.png", &pattern(64, 48, 0));
+    let (dir, _) = with_input(name);
     let ga =
         Image::from_fn_u8(8, 4, Layout::GrayA, |x, y, c| (x * 30 + y + c as u32) as u8).unwrap();
     dir.image("ga.png", &ga);

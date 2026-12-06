@@ -3,22 +3,11 @@
 use miwake::prelude::*;
 use miwake::{MatchOptions, Threshold};
 
-use crate::{Dir, pattern};
-
-/// `in.png` (64x48) と、その (20, 10) から切り出したテンプレート `tpl.png` (12x9)、どこにも
-/// 無いテンプレート `other.png` を置いたディレクトリ。
-fn setup(name: &str) -> (Dir, Image) {
-    let dir = Dir::new(name);
-    let img = pattern(64, 48, 0);
-    dir.image("in.png", &img);
-    dir.image("tpl.png", &img.crop(Rect::new(20, 10, 12, 9)).unwrap());
-    dir.image("other.png", &pattern(12, 9, 7));
-    (dir, img)
-}
+use crate::with_templates;
 
 #[test]
 fn found() {
-    let (dir, img) = setup("find_found");
+    let (dir, img) = with_templates("find_found");
     let best = img
         .find(&dir.open("tpl.png"))
         .unwrap()
@@ -50,7 +39,7 @@ fn found() {
 
 #[test]
 fn not_found_is_exit_code_1() {
-    let (dir, _) = setup("find_not_found");
+    let (dir, _) = with_templates("find_not_found");
     let run = dir.run(&["find", "in.png", "other.png"]);
     assert_eq!(run.code, 1, "{run:?}");
     assert!(run.stdout.is_empty() && run.stderr.is_empty(), "{run:?}");
@@ -66,7 +55,7 @@ fn not_found_is_exit_code_1() {
 /// しきい値の省略 (指標の既定)、`none` (しきい値なし)、値の 3 つを区別する。
 #[test]
 fn threshold_omitted_none_or_a_value() {
-    let (dir, img) = setup("find_threshold");
+    let (dir, img) = with_templates("find_threshold");
     let other = dir.open("other.png");
     let best = img
         .find_with(
@@ -112,7 +101,7 @@ fn threshold_omitted_none_or_a_value() {
 /// 設定の値は `-` で始まってもよい。`=` でつないでも空白で分けても、指数で書いても同じ。
 #[test]
 fn negative_settings() {
-    let (dir, img) = setup("find_negative");
+    let (dir, img) = with_templates("find_negative");
     let options = MatchOptions {
         threshold: Threshold::Value(-0.001),
         limit: Some(2),
@@ -152,7 +141,7 @@ fn negative_settings() {
 /// `--all` は find_all と同じ。`--all` のときだけの設定も渡る。
 #[test]
 fn all_matches() {
-    let (dir, img) = setup("find_all");
+    let (dir, img) = with_templates("find_all");
     let template = dir.open("tpl.png");
     let options = MatchOptions {
         threshold: Threshold::Value(-1.0),
@@ -215,7 +204,7 @@ fn all_matches() {
 /// ほかの設定 (指標、範囲、マスク) も find_with に渡る。
 #[test]
 fn settings_reach_the_search() {
-    let (dir, img) = setup("find_settings");
+    let (dir, img) = with_templates("find_settings");
     let template = dir.open("tpl.png");
     // テンプレートの左半分だけを使うマスク
     let mask =
@@ -258,7 +247,7 @@ fn settings_reach_the_search() {
 /// `alpha` と `off` はファイルではないので、標準入力に数えない。
 #[test]
 fn standard_input() {
-    let (dir, _) = setup("find_stdin");
+    let (dir, _) = with_templates("find_stdin");
     let mask =
         Image::from_fn_u8(12, 9, Layout::Gray, |x, _, _| if x < 6 { 255 } else { 0 }).unwrap();
     dir.image("mask.png", &mask);
@@ -310,7 +299,7 @@ fn standard_input() {
 
 #[test]
 fn errors_are_exit_code_2() {
-    let (dir, _) = setup("find_errors");
+    let (dir, _) = with_templates("find_errors");
     // テンプレートが画像より大きい
     let run = dir.run(&["find", "tpl.png", "in.png"]);
     assert!(

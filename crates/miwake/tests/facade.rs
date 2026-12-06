@@ -1,6 +1,9 @@
 //! facade のメソッドが実装のクレートの関数をそのまま呼ぶこと (結果が画素まで同じ) と、短い形が
 //! 既定値を渡した `_with` の形と同じであること。
 
+mod common;
+
+use common::identical;
 use miwake::prelude::*;
 use miwake::{Filter, Fit, GrayWeights, Levels, NamedChannels, PadMode, ResizeOptions, ops};
 
@@ -10,11 +13,6 @@ fn sample(layout: Layout) -> Image {
         ((x * 29 + y * 7 + c as u32 * 53 + 11) % 251) as u8
     })
     .unwrap()
-}
-
-/// 形式 (乗算済みの印と色空間を含む)、大きさ、画素、ICC プロファイルがすべて同じ。
-fn identical(a: &Image, b: &Image) -> bool {
-    a.format() == b.format() && a.same_pixels(b) && a.icc_profile() == b.icc_profile()
 }
 
 /// 画像の結果が同じ (エラーなら種類と文が同じ)。
@@ -311,21 +309,21 @@ fn codec_methods_call_the_codec_functions() {
         );
     }
 
-    let dir = std::env::temp_dir().join(format!("miwake-facade-save-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("a.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
     img.save(&path).unwrap();
     assert_eq!(
         std::fs::read(&path).unwrap(),
         img.encode(FileFormat::Png).unwrap()
     );
     // 拡張子と違う形式を指定できる
-    let path = dir.join("b.bin");
+    let path = dir.path().join("b.bin");
     img.save_with(&path, Some(FileFormat::Bmp), &EncodeOptions::default())
         .unwrap();
     assert_eq!(
         std::fs::read(&path).unwrap(),
         img.encode(FileFormat::Bmp).unwrap()
     );
-    std::fs::remove_dir_all(&dir).unwrap();
+    // 片付けの失敗も試験の失敗にする (drop では無視される)
+    dir.close().unwrap();
 }
