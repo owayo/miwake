@@ -344,7 +344,7 @@ fn param_description(p: &Param, lang: Lang) -> String {
         let (omitted, null, value) = (
             short_type(t.omitted_rust),
             short_type(t.null_rust),
-            short_type(&t.value_rust.replace("{}", "v")),
+            short_type(&t.value("v")),
         );
         match lang {
             Lang::En => write!(

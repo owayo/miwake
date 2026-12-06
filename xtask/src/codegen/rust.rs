@@ -7,8 +7,7 @@ use std::fmt::Write as _;
 
 use super::rust_types::Target;
 use super::{
-    MARK, default_expr, facade_ty, field_ty, float, lit_rust, pipeline_enums, ret_ty,
-    split_first_sentence,
+    MARK, default_expr, facade_ty, field_ty, lit_rust, pipeline_enums, ret_ty, split_first_sentence,
 };
 use crate::spec::{
     Arg, Build, Call, EnumSpec, Facade, IMAGE, Lit, OpSpec, Param, Presence, RustTy, Ty, ident,
@@ -473,7 +472,8 @@ fn field_attrs(op: &OpSpec, p: &Param) -> Vec<String> {
     attrs
 }
 
-/// 既定値の JSON の型の式。
+/// 既定値の JSON の型の式。列挙と `channels` は JSON の型の値で書き、ほか (数の列の `vec![..]`
+/// も) は Rust の既定値の式と同じ。
 fn wire_default(lit: Lit, ty: Ty) -> String {
     match (lit, ty) {
         (Lit::Str(s), Ty::Enum(e)) => format!("super::{}::{}", e.wire, e.variant(s).rust),
@@ -481,11 +481,7 @@ fn wire_default(lit: Lit, ty: Ty) -> String {
             "super::super::ChannelsV1(miwake_ops::Channels::{})",
             super::channels_variant(s)
         ),
-        (Lit::FloatList(v), _) => {
-            let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            format!("vec![{}]", items.join(", "))
-        }
-        (lit, ty) => lit_rust(lit, ty, RustTy::Copy("")),
+        (lit, ty) => lit_rust(lit, ty),
     }
 }
 
@@ -747,7 +743,7 @@ fn tri_state_fn(p: &Param, t: &crate::spec::TriState) -> String {
         t.rust,
         t.omitted_rust,
         t.null_rust,
-        t.value_rust.replace("{}", "v")
+        t.value("v")
     )
 }
 
@@ -894,10 +890,7 @@ fn default_check(op: &OpSpec, arg: &Arg, default: &str) -> String {
     .unwrap();
     for p in arg.params {
         let expected = match p.presence {
-            Presence::Default(lit) => format!(
-                "format!(\"{{:?}}\", {})",
-                lit_rust(lit, p.ty, RustTy::Copy(""))
-            ),
+            Presence::Default(lit) => format!("format!(\"{{:?}}\", {})", lit_rust(lit, p.ty)),
             Presence::Optional { .. } => "\"None\"".to_string(),
             Presence::TriState(t) => format!("format!(\"{{:?}}\", {})", t.omitted_rust),
             Presence::Required => continue,

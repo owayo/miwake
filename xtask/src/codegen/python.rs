@@ -25,7 +25,7 @@
 use std::fmt::Write as _;
 
 use super::rust_types::Target;
-use super::{MARK, bound_number, float, lit_rust};
+use super::{MARK, bound_number, float, float_list, lit_rust, op_named, uses_enum};
 use crate::spec::{
     Arg, Build, Call, EnumSpec, Lit, OpSpec, Param, Presence, Range, Receiver, RustTy, Ty, camel,
     ident,
@@ -202,12 +202,9 @@ fn py_lit(lit: Lit, quote: char) -> String {
         Lit::Int(n) => n.to_string(),
         Lit::Float(f) => float(f),
         Lit::Str(s) => py_str(s, quote),
-        Lit::FloatList(v) => {
-            let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            // リストで書く。Python 3.11 の inspect は、拡張の関数のシグネチャ (`text_signature`) に
-            // ある要素 1 つのタプルから、コンマを落とす
-            format!("[{}]", items.join(", "))
-        }
+        // リストで書く。Python 3.11 の inspect は、拡張の関数のシグネチャ (`text_signature`) に
+        // ある要素 1 つのタプルから、コンマを落とす
+        Lit::FloatList(v) => format!("[{}]", float_list(v)),
     }
 }
 
@@ -637,7 +634,7 @@ fn convert_stmt(p: &Param) -> String {
         Presence::Required => format!("let {var} = {conv}({var}, \"{name}\")?;\n"),
         Presence::Default(lit) => format!(
             "let {var} = convert::or_default({var}, \"{name}\", || {}, {conv})?;\n",
-            Target::Python.path(&lit_rust(lit, p.ty, RustTy::Copy("")))
+            Target::Python.path(&lit_rust(lit, p.ty))
         ),
         Presence::Optional { .. } => {
             format!("let {var} = convert::optional({var}, \"{name}\", {conv})?;\n")
@@ -647,7 +644,7 @@ fn convert_stmt(p: &Param) -> String {
              Some(None) => {},\nSome(Some(given)) => {},\n}};\n",
             Target::Python.path(t.omitted_rust),
             Target::Python.path(t.null_rust),
-            Target::Python.path(&t.value_rust.replace("{}", "given"))
+            Target::Python.path(&t.value("given"))
         ),
     }
 }
@@ -913,12 +910,9 @@ fn pipeline_method(parts: &mut Parts, op: &OpSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// 名前で操作を引く。
-fn op_named<'a>(ops: &[&'a OpSpec], name: &str) -> Result<&'a OpSpec, String> {
-    ops.iter()
-        .copied()
-        .find(|o| o.name == name)
-        .ok_or_else(|| format!("the Python bindings need the operation {name}"))
+/// Python 拡張が名指しで使う操作を引く。
+fn needed_op<'a>(ops: &[&'a OpSpec], name: &str) -> Result<&'a OpSpec, String> {
+    op_named(ops, name).ok_or_else(|| format!("the Python bindings need the operation {name}"))
 }
 
 /// 操作の、探索の設定の引数。
@@ -931,8 +925,7 @@ fn options_arg(op: &OpSpec) -> Result<&Arg, String> {
 
 /// 名前で param を引く。
 fn param_named<'a>(op: &'a OpSpec, name: &str) -> Result<&'a Param, String> {
-    op.params()
-        .find(|p| p.name == name)
+    op.param(name)
         .ok_or_else(|| format!("{}: no param {name}", op.name))
 }
 
@@ -946,8 +939,8 @@ struct Matching {
 }
 
 fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
-    let find = op_named(ops, "find")?;
-    let find_all = op_named(ops, "find_all")?;
+    let find = needed_op(ops, "find")?;
+    let find_all = needed_op(ops, "find_all")?;
     let mask = param_named(find, "mask")?;
     let metric = param_named(find, "metric")?;
     let tolerance = param_named(find, "tolerance")?;
@@ -1038,7 +1031,7 @@ fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
                     body,
                     "let {} = {};",
                     ident(p.name),
-                    Target::Python.path(&lit_rust(lit, p.ty, RustTy::Copy("")))
+                    Target::Python.path(&lit_rust(lit, p.ty))
                 )
                 .unwrap();
             } else {
@@ -1075,18 +1068,13 @@ fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
     })
 }
 
-/// Python 拡張で変換を作る列挙 (宣言の並び)。
+/// Python 拡張で変換を作る列挙 (宣言の並び)。手で書いたコードが使う列挙と、どれかの操作の param
+/// が使う列挙 (Pipeline に載らない操作も見る)。
 fn used_enums<'a>(ops: &[&OpSpec], enums: &[&'a EnumSpec]) -> Vec<&'a EnumSpec> {
     enums
         .iter()
         .copied()
-        .filter(|e| {
-            HAND_WRITTEN_ENUMS.contains(&e.name)
-                || ops
-                    .iter()
-                    .flat_map(|o| o.params())
-                    .any(|p| matches!(p.ty, Ty::Enum(x) if x.name == e.name))
-        })
+        .filter(|e| HAND_WRITTEN_ENUMS.contains(&e.name) || ops.iter().any(|o| uses_enum(o, e)))
         .collect()
 }
 
@@ -1187,7 +1175,7 @@ fn parts(ops: &[&OpSpec]) -> Result<Parts, String> {
         .register
         .push_str("let image = m.py().get_type::<crate::image::PyImage>();\n");
     for &(old, current) in crate::ops::IMAGE_ALIASES {
-        op_named(ops, current)?;
+        needed_op(ops, current)?;
         writeln!(
             parts.register,
             "image.setattr({old:?}, image.getattr({current:?})?)?;"

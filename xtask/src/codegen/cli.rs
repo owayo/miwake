@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 
 use super::rust_types::Target;
-use super::{Lang, MARK, bound_number, lit_rust};
+use super::{Lang, MARK, bound_number, lit_rust, op_named};
 use crate::spec::{
     Bound, Build, CliForm, EnumSpec, Lit, OpSpec, Param, Presence, Range, RustTy, Ty, ident,
 };
@@ -1097,12 +1097,9 @@ fn settings_table(out: &mut String, settings: &[Setting], lang: Lang, ops_doc: &
     out.push('\n');
 }
 
-/// 名前で操作を引く。
+/// コマンドが名指しで使う操作を引く。
 fn lookup(ops: &[&'static OpSpec], name: &str) -> Result<&'static OpSpec, String> {
-    ops.iter()
-        .copied()
-        .find(|o| o.name == name)
-        .ok_or_else(|| format!("the command needs the operation `{name}`"))
+    op_named(ops, name).ok_or_else(|| format!("the command needs the operation `{name}`"))
 }
 
 /// 名前が重ならないことを確かめる。
@@ -1741,7 +1738,7 @@ fn glue(op: &'static OpSpec, name: &str, doc: &str) -> Result<String, String> {
             continue;
         }
         for p in arg.params {
-            writeln!(body, "let {} = {};", ident(p.name), param_expr(p, arg.ty)).unwrap();
+            writeln!(body, "let {} = {};", ident(p.name), param_expr(p)).unwrap();
         }
         // パスの引数は設定からは作らない。`owned_ty` はパスにも型を返すので、呼ぶ前に確かめる
         if matches!(arg.ty, RustTy::Path) {
@@ -1784,7 +1781,7 @@ fn glue(op: &'static OpSpec, name: &str, doc: &str) -> Result<String, String> {
 }
 
 /// 設定の値 (`&Val`) から param の Rust の値を作る式。
-fn param_expr(p: &Param, arg_ty: RustTy) -> String {
+fn param_expr(p: &Param) -> String {
     let get = format!("crate::syntax::setting(matches, {:?})", p.name);
     // 値 1 つを変換する関数と、失敗しうるか
     let (f, fallible) = match p.ty {
@@ -1816,11 +1813,12 @@ fn param_expr(p: &Param, arg_ty: RustTy) -> String {
         Presence::Required => format!("{{ let v = {get}.expect(\"clap requires it\"); {call} }}"),
         Presence::Default(lit) => format!(
             "match {get} {{ Some(v) => {call}, None => {} }}",
-            Target::Cli.path(&lit_rust(lit, p.ty, arg_ty))
+            Target::Cli.path(&lit_rust(lit, p.ty))
         ),
         Presence::Optional { .. } if fallible => format!("{get}.map({f}).transpose()?"),
         Presence::Optional { .. } => format!("{get}.map({f})"),
-        // 宣言の式の道だけを facade の道にする (`call` の `crate::` はコマンドの道)
+        // 宣言の式の道だけを facade の道にしてから、値の式を入れる (`call` の `crate::` は
+        // コマンドの道。`TriState::value` で入れてから道を変えると、`call` の道まで変わる)
         Presence::TriState(t) => format!(
             "match {get} {{ None => {}, Some(crate::syntax::Val::Null) => {}, Some(v) => {} }}",
             Target::Cli.path(t.omitted_rust),

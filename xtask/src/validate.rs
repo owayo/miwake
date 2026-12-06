@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use crate::spec::{
-    Build, Call, EnumSpec, Facade, IMAGE, Lit, OpSpec, Param, Presence, Receiver, RustTy, Ty,
+    Arg, Build, Call, EnumSpec, Facade, IMAGE, Lit, OpSpec, Param, Presence, Receiver, RustTy, Ty,
 };
 
 /// facade の feature。
@@ -51,7 +51,17 @@ pub fn check(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<(), String> {
     }
 }
 
+/// 操作 1 つを検査する。名前と呼び方、引数、any_of、Pipeline の順に、見つけた食い違いを `err` に
+/// 渡す。
 fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
+    check_shape(op, err);
+    check_args(op, enums, err);
+    check_any_of(op, err);
+    check_pipeline(op, err);
+}
+
+/// 名前と呼び方 (facade での形、受け手、呼ぶ関数、feature)。
+fn check_shape(op: &OpSpec, err: &mut dyn FnMut(String)) {
     if !is_snake(op.name) {
         err("the name must be snake_case".into());
     }
@@ -72,8 +82,11 @@ fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
     {
         err(format!("unknown feature {f:?}"));
     }
+}
 
-    // 引数
+/// Rust の引数と param。引数ごとに、名前の重なり、省略できる引数の並びと既定値、組み立て方、
+/// param (名前の重なりと、param ごとの検査) の順に見る。
+fn check_args(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
     let mut arg_names = BTreeSet::new();
     let mut param_names = BTreeSet::new();
     let mut seen_optional = false;
@@ -96,36 +109,7 @@ fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
                 arg.name
             ));
         }
-        match arg.build {
-            Build::Single => {
-                if arg.params.len() != 1 {
-                    err(format!(
-                        "argument {} is Single but has {} params",
-                        arg.name,
-                        arg.params.len()
-                    ));
-                }
-                if arg.params.iter().any(|p| p.get.is_some()) {
-                    err(format!(
-                        "the param of Single argument {} must not have `get`",
-                        arg.name
-                    ));
-                }
-            }
-            Build::Expr(_) => {
-                if arg.params.is_empty() {
-                    err(format!("argument {} has no params", arg.name));
-                }
-                for p in arg.params {
-                    if p.get.is_none() {
-                        err(format!(
-                            "param {} needs `get` (argument {} is built by an expression)",
-                            p.name, arg.name
-                        ));
-                    }
-                }
-            }
-        }
+        check_build(arg, err);
         for p in arg.params {
             if !param_names.insert(p.name) {
                 err(format!("param {} is declared twice", p.name));
@@ -133,9 +117,47 @@ fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
             check_param(p, enums, err);
         }
     }
+}
 
+/// 引数の組み立て方 (`Build`) と param が合うか。`Single` は `get` の無い param 1 つ、`Expr` は
+/// どれも `get` を持つ 1 つ以上の param から作る。
+fn check_build(arg: &Arg, err: &mut dyn FnMut(String)) {
+    match arg.build {
+        Build::Single => {
+            if arg.params.len() != 1 {
+                err(format!(
+                    "argument {} is Single but has {} params",
+                    arg.name,
+                    arg.params.len()
+                ));
+            }
+            if arg.params.iter().any(|p| p.get.is_some()) {
+                err(format!(
+                    "the param of Single argument {} must not have `get`",
+                    arg.name
+                ));
+            }
+        }
+        Build::Expr(_) => {
+            if arg.params.is_empty() {
+                err(format!("argument {} has no params", arg.name));
+            }
+            for p in arg.params {
+                if p.get.is_none() {
+                    err(format!(
+                        "param {} needs `get` (argument {} is built by an expression)",
+                        p.name, arg.name
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// `any_of` の名前が、操作の省略できる param を指すか (並びの順に見る)。
+fn check_any_of(op: &OpSpec, err: &mut dyn FnMut(String)) {
     for name in op.any_of {
-        match op.params().find(|p| p.name == *name) {
+        match op.param(name) {
             None => err(format!("any_of names unknown param {name}")),
             Some(p) if !matches!(p.presence, Presence::Optional { .. }) => {
                 err(format!("any_of param {name} must be optional"));
@@ -143,8 +165,12 @@ fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
             Some(_) => {}
         }
     }
+}
 
-    // Pipeline
+/// Pipeline に載る操作が、画像 1 枚を受けて画像 1 枚を返すか、引数を Pipeline の操作に持たせ
+/// られるか、param を JSON (版 1) に書けるか、例を持つかを、この順に見る。Pipeline に載らない
+/// 操作は、例を持たないか。
+fn check_pipeline(op: &OpSpec, err: &mut dyn FnMut(String)) {
     if op.pipeline {
         if op.receiver != Receiver::Image || op.returns.rust != IMAGE {
             err("pipeline operations take one image and return one image".into());
@@ -193,7 +219,7 @@ fn check_op(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
 }
 
 /// 既定値を param から導けるか。
-fn derives_default(arg: &crate::spec::Arg) -> bool {
+fn derives_default(arg: &Arg) -> bool {
     matches!(arg.build, Build::Single)
         && arg.params.len() == 1
         && !matches!(arg.params[0].presence, Presence::Required)

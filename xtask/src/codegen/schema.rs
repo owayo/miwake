@@ -93,7 +93,7 @@ fn op_schema(op: &OpSpec) -> J {
             .any_of
             .iter()
             .map(|name| {
-                let p = op.params().find(|p| p.name == *name).expect("checked");
+                let p = op.param(name).expect("checked");
                 J::obj([
                     ("properties", J::obj([(*name, value_schema(p.ty, p.range))])),
                     ("required", J::Arr(vec![J::s(*name)])),

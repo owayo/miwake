@@ -302,6 +302,13 @@ pub struct TriState {
     pub value_rust: &'static str,
 }
 
+impl TriState {
+    /// 値があるときの Rust の値の式 (`value_rust` の `{}` に、値の式 `v` を入れたもの)。
+    pub fn value(&self, v: &str) -> String {
+        self.value_rust.replace("{}", v)
+    }
+}
+
 /// 既定値。
 #[derive(Clone, Copy, Debug)]
 pub enum Lit {
@@ -421,6 +428,11 @@ impl OpSpec {
     /// すべての param を順に。
     pub fn params(&self) -> impl Iterator<Item = &Param> {
         self.args.iter().flat_map(|a| a.params.iter())
+    }
+
+    /// 名前で param を引く (同じ名前が 2 つあれば、先に宣言した方)。
+    pub fn param(&self, name: &str) -> Option<&Param> {
+        self.params().find(|p| p.name == name)
     }
 
     /// Pipeline の操作の名前 (CamelCase)。

@@ -177,7 +177,8 @@ pub fn ret_ty(op: &OpSpec) -> String {
     }
 }
 
-/// 省略した引数の Rust の式 (facade の引数の型)。
+/// 省略した引数の Rust の式 (facade の引数の型)。数の列の既定値は、引数が列 (`&[T]`) なら借用する
+/// 列で書く。
 pub fn default_expr(arg: &Arg) -> String {
     if let Some(d) = arg.default {
         return d.to_string();
@@ -185,15 +186,18 @@ pub fn default_expr(arg: &Arg) -> String {
     assert!(matches!(arg.build, Build::Single), "checked");
     let p = &arg.params[0];
     match p.presence {
-        Presence::Default(lit) => lit_rust(lit, p.ty, arg.ty),
+        Presence::Default(Lit::FloatList(v)) if matches!(arg.ty, RustTy::Slice(_)) => {
+            format!("&[{}]", float_list(v))
+        }
+        Presence::Default(lit) => lit_rust(lit, p.ty),
         Presence::Optional { .. } => "None".to_string(),
         Presence::TriState(t) => t.omitted_rust.to_string(),
         Presence::Required => unreachable!("checked: optional arguments have a default"),
     }
 }
 
-/// 既定値の Rust の式。
-pub fn lit_rust(lit: Lit, ty: Ty, rust: RustTy) -> String {
+/// 既定値の Rust の式 (param の所有する値。数の列は `vec![..]`)。
+pub fn lit_rust(lit: Lit, ty: Ty) -> String {
     match (lit, ty) {
         (Lit::Bool(b), _) => b.to_string(),
         (Lit::Int(n), _) => n.to_string(),
@@ -204,13 +208,7 @@ pub fn lit_rust(lit: Lit, ty: Ty, rust: RustTy) -> String {
             "alpha" => "miwake_match::MaskMode::Alpha".to_string(),
             _ => "miwake_match::MaskMode::Off".to_string(),
         },
-        (Lit::FloatList(v), _) => {
-            let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            match rust {
-                RustTy::Slice(_) => format!("&[{}]", items.join(", ")),
-                _ => format!("vec![{}]", items.join(", ")),
-            }
-        }
+        (Lit::FloatList(v), _) => format!("vec![{}]", float_list(v)),
         (Lit::Str(s), _) => unreachable!("checked: string default {s:?}"),
     }
 }
@@ -235,6 +233,11 @@ pub fn float(f: f64) -> String {
     }
 }
 
+/// `f64` の列の要素を [`float`] で書き、`, ` で区切る (`0.0, 1.0`)。括弧は書く先で付ける。
+pub fn float_list(v: &[f64]) -> String {
+    v.iter().map(|&f| float(f)).collect::<Vec<_>>().join(", ")
+}
+
 /// 既定値の JSON の表記。
 pub fn lit_json(lit: Lit) -> String {
     match lit {
@@ -242,10 +245,7 @@ pub fn lit_json(lit: Lit) -> String {
         Lit::Int(n) => n.to_string(),
         Lit::Float(f) => float(f),
         Lit::Str(s) => format!("\"{s}\""),
-        Lit::FloatList(v) => {
-            let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            format!("[{}]", items.join(", "))
-        }
+        Lit::FloatList(v) => format!("[{}]", float_list(v)),
     }
 }
 
@@ -272,17 +272,24 @@ pub fn signature_args(args: &[&Arg]) -> String {
         .join(", ")
 }
 
+/// 名前で操作を引く。無いときの誤りの文は、引く側 (生成先) が作る。
+pub fn op_named<'a>(ops: &[&'a OpSpec], name: &str) -> Option<&'a OpSpec> {
+    ops.iter().copied().find(|o| o.name == name)
+}
+
+/// 操作の param が列挙 `e` を使うか。列挙を絞り込む側は、`enums` を順に見てこれで選ぶ (並びは
+/// 宣言の順のまま)。
+pub fn uses_enum(op: &OpSpec, e: &EnumSpec) -> bool {
+    op.params()
+        .any(|p| matches!(p.ty, Ty::Enum(x) if x.name == e.name))
+}
+
 /// 宣言に現れる列挙のうち、Pipeline に載る操作の param が使うもの (並びは `enums` の順)。
 pub fn pipeline_enums<'a>(ops: &[&OpSpec], enums: &[&'a EnumSpec]) -> Vec<&'a EnumSpec> {
     enums
         .iter()
         .copied()
-        .filter(|e| {
-            ops.iter()
-                .filter(|o| o.pipeline)
-                .flat_map(|o| o.params())
-                .any(|p| matches!(p.ty, Ty::Enum(x) if x.name == e.name))
-        })
+        .filter(|e| ops.iter().filter(|o| o.pipeline).any(|o| uses_enum(o, e)))
         .collect()
 }
 
