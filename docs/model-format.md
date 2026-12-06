@@ -101,7 +101,7 @@ A value is the input of the graph or the result of a node. The shape is an array
 
 A tensor is a constant stored in the payload, as `f16` (IEEE 754 binary16) or `f32` (binary32) in little-endian and row-major order. `offset` counts from the start of the payload, and `length` is the number of bytes (the number of elements times 2 or 4). The shape has up to 8 dimensions.
 
-Tensors are packed in one canonical way: in ID order, each at the first multiple of 64 at or after the end of the previous one (the first at 0), with zero bytes in the gaps, and the payload ends where the last tensor ends. Every element is finite. `f16` elements are widened to `f32` when the model is loaded, which is exact.
+Tensors are packed in one canonical way: in ID order, each at the first multiple of 64 at or after the end of the previous one (the first at 0), with zero bytes in the gaps, and the payload ends where the last tensor ends. Every element is finite. `f16` elements are widened to `f32` before they are used, which is exact.
 
 ### Nodes
 
@@ -310,7 +310,7 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 // output.shape() is [1, T, K]; decode with rec.classes as in "Reading the output"
 ```
 
-- `Model::open` and `Model::from_bytes` check everything described above and expand the weights to `f32`. The bytes can be dropped after loading.
+- `Model::open` and `Model::from_bytes` check everything described above and copy the weights out of the file. Large `f16` tensors stay `f16` in memory and are widened to `f32` as the nodes that read them run; the other tensors are held as `f32`. The bytes can be dropped after loading.
 - `Model::meta` gives the kind, the symbols, the input and output, `recognition` (`InputSpec`, `OutputSpec`, `ClassTable`), the provenance and the golden records.
 - `Model::run` takes an input of the declared shape (otherwise `InvalidArgument`) and returns the output. `RunOptions` has `path` and `execution` (a `miwake_core::Execution`). The `cancel` of `execution` gives `Cancelled` and its `deadline` gives `TimeLimit`; both are checked before the work, between nodes, inside large operations and before returning. The deadline is a point in time, so passing the same `execution` to several runs shares one deadline.
 - `Path::Auto` uses AVX2 when the CPU has it; `Path::Reference` runs the plain scalar code on one thread. With `Path::Auto`, `execution.parallelism` chooses between the thread pool (`Parallelism::Auto`) and the calling thread alone (`Parallelism::Serial`). Every combination gives the same bits.

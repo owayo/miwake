@@ -88,7 +88,7 @@
 
 テンソルは payload に入れた定数で、`f16` (IEEE 754 binary16) か `f32` (binary32) を、リトルエンディアンの行優先の順に並べる。`offset` は payload の先頭からの位置、`length` はバイト数 (要素の数の 2 倍か 4 倍)。形は 8 個以下の次元。
 
-テンソルの詰め方は 1 通りだけ。ID の順に、直前のテンソルの終わり以降の最初の 64 の倍数 (最初のテンソルは 0) に置き、隙間は 0 で埋め、payload は最後のテンソルの終わりで終わる。要素はすべて有限。`f16` の要素は読み込み時に `f32` へ広げる (誤差は出ない)。
+テンソルの詰め方は 1 通りだけ。ID の順に、直前のテンソルの終わり以降の最初の 64 の倍数 (最初のテンソルは 0) に置き、隙間は 0 で埋め、payload は最後のテンソルの終わりで終わる。要素はすべて有限。`f16` の要素は、使う前に `f32` へ広げる (誤差は出ない)。
 
 ### ノード
 
@@ -297,7 +297,7 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 // output.shape() は [1, T, K]。「出力の読み方」のとおりに rec.classes で復号する
 ```
 
-- `Model::open` と `Model::from_bytes` は、ここまでに書いたことをすべて確かめ、重みを `f32` に展開する。読み込んだ後はバイト列を捨ててよい。
+- `Model::open` と `Model::from_bytes` は、ここまでに書いたことをすべて確かめ、重みをファイルから写し取る。大きい `f16` のテンソルは `f16` のまま持ち、読むノードが動くときに `f32` へ広げる。ほかのテンソルは `f32` で持つ。読み込んだ後はバイト列を捨ててよい。
 - `Model::meta` は、種類、記号、入出力、`recognition` (`InputSpec`、`OutputSpec`、`ClassTable`)、出自、golden を返す。
 - `Model::run` は宣言どおりの形の入力 (違えば `InvalidArgument`) を受けて、出力を返す。`RunOptions` は `path` と `execution` (`miwake_core::Execution`) を持つ。`execution` の `cancel` は `Cancelled` に、`deadline` は `TimeLimit` になり、計算の前、ノードの境目、大きな演算の途中、成功を返す直前に確かめる。期限は時刻なので、同じ `execution` を複数の実行に渡すと 1 つの期限を共有する。
 - `Path::Auto` は CPU が対応していれば AVX2 を使い、`Path::Reference` は素朴なスカラの実装を 1 スレッドで動かす。`Path::Auto` では、`execution.parallelism` でスレッドプール (`Parallelism::Auto`) か呼んだスレッドだけ (`Parallelism::Serial`) かを選ぶ。どの組み合わせでも結果のビット列は同じ。

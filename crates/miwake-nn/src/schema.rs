@@ -371,7 +371,8 @@ fn parse_value(field: Owned<'_>, nsymbols: usize) -> Result<ValueSpec> {
     Ok(ValueSpec { name, dims })
 }
 
-/// テンソルを読み、`f32` に展開する。payload は ID 順に、64 バイト境界で隙間なく並ぶ (正準形)。
+/// テンソルを読む。4096 要素以上の `f16` は `f16` のまま持ち (読む演算が動くときに `f32` に
+/// 広げる)、ほかは `f32` で持つ。payload は ID 順に、64 バイト境界で隙間なく並ぶ (正準形)。
 fn parse_tensors(field: Owned<'_>, data: &[u8]) -> Result<Vec<Constant>> {
     let mut end: u64 = 0;
     let mut out = Vec::new();

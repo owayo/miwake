@@ -190,7 +190,7 @@ fn step(
     kernel: Kernel,
 ) -> Result<Vec<f32>> {
     let parallelism = kernel.parallelism(execution);
-    // Only this node's large half-precision inputs are expanded. Calls share immutable weights.
+    // 行列積の右辺が、詰めた形を共有する定数なら、それを使う (最初に使うときに詰め、呼び出しの間で共有する)
     let packed_rhs = match (&node.op, node.inputs.get(1), &graph.packed_rhs, kernel) {
         (Op::MatMul, Some(Ref::Tensor(id)), Some((selected, cache)), Kernel::Fast { .. })
             if id == selected =>
@@ -203,6 +203,9 @@ fn step(
         }
         _ => None,
     };
+    // このノードが読む大きい `f16` の定数を、このノードの間だけ `f32` に広げる (重みそのものは
+    // 書き換えないので、同時に走る呼び出しが共有できる)。畳み込みの重みは畳み込みが使う分だけを
+    // 自分で広げ、詰めた右辺は上で用意してあるので、ここでは広げない
     let mut temporary = Vec::new();
     for (slot, &input) in node.inputs.iter().enumerate() {
         if slot == 1 && (matches!(node.op, Op::Conv2d(_)) || packed_rhs.is_some()) {
