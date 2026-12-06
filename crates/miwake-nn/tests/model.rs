@@ -347,6 +347,479 @@ fn inconsistent_metadata_is_a_decode_error() {
     }
 }
 
+/// 誤りを 2 つ以上持つ meta の書き換えと、最初に報告される誤り (種類と文)。
+type FirstError = (&'static str, Edit, ErrorKind, &'static str);
+
+/// 書き換えたファイルの読み込みが、決まった 1 つの誤りを最初に報告することを確かめる。
+#[track_caller]
+fn assert_first_errors(cases: &[FirstError]) {
+    for &(what, edit, kind, message) in cases {
+        let (k, m) = load_error(&tiny_with(edit));
+        assert_eq!((k, m.as_str()), (kind, message), "{what}");
+    }
+}
+
+#[test]
+fn a_tensor_entry_reports_its_first_error() {
+    use ErrorKind::{Decode, UnsupportedFormat};
+    assert_first_errors(&[
+        (
+            "a field type before an unknown key",
+            |m| {
+                m["tensors"][1]["zz"] = json!(1);
+                m["tensors"][1]["offset"] = json!("x");
+            },
+            Decode,
+            "invalid metadata: meta.tensors[1].offset: expected a non-negative integer",
+        ),
+        (
+            "an unknown key before the dtype",
+            |m| {
+                m["tensors"][1]["zz"] = json!(1);
+                m["tensors"][1]["dtype"] = json!("bf16");
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.tensors[1].zz (the model may need a newer reader)",
+        ),
+        (
+            "the dtype before the shape",
+            |m| {
+                m["tensors"][1]["dtype"] = json!("bf16");
+                m["tensors"][1]["shape"] = json!("x");
+            },
+            UnsupportedFormat,
+            "meta.tensors[1].dtype: unknown tensor dtype \"bf16\"",
+        ),
+        (
+            "the rank before the dimensions",
+            |m| m["tensors"][1]["shape"] = json!([1, 1, 1, 1, 1, 1, 1, 1, "x"]),
+            Decode,
+            "invalid metadata: meta.tensors[1].shape: rank is above 8",
+        ),
+        (
+            "the length before the offset",
+            |m| {
+                m["tensors"][1]["length"] = json!(2);
+                m["tensors"][1]["offset"] = json!(0);
+            },
+            Decode,
+            "invalid metadata: meta.tensors[1]: length is 2 bytes but the shape needs 16",
+        ),
+        (
+            "the offset before the end of the payload",
+            |m| m["tensors"][16]["offset"] = json!(1 << 20),
+            Decode,
+            "invalid metadata: meta.tensors[16]: offset must be 4736 \
+             (tensors are packed in order at 64-byte boundaries)",
+        ),
+        (
+            "tensors in order",
+            |m| {
+                m["tensors"][2]["length"] = json!(2);
+                m["tensors"][1]["length"] = json!(2);
+            },
+            Decode,
+            "invalid metadata: meta.tensors[1]: length is 2 bytes but the shape needs 16",
+        ),
+    ]);
+}
+
+#[test]
+fn the_payload_of_each_tensor_is_checked_in_order() {
+    let (meta, payload) = split(TINY);
+    let tensors = meta["tensors"].as_array().unwrap();
+    let at = |i: usize, key: &str| tensors[i][key].as_u64().unwrap() as usize;
+    // 最後のテンソルと、その手前の埋め草 (前のテンソルの終わりから)
+    let last = tensors.len() - 1;
+    let offset = at(last, "offset");
+    let padding = at(last - 1, "offset") + at(last - 1, "length");
+    assert!(padding < offset && offset + at(last, "length") == payload.len());
+    let nan = 0x7e00u16.to_le_bytes();
+    let first_error = |edit: &dyn Fn(&mut Value, &mut Vec<u8>)| {
+        let (mut meta, mut payload) = (meta.clone(), payload.clone());
+        edit(&mut meta, &mut payload);
+        let (kind, message) = load_error(&frame(meta, payload));
+        assert_eq!(kind, ErrorKind::Decode, "{message}");
+        message
+    };
+    let last_error = |what: &str| format!("invalid metadata: meta.tensors[{last}]: {what}");
+    // payload の終わり、埋め草、値の有限性、payload の長さの順に確かめる
+    assert_eq!(
+        first_error(&|_, p| {
+            p[padding] = 1;
+            p.truncate(offset + 2);
+        }),
+        last_error("the tensor runs past the end of the payload")
+    );
+    assert_eq!(
+        first_error(&|_, p| {
+            p[padding] = 1;
+            p[offset..offset + 2].copy_from_slice(&nan);
+        }),
+        last_error("padding before the tensor is not zero")
+    );
+    assert_eq!(
+        first_error(&|_, p| {
+            p[offset..offset + 2].copy_from_slice(&nan);
+            p.resize(p.len() + 64, 0);
+        }),
+        last_error("contains a non-finite value")
+    );
+    // テンソルは番号の順に確かめる
+    assert_eq!(
+        first_error(&|m, p| {
+            let first = m["tensors"][1]["offset"].as_u64().unwrap() as usize;
+            p[first..first + 2].copy_from_slice(&nan);
+            m["tensors"][2]["length"] = json!(2);
+        }),
+        "invalid metadata: meta.tensors[1]: contains a non-finite value"
+    );
+}
+
+#[test]
+fn a_node_reports_its_first_error() {
+    use ErrorKind::{Decode, UnsupportedFormat};
+    assert_first_errors(&[
+        (
+            "an unknown key before the operator",
+            |m| {
+                m["nodes"][0]["zz"] = json!(1);
+                m["nodes"][0]["op"] = json!("gelu");
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.nodes[0].zz (the model may need a newer reader)",
+        ),
+        (
+            "the inputs before the output",
+            |m| {
+                m["nodes"][0]["inputs"][0] = json!({"value": 0, "tensor": 0});
+                m["nodes"][0]["output"] = json!("x");
+            },
+            Decode,
+            "invalid metadata: meta.nodes[0].inputs[0]: expected exactly one of \"value\" and \"tensor\"",
+        ),
+        (
+            "the parameters object before the operator",
+            |m| {
+                m["nodes"][0]["params"] = json!("x");
+                m["nodes"][0]["op"] = json!("gelu");
+            },
+            Decode,
+            "invalid metadata: meta.nodes[0].params: expected an object",
+        ),
+        (
+            "nodes in order",
+            |m| {
+                m["nodes"][1]["zz"] = json!(1);
+                m["nodes"][0]["op"] = json!("gelu");
+            },
+            UnsupportedFormat,
+            "meta.nodes[0].op: unknown operator \"gelu\"",
+        ),
+        (
+            "the stride before the padding",
+            |m| {
+                m["nodes"][0]["params"]["stride"] = json!([0, 1]);
+                m["nodes"][0]["params"]["pad"] = json!([1]);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[0].params.stride[0]: must be at least 1",
+        ),
+        (
+            "the activation before the groups",
+            |m| {
+                m["nodes"][0]["params"]["activation"] = json!("swish");
+                m["nodes"][0]["params"]["groups"] = json!(0);
+            },
+            UnsupportedFormat,
+            "meta.nodes[0].params.activation: unknown activation \"swish\"",
+        ),
+        (
+            "the groups before an unknown parameter",
+            |m| {
+                m["nodes"][0]["params"]["zz"] = json!(1);
+                m["nodes"][0]["params"]["groups"] = json!(0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[0].params: groups must be at least 1",
+        ),
+        (
+            "the pooling window before the stride",
+            |m| {
+                m["nodes"][3]["params"]["kernel"] = json!([0, 2]);
+                m["nodes"][3]["params"]["stride"] = json!("x");
+            },
+            Decode,
+            "invalid metadata: meta.nodes[3].params.kernel[0]: must be at least 1",
+        ),
+        (
+            "the axis before the epsilon",
+            |m| {
+                m["nodes"][13]["params"]["axis"] = json!(99);
+                m["nodes"][13]["params"]["epsilon"] = json!(-1.0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[13].params.axis: 99 is larger than 8",
+        ),
+        (
+            "the epsilon before an unknown parameter",
+            |m| {
+                m["nodes"][13]["params"]["zz"] = json!(1);
+                m["nodes"][13]["params"]["epsilon"] = json!(0.0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[13].params.epsilon: must be positive",
+        ),
+        (
+            "the permutation before an unknown parameter",
+            |m| {
+                m["nodes"][12]["params"]["zz"] = json!(1);
+                m["nodes"][12]["params"]["perm"] = json!([0, 0, 1]);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[12].params.perm: is not a permutation",
+        ),
+        (
+            "the slice start before the step",
+            |m| {
+                m["nodes"][18]["params"]["start"] = json!("x");
+                m["nodes"][18]["params"]["step"] = json!(0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[18].params.start: expected a non-negative integer",
+        ),
+        (
+            "the slice end before the step",
+            |m| {
+                m["nodes"][18]["params"]["end"] = json!({"sym": 5, "mul": 1, "add": 0, "div": 1});
+                m["nodes"][18]["params"]["step"] = json!(0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[18].params.end: refers to unknown symbol 5",
+        ),
+        (
+            "the slice step before an unknown parameter",
+            |m| {
+                m["nodes"][18]["params"]["zz"] = json!(1);
+                m["nodes"][18]["params"]["step"] = json!(0);
+            },
+            Decode,
+            "invalid metadata: meta.nodes[18].params.step: must be at least 1",
+        ),
+    ]);
+}
+
+#[test]
+fn the_recognition_section_reports_its_first_error() {
+    use ErrorKind::{Decode, UnsupportedFormat};
+    assert_first_errors(&[
+        (
+            "an unknown key before the input",
+            |m| {
+                m["recognition"]["zz"] = json!(1);
+                m["recognition"]["input"]["color"] = json!("rgb");
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.recognition.zz (the model may need a newer reader)",
+        ),
+        (
+            "the color before an unknown key",
+            |m| {
+                m["recognition"]["input"]["zz"] = json!(1);
+                m["recognition"]["input"]["color"] = json!("rgb");
+            },
+            UnsupportedFormat,
+            "meta.recognition.input.color: unknown color conversion \"rgb\"",
+        ),
+        (
+            "the color before the resize rule",
+            |m| {
+                m["recognition"]["input"]["color"] = json!("rgb");
+                m["recognition"]["input"]["resize"] = json!("lanczos");
+            },
+            UnsupportedFormat,
+            "meta.recognition.input.color: unknown color conversion \"rgb\"",
+        ),
+        (
+            "the normalization before the pad value",
+            |m| {
+                m["recognition"]["input"]["normalize"]["zz"] = json!(1);
+                m["recognition"]["input"]["pad_value"] = json!("x");
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.recognition.input.normalize.zz \
+             (the model may need a newer reader)",
+        ),
+        (
+            "an unknown key before the graph input",
+            |m| {
+                m["recognition"]["input"]["zz"] = json!(1);
+                m["recognition"]["input"]["channels"] = json!(4);
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.recognition.input.zz (the model may need a newer reader)",
+        ),
+        (
+            "the width limits before the output",
+            |m| {
+                m["symbols"][0]["max"] = json!(60);
+                m["recognition"]["output"]["values"] = json!("scores");
+            },
+            Decode,
+            "invalid metadata: meta.recognition.input: the width limits 8..=60 must be multiples of 8",
+        ),
+        (
+            "the output values before the blank",
+            |m| {
+                m["recognition"]["output"]["values"] = json!("scores");
+                m["recognition"]["output"]["blank"] = json!("x");
+            },
+            UnsupportedFormat,
+            "meta.recognition.output.values: unknown output values \"scores\"",
+        ),
+        (
+            "the blank before an unknown key",
+            |m| {
+                m["recognition"]["output"]["zz"] = json!(1);
+                m["recognition"]["output"]["blank"] = json!("x");
+            },
+            Decode,
+            "invalid metadata: meta.recognition.output.blank: expected a non-negative integer",
+        ),
+        (
+            "the output before the classes",
+            |m| {
+                m["recognition"]["output"]["values"] = json!("scores");
+                m["recognition"]["classes"][1] = json!("");
+            },
+            UnsupportedFormat,
+            "meta.recognition.output.values: unknown output values \"scores\"",
+        ),
+        (
+            "the entries before the blank",
+            |m| {
+                m["recognition"]["classes"][1] = Value::Null;
+                m["recognition"]["classes"][2] = json!("");
+            },
+            Decode,
+            "invalid metadata: meta.recognition.classes[2]: expected a non-empty string or null",
+        ),
+        (
+            "the blank before the class count",
+            |m| {
+                m["recognition"]["classes"][1] = Value::Null;
+                m["recognition"]["classes"].as_array_mut().unwrap().pop();
+            },
+            Decode,
+            "invalid metadata: meta.recognition.classes: the blank class 0 must be the only null entry",
+        ),
+    ]);
+}
+
+#[test]
+fn the_golden_section_reports_its_first_error() {
+    use ErrorKind::{Decode, UnsupportedFormat};
+    assert_first_errors(&[
+        (
+            "an unknown key before the tolerance",
+            |m| {
+                m["golden"]["zz"] = json!(1);
+                m["golden"]["tolerance"]["abs"] = json!(-1.0);
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.golden.zz (the model may need a newer reader)",
+        ),
+        (
+            "an unknown key before the tolerance range",
+            |m| {
+                m["golden"]["tolerance"]["zz"] = json!(1);
+                m["golden"]["tolerance"]["abs"] = json!(-1.0);
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.golden.tolerance.zz (the model may need a newer reader)",
+        ),
+        (
+            "the tolerance before the records",
+            |m| {
+                m["golden"]["tolerance"]["abs"] = json!(-1.0);
+                m["golden"]["records"] = json!([]);
+            },
+            Decode,
+            "invalid metadata: meta.golden.tolerance: needs abs >= 0 and 0 <= rel < 1",
+        ),
+        (
+            "an unknown key before the width",
+            |m| {
+                m["golden"]["records"][0]["zz"] = json!(1);
+                m["golden"]["records"][0]["width"] = json!(12);
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.golden.records[0].zz (the model may need a newer reader)",
+        ),
+        (
+            "the width before the output shape",
+            |m| {
+                m["golden"]["records"][0]["width"] = json!(12);
+                m["golden"]["records"][0]["output_shape"] = json!([1, 5, 5]);
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].width: the width is not accepted by the model",
+        ),
+        (
+            "the output shape before the frames",
+            |m| {
+                m["golden"]["records"][0]["output_shape"] = json!([1, 5, 5]);
+                m["golden"]["records"][0]["top2"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].output_shape: \
+             does not match the model output [1, 4, 5]",
+        ),
+        (
+            "the frame count before a frame",
+            |m| {
+                m["golden"]["records"][0]["top2"][0][0][0] = json!(9);
+                m["golden"]["records"][0]["top2"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!([]));
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].top2: 5 frames recorded for 4 output frames",
+        ),
+        (
+            "records in order",
+            |m| {
+                m["golden"]["records"][1]["width"] = json!(12);
+                m["golden"]["records"][0]["top2"][0][0][0] = json!(9);
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].top2[0][0][0]: class is out of range",
+        ),
+        (
+            "the pairs in order",
+            |m| {
+                m["golden"]["records"][0]["top2"][0][0][1] = json!("x");
+                m["golden"]["records"][0]["top2"][0][1][0] = json!(9);
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].top2[0][0][1]: expected a number",
+        ),
+        (
+            "the classes before the margin",
+            |m| {
+                m["golden"]["records"][0]["top2"][0][0][1] = json!(0.0);
+                m["golden"]["records"][0]["top2"][0][1][0] = json!(9);
+            },
+            Decode,
+            "invalid metadata: meta.golden.records[0].top2[0][1][0]: class is out of range",
+        ),
+    ]);
+}
+
 #[test]
 fn duplicate_keys_are_rejected_at_any_depth() {
     for (id, what, from, to) in [
