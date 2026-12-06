@@ -1,4 +1,4 @@
-//! MWK v2 validates the header, section directory, checksums and aligned raw weights.
+//! MWK v2 のコンテナ。ヘッダ、セクションのディレクトリ、CRC、境界をそろえた重みを検証する。
 
 use std::collections::HashSet;
 use std::fmt;
@@ -22,11 +22,44 @@ pub(crate) const MAX_META_LEN: u64 = 64 << 20;
 /// payload の長さの上限。
 pub(crate) const MAX_DATA_LEN: u64 = 4 << 30;
 /// ファイルの長さの上限 (ヘッダ、meta、埋め草、payload の上限の和)。
-pub(crate) const MAX_FILE_LEN: u64 =
-    HEADER_LEN as u64 + MAX_META_LEN + 64 * (40 + ALIGN) + MAX_DATA_LEN;
+pub(crate) const MAX_FILE_LEN: u64 = HEADER_LEN as u64
+    + MAX_META_LEN
+    + MAX_SECTIONS as u64 * (ENTRY_LEN as u64 + ALIGN)
+    + MAX_DATA_LEN;
 
 /// 版の判定に使う先頭の長さ (magic、major、minor)。この配置は全 major で変えない。
 const VERSION_PREFIX_LEN: usize = 12;
+/// ディレクトリの 1 項目の長さ。
+const ENTRY_LEN: usize = 40;
+/// セクションの数の上限。
+const MAX_SECTIONS: usize = 64;
+/// ヘッダの CRC の位置 (CRC を計算するときは、この 4 バイトを 0 とする)。
+const HEADER_CRC_AT: usize = 48;
+/// ディレクトリの CRC の位置 (ヘッダの中)。
+const DIRECTORY_CRC_AT: usize = 52;
+
+/// セクションの種類と、ディレクトリの項目のフラグ。
+mod section {
+    /// グラフ。中身は meta の最上位の項目になる。
+    pub(super) const GRAPH: u32 = 1;
+    pub(super) const TENSORS: u32 = 2;
+    pub(super) const RECOGNITION: u32 = 3;
+    pub(super) const GOLDEN: u32 = 4;
+    pub(super) const PROVENANCE: u32 = 5;
+    /// 重み (payload)。最後のセクション。
+    pub(super) const WEIGHTS: u32 = 6;
+    /// 読み手が種類を知らなければ拒むセクションの印 (フラグ)。
+    pub(super) const REQUIRED: u32 = 1;
+}
+
+/// meta の 1 つの項目になる JSON のセクション (種類と項目の名前)。
+const JSON_SECTIONS: [(u32, &str); 4] = [
+    (section::TENSORS, "tensors"),
+    (section::RECOGNITION, "recognition"),
+    (section::GOLDEN, "golden"),
+    (section::PROVENANCE, "provenance"),
+];
+
 /// 検証済みの区間。
 pub(crate) struct Container<'a> {
     pub major: u32,
@@ -86,102 +119,151 @@ fn decode_json(bytes: &[u8]) -> Result<serde_json::Value> {
     serde_json::from_slice(bytes).map_err(|e| Error::decode(format!("invalid metadata: {e}")))
 }
 
-fn parse_v2(file: &[u8], minor: u32) -> Result<Container<'_>> {
+/// v2 のヘッダのうち、ディレクトリを読むのに使う値。
+struct Header {
+    /// セクションの数。
+    count: usize,
+    directory_crc: u32,
+}
+
+/// ディレクトリの 1 項目。
+struct Entry {
+    kind: u32,
+    flags: u32,
+    /// ファイルの先頭からの位置。
+    offset: u64,
+    length: u64,
+    crc: u32,
+}
+
+/// v2 のヘッダを検証する。CRC を照合してから、配置、フラグの順に確かめる。
+fn parse_header(file: &[u8]) -> Result<Header> {
     let head = file
         .get(..HEADER_LEN)
         .ok_or_else(|| Error::decode("truncated v2 header"))?;
     let mut checked = [0; HEADER_LEN];
     checked.copy_from_slice(head);
-    checked[48..52].fill(0);
-    if crc32(&checked) != u32_at(head, 48) {
+    checked[HEADER_CRC_AT..HEADER_CRC_AT + 4].fill(0);
+    if crc32(&checked) != u32_at(head, HEADER_CRC_AT) {
         return Err(Error::decode("header checksum mismatch"));
     }
+    // ヘッダの長さ (12)、ファイルの長さ (16)、ディレクトリの位置 (24、ヘッダの直後)、
+    // セクションの数 (32)、ディレクトリの項目の長さ (36)
     let count = u32_at(head, 32) as usize;
-    if u32_at(head, 12) != 64
+    if u32_at(head, 12) != HEADER_LEN as u32
         || u64_at(head, 16) != file.len() as u64
-        || u64_at(head, 24) != 64
-        || !(1..=64).contains(&count)
-        || u32_at(head, 36) != 40
+        || u64_at(head, 24) != HEADER_LEN as u64
+        || !(1..=MAX_SECTIONS).contains(&count)
+        || u32_at(head, 36) != ENTRY_LEN as u32
     {
         return Err(Error::decode("invalid v2 file length or directory"));
     }
+    // フラグ (40) と予約 (56)
     if u64_at(head, 40) != 0 || u64_at(head, 56) != 0 {
         return Err(Error::unsupported("unsupported v2 header flags"));
     }
-    let mut end = HEADER_LEN + count * 40;
+    Ok(Header {
+        count,
+        directory_crc: u32_at(head, DIRECTORY_CRC_AT),
+    })
+}
+
+/// ディレクトリの 1 項目を読む。フラグは [`section::REQUIRED`] だけ、格納の長さ (24) は
+/// 長さと同じ (圧縮しない)、予約 (36) は 0 であること。
+fn parse_entry(bytes: &[u8; ENTRY_LEN]) -> Result<Entry> {
+    let entry = Entry {
+        kind: u32_at(bytes, 0),
+        flags: u32_at(bytes, 4),
+        offset: u64_at(bytes, 8),
+        length: u64_at(bytes, 16),
+        crc: u32_at(bytes, 32),
+    };
+    if entry.flags & !section::REQUIRED != 0
+        || u64_at(bytes, 24) != entry.length
+        || u32_at(bytes, 36) != 0
+    {
+        return Err(Error::decode("duplicate or invalid section"));
+    }
+    Ok(entry)
+}
+
+fn parse_v2(file: &[u8], minor: u32) -> Result<Container<'_>> {
+    let header = parse_header(file)?;
+    let mut end = HEADER_LEN + header.count * ENTRY_LEN;
     let toc = file
         .get(HEADER_LEN..end)
         .ok_or_else(|| Error::decode("truncated section directory"))?;
-    if crc32(toc) != u32_at(head, 52) {
+    if crc32(toc) != header.directory_crc {
         return Err(Error::decode("directory checksum mismatch"));
     }
     let mut seen = HashSet::new();
     let mut root = serde_json::Map::new();
     let mut data = None;
     let mut metadata_bytes = 0;
-    let fields = ["tensors", "recognition", "golden", "provenance"];
-    for (index, entry) in toc.as_chunks::<40>().0.iter().enumerate() {
-        let kind = u32_at(entry, 0);
-        let flags = u32_at(entry, 4);
-        let offset = u64_at(entry, 8);
-        let length = u64_at(entry, 16);
-        if !seen.insert(kind)
-            || flags & !1 != 0
-            || u64_at(entry, 24) != length
-            || u32_at(entry, 36) != 0
-        {
+    for (index, bytes) in toc.as_chunks::<ENTRY_LEN>().0.iter().enumerate() {
+        let entry = parse_entry(bytes)?;
+        if !seen.insert(entry.kind) {
             return Err(Error::decode("duplicate or invalid section"));
         }
-        let stop = offset
-            .checked_add(length)
+        // 種類を知らないセクションも、範囲、埋め草、CRC を確かめる
+        let stop = entry
+            .offset
+            .checked_add(entry.length)
             .filter(|&n| n <= file.len() as u64);
-        if align_up(end as u64) != Some(offset) || stop.is_none() {
+        if align_up(end as u64) != Some(entry.offset) || stop.is_none() {
             return Err(Error::decode("invalid section bounds"));
         }
-        if file[end..offset as usize].iter().any(|&x| x != 0) {
+        if file[end..entry.offset as usize].iter().any(|&x| x != 0) {
             return Err(Error::decode("invalid section padding"));
         }
         end = stop.unwrap() as usize;
-        let section = &file[offset as usize..end];
-        if kind != 6 {
-            metadata_bytes += length;
+        let body = &file[entry.offset as usize..end];
+        if entry.kind != section::WEIGHTS {
+            metadata_bytes += entry.length;
             if metadata_bytes > MAX_META_LEN {
                 return Err(Error::LimitExceeded("metadata exceeds size limit".into()));
             }
-        } else if length > MAX_DATA_LEN {
+        } else if entry.length > MAX_DATA_LEN {
             return Err(Error::LimitExceeded("weights exceed size limit".into()));
         }
-        if crc32(section) != u32_at(entry, 32) {
+        if crc32(body) != entry.crc {
             return Err(Error::decode("section checksum mismatch"));
         }
-        match kind {
-            1 => {
-                let serde_json::Value::Object(graph) = decode_json(section)? else {
+        match entry.kind {
+            section::GRAPH => {
+                let serde_json::Value::Object(graph) = decode_json(body)? else {
                     return Err(Error::decode("invalid graph section"));
                 };
-                if fields.iter().any(|&key| graph.contains_key(key)) {
+                if JSON_SECTIONS
+                    .iter()
+                    .any(|&(_, key)| graph.contains_key(key))
+                {
                     return Err(Error::decode("misplaced graph field"));
                 }
                 root.extend(graph);
             }
-            2..=5 => {
-                root.insert(fields[kind as usize - 2].into(), decode_json(section)?);
-            }
-            6 => {
-                if index + 1 != count || end != file.len() {
+            section::WEIGHTS => {
+                if index + 1 != header.count || end != file.len() {
                     return Err(Error::decode("weights must be last"));
                 }
-                data = Some(section);
+                data = Some(body);
             }
-            _ if flags & 1 != 0 => return Err(Error::unsupported("unsupported required section")),
-            _ => {}
+            kind => match JSON_SECTIONS.iter().find(|&&(k, _)| k == kind) {
+                Some(&(_, key)) => {
+                    root.insert(key.into(), decode_json(body)?);
+                }
+                None if entry.flags & section::REQUIRED != 0 => {
+                    return Err(Error::unsupported("unsupported required section"));
+                }
+                None => {}
+            },
         }
     }
-    if !seen.contains(&1) || !seen.contains(&2) || end != file.len() {
+    if !seen.contains(&section::GRAPH) || !seen.contains(&section::TENSORS) || end != file.len() {
         return Err(Error::decode("missing section or trailing bytes"));
     }
     Ok(Container {
-        major: 2,
+        major: FORMAT_MAJOR,
         minor,
         meta: serde_json::Value::Object(root),
         data: data.ok_or_else(|| Error::decode("missing weights"))?,
