@@ -14,6 +14,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use miwake::codec::FileFormat;
 use miwake::{Error, Image, ImageExt as _, Op, Pipeline, Result};
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::input;
 use crate::options::{self, OPS, OUTPUT};
@@ -74,7 +75,7 @@ struct Step {
     op: Op,
 }
 
-/// `--json` のときに書く結果。`pipeline` は後で文字列のまま継ぎ足す (キーの順を保つため)。
+/// `--json` のときに書く結果。キーはフィールドの順に書く。
 #[derive(Serialize)]
 struct Summary<'a> {
     input: &'a str,
@@ -84,6 +85,8 @@ struct Summary<'a> {
     height: u32,
     layout: &'static str,
     sample: &'static str,
+    /// 当てた操作。`Pipeline::to_json` の JSON (版 1) を、数の綴りも含めてそのまま書く。
+    pipeline: &'a RawValue,
 }
 
 /// 実行する。
@@ -108,24 +111,22 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
         .map_err(|e| e.with_context(input::output_name(output)))?;
     input::write(output, &bytes)?;
 
+    // 要約は画像を書けた後に作る (書けなければ要約は書かない)
     if json {
-        let pipeline: Pipeline = steps.into_iter().map(|s| s.op).collect();
-        let input_name = input_path.to_string_lossy();
-        let output_name = output.to_string_lossy();
-        let mut text = serde_json::to_string(&Summary {
-            input: &input_name,
-            output: &output_name,
+        let ops: Pipeline = steps.into_iter().map(|s| s.op).collect();
+        let ops_json = ops.to_json()?;
+        let pipeline = serde_json::from_str::<&RawValue>(&ops_json)
+            .map_err(|e| Error::internal(format!("cannot write JSON: {e}")))?;
+        report::print_json(&Summary {
+            input: &input_path.to_string_lossy(),
+            output: &output.to_string_lossy(),
             format: format.name(),
             width: img.width(),
             height: img.height(),
             layout: img.layout().name(),
             sample: img.sample_type().name(),
-        })
-        .map_err(|e| Error::internal(format!("cannot write JSON: {e}")))?;
-        // 最後の `}` の前に `"pipeline": {...}` を継ぎ足す
-        text.pop();
-        writeln!(text, ",\"pipeline\":{}}}", pipeline.to_json()?).unwrap();
-        report::print(&text)?;
+            pipeline,
+        })?;
     }
     Ok(ExitCode::SUCCESS)
 }
