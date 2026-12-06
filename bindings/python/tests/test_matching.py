@@ -6,6 +6,8 @@ import _thread
 import re
 import threading
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import miwake as mw
@@ -13,6 +15,29 @@ import numpy as np
 import pytest
 
 IMAGES = Path(__file__).resolve().parents[3] / "conformance" / "images"
+
+#: Searches of a gray uint8 array for a gray uint8 template with ssd and no threshold,
+#: through the generated Image methods and through Matcher. Each returns a value that
+#: compares equal for equal results.
+SEARCHES: dict[str, Callable[[np.ndarray, np.ndarray], object]] = {
+    "Image.find": lambda image, template: mw.Image.from_buffer(image).find(
+        mw.Image.from_buffer(template), metric="ssd", threshold=None, deadline=60
+    ),
+    "Image.find_all": lambda image, template: mw.Image.from_buffer(image).find_all(
+        mw.Image.from_buffer(template), metric="ssd", threshold=None, deadline=60
+    ),
+    "Image.score_map": lambda image, template: (
+        mw.Image.from_buffer(image)
+        .score_map(mw.Image.from_buffer(template), metric="ssd", deadline=60)
+        .to_bytes()
+    ),
+    "Matcher.find": lambda image, template: mw.Matcher(
+        [mw.Image.from_buffer(template)], metric="ssd"
+    ).find(image, threshold=None, deadline=60),
+    "Matcher.find_all": lambda image, template: mw.Matcher(
+        [mw.Image.from_buffer(template)], metric="ssd"
+    ).find_all(image, threshold=None, deadline=60),
+}
 
 
 def exactly(message: str) -> str:
@@ -277,6 +302,62 @@ def test_ctrl_c_interrupts_a_long_search() -> None:
     finally:
         timer.cancel()
     assert time.monotonic() - start < 30
+
+
+@pytest.fixture(scope="module")
+def long_search() -> tuple[np.ndarray, np.ndarray]:
+    """Noise and a template of noise that take minutes to search with ssd.
+
+    Returns:
+        A 3000x3000 and a 200x200 gray uint8 array.
+
+    """
+    rng = np.random.default_rng(7)
+    return (
+        rng.integers(0, 255, (3000, 3000), dtype=np.uint8),
+        rng.integers(0, 255, (200, 200), dtype=np.uint8),
+    )
+
+
+@pytest.mark.parametrize("search", SEARCHES.values(), ids=list(SEARCHES))
+def test_ctrl_c_interrupts_every_search(
+    search: Callable[[np.ndarray, np.ndarray], object],
+    long_search: tuple[np.ndarray, np.ndarray],
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """KeyboardInterrupt stops the searches of Image and Matcher on the main thread."""
+    image, template = long_search
+    ctrl_c(lambda: search(image, template))
+
+
+def test_ctrl_c_lets_the_buffers_of_a_search_go(
+    long_search: tuple[np.ndarray, np.ndarray],
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """After KeyboardInterrupt, a shared and a copied buffer are let go."""
+    image, template = long_search
+    matcher = mw.Matcher([mw.Image.from_buffer(template)], metric="ssd")
+    view = memoryview(image.tobytes()).cast("B", image.shape)  # shared by the search
+    ctrl_c(lambda: matcher.find(view, threshold=None, deadline=60))
+    view.release()  # no export is left
+    data = bytearray(image.tobytes())
+    array = np.frombuffer(data, np.uint8).reshape(image.shape)  # copied by the search
+    ctrl_c(partial(matcher.find_all, array, threshold=None, deadline=60))
+    del array
+    data.extend(b"\0")  # no export is left
+
+
+@pytest.mark.parametrize("search", SEARCHES.values(), ids=list(SEARCHES))
+def test_ctrl_c_leaves_searches_in_other_threads_alone(
+    search: Callable[[np.ndarray, np.ndarray], object],
+    ctrl_c_in_thread: Callable[[Callable[[], object]], object],
+) -> None:
+    """Ctrl-C does not stop a search in another thread; the main thread handles it."""
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 255, (200, 200), dtype=np.uint8)
+    template = rng.integers(0, 255, (20, 20), dtype=np.uint8)
+    expected = search(image, template)
+    assert ctrl_c_in_thread(lambda: search(image, template)) == expected
 
 
 @pytest.mark.parametrize("size", [1, 2, 4, 8, 16])

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import miwake as mw
 import numpy as np
 import pytest
@@ -146,3 +148,36 @@ def test_alpha_channels_are_refused() -> None:
         compat.match_template(image, image[:4, :4], compat.TM_SQDIFF)
     with pytest.raises(mw.InvalidArgumentError, match="TM_"):
         compat.match_template(image[:, :, 0], image[:4, :4, 0], 6)
+
+
+def test_ctrl_c_interrupts_match_template_and_lets_the_buffers_go(
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """KeyboardInterrupt stops match_template; the shared inputs are let go after it."""
+
+    def shared(array: np.ndarray) -> memoryview:
+        # a read-only view of bytes, which miwake shares instead of copying
+        return memoryview(array.tobytes()).cast("B", array.shape)
+
+    # minutes of work, so the interrupt surely comes during the search
+    rng = np.random.default_rng(7)
+    image = shared(rng.integers(0, 255, (3000, 3000), dtype=np.uint8))
+    templ = shared(rng.integers(0, 255, (200, 200), dtype=np.uint8))
+    mask = shared(np.ones((200, 200), np.uint8))
+    ctrl_c(lambda: compat.match_template(image, templ, compat.TM_SQDIFF, mask=mask))
+    for view in (image, templ, mask):
+        view.release()  # no export is left
+
+
+def test_ctrl_c_leaves_match_template_in_other_threads_alone(
+    ctrl_c_in_thread: Callable[[Callable[[], object]], object],
+) -> None:
+    """Ctrl-C does not stop match_template in another thread."""
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 255, (200, 200), dtype=np.uint8)
+    templ = rng.integers(0, 255, (20, 20), dtype=np.uint8)
+    expected = compat.match_template(image, templ, compat.TM_SQDIFF)
+    scores = ctrl_c_in_thread(
+        lambda: compat.match_template(image, templ, compat.TM_SQDIFF)
+    )
+    assert np.array_equal(scores, expected)
