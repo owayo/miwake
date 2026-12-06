@@ -20,7 +20,8 @@ pub struct Options {
     pub mode: Mode,
     /// 出力してよい文字。既定は [`Charset::Full`]。
     pub charset: Charset,
-    /// 復号で選べる文字をさらに絞る。明示した場合は空白の復元や辞書置換も行わない。
+    /// 復号で選べる文字をさらに絞る。明示した場合は、空白の復元、小書きの仮名の補正、辞書の
+    /// 置き換えも行わない (文字の幅はそろえる)。
     pub allowed_chars: Option<String>,
     /// ビーム探索の幅。1 以下ならビーム探索をしない。既定は 5。
     pub beam_width: usize,
@@ -32,7 +33,7 @@ pub struct Options {
     pub ruby_separation: bool,
     /// 中断の合図、期限、並列。
     ///
-    /// 中断と期限は、入口、前処理の後、行ごとの認識の前、結果を返す前に確かめる。
+    /// 中断と期限は、入口、前処理の後、行ごとの認識の前とモデルの実行の中、結果を返す前に確かめる。
     pub execution: Execution,
 }
 
