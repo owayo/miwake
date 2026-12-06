@@ -1,4 +1,5 @@
-//! Rust の生成: facade のメソッド (`ImageExt`)、Pipeline の操作 (`Op`)、JSON 版 1 の型 (`OpV1`)。
+//! Rust の生成: facade のメソッド (`ImageExt`)、Pipeline の操作 (`Op`)、JSON 版 1 の型 (`OpV1`)、
+//! 宣言の式を確かめる試験用のコード (`args_check.rs`)。
 //!
 //! 出力は rustfmt で整えるので、ここでは字下げを気にしない。
 

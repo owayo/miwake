@@ -178,9 +178,10 @@ pub struct Param {
     pub unit: Option<Unit>,
     pub range: Option<Range>,
     pub doc: Doc,
-    /// Rust の引数から、この param の Rust の値 (所有する値) を取り出す式。Pipeline の操作から
-    /// JSON を書くときに使う。引数の名前を、その値への参照の変数として使う。[`Build::Single`] では
-    /// `None` (引数そのもの)。
+    /// Rust の引数から、この param の Rust の値 (所有する値) を取り出す式。引数の名前を、その値への
+    /// 参照の変数として使う。Pipeline の操作から JSON を書くときと、宣言の式を確かめる試験用の
+    /// コード (`args_check.rs`) が引数を param に分け直すときに使う。[`Build::Expr`] の引数の param
+    /// には、Pipeline に載らない操作でも必ず要る。[`Build::Single`] では `None` (引数そのもの)。
     pub get: Option<&'static str>,
 }
 
@@ -205,7 +206,7 @@ pub enum Ty {
     Channels,
     /// 列挙。
     Enum(&'static EnumSpec),
-    /// 秒 (`std::time::Duration`)。JSON では 0 以上の数。
+    /// 秒 (`std::time::Duration`)。Pipeline には載らない。
     Seconds,
     /// 画像。Pipeline には載らない。
     Image,
@@ -217,9 +218,9 @@ pub enum Ty {
     Path,
     /// バイト列。Pipeline には載らない。
     Bytes,
-    /// 優先順を保つ色名と 8 bit RGB の組。
+    /// 優先順を保つ色名と 8 bit RGB の組。Pipeline には載らない。
     Palette,
-    /// パレット内の色と照合する名前。
+    /// パレット内の色と照合する名前。Pipeline には載らない。
     ColorName,
 }
 
@@ -307,7 +308,7 @@ pub enum Lit {
     Bool(bool),
     Int(i64),
     Float(f64),
-    /// 列挙の公開名、または `channels` の文字列。
+    /// 列挙の公開名、`channels` の文字列、またはマスクの文字列 (`"alpha"`、`"off"`)。
     Str(&'static str),
     FloatList(&'static [f64]),
 }

@@ -16,7 +16,8 @@ use crate::spec::{
     Unit, Variant, doc,
 };
 
-/// Previous public names, retained as aliases outside the operation catalog.
+/// 以前の公開名と、今の公開名の組。以前の名前は操作の一覧 ([`all`]) に入れず、画像のメソッドの
+/// 別名として残す。
 pub(crate) const IMAGE_ALIASES: &[(&str, &str)] = &[
     ("get_pixel_color", "color_at"),
     ("get_pixel_color_label", "color_name_at"),

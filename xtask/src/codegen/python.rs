@@ -212,7 +212,8 @@ fn py_lit(lit: Lit, quote: char) -> String {
         Lit::Str(s) => py_str(s, quote),
         Lit::FloatList(v) => {
             let items: Vec<String> = v.iter().map(|&f| float(f)).collect();
-            // Python 3.11's inspect strips the comma from a one-element tuple in a native signature.
+            // リストで書く。Python 3.11 の inspect は、拡張の関数のシグネチャ (`text_signature`) に
+            // ある要素 1 つのタプルから、コンマを落とす
             format!("[{}]", items.join(", "))
         }
     }
@@ -1033,7 +1034,7 @@ fn matching(ops: &[&OpSpec]) -> Result<Matching, String> {
         " ...",
     );
 
-    // Matcher(templates, *, metric="zncc", tolerance=0.0)
+    // Matcher(templates, *, metric="auto", tolerance=0.0)
     let args = vec![
         PyArg::Extra(&MATCHER_TEMPLATES),
         PyArg::Param(metric),

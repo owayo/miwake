@@ -560,8 +560,8 @@ pub(crate) static OPS: &[OpOption] = &[
     },
 ];
 
-/// find の設定のオプション (find_all の param の順)。`all_only` は `--all` のときだけ
-/// 使える (find_all にしか無い) もの。
+/// find の設定のオプション。`find_all` の宣言から作り、find と共通の設定の後ろに、`--all` 専用の
+/// 設定 (find_all にしか無いもの。`all_only` が true) を置く。各組の中は宣言の順。
 pub(crate) static FIND: &[Setting] = &[
     Setting {
         param: Param {

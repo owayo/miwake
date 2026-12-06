@@ -207,8 +207,8 @@ impl Cli {
         s.push_str("];\n\n");
 
         s.push_str(
-            "/// find の設定のオプション (find_all の param の順)。`all_only` は `--all` のときだけ\n\
-             /// 使える (find_all にしか無い) もの。\n",
+            "/// find の設定のオプション。`find_all` の宣言から作り、find と共通の設定の後ろに、`--all` 専用の\n\
+             /// 設定 (find_all にしか無いもの。`all_only` が true) を置く。各組の中は宣言の順。\n",
         );
         s.push_str("pub(crate) static FIND: &[Setting] = &[\n");
         for x in &self.find_settings {
@@ -1369,7 +1369,8 @@ fn settings(op: &'static OpSpec) -> Result<Vec<Setting>, String> {
     Ok(out)
 }
 
-/// コマンドの位置引数で渡す型 (画像、ファイル)。
+/// 設定のオプションにしない型。画像とファイルはコマンドの位置引数で渡し、パレットと色名は
+/// コマンドでは渡せない。
 fn external(ty: Ty) -> bool {
     matches!(
         ty,
