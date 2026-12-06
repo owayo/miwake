@@ -8,7 +8,8 @@ use miwake::{ChannelStats, Histogram, Match, Rect};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple, PyType};
 
-use crate::{convert, errors};
+use crate::convert::basic;
+use crate::errors;
 
 /// `__reduce__` の戻り値: クラスと、コンストラクタの引数。
 type Reduce<'py, A> = PyResult<(Bound<'py, PyType>, A)>;
@@ -42,10 +43,10 @@ impl PyRect {
         height: &Bound<'_, PyAny>,
     ) -> PyResult<PyRect> {
         Ok(PyRect::new(Rect::new(
-            convert::u32(x, "x")?,
-            convert::u32(y, "y")?,
-            convert::u32(width, "width")?,
-            convert::u32(height, "height")?,
+            basic::u32(x, "x")?,
+            basic::u32(y, "y")?,
+            basic::u32(width, "width")?,
+            basic::u32(height, "height")?,
         )))
     }
 
@@ -181,12 +182,12 @@ impl PyMatch {
         index: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyMatch> {
         let index = match index {
-            Some(i) => Some(convert::u32(i, "index")?),
+            Some(i) => Some(basic::u32(i, "index")?),
             None => None,
         };
         let label = match template {
             Some(t) if t.is_instance_of::<PyString>() => Label::Name(t.extract()?),
-            Some(t) => Label::Index(convert::u32(t, "template")?),
+            Some(t) => Label::Index(basic::u32(t, "template")?),
             None => Label::Index(index.unwrap_or(0)),
         };
         let index = match (&label, index) {
@@ -196,11 +197,11 @@ impl PyMatch {
         };
         Ok(PyMatch {
             m: Match {
-                x: convert::u32(x, "x")?,
-                y: convert::u32(y, "y")?,
-                width: convert::u32(width, "width")?,
-                height: convert::u32(height, "height")?,
-                score: convert::f64(score, "score")?,
+                x: basic::u32(x, "x")?,
+                y: basic::u32(y, "y")?,
+                width: basic::u32(width, "width")?,
+                height: basic::u32(height, "height")?,
+                score: basic::f64(score, "score")?,
                 template: index,
             },
             label,
@@ -328,7 +329,7 @@ impl PyHistogram {
         bins: &Bound<'_, PyAny>,
         counts: Vec<Vec<u64>>,
     ) -> PyResult<PyHistogram> {
-        let bins = convert::usize(bins, "bins")?;
+        let bins = basic::usize(bins, "bins")?;
         if counts.iter().any(|c| c.len() != bins) {
             return Err(errors::invalid(
                 py,
@@ -393,11 +394,11 @@ impl PyChannelStats {
     ) -> PyResult<PyChannelStats> {
         Ok(PyChannelStats {
             stats: ChannelStats {
-                min: convert::f64(min, "min")?,
-                max: convert::f64(max, "max")?,
-                mean: convert::f64(mean, "mean")?,
-                stddev: convert::f64(stddev, "stddev")?,
-                median: convert::f64(median, "median")?,
+                min: basic::f64(min, "min")?,
+                max: basic::f64(max, "max")?,
+                mean: basic::f64(mean, "mean")?,
+                stddev: basic::f64(stddev, "stddev")?,
+                median: basic::f64(median, "median")?,
             },
         })
     }
@@ -451,7 +452,7 @@ impl PyChannelStats {
 }
 
 /// `repr()` に使う浮動小数点数の表記 (往復する最短の桁。整数の値には `.0` を付ける)。
-pub(crate) fn float_repr(v: f64) -> String {
+fn float_repr(v: f64) -> String {
     if v.is_nan() {
         return "nan".to_string();
     }

@@ -66,13 +66,13 @@ fn color_space(v: &Bound<'_, PyAny>, name: &str) -> PyResult<ColorSpace> {
         })
 }
 
-/// buffer protocol の要素の書式。
-fn element_format(sample: SampleType) -> &'static std::ffi::CStr {
-    match sample {
-        SampleType::U8 => c"B",
-        SampleType::U16 => c"H",
-        SampleType::F32 => c"f",
+/// ICC プロファイルの引数: バイト列 (buffer protocol) か None。
+fn icc_arg(v: &Bound<'_, PyAny>) -> PyResult<Option<Arc<[u8]>>> {
+    if v.is_none() {
+        return Ok(None);
     }
+    let bytes = convert::bytes(v, "icc_profile")?;
+    Ok(Some(Arc::<[u8]>::from(&*bytes)))
 }
 
 /// 行を詰めたバイト列にする (Python の bytes)。
@@ -240,13 +240,7 @@ impl PyImage {
             let bytes = data.cast::<PyBytes>()?;
             swapped_u16(py, bytes.as_bytes(), width, height)?
         } else {
-            let buffer_spec = Spec {
-                layout: Some(spec.layout),
-                width: Some(width),
-                height: Some(height),
-                stride: None,
-                sample_type: Some(spec.sample),
-            };
+            let buffer_spec = Spec::packed(spec.layout, width, height, spec.sample);
             buffer::import(&data, &buffer_spec, CopyMode::IfNeeded)?
         };
         if spec.premultiplied {
@@ -438,12 +432,7 @@ impl PyImage {
     /// The same pixels with another ICC profile (bytes), or without one (None).
     #[pyo3(text_signature = "($self, icc_profile)")]
     fn with_icc_profile(&self, icc_profile: &Bound<'_, PyAny>) -> PyResult<PyImage> {
-        let icc = if icc_profile.is_none() {
-            None
-        } else {
-            let bytes = convert::bytes(icc_profile, "icc_profile")?;
-            Some(Arc::<[u8]>::from(&*bytes))
-        };
+        let icc = icc_arg(icc_profile)?;
         Ok(PyImage::new(self.image.with_icc_profile(icc)))
     }
 
@@ -553,7 +542,9 @@ impl PyImage {
             Box::new([h, w, c, stride as isize, c * size, size])
         };
         let format = if has(ffi::PyBUF_FORMAT) {
-            element_format(img.sample_type()).as_ptr().cast_mut()
+            buffer::element_format(img.sample_type())
+                .as_ptr()
+                .cast_mut()
         } else {
             std::ptr::null_mut()
         };
@@ -613,21 +604,19 @@ pub(crate) fn image_from_state(
     icc_profile: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
 ) -> PyResult<PyImage> {
-    let spec = Spec {
-        layout: Some(enums::layout(layout, "layout")?),
-        width: Some(convert::u32(width, "width")?),
-        height: Some(convert::u32(height, "height")?),
-        stride: None,
-        sample_type: Some(enums::sample_type(sample_type, "sample_type")?),
-    };
+    let spec = Spec::packed(
+        enums::layout(layout, "layout")?,
+        convert::u32(width, "width")?,
+        convert::u32(height, "height")?,
+        enums::sample_type(sample_type, "sample_type")?,
+    );
     let img = buffer::import(data, &spec, CopyMode::IfNeeded)?
         .with_color_space(self::color_space(color_space, "color_space")?)
         .with_premultiplied(convert::boolean(premultiplied, "premultiplied")?);
-    let img = if icc_profile.is_none() {
-        img
-    } else {
-        let bytes = convert::bytes(icc_profile, "icc_profile")?;
-        img.with_icc_profile(Some(Arc::<[u8]>::from(&*bytes)))
+    // None なら取り込んだ画像のプロファイルをそのまま残す
+    let img = match icc_arg(icc_profile)? {
+        Some(icc) => img.with_icc_profile(Some(icc)),
+        None => img,
     };
     Ok(PyImage::new(img))
 }

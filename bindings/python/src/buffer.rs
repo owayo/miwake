@@ -10,8 +10,10 @@
 //! - 1 回の呼び出しでも、書き換え可能な画素・符号化済みバイトは計算前にコピーする。
 //!   Rust が GIL を離して読むのは、不変の外部バッファかコピーした領域だけ。
 //!
-//! どちらも、そのまま使える並びは画素とチャネルが詰まって並ぶもの (行の間隔は自由) で、要素は
-//! `uint8` / `uint16` / `float32` (このマシンのバイト順)、形は (H, W) か (H, W, C)。負の間隔や
+//! バッファの並びの読み方は次元の数で分かれる。形が (H, W) か (H, W, C) の配列は、形と間隔から
+//! 並びを読む (`array_source`)。1 次元のバイト列は、引数の layout・width・height・stride・
+//! sample_type から並びを決める (`raw_source`)。要素は `uint8` / `uint16` / `float32` (このマシンの
+//! バイト順)。そのまま使える並びは画素とチャネルが詰まって並ぶもの (行の間隔は自由) で、負の間隔や
 //! 転置した配列は、コピーして受け取る。
 
 use std::ffi::CStr;
@@ -23,7 +25,7 @@ use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBytes, PyMemoryView};
 
-use crate::convert::type_error;
+use crate::convert::basic::{type_error, type_name};
 use crate::errors;
 use crate::image::PyImage;
 
@@ -120,6 +122,24 @@ pub(crate) struct Spec {
     pub sample_type: Option<SampleType>,
 }
 
+impl Spec {
+    /// 行を詰めて並べた 1 次元のバイト列の指定。
+    pub(crate) fn packed(layout: Layout, width: u32, height: u32, sample_type: SampleType) -> Spec {
+        Spec {
+            layout: Some(layout),
+            width: Some(width),
+            height: Some(height),
+            stride: None,
+            sample_type: Some(sample_type),
+        }
+    }
+
+    /// 1 次元のバイト列だけが取る寸法 (width、height、stride) のどれかが指定されているか。
+    fn has_geometry(&self) -> bool {
+        self.width.is_some() || self.height.is_some() || self.stride.is_some()
+    }
+}
+
 /// コピーの指定 (NumPy 2 の `copy` と同じ意味)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyMode {
@@ -132,6 +152,10 @@ pub(crate) enum CopyMode {
 }
 
 /// バッファの中の画像の並び。
+///
+/// 形と間隔の指す範囲は、すべてバッファの中にある。1 次元のバイト列は `raw_source` が最後の行の
+/// 終わりまでの長さを確かめ、2・3 次元の配列はエクスポートした側が形と間隔の範囲を約束する。
+/// [`Source::copy`] と [`Source::wrap`] は、これを根拠に生のポインタで読む。
 struct Source {
     buf: PyUntypedBuffer,
     width: u32,
@@ -150,7 +174,7 @@ impl Source {
         self.width as usize * self.format.bytes_per_pixel()
     }
 
-    /// 行の間隔 (1 行なら行のバイト数)。
+    /// 行の実効の間隔 (1 行なら行のバイト数)。
     fn row_stride(&self) -> isize {
         if self.height == 1 {
             self.row_bytes() as isize
@@ -170,6 +194,15 @@ impl Source {
         let rows_ok = stride >= self.row_bytes() as isize && stride % size == 0;
         let aligned = (self.buf.buf_ptr() as usize).is_multiple_of(self.sample_size());
         channels_ok && pixels_ok && rows_ok && aligned
+    }
+
+    /// 入力が不変 (`shared_ok`) で並びもそのまま使えるなら包み、ほかはコピーする。
+    fn share_or_copy(self, data: &Bound<'_, PyAny>, shared_ok: bool) -> PyResult<Image> {
+        if shared_ok && self.shareable() {
+            self.wrap(data.py())
+        } else {
+            self.copy(data)
+        }
     }
 
     /// 包んだ画像 (コピーなし)。[`Source::shareable`] であること。
@@ -196,8 +229,9 @@ impl Source {
         with_critical_section(&copy_owner(data)?, || {
             for y in 0..height {
                 let row = out.row_mut(y as u32);
-                // SAFETY: 位置はバッファの形と間隔から求めたもので、エクスポートした側が
-                // 有効と約束する範囲に入る。Py_buffer を持っている間は動かない。
+                // SAFETY: 位置はバッファの形と間隔から求めたもので、[`Source`] の範囲 (1 次元は
+                // `raw_source` が長さを確かめた範囲、2・3 次元はエクスポートした側が有効と約束する
+                // 範囲) に入る。Py_buffer を持っている間は動かない。
                 unsafe {
                     let row_start = base.offset(y as isize * strides[0]);
                     if packed_pixels {
@@ -241,6 +275,15 @@ fn element(format: &CStr, item_size: usize) -> Option<SampleType> {
     }
 }
 
+/// 書き出すときの要素の書式 ([`element`] が読む書式の 1 つ)。
+pub(crate) fn element_format(sample: SampleType) -> &'static CStr {
+    match sample {
+        SampleType::U8 => c"B",
+        SampleType::U16 => c"H",
+        SampleType::F32 => c"f",
+    }
+}
+
 /// チャネル数から決める並び。
 fn default_layout(channels: usize) -> Option<Layout> {
     match channels {
@@ -269,7 +312,20 @@ fn dimension(py: Python<'_>, n: usize, what: &str) -> PyResult<u32> {
     })
 }
 
-/// バッファの中の画像の並びを調べる。
+/// 指定された sample_type が、入力の持つ型と違うときのエラー。`of` は入力の型の呼び方
+/// (`buffer's element type` か `image's sample type`)。
+fn sample_type_mismatch(py: Python<'_>, given: SampleType, actual: SampleType, of: &str) -> PyErr {
+    errors::invalid(
+        py,
+        format!(
+            "sample_type {} does not match the {of} {}",
+            given.name(),
+            actual.name()
+        ),
+    )
+}
+
+/// バッファを取り、suboffsets と要素の型を確かめて、次元の数で並びの読み方を分ける。
 fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source> {
     let py = data.py();
     let buf = PyUntypedBuffer::get(data).map_err(|_| {
@@ -296,128 +352,9 @@ fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source>
             ),
         )
     })?;
-    let shape = buf.shape().to_vec();
-    let strides = buf.strides().to_vec();
-    let item = buf.item_size() as isize;
-    match shape.len() {
-        1 => {
-            let (Some(layout), Some(width), Some(height)) = (spec.layout, spec.width, spec.height)
-            else {
-                return Err(errors::invalid(
-                    py,
-                    "a 1-D buffer needs layout, width and height",
-                ));
-            };
-            if strides[0] != item {
-                return Err(errors::invalid(py, "a 1-D buffer must be contiguous"));
-            }
-            let sample = match (element, spec.sample_type) {
-                (SampleType::U8, Some(s)) => s,
-                (e, Some(s)) if s != e => {
-                    return Err(errors::invalid(
-                        py,
-                        format!(
-                            "sample_type {} does not match the buffer's element type {}",
-                            s.name(),
-                            e.name()
-                        ),
-                    ));
-                }
-                (e, _) => e,
-            };
-            let format = PixelFormat::new(sample, layout);
-            let size = sample.size();
-            let row_bytes = width as usize * format.bytes_per_pixel();
-            let stride = spec.stride.unwrap_or(row_bytes);
-            if stride < row_bytes || !stride.is_multiple_of(size) {
-                return Err(errors::invalid(
-                    py,
-                    format!(
-                        "stride {stride} must be at least the row size {row_bytes} and a multiple \
-                         of the sample size {size}"
-                    ),
-                ));
-            }
-            if width == 0 || height == 0 {
-                return Err(errors::invalid(py, "width and height must be positive"));
-            }
-            let need = (height as usize - 1)
-                .checked_mul(stride)
-                .and_then(|v| v.checked_add(row_bytes));
-            let len = buf.len_bytes();
-            if need.is_none_or(|need| need > len) {
-                return Err(errors::invalid(
-                    py,
-                    format!(
-                        "a buffer of {len} bytes is too small for a {width}x{height} {} {} image",
-                        sample.name(),
-                        layout.name()
-                    ),
-                ));
-            }
-            Ok(Source {
-                buf,
-                width,
-                height,
-                format,
-                strides: [
-                    stride as isize,
-                    format.bytes_per_pixel() as isize,
-                    size as isize,
-                ],
-            })
-        }
-        2 | 3 => {
-            if spec.width.is_some() || spec.height.is_some() || spec.stride.is_some() {
-                return Err(errors::invalid(
-                    py,
-                    "width, height and stride are only for 1-D buffers; the shape of the buffer \
-                     gives them",
-                ));
-            }
-            if let Some(s) = spec.sample_type
-                && s != element
-            {
-                return Err(errors::invalid(
-                    py,
-                    format!(
-                        "sample_type {} does not match the buffer's element type {}",
-                        s.name(),
-                        element.name()
-                    ),
-                ));
-            }
-            let channels = if shape.len() == 3 { shape[2] } else { 1 };
-            let layout = match spec.layout {
-                Some(l) if l.channels() != channels => {
-                    return Err(errors::invalid(
-                        py,
-                        format!(
-                            "layout {} needs {} channels, but the buffer has {channels}",
-                            l.name(),
-                            l.channels()
-                        ),
-                    ));
-                }
-                Some(l) => l,
-                None => default_layout(channels).ok_or_else(|| {
-                    errors::invalid(
-                        py,
-                        format!("the last axis must have 1 to 4 channels (got {channels})"),
-                    )
-                })?,
-            };
-            let height = dimension(py, shape[0], "the height")?;
-            let width = dimension(py, shape[1], "the width")?;
-            let channel_stride = if shape.len() == 3 { strides[2] } else { item };
-            Ok(Source {
-                buf,
-                width,
-                height,
-                format: PixelFormat::new(element, layout),
-                strides: [strides[0], strides[1], channel_stride],
-            })
-        }
+    match buf.dimensions() {
+        1 => raw_source(py, buf, element, spec),
+        2 | 3 => array_source(py, buf, element, spec),
         n => Err(errors::invalid(
             py,
             format!("a buffer must have 1, 2 or 3 dimensions (got {n})"),
@@ -425,9 +362,150 @@ fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source>
     }
 }
 
+/// 1 次元のバイト列の並びを、引数の layout・width・height・stride・sample_type から決める。
+///
+/// 引数、連続か、sample_type、stride、幅と高さ、長さの順に確かめる。最後の行の終わりまでが
+/// バッファに収まることもここで確かめる (コピーはこの範囲を生のポインタで読む)。
+fn raw_source(
+    py: Python<'_>,
+    buf: PyUntypedBuffer,
+    element: SampleType,
+    spec: &Spec,
+) -> PyResult<Source> {
+    let (Some(layout), Some(width), Some(height)) = (spec.layout, spec.width, spec.height) else {
+        return Err(errors::invalid(
+            py,
+            "a 1-D buffer needs layout, width and height",
+        ));
+    };
+    if buf.strides()[0] != buf.item_size() as isize {
+        return Err(errors::invalid(py, "a 1-D buffer must be contiguous"));
+    }
+    // u8 のバイト列は、指定の型の値が並んだものとして読む
+    let sample = match (element, spec.sample_type) {
+        (SampleType::U8, Some(s)) => s,
+        (e, Some(s)) if s != e => {
+            return Err(sample_type_mismatch(py, s, e, "buffer's element type"));
+        }
+        (e, _) => e,
+    };
+    let format = PixelFormat::new(sample, layout);
+    let size = sample.size();
+    let row_bytes = width as usize * format.bytes_per_pixel();
+    // 指定された stride は 1 行でも確かめる (保持する行の間隔は Source::row_stride)
+    let stride = spec.stride.unwrap_or(row_bytes);
+    if stride < row_bytes || !stride.is_multiple_of(size) {
+        return Err(errors::invalid(
+            py,
+            format!(
+                "stride {stride} must be at least the row size {row_bytes} and a multiple of the \
+                 sample size {size}"
+            ),
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(errors::invalid(py, "width and height must be positive"));
+    }
+    let need = (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row_bytes));
+    let len = buf.len_bytes();
+    if need.is_none_or(|need| need > len) {
+        return Err(errors::invalid(
+            py,
+            format!(
+                "a buffer of {len} bytes is too small for a {width}x{height} {} {} image",
+                sample.name(),
+                layout.name()
+            ),
+        ));
+    }
+    Ok(Source {
+        buf,
+        width,
+        height,
+        format,
+        strides: [
+            stride as isize,
+            format.bytes_per_pixel() as isize,
+            size as isize,
+        ],
+    })
+}
+
+/// (H, W) か (H, W, C) の配列の並びを、形と間隔から読む。間隔は負でもよい (コピーで受け取る)。
+///
+/// 引数、sample_type、チャネル数と layout、高さ、幅の順に確かめる。
+fn array_source(
+    py: Python<'_>,
+    buf: PyUntypedBuffer,
+    element: SampleType,
+    spec: &Spec,
+) -> PyResult<Source> {
+    if spec.has_geometry() {
+        return Err(errors::invalid(
+            py,
+            "width, height and stride are only for 1-D buffers; the shape of the buffer gives \
+             them",
+        ));
+    }
+    if let Some(s) = spec.sample_type
+        && s != element
+    {
+        return Err(sample_type_mismatch(
+            py,
+            s,
+            element,
+            "buffer's element type",
+        ));
+    }
+    let shape = buf.shape();
+    let strides = buf.strides();
+    let channels = if shape.len() == 3 { shape[2] } else { 1 };
+    let layout = match spec.layout {
+        Some(l) if l.channels() != channels => {
+            return Err(errors::invalid(
+                py,
+                format!(
+                    "layout {} needs {} channels, but the buffer has {channels}",
+                    l.name(),
+                    l.channels()
+                ),
+            ));
+        }
+        Some(l) => l,
+        None => default_layout(channels).ok_or_else(|| {
+            errors::invalid(
+                py,
+                format!("the last axis must have 1 to 4 channels (got {channels})"),
+            )
+        })?,
+    };
+    let height = dimension(py, shape[0], "the height")?;
+    let width = dimension(py, shape[1], "the width")?;
+    let channel_stride = if shape.len() == 3 {
+        strides[2]
+    } else {
+        buf.item_size() as isize
+    };
+    let strides = [strides[0], strides[1], channel_stride];
+    Ok(Source {
+        buf,
+        width,
+        height,
+        format: PixelFormat::new(element, layout),
+        strides,
+    })
+}
+
+/// 中身が変わらず、アドレスも動かないと保証できる型か (`bytes` そのものと `miwake.Image`)。
+fn is_immutable_type(o: &Bound<'_, PyAny>) -> bool {
+    o.is_exact_instance_of::<PyBytes>() || o.is_instance_of::<PyImage>()
+}
+
 /// 中身が変わらず、アドレスも動かないと保証できる入力か。
 fn immutable(data: &Bound<'_, PyAny>) -> bool {
-    if data.is_exact_instance_of::<PyBytes>() || data.is_instance_of::<PyImage>() {
+    if is_immutable_type(data) {
         return true;
     }
     let Ok(view) = data.cast::<PyMemoryView>() else {
@@ -439,7 +517,7 @@ fn immutable(data: &Bound<'_, PyAny>) -> bool {
         .unwrap_or(false);
     let base_ok = view
         .getattr("obj")
-        .map(|o| o.is_exact_instance_of::<PyBytes>() || o.is_instance_of::<PyImage>())
+        .map(|o| is_immutable_type(&o))
         .unwrap_or(false);
     readonly && base_ok
 }
@@ -454,15 +532,14 @@ pub(crate) fn import(data: &Bound<'_, PyAny>, spec: &Spec, copy: CopyMode) -> Py
     let source = inspect(data, "data", spec)?;
     match copy {
         CopyMode::Always => source.copy(data),
-        CopyMode::IfNeeded if shared_ok && source.shareable() => source.wrap(py),
-        CopyMode::IfNeeded => source.copy(data),
+        CopyMode::IfNeeded => source.share_or_copy(data, shared_ok),
         CopyMode::Never if !shared_ok => Err(errors::invalid(
             py,
             format!(
                 "copy=False cannot share a {}: its contents may change after the call (only \
                  bytes, read-only memoryviews of bytes and miwake.Image are shared); omit copy to \
                  copy it",
-                crate::convert::type_name(data)
+                type_name(data)
             ),
         )),
         CopyMode::Never if !source.shareable() => Err(errors::invalid(
@@ -475,7 +552,7 @@ pub(crate) fn import(data: &Bound<'_, PyAny>, spec: &Spec, copy: CopyMode) -> Py
 
 /// `miwake.Image` からの取り込み (画素は共有する)。
 fn from_image(py: Python<'_>, img: &Image, spec: &Spec, copy: CopyMode) -> PyResult<Image> {
-    if spec.width.is_some() || spec.height.is_some() || spec.stride.is_some() {
+    if spec.has_geometry() {
         return Err(errors::invalid(
             py,
             "width, height and stride are only for 1-D buffers",
@@ -484,13 +561,11 @@ fn from_image(py: Python<'_>, img: &Image, spec: &Spec, copy: CopyMode) -> PyRes
     if let Some(s) = spec.sample_type
         && s != img.sample_type()
     {
-        return Err(errors::invalid(
+        return Err(sample_type_mismatch(
             py,
-            format!(
-                "sample_type {} does not match the image's sample type {}",
-                s.name(),
-                img.sample_type().name()
-            ),
+            s,
+            img.sample_type(),
+            "image's sample type",
         ));
     }
     let out = match spec.layout {
@@ -531,9 +606,6 @@ pub(crate) fn borrow(
         ..Spec::default()
     };
     let source = inspect(data, name, &spec)?;
-    if immutable(data) && source.shareable() {
-        source.wrap(py)
-    } else {
-        source.copy(data)
-    }
+    let shared_ok = immutable(data);
+    source.share_or_copy(data, shared_ok)
 }

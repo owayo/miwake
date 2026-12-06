@@ -46,6 +46,15 @@ impl PyTemplate {
     }
 }
 
+/// マスクを Python の値にする。
+fn mask_to_py<'py>(py: Python<'py>, m: &MaskMode) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match m {
+        MaskMode::Alpha => PyString::new(py, "alpha").into_any(),
+        MaskMode::Off => PyString::new(py, "off").into_any(),
+        MaskMode::Image(img) => Bound::new(py, PyImage::new(img.clone()))?.into_any(),
+    })
+}
+
 #[pymethods]
 impl PyTemplate {
     /// The template image.
@@ -63,7 +72,7 @@ impl PyTemplate {
     /// Which template pixels count: "alpha", "off" or a gray image.
     #[getter]
     fn mask<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::mask_to_py(py, &self.template.mask)
+        mask_to_py(py, &self.template.mask)
     }
 
     fn __repr__(&self) -> String {

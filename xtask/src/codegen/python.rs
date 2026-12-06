@@ -261,7 +261,7 @@ fn stub_base(ty: Ty) -> String {
     }
 }
 
-/// param の変換の関数 (`convert.rs` と生成した `enums`)。
+/// param の変換の関数 (Python 拡張の `convert` モジュールと、生成した `enums`)。
 fn converter(ty: Ty) -> String {
     match ty {
         Ty::Bool => "convert::boolean".into(),

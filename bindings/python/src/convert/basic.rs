@@ -1,23 +1,16 @@
-//! Python の値から Rust の値への変換。生成したコード (`generated/ops.rs`) と手で書いたクラスが使う。
-//!
-//! 型の誤りは組み込みの TypeError、型は合っているが値が誤り (範囲外の数、未知の名前) なら
-//! `miwake.InvalidArgumentError` (ValueError の一種) にする。整数の引数は `__index__` を持つ値
-//! (int、numpy の整数) を受け、bool は受けない。数の引数は int と float (と `__float__` を持つ値)
-//! を受け、bool は受けない。
+//! miwake のクラスを知らない値の変換: 省略できる引数、型の誤り、数、真偽値、列、チャネル、秒、色、
+//! パス、列挙の名前。
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use miwake::{Channels, Image, MaskMode, Rect};
+use miwake::Channels;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString};
 
-use crate::buffer::Bytes;
 use crate::errors;
-use crate::image::PyImage;
-use crate::types::PyRect;
 
 /// キーワード引数。省略 (`None`) と、渡された値 (Python の None を含む) を分ける。
 ///
@@ -168,7 +161,7 @@ pub(crate) fn f64(v: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
 }
 
 /// 列の要素。文字列とバイト列は列として受けない。
-fn items<'py>(
+pub(super) fn items<'py>(
     v: &Bound<'py, PyAny>,
     name: &str,
     expected: &str,
@@ -212,30 +205,6 @@ pub(crate) fn points(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(f64, f64
             ))
         })
         .collect()
-}
-
-/// 矩形: `miwake.Rect` か、`(x, y, width, height)` の列。
-pub(crate) fn rect(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Rect> {
-    if let Ok(r) = v.cast::<PyRect>() {
-        return Ok(r.get().rect());
-    }
-    let expected = "a miwake.Rect or an (x, y, width, height) tuple";
-    let parts = items(v, name, expected)?;
-    if parts.len() != 4 {
-        return Err(errors::invalid(
-            v.py(),
-            format!(
-                "{name} must have 4 values (x, y, width, height), got {}",
-                parts.len()
-            ),
-        ));
-    }
-    Ok(Rect::new(
-        u32(&parts[0], &format!("{name}.x"))?,
-        u32(&parts[1], &format!("{name}.y"))?,
-        u32(&parts[2], &format!("{name}.width"))?,
-        u32(&parts[3], &format!("{name}.height"))?,
-    ))
 }
 
 /// 操作を当てるチャネル: 名前の文字列 (Pipeline の JSON と同じ [`Channels::parse_exact`] の形) か、
@@ -288,27 +257,6 @@ pub(crate) fn seconds(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Duration> {
         .map_err(|_| errors::invalid(py, format!("{name} is too long ({secs} seconds)")))
 }
 
-/// 画像 (`miwake.Image`)。
-pub(crate) fn image(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Image> {
-    match v.cast::<PyImage>() {
-        Ok(img) => Ok(img.get().image().clone()),
-        Err(_) => Err(type_error(
-            name,
-            "a miwake.Image (wrap arrays with miwake.Image.from_buffer)",
-            v,
-        )),
-    }
-}
-
-/// 画像の列。
-pub(crate) fn image_list(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Image>> {
-    items(v, name, "a sequence of miwake.Image")?
-        .iter()
-        .enumerate()
-        .map(|(i, x)| image(x, &format!("{name}[{i}]")))
-        .collect()
-}
-
 pub(crate) fn color_name(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
     v.extract().map_err(|_| type_error(name, "a color name", v))
 }
@@ -334,42 +282,10 @@ pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String,
         .collect()
 }
 
-/// テンプレートのマスク: `"alpha"`、`"off"`、またはグレーの画像。
-pub(crate) fn mask(v: &Bound<'_, PyAny>, name: &str) -> PyResult<MaskMode> {
-    if let Ok(s) = v.cast::<PyString>() {
-        return match s.to_str()? {
-            "alpha" => Ok(MaskMode::Alpha),
-            "off" => Ok(MaskMode::Off),
-            other => Err(errors::invalid(
-                v.py(),
-                format!("{name} must be \"alpha\", \"off\" or a miwake.Image (got {other:?})"),
-            )),
-        };
-    }
-    match v.cast::<PyImage>() {
-        Ok(img) => Ok(MaskMode::Image(img.get().image().clone())),
-        Err(_) => Err(type_error(name, "\"alpha\", \"off\" or a miwake.Image", v)),
-    }
-}
-
-/// マスクを Python の値にする。
-pub(crate) fn mask_to_py<'py>(py: Python<'py>, m: &MaskMode) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match m {
-        MaskMode::Alpha => PyString::new(py, "alpha").into_any(),
-        MaskMode::Off => PyString::new(py, "off").into_any(),
-        MaskMode::Image(img) => Bound::new(py, PyImage::new(img.clone()))?.into_any(),
-    })
-}
-
 /// ファイルのパス: str か os.PathLike。
 pub(crate) fn path(v: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     v.extract::<PathBuf>()
         .map_err(|_| type_error(name, "a str or os.PathLike", v))
-}
-
-/// バイト列 (buffer protocol)。呼び出しの間だけ借りる。
-pub(crate) fn bytes(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Bytes> {
-    Bytes::borrow(v, name)
 }
 
 /// 列挙の名前の文字列。
