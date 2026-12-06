@@ -243,16 +243,7 @@ mod tests {
     use miwake_core::Parallelism;
 
     use super::*;
-
-    fn lcg(seed: u32, n: usize) -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((s >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
-            })
-            .collect()
-    }
+    use crate::kernels::testutil::{lcg, same_bits};
 
     fn out_dim(size: usize, a: usize, b: usize, k: usize, s: usize) -> usize {
         (size + a + b - k) / s + 1
@@ -266,10 +257,6 @@ mod tests {
         let mut out = vec![f32::NAN; args.out_shape.iter().product()];
         conv2d(args, &mut out, &execution, kernel).unwrap();
         out
-    }
-
-    fn same(a: &[f32], b: &[f32]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
     }
 
     /// 定義どおりの畳み込み (f64 で計算し、比較の目安にする)。
@@ -355,7 +342,7 @@ mod tests {
                 for kernel in [Kernel::Fast { avx2: false }, Kernel::fast()] {
                     for parallelism in [Parallelism::Auto, Parallelism::Serial] {
                         assert!(
-                            same(&run(&args, kernel, parallelism), &want),
+                            same_bits(&run(&args, kernel, parallelism), &want),
                             "case {i} {kernel:?} {parallelism:?}"
                         );
                     }

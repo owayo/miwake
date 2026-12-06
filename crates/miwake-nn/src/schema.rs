@@ -946,6 +946,7 @@ mod tests {
     use crate::exec;
     use crate::golden;
     use crate::kernels::Kernel;
+    use crate::kernels::testutil::same_bits;
     use crate::testutil::{TINY, container, halves};
 
     /// 小さなモデルに、1 次元の定数 `[count]` (型 `dtype`、中身 `bytes`) を足したファイル。定数の先頭の
@@ -1046,13 +1047,7 @@ mod tests {
             let [a, b] = [&models[0], &models[1]]
                 .map(|m| exec::run(&m.graph, &x, &Execution::default(), kernel, None).unwrap());
             assert_eq!(a.shape(), b.shape());
-            assert!(
-                a.data()
-                    .iter()
-                    .zip(b.data())
-                    .all(|(p, q)| p.to_bits() == q.to_bits()),
-                "{kernel:?}"
-            );
+            assert!(same_bits(a.data(), b.data()), "{kernel:?}");
         }
 
         // f32 の定数は、要素の数によらず f32 で持つ

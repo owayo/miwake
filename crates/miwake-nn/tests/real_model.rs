@@ -7,9 +7,12 @@
 //!
 //! 配布する日本語 OCR モデルの認識設定と数値出力を検証する。
 
+mod common;
+
 use std::time::Instant;
 
-use miwake_core::{Execution, Parallelism};
+use common::{bits, container, options};
+use miwake_core::Parallelism;
 use miwake_nn::{Model, Path, RunOptions, Tensor};
 
 fn load() -> Option<Model> {
@@ -22,16 +25,6 @@ fn load() -> Option<Model> {
     let model = Model::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     eprintln!("loaded in {:?}", started.elapsed());
     Some(model)
-}
-
-fn options(path: Path, parallelism: Parallelism) -> RunOptions {
-    RunOptions {
-        path,
-        execution: Execution {
-            parallelism,
-            ..Execution::default()
-        },
-    }
 }
 
 #[test]
@@ -75,10 +68,7 @@ fn every_path_gives_the_same_bits_in_parallel_and_serial_on_the_recognition_mode
         })
         .collect();
     let x = Tensor::new(shape.to_vec(), data).unwrap();
-    let run = |path, parallelism| {
-        let out = model.run(&x, &options(path, parallelism)).unwrap();
-        out.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    };
+    let run = |path, parallelism| bits(&model.run(&x, &options(path, parallelism)).unwrap());
     let want = run(Path::Reference, Parallelism::Serial);
     for (path, parallelism) in [
         (Path::Auto, Parallelism::Auto),
@@ -88,9 +78,6 @@ fn every_path_gives_the_same_bits_in_parallel_and_serial_on_the_recognition_mode
         assert!(run(path, parallelism) == want, "{path:?}, {parallelism:?}");
     }
 }
-
-#[path = "common/container.rs"]
-mod container;
 
 #[test]
 #[ignore = "needs MIWAKE_MODEL_DIR with miwake-ocr-ja.mwk"]
@@ -133,12 +120,6 @@ fn release_weights_match_expanded_weights_bit_for_bit() {
         let a = old.run(&input, &RunOptions::default()).unwrap();
         let b = new.run(&input, &RunOptions::default()).unwrap();
         assert_eq!(a.shape(), b.shape());
-        assert!(
-            a.data()
-                .iter()
-                .zip(b.data())
-                .all(|(x, y)| x.to_bits() == y.to_bits()),
-            "width {width}"
-        );
+        assert!(bits(&a) == bits(&b), "width {width}");
     }
 }

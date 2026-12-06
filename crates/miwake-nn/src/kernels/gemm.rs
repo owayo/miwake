@@ -687,16 +687,7 @@ pub(crate) fn packed_len(k: u64, n: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn lcg(seed: u32, n: usize) -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((s >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
-            })
-            .collect()
-    }
+    use crate::kernels::testutil::{lcg, same_bits};
 
     fn run(g: &Gemm<'_>, kernel: Kernel, parallelism: Parallelism) -> Vec<f32> {
         let execution = Execution {
@@ -750,11 +741,10 @@ mod tests {
                 for kernel in kernels() {
                     for parallelism in [Parallelism::Auto, Parallelism::Serial] {
                         let got = run(&g, kernel, parallelism);
-                        let same = got
-                            .iter()
-                            .zip(&want)
-                            .all(|(x, y)| x.to_bits() == y.to_bits());
-                        assert!(same, "{kernel:?} {parallelism:?} differs for {m}x{n}x{k}");
+                        assert!(
+                            same_bits(&got, &want),
+                            "{kernel:?} {parallelism:?} differs for {m}x{n}x{k}"
+                        );
                     }
                 }
             }
@@ -894,11 +884,7 @@ mod tests {
         };
         for kernel in kernels() {
             let got = run(&compact, kernel, Parallelism::Auto);
-            assert!(
-                want.iter()
-                    .zip(got)
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-            );
+            assert!(same_bits(&want, &got), "{kernel:?}");
         }
     }
 

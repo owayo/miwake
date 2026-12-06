@@ -4,7 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{TINY, TINY_NODES, input};
+use common::{TINY, TINY_NODES, bits, input, options};
 use miwake_core::{Cancel, ErrorKind, Execution, Parallelism};
 use miwake_nn::{Model, Path, RunOptions, Tensor};
 
@@ -12,22 +12,8 @@ fn tiny() -> Model {
     Model::from_bytes(TINY).unwrap()
 }
 
-fn options(path: Path, parallelism: Parallelism) -> RunOptions {
-    RunOptions {
-        path,
-        execution: Execution {
-            parallelism,
-            ..Execution::default()
-        },
-    }
-}
-
 fn run(model: &Model, x: &Tensor, path: Path, parallelism: Parallelism) -> Tensor {
     model.run(x, &options(path, parallelism)).unwrap()
-}
-
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.data().iter().map(|v| v.to_bits()).collect()
 }
 
 const PATHS: [Path; 2] = [Path::Auto, Path::Reference];

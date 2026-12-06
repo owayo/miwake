@@ -7,8 +7,8 @@
 // 試験のファイルごとに使う部品が違う
 #![allow(dead_code)]
 
-use miwake_core::ErrorKind;
-use miwake_nn::Model;
+use miwake_core::{ErrorKind, Execution, Parallelism};
+use miwake_nn::{Model, Path, RunOptions, Tensor};
 use serde_json::Value;
 
 /// 試験用の小さなモデル。入力は `[1, 3, 8, W]` (W は 8〜64 の 8 の倍数)、出力は `[1, W / 2, 5]`。
@@ -44,7 +44,7 @@ pub fn load_error(bytes: &[u8]) -> (ErrorKind, String) {
 }
 
 /// 試験の入力。`[-1, 1)` の決まった値 (xorshift)。
-pub fn input(shape: &[usize], seed: u32) -> miwake_nn::Tensor {
+pub fn input(shape: &[usize], seed: u32) -> Tensor {
     let mut state = seed | 1;
     let data = (0..shape.iter().product::<usize>())
         .map(|_| {
@@ -54,5 +54,21 @@ pub fn input(shape: &[usize], seed: u32) -> miwake_nn::Tensor {
             (state >> 8) as f32 / 8_388_608.0 - 1.0
         })
         .collect();
-    miwake_nn::Tensor::new(shape.to_vec(), data).expect("the shape matches")
+    Tensor::new(shape.to_vec(), data).expect("the shape matches")
+}
+
+/// 経路と並列の指定だけを既定から変えた、実行の設定。
+pub fn options(path: Path, parallelism: Parallelism) -> RunOptions {
+    RunOptions {
+        path,
+        execution: Execution {
+            parallelism,
+            ..Execution::default()
+        },
+    }
+}
+
+/// 全要素のビット列。
+pub fn bits(t: &Tensor) -> Vec<u32> {
+    t.data().iter().map(|v| v.to_bits()).collect()
 }

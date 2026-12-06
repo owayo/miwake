@@ -1,7 +1,7 @@
 //! 試験用のモデルのファイルを書き換える部品。節の目次を読んで節に分け、正規の配置で組み立て直す。
 //!
-//! miwake-nn の試験 (`common` と `real_model.rs`) と、miwake-ocr の試験 (`testutil.rs`) が `#[path]` で
-//! 取り込む。
+//! miwake-nn の結合試験が `common` の部品として使うほか、miwake-nn の単体試験 (`testutil`) と
+//! miwake-ocr の試験 (`testutil.rs`) が `#[path]` で取り込む。
 
 // 取り込む側ごとに使う部品が違う
 #![allow(dead_code)]
