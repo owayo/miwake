@@ -90,12 +90,7 @@ impl FileFormat {
             Some(FileFormat::Jpeg)
         } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
             Some(FileFormat::WebP)
-        } else if bytes.len() >= 18
-            && bytes.starts_with(b"BM")
-            && bmp::HEADER_SIZES.contains(&u32::from_le_bytes([
-                bytes[14], bytes[15], bytes[16], bytes[17],
-            ]))
-        {
+        } else if bmp::matches_signature(bytes) {
             Some(FileFormat::Bmp)
         } else {
             None

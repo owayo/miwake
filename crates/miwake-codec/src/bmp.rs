@@ -14,9 +14,6 @@ use crate::{DecodeOptions, EncodeOptions, FileFormat, ImageInfo, check_limits, c
 /// ファイルヘッダ (BITMAPFILEHEADER) の大きさ。DIB ヘッダはこの後ろから始まる。
 const FILE_HEADER: usize = 14;
 
-/// 読める DIB ヘッダの大きさ。
-pub(crate) const HEADER_SIZES: [u32; 7] = [12, 40, 52, 56, 64, 108, 124];
-
 const BI_RGB: u32 = 0;
 const BI_RLE8: u32 = 1;
 const BI_RLE4: u32 = 2;
@@ -93,34 +90,95 @@ fn row_stride(width: u32, bits: u16) -> u64 {
     (width as u64 * bits as u64).div_ceil(32) * 4
 }
 
+/// 形式の判定に使う。`BM` で始まり、DIB ヘッダの大きさの欄が読めて既知の大きさなら true。
+pub(crate) fn matches_signature(b: &[u8]) -> bool {
+    b.starts_with(b"BM") && u32_at(b, FILE_HEADER).is_some_and(known_header_size)
+}
+
+/// 読める DIB ヘッダの大きさ (CORE、INFO、V2、V3、OS/2 2.x、V4、V5) かどうか。
+fn known_header_size(size: u32) -> bool {
+    matches!(size, 12 | 40 | 52 | 56 | 64 | 108 | 124)
+}
+
+/// ヘッダやマスクの欄が欠けているときの誤り。
+fn truncated_header() -> Error {
+    Error::decode("BMP header is truncated")
+}
+
 /// ヘッダとパレットを読む。
+///
+/// 署名、画素の位置、DIB ヘッダの大きさ、DIB ヘッダの順に読み、それぞれ欠けていれば
+/// その場で誤りにする (署名でなければ欠けより先に、未知の大きさは DIB ヘッダの欠けより先に)。
 fn parse_header(b: &[u8]) -> Result<Header> {
-    let truncated = || Error::decode("BMP header is truncated");
     if !b.starts_with(b"BM") {
         return Err(Error::decode("not a BMP file"));
     }
-    let data_offset = u32_at(b, 10).ok_or_else(truncated)? as usize;
-    let size = u32_at(b, FILE_HEADER).ok_or_else(truncated)?;
-    if !HEADER_SIZES.contains(&size) {
+    let data_offset = u32_at(b, 10).ok_or_else(truncated_header)? as usize;
+    let size = u32_at(b, FILE_HEADER).ok_or_else(truncated_header)?;
+    if !known_header_size(size) {
         return Err(Error::unsupported(format!(
             "unsupported BMP header size {size}"
         )));
     }
     let header_end = FILE_HEADER + size as usize;
-    let dib = b.get(FILE_HEADER..header_end).ok_or_else(truncated)?;
-    let core = size == 12;
-    let (width, height, top_down, bits, compression) = if core {
+    let dib = b
+        .get(FILE_HEADER..header_end)
+        .ok_or_else(truncated_header)?;
+    let geo = geometry(dib)?;
+    let (encoding, masks_after) = encoding(b, dib, header_end, &geo)?;
+    // パレットの有無によらず、画素はヘッダとマスクより後ろにある
+    let palette_start = header_end + masks_after;
+    if data_offset < palette_start {
+        return Err(Error::decode(format!(
+            "BMP pixel data offset {data_offset} points into the header"
+        )));
+    }
+    let indexed = matches!(
+        encoding,
+        Encoding::Plain(Plain::Indexed) | Encoding::Rle8 | Encoding::Rle4
+    );
+    let palette = if indexed {
+        palette(b, dib, geo.bits, palette_start, data_offset)?
+    } else {
+        Vec::new()
+    };
+    Ok(Header {
+        width: geo.width,
+        height: geo.height,
+        top_down: geo.top_down,
+        bits: geo.bits,
+        encoding,
+        palette,
+        data_offset,
+        icc: embedded_icc(dib, b.len()),
+    })
+}
+
+/// DIB ヘッダから読んだ大きさと形式。
+struct Geometry {
+    width: u32,
+    height: u32,
+    /// 上の行から並ぶ (高さが負)。
+    top_down: bool,
+    bits: u16,
+    compression: u32,
+}
+
+/// DIB ヘッダ (`dib` の長さがヘッダの大きさ) から大きさ・向き・ビット数・圧縮を読む。
+/// 幅が負、画素が無い、OS/2 2.x の別の意味の圧縮は誤りにする。
+fn geometry(dib: &[u8]) -> Result<Geometry> {
+    let (width, height, top_down, bits, compression) = if dib.len() == 12 {
         // BITMAPCOREHEADER: 幅と高さは符号なし 16 ビット、常に下の行から
         (
-            u16_at(dib, 4).ok_or_else(truncated)? as u32,
-            u16_at(dib, 6).ok_or_else(truncated)? as u32,
+            u16_at(dib, 4).ok_or_else(truncated_header)? as u32,
+            u16_at(dib, 6).ok_or_else(truncated_header)? as u32,
             false,
-            u16_at(dib, 10).ok_or_else(truncated)?,
+            u16_at(dib, 10).ok_or_else(truncated_header)?,
             BI_RGB,
         )
     } else {
-        let width = i32_at(dib, 4).ok_or_else(truncated)?;
-        let height = i32_at(dib, 8).ok_or_else(truncated)?;
+        let width = i32_at(dib, 4).ok_or_else(truncated_header)?;
+        let height = i32_at(dib, 8).ok_or_else(truncated_header)?;
         if width < 0 {
             return Err(Error::decode(format!("BMP width {width} is negative")));
         }
@@ -128,8 +186,8 @@ fn parse_header(b: &[u8]) -> Result<Header> {
             width as u32,
             height.unsigned_abs(),
             height < 0,
-            u16_at(dib, 14).ok_or_else(truncated)?,
-            u32_at(dib, 16).ok_or_else(truncated)?,
+            u16_at(dib, 14).ok_or_else(truncated_header)?,
+            u32_at(dib, 16).ok_or_else(truncated_header)?,
         )
     };
     if width == 0 || height == 0 {
@@ -138,12 +196,24 @@ fn parse_header(b: &[u8]) -> Result<Header> {
         )));
     }
     // OS/2 2.x の 3 と 4 は Windows と意味が違う (ハフマン符号と RLE24)
-    if size == 64 && compression >= BI_BITFIELDS {
+    if dib.len() == 64 && compression >= BI_BITFIELDS {
         return Err(Error::unsupported(format!(
             "unsupported OS/2 BMP compression {compression}"
         )));
     }
+    Ok(Geometry {
+        width,
+        height,
+        top_down,
+        bits,
+        compression,
+    })
+}
 
+/// 圧縮とビット数から画素の符号化を決め、DIB ヘッダの後ろ (`header_end`) に続くマスクの
+/// バイト数と返す。マスクは V2 以降ならヘッダの中、BITMAPINFOHEADER ならヘッダの後ろから読む。
+fn encoding(b: &[u8], dib: &[u8], header_end: usize, geo: &Geometry) -> Result<(Encoding, usize)> {
+    let (compression, bits) = (geo.compression, geo.bits);
     // BITMAPINFOHEADER の BI_BITFIELDS は、ヘッダの後ろにマスクが続く
     let mut masks_after = 0usize;
     let encoding = match (compression, bits) {
@@ -154,8 +224,13 @@ fn parse_header(b: &[u8]) -> Result<Header> {
         (BI_RLE8, 8) => Encoding::Rle8,
         (BI_RLE4, 4) => Encoding::Rle4,
         (BI_BITFIELDS | BI_ALPHABITFIELDS, 16 | 32) => {
-            let masks = if size >= 52 {
-                let alpha = if size >= 56 { u32_at(dib, 52) } else { Some(0) };
+            let masks = if dib.len() >= 52 {
+                // V2 はアルファのマスクを持たない
+                let alpha = if dib.len() >= 56 {
+                    u32_at(dib, 52)
+                } else {
+                    Some(0)
+                };
                 [u32_at(dib, 40), u32_at(dib, 44), u32_at(dib, 48), alpha]
             } else {
                 let n = if compression == BI_ALPHABITFIELDS {
@@ -174,7 +249,7 @@ fn parse_header(b: &[u8]) -> Result<Header> {
                 [at(0), at(1), at(2), at(3)]
             };
             let [Some(r), Some(g), Some(bl), Some(a)] = masks else {
-                return Err(truncated());
+                return Err(truncated_header());
             };
             let masks = [r, g, bl, a];
             if bits == 32 && masks[..3] == BGRA_MASKS[..3] && (a == 0 || a == BGRA_MASKS[3]) {
@@ -204,65 +279,55 @@ fn parse_header(b: &[u8]) -> Result<Header> {
             )));
         }
     };
+    Ok((encoding, masks_after))
+}
 
-    let palette_start = header_end + masks_after;
-    if data_offset < palette_start {
-        return Err(Error::decode(format!(
-            "BMP pixel data offset {data_offset} points into the header"
-        )));
-    }
-    let indexed = matches!(
-        encoding,
-        Encoding::Plain(Plain::Indexed) | Encoding::Rle8 | Encoding::Rle4
-    );
-    let palette = if indexed {
-        let entry = if core { 3 } else { 4 };
-        let max = 1usize << bits;
-        let declared = if core {
-            max
-        } else {
-            match u32_at(dib, 32).ok_or_else(truncated)? as usize {
-                0 => max,
-                n => n.min(max),
-            }
-        };
-        // パレットは画素のデータより前にある
-        let end = data_offset.min(b.len());
-        let count = declared.min(end.saturating_sub(palette_start) / entry);
-        if count == 0 {
-            return Err(Error::decode("BMP palette is missing"));
+/// `start` からパレットを RGB の順で読む。宣言された色の数のうち、画素の位置 (ファイルの
+/// 外ならファイルの終わり) までにある色だけを読み、1 色も無ければ誤りにする。
+fn palette(
+    b: &[u8],
+    dib: &[u8],
+    bits: u16,
+    start: usize,
+    data_offset: usize,
+) -> Result<Vec<[u8; 3]>> {
+    // BITMAPCOREHEADER の色は 3 バイトで、色の数の欄が無い
+    let core = dib.len() == 12;
+    let entry = if core { 3 } else { 4 };
+    let max = 1usize << bits;
+    let declared = if core {
+        max
+    } else {
+        match u32_at(dib, 32).ok_or_else(truncated_header)? as usize {
+            0 => max,
+            n => n.min(max),
         }
-        (0..count)
-            .map(|i| {
-                let p = palette_start + i * entry;
-                [b[p + 2], b[p + 1], b[p]]
-            })
-            .collect()
-    } else {
-        Vec::new()
     };
+    // パレットは画素のデータより前にある
+    let end = data_offset.min(b.len());
+    let count = declared.min(end.saturating_sub(start) / entry);
+    if count == 0 {
+        return Err(Error::decode("BMP palette is missing"));
+    }
+    Ok((0..count)
+        .map(|i| {
+            let p = start + i * entry;
+            [b[p + 2], b[p + 1], b[p]]
+        })
+        .collect())
+}
 
-    // V5 の埋め込みの ICC プロファイル。位置は V5 ヘッダの先頭から数える。範囲外なら無視する
-    let icc = if size == 124 && u32_at(dib, 56) == Some(PROFILE_EMBEDDED) {
-        let offset = u32_at(dib, 112).unwrap_or(0) as usize;
-        let len = u32_at(dib, 116).unwrap_or(0) as usize;
-        let start = FILE_HEADER.saturating_add(offset);
-        let end = start.saturating_add(len);
-        (len > 0 && end <= b.len()).then_some((start, end))
-    } else {
-        None
-    };
-
-    Ok(Header {
-        width,
-        height,
-        top_down,
-        bits,
-        encoding,
-        palette,
-        data_offset,
-        icc,
-    })
+/// V5 ヘッダに埋め込まれた ICC プロファイルの範囲。位置は V5 ヘッダの先頭から数える。
+/// 埋め込みでない色空間、空、ファイルの範囲外なら無視して `None`。
+fn embedded_icc(dib: &[u8], file_len: usize) -> Option<(usize, usize)> {
+    if dib.len() != 124 || u32_at(dib, 56) != Some(PROFILE_EMBEDDED) {
+        return None;
+    }
+    let offset = u32_at(dib, 112).unwrap_or(0) as usize;
+    let len = u32_at(dib, 116).unwrap_or(0) as usize;
+    let start = FILE_HEADER.saturating_add(offset);
+    let end = start.saturating_add(len);
+    (len > 0 && end <= file_len).then_some((start, end))
 }
 
 /// 読み込んだときのチャネルの並び。`data` は画素のデータ (BI_RGB の 32 ビットはアルファを走査する)。
@@ -385,66 +450,88 @@ fn decode_plain(h: &Header, plain: Plain, data: &[u8]) -> Result<Image> {
     let (stride, row_len) = (stride as usize, row_len as usize);
     let layout = pixel_layout(h, data);
     let mut buf = ImageBuf::new(h.width, h.height, PixelFormat::new(SampleType::U8, layout))?;
-    let lut = if plain == Plain::Indexed {
-        palette_lut(&h.palette)
-    } else {
-        [[0; 3]; 256]
-    };
-    let channels = match plain {
-        Plain::Masks(m) => m.map(Channel::new),
-        _ => [Channel::new(0); 4],
-    };
-    let rows = h.height as usize;
-    for r in 0..rows {
-        let src = &data[r * stride..r * stride + row_len];
-        let y = if h.top_down { r } else { rows - 1 - r };
-        let dst = buf.row_mut(y as u32);
-        match plain {
-            Plain::Indexed => {
-                let bits = h.bits as usize;
-                let per_byte = 8 / bits;
-                let mask = (1u16 << bits) as usize - 1;
-                for (x, d) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let byte = src[x / per_byte] as usize;
-                    let shift = 8 - bits * (x % per_byte + 1);
-                    *d = lut[(byte >> shift) & mask];
-                }
+    // ファイルの行の順に、画素のデータの行と、それを置く画像の行の番号
+    let height = h.height as usize;
+    let rows = (0..height).map(|r| {
+        let y = if h.top_down { r } else { height - 1 - r };
+        (&data[r * stride..r * stride + row_len], y as u32)
+    });
+    // 行ごとの展開に要る表は、符号化を決めたところで 1 度だけ作る
+    match plain {
+        Plain::Indexed => {
+            let lut = palette_lut(&h.palette);
+            for (src, y) in rows {
+                unpack_indexed(src, buf.row_mut(y), h.bits as usize, &lut);
             }
-            Plain::Bgr24 => {
-                let src = src.as_chunks::<3>().0;
-                for (d, &[b, g, r]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
-                    *d = [r, g, b];
-                }
+        }
+        Plain::Bgr24 => {
+            for (src, y) in rows {
+                unpack_bgr24(src, buf.row_mut(y));
             }
-            Plain::Bgrx32 | Plain::Bgra32 { .. } => {
-                let src = src.as_chunks::<4>().0;
-                if layout == Layout::Rgba {
-                    for (d, &[b, g, r, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                        *d = [r, g, b, a];
-                    }
-                } else {
-                    for (d, &[b, g, r, _]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
-                        *d = [r, g, b];
-                    }
-                }
+        }
+        Plain::Bgrx32 | Plain::Bgra32 { .. } => {
+            let alpha = layout == Layout::Rgba;
+            for (src, y) in rows {
+                unpack_bgr32(src, buf.row_mut(y), alpha);
             }
-            Plain::Masks(_) => {
-                let n = layout.channels();
-                let bytes = h.bits as usize / 8;
-                for (d, s) in dst.chunks_exact_mut(n).zip(src.chunks_exact(bytes)) {
-                    let px = if bytes == 2 {
-                        u16::from_le_bytes([s[0], s[1]]) as u32
-                    } else {
-                        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
-                    };
-                    for (o, c) in d.iter_mut().zip(channels) {
-                        *o = c.get(px);
-                    }
-                }
+        }
+        Plain::Masks(masks) => {
+            let channels = masks.map(Channel::new);
+            let (bytes, n) = (h.bits as usize / 8, layout.channels());
+            for (src, y) in rows {
+                unpack_masks(src, buf.row_mut(y), bytes, channels, n);
             }
         }
     }
     Ok(buf.into_image())
+}
+
+/// パレットの番号 (1/4/8 ビット) の 1 行を、`lut` で RGB にする。
+fn unpack_indexed(src: &[u8], dst: &mut [u8], bits: usize, lut: &[[u8; 3]; 256]) {
+    let per_byte = 8 / bits;
+    let mask = (1u16 << bits) as usize - 1;
+    for (x, d) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let byte = src[x / per_byte] as usize;
+        let shift = 8 - bits * (x % per_byte + 1);
+        *d = lut[(byte >> shift) & mask];
+    }
+}
+
+/// 24 ビットの BGR の 1 行を RGB にする。
+fn unpack_bgr24(src: &[u8], dst: &mut [u8]) {
+    let src = src.as_chunks::<3>().0;
+    for (d, &[b, g, r]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+        *d = [r, g, b];
+    }
+}
+
+/// 32 ビットの BGRX / BGRA の 1 行を、`alpha` なら RGBA、そうでなければ RGB にする。
+fn unpack_bgr32(src: &[u8], dst: &mut [u8], alpha: bool) {
+    let src = src.as_chunks::<4>().0;
+    if alpha {
+        for (d, &[b, g, r, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *d = [r, g, b, a];
+        }
+    } else {
+        for (d, &[b, g, r, _]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src) {
+            *d = [r, g, b];
+        }
+    }
+}
+
+/// 1 画素 `bytes` バイト (16/32 ビット) のビットマスクの 1 行を、`channels` (R、G、B、A) の
+/// 先頭 `n` 個のチャネルにする。
+fn unpack_masks(src: &[u8], dst: &mut [u8], bytes: usize, channels: [Channel; 4], n: usize) {
+    for (d, s) in dst.chunks_exact_mut(n).zip(src.chunks_exact(bytes)) {
+        let px = if bytes == 2 {
+            u16::from_le_bytes([s[0], s[1]]) as u32
+        } else {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        };
+        for (o, c) in d.iter_mut().zip(channels) {
+            *o = c.get(px);
+        }
+    }
 }
 
 /// RLE8 / RLE4 で書かれない画素を塗る先。範囲外の画素は捨てる。
@@ -590,8 +677,8 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
     let stride = row_stride(width, bits);
     let image_size = stride * height as u64;
     let data_offset = FILE_HEADER as u64 + header_size as u64 + palette_len;
-    let icc_len = icc.map_or(0, |p| p.len() as u64);
-    let file_size = data_offset + image_size + icc_len;
+    let icc_len = icc.map(|p| p.len() as u64);
+    let file_size = data_offset + image_size + icc_len.unwrap_or(0);
     if file_size > u32::MAX as u64 {
         return Err(Error::encode(format!(
             "BMP file of {file_size} bytes would exceed 4 GiB"
@@ -599,52 +686,19 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity(file_size as usize);
-    // BITMAPFILEHEADER
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(file_size as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&(data_offset as u32).to_le_bytes());
-    // BITMAPINFOHEADER の部分。高さを正にして下の行から並べる
-    out.extend_from_slice(&header_size.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&bits.to_le_bytes());
-    let compression = if bits == 32 { BI_BITFIELDS } else { BI_RGB };
-    out.extend_from_slice(&compression.to_le_bytes());
-    out.extend_from_slice(&(image_size as u32).to_le_bytes());
-    // 解像度は指定しない
-    out.extend_from_slice(&[0; 8]);
-    let colors: u32 = if bits == 8 { 256 } else { 0 };
-    out.extend_from_slice(&colors.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    if header_size >= 108 {
-        // V4: マスク、色空間、端点と γ (使わない)
-        let masks = if bits == 32 { BGRA_MASKS } else { [0; 4] };
-        for m in masks {
-            out.extend_from_slice(&m.to_le_bytes());
-        }
-        let cs_type = if icc.is_some() {
-            PROFILE_EMBEDDED
-        } else {
-            LCS_SRGB
-        };
-        out.extend_from_slice(&cs_type.to_le_bytes());
-        out.extend_from_slice(&[0; 48]);
-    }
-    if header_size == 124 {
-        // V5: プロファイルは画素のデータの後ろに置き、位置は V5 ヘッダの先頭から数える
-        out.extend_from_slice(&LCS_GM_IMAGES.to_le_bytes());
-        let profile_offset = data_offset + image_size - FILE_HEADER as u64;
-        out.extend_from_slice(&(profile_offset as u32).to_le_bytes());
-        out.extend_from_slice(&(icc_len as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-    }
-    if bits == 8 {
-        for i in 0..=255u8 {
-            out.extend_from_slice(&[i, i, i, 0]);
-        }
-    }
+    write_header(
+        &mut out,
+        &OutHeader {
+            width,
+            height,
+            bits,
+            header_size,
+            image_size,
+            data_offset,
+            icc_len,
+            file_size,
+        },
+    );
     debug_assert_eq!(out.len() as u64, data_offset);
 
     let alpha = convert::premultiplied_alpha(img);
@@ -664,6 +718,74 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
         out.extend_from_slice(icc);
     }
     Ok(out)
+}
+
+/// 書き出すヘッダの値。
+struct OutHeader {
+    width: u32,
+    height: u32,
+    /// 1 画素のビット数 (8、24、32)。
+    bits: u16,
+    /// DIB ヘッダの大きさ (40、108、124)。
+    header_size: u32,
+    /// 画素のデータの大きさ (行の詰め物を含む)。
+    image_size: u64,
+    /// 画素のデータの位置 (ファイルの先頭から)。
+    data_offset: u64,
+    /// 画素のデータの後ろに埋め込む ICC プロファイルの大きさ。
+    icc_len: Option<u64>,
+    /// ファイル全体の大きさ。
+    file_size: u64,
+}
+
+/// ファイルヘッダと DIB ヘッダを書き、8 ビットならグレーのパレットを続ける。
+fn write_header(out: &mut Vec<u8>, h: &OutHeader) {
+    // BITMAPFILEHEADER
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(h.file_size as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(h.data_offset as u32).to_le_bytes());
+    // BITMAPINFOHEADER の部分。高さを正にして下の行から並べる
+    out.extend_from_slice(&h.header_size.to_le_bytes());
+    out.extend_from_slice(&(h.width as i32).to_le_bytes());
+    out.extend_from_slice(&(h.height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&h.bits.to_le_bytes());
+    let compression = if h.bits == 32 { BI_BITFIELDS } else { BI_RGB };
+    out.extend_from_slice(&compression.to_le_bytes());
+    out.extend_from_slice(&(h.image_size as u32).to_le_bytes());
+    // 解像度は指定しない
+    out.extend_from_slice(&[0; 8]);
+    let colors: u32 = if h.bits == 8 { 256 } else { 0 };
+    out.extend_from_slice(&colors.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    if h.header_size >= 108 {
+        // V4: マスク、色空間、端点と γ (使わない)
+        let masks = if h.bits == 32 { BGRA_MASKS } else { [0; 4] };
+        for m in masks {
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        let cs_type = if h.icc_len.is_some() {
+            PROFILE_EMBEDDED
+        } else {
+            LCS_SRGB
+        };
+        out.extend_from_slice(&cs_type.to_le_bytes());
+        out.extend_from_slice(&[0; 48]);
+    }
+    if h.header_size == 124 {
+        // V5: プロファイルは画素のデータの後ろに置き、位置は V5 ヘッダの先頭から数える
+        out.extend_from_slice(&LCS_GM_IMAGES.to_le_bytes());
+        let profile_offset = h.data_offset + h.image_size - FILE_HEADER as u64;
+        out.extend_from_slice(&(profile_offset as u32).to_le_bytes());
+        out.extend_from_slice(&(h.icc_len.unwrap_or(0) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    if h.bits == 8 {
+        for i in 0..=255u8 {
+            out.extend_from_slice(&[i, i, i, 0]);
+        }
+    }
 }
 
 #[cfg(test)]
