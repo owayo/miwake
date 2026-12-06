@@ -3,9 +3,12 @@
 //! 1 回に確保した最大の大きさを数えるアロケータを使うので、試験はこのファイルに 1 つだけ置く
 //! (ほかの試験が並んで走ると、その確保も数えてしまう)。
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{bmp_file, dib_header, ihdr, png_chunk, png_file, riff_chunk, riff_webp, zlib_stored};
 use miwake_codec::{DecodeOptions, EncodeOptions, FileFormat, decode, encode, probe};
 use miwake_core::{ErrorKind, Image, Layout, limits};
 
@@ -53,65 +56,20 @@ fn largest_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, LARGEST.load(Ordering::Relaxed))
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn png_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = (data.len() as u32).to_be_bytes().to_vec();
-    out.extend_from_slice(ty);
-    out.extend_from_slice(data);
-    let mut crc_input = ty.to_vec();
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-    out
-}
-
 /// 100000x100000 を名乗る PNG (IDAT は空の zlib)。
 fn huge_png(color: u8, depth: u8) -> Vec<u8> {
-    let mut ihdr = 100_000u32.to_be_bytes().to_vec();
-    ihdr.extend_from_slice(&100_000u32.to_be_bytes());
-    ihdr.extend_from_slice(&[depth, color, 0, 0, 0]);
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    out.extend(png_chunk(b"IHDR", &ihdr));
+    let mut chunks = vec![ihdr(100_000, 100_000, depth, color, 0)];
     if color == 3 {
-        out.extend(png_chunk(b"PLTE", &[1, 2, 3, 4, 5, 6]));
+        chunks.push(png_chunk(b"PLTE", &[1, 2, 3, 4, 5, 6]));
     }
-    out.extend(png_chunk(
-        b"IDAT",
-        &[0x78, 0x01, 1, 0, 0, 0xFF, 0xFF, 0, 0, 0, 1],
-    ));
-    out.extend(png_chunk(b"IEND", &[]));
-    out
+    chunks.push(png_chunk(b"IDAT", &zlib_stored(&[])));
+    chunks.push(png_chunk(b"IEND", &[]));
+    png_file(&chunks)
 }
 
-/// 100000x100000 を名乗る BMP。
+/// 100000x100000 を名乗る BMP (画素は 64 バイトだけで、biSizeImage は 0)。
 fn huge_bmp(bits: u16, height: i32) -> Vec<u8> {
-    let data = [0u8; 64];
-    let offset = 14 + 40;
-    let mut v = b"BM".to_vec();
-    v.extend_from_slice(&((offset + data.len()) as u32).to_le_bytes());
-    v.extend_from_slice(&[0; 4]);
-    v.extend_from_slice(&(offset as u32).to_le_bytes());
-    v.extend_from_slice(&40u32.to_le_bytes());
-    v.extend_from_slice(&100_000i32.to_le_bytes());
-    v.extend_from_slice(&height.to_le_bytes());
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&bits.to_le_bytes());
-    v.extend_from_slice(&[0; 24]);
-    v.extend_from_slice(&data);
-    v
+    bmp_file(&dib_header(40, 100_000, height, bits, 0), &[], &[0; 64])
 }
 
 /// 小さな JPEG のフレームヘッダを書き換え、65535x65535 を名乗らせる。
@@ -140,23 +98,25 @@ fn webp_with_oversized_vp8() -> Vec<u8> {
     vp8.extend_from_slice(&0x3FFFu16.to_le_bytes());
     vp8.extend_from_slice(&0x3FFFu16.to_le_bytes());
     vp8.extend_from_slice(&[0; 32]);
-    let mut vp8x = vec![0, 0, 0, 0];
-    vp8x.extend_from_slice(&[15, 0, 0, 15, 0, 0]);
-    let mut body = b"VP8X".to_vec();
-    body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
-    body.extend_from_slice(&vp8x);
-    body.extend_from_slice(b"VP8 ");
-    body.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
-    body.extend_from_slice(&vp8);
-    let mut out = b"RIFF".to_vec();
-    out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
-    out.extend_from_slice(b"WEBP");
-    out.extend_from_slice(&body);
-    out
+    let vp8x = [0, 0, 0, 0, 15, 0, 0, 15, 0, 0];
+    riff_webp(&[riff_chunk(b"VP8X", &vp8x), riff_chunk(b"VP8 ", &vp8)].concat())
 }
 
 #[test]
 fn oversized_headers_do_not_allocate() {
+    // 組み立てた入力は、名乗る大きさに比べて中身が足りないまま (共用の組立が補わない)
+    for (name, bytes, len) in [
+        // 署名、IHDR、(PLTE、) 空の zlib の IDAT、IEND
+        ("png", huge_png(2, 8), 8 + 25 + 23 + 12),
+        ("png palette", huge_png(3, 8), 8 + 25 + 18 + 23 + 12),
+        // ファイルヘッダ、BITMAPINFOHEADER、64 バイトの画素
+        ("bmp", huge_bmp(24, 100_000), 14 + 40 + 64),
+        // RIFF のヘッダ、VP8X (10 バイト)、VP8 (42 バイト)
+        ("webp", webp_with_oversized_vp8(), 12 + 18 + 50),
+    ] {
+        assert_eq!(bytes.len(), len, "{name}");
+    }
+
     // 試験の道具の確保 (エンコーダなど) を先に済ませる
     let cases = [
         ("png rgb8", huge_png(2, 8), ErrorKind::LimitExceeded),

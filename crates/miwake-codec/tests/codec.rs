@@ -1,9 +1,12 @@
 //! 読み書きの試験。
 
+mod common;
+
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Once};
 
+use common::{bmp_file, dib_header, ihdr, png_chunk, png_file, riff_chunk, riff_webp, zlib_stored};
 use miwake_codec::{
     DecodeOptions, Decoded, EncodeOptions, FileFormat, decode, encode, probe, probe_file,
     read_file, write_file,
@@ -195,74 +198,7 @@ fn no_panic(bytes: &[u8]) -> miwake_core::Result<Decoded> {
     result
 }
 
-// ---- 手作りのファイル ----
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &d in data {
-        a = (a + d as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-/// 圧縮しない (stored) ブロックだけの zlib。
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0x01];
-    if data.is_empty() {
-        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
-    }
-    let mut blocks = data.chunks(65535).peekable();
-    while let Some(block) = blocks.next() {
-        out.push(blocks.peek().is_none() as u8);
-        let len = block.len() as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(block);
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
-}
-
-fn png_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = (data.len() as u32).to_be_bytes().to_vec();
-    out.extend_from_slice(ty);
-    out.extend_from_slice(data);
-    let mut crc_input = ty.to_vec();
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-    out
-}
-
-fn ihdr(w: u32, h: u32, depth: u8, color: u8, interlace: u8) -> Vec<u8> {
-    let mut d = w.to_be_bytes().to_vec();
-    d.extend_from_slice(&h.to_be_bytes());
-    d.extend_from_slice(&[depth, color, 0, 0, interlace]);
-    png_chunk(b"IHDR", &d)
-}
-
-fn png_file(chunks: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    for c in chunks {
-        out.extend_from_slice(c);
-    }
-    out
-}
+// ---- 手作りのファイル (共用の組立は common) ----
 
 /// png クレートで書いた PNG。
 fn png_with(
@@ -408,25 +344,6 @@ fn jpeg_with(
     out
 }
 
-/// RIFF のチャンク (リトルエンディアン、奇数長は詰める)。
-fn riff_chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = id.to_vec();
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(data);
-    if data.len() % 2 == 1 {
-        out.push(0);
-    }
-    out
-}
-
-fn riff_webp(body: &[u8]) -> Vec<u8> {
-    let mut out = b"RIFF".to_vec();
-    out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
-    out.extend_from_slice(b"WEBP");
-    out.extend_from_slice(body);
-    out
-}
-
 fn u24(v: u32) -> [u8; 3] {
     let b = v.to_le_bytes();
     [b[0], b[1], b[2]]
@@ -498,6 +415,7 @@ fn webp_with(img: &Image, lossy: bool, exif: Option<Vec<u8>>) -> Vec<u8> {
 }
 
 /// BITMAPINFOHEADER の BMP。`extra` はヘッダの直後 (マスク)、パレットは BGRX。
+/// 画素の大きさの欄 (biSizeImage) は `data` の長さ、色の数の欄はパレットの色の数にする。
 fn bmp_info(
     width: i32,
     height: i32,
@@ -507,61 +425,10 @@ fn bmp_info(
     palette: &[[u8; 4]],
     data: &[u8],
 ) -> Vec<u8> {
-    let offset = 14 + 40 + extra.len() + palette.len() * 4;
-    let mut v = b"BM".to_vec();
-    v.extend_from_slice(&((offset + data.len()) as u32).to_le_bytes());
-    v.extend_from_slice(&[0; 4]);
-    v.extend_from_slice(&(offset as u32).to_le_bytes());
-    v.extend_from_slice(&40u32.to_le_bytes());
-    v.extend_from_slice(&width.to_le_bytes());
-    v.extend_from_slice(&height.to_le_bytes());
-    v.extend_from_slice(&1u16.to_le_bytes());
-    v.extend_from_slice(&bits.to_le_bytes());
-    v.extend_from_slice(&compression.to_le_bytes());
-    v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    v.extend_from_slice(&[0; 8]);
-    v.extend_from_slice(&(palette.len() as u32).to_le_bytes());
-    v.extend_from_slice(&0u32.to_le_bytes());
-    v.extend_from_slice(extra);
-    for p in palette {
-        v.extend_from_slice(p);
-    }
-    v.extend_from_slice(data);
-    v
-}
-
-/// 大きさ `size` の DIB ヘッダ。BITMAPCOREHEADER (12) は幅と高さが 16 ビットで、圧縮の欄が無い。
-/// ほかは BITMAPINFOHEADER の並びで、幅、高さ、面の数 (1)、ビット数、圧縮のほかの欄は 0。
-fn dib_header(size: u32, width: i32, height: i32, bits: u16, compression: u32) -> Vec<u8> {
-    let mut d = size.to_le_bytes().to_vec();
-    if size == 12 {
-        d.extend_from_slice(&(width as u16).to_le_bytes());
-        d.extend_from_slice(&(height as u16).to_le_bytes());
-    } else {
-        d.extend_from_slice(&width.to_le_bytes());
-        d.extend_from_slice(&height.to_le_bytes());
-    }
-    d.extend_from_slice(&1u16.to_le_bytes());
-    d.extend_from_slice(&bits.to_le_bytes());
-    if size != 12 {
-        d.extend_from_slice(&compression.to_le_bytes());
-    }
-    d.resize(size as usize, 0);
-    d
-}
-
-/// BITMAPFILEHEADER の後ろに、DIB ヘッダ `dib`、`extra` (マスクとパレット)、画素 `data` を
-/// そのまま並べる (欠けたバイトは補わない)。画素の位置 (bfOffBits) は `extra` の直後。
-fn bmp_file(dib: &[u8], extra: &[u8], data: &[u8]) -> Vec<u8> {
-    let offset = 14 + dib.len() + extra.len();
-    let mut v = b"BM".to_vec();
-    v.extend_from_slice(&((offset + data.len()) as u32).to_le_bytes());
-    v.extend_from_slice(&[0; 4]);
-    v.extend_from_slice(&(offset as u32).to_le_bytes());
-    v.extend_from_slice(dib);
-    v.extend_from_slice(extra);
-    v.extend_from_slice(data);
-    v
+    let mut dib = dib_header(40, width, height, bits, compression);
+    put_u32_le(&mut dib, 20, data.len() as u32);
+    put_u32_le(&mut dib, 32, palette.len() as u32);
+    bmp_file(&dib, &[extra, palette.as_flattened()].concat(), data)
 }
 
 /// `bytes` の `at` にリトルエンディアンの `value` を書く。
