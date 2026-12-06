@@ -271,7 +271,8 @@ impl Matcher {
         &self.templates
     }
 
-    /// 全テンプレートの中の最良の 1 件。同点はテンプレートの番号が小さい方。`opts.mask` は使わない。
+    /// 全テンプレートの中の最良の 1 件。スコアが同じなら、位置が上のもの、次に左のもの。位置も同じなら、
+    /// テンプレートの番号が小さい方。`opts.mask` は使わない。
     pub fn find(&self, image: &Image, opts: &MatchOptions) -> Result<Option<Match>> {
         Ok(self.find_with_report(image, opts)?.0)
     }

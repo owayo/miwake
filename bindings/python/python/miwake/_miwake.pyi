@@ -1111,10 +1111,11 @@ class Matcher:
         deadline: _Seconds | None = None,
         layout: _Layout | None = None,
     ) -> Match | None:
-        """Find the best match among the templates; ties go to the lower template index.
+        """Find the best match among the templates.
 
-        Returns None when no position reaches the threshold; with threshold=None, the
-        best position is always returned.
+        Among equal scores, the topmost position wins, then the leftmost, then the
+        lower template index. Returns None when no position reaches the threshold; with
+        threshold=None, the best position is always returned.
 
         Args:
             image: Image to search: a miwake.Image, or a buffer such as a numpy array

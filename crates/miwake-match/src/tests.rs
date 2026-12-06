@@ -1418,6 +1418,34 @@ fn matcher_orders_by_template_index_and_suppresses_across() {
     assert_eq!(all[0].template, 0);
 }
 
+/// スコアが同じ一致は、テンプレートをまたいでも位置の順 (上、次に左) に並ぶ。テンプレートの番号で
+/// 決まるのは、位置も同じときだけ。
+#[test]
+fn matcher_breaks_ties_by_position_before_template_index() {
+    let rows: [[u8; 5]; 2] = [[0, 0, 0, 30, 40], [10, 20, 0, 0, 0]];
+    let img =
+        Image::from_fn_u8(5, 2, Layout::Gray, |x, y, _| rows[y as usize][x as usize]).unwrap();
+    // 番号 0 は下の行の左端、番号 1 は上の行の右端、番号 2 は番号 1 と同じ位置で完全に一致する
+    let lower_left = img.crop(Rect::new(0, 1, 2, 1)).unwrap().copy();
+    let upper_right = img.crop(Rect::new(3, 0, 2, 1)).unwrap().copy();
+    let matcher = Matcher::new([lower_left, upper_right.clone(), upper_right]).unwrap();
+    let opts = MatchOptions {
+        metric: Metric::Exact,
+        max_overlap: 1.0,
+        ..MatchOptions::default()
+    };
+    let place = |m: &Match| (m.x, m.y, m.template, m.score);
+    let best = matcher.find(&img, &opts).unwrap().unwrap();
+    assert_eq!(place(&best), (3, 0, 1, 1.0));
+    let all: Vec<_> = matcher
+        .find_all(&img, &opts)
+        .unwrap()
+        .iter()
+        .map(place)
+        .collect();
+    assert_eq!(all, [(3, 0, 1, 1.0), (3, 0, 2, 1.0), (0, 1, 0, 1.0)]);
+}
+
 /// 探索の入口。結果の中身は捨て、成功か失敗かだけを返す。
 type Entry = fn(&Image, &Image, &MatchOptions) -> miwake_core::Result<()>;
 
