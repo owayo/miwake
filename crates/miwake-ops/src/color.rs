@@ -25,7 +25,8 @@ pub enum GrayWeights {
 impl GrayWeights {
     /// 名前から作る。大文字と小文字は区別しない。
     ///
-    /// `bt601` (`601`、`rec601`)、`bt709` (`709`、`rec709`)、`average` (`avg`、`mean`)。
+    /// `bt601` (`bt.601`、`601`、`rec601`)、`bt709` (`bt.709`、`709`、`rec709`)、`average` (`avg`、
+    /// `mean`)。
     pub fn parse(name: &str) -> Result<GrayWeights> {
         match name.trim().to_ascii_lowercase().as_str() {
             "bt601" | "bt.601" | "601" | "rec601" => Ok(GrayWeights::Bt601),

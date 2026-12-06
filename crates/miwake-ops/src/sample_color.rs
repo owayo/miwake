@@ -189,7 +189,7 @@ pub fn color_run_length(
         leading + visible
     })
 }
-// Compatible spellings for clients using the low-level operations crate.
+// このクレートを直接使う利用者のために残す、以前の名前。
 #[doc(hidden)]
 pub use color_at as get_pixel_color;
 #[doc(hidden)]

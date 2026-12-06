@@ -75,8 +75,8 @@ pub enum Filter {
 impl Filter {
     /// 名前から作る。大文字と小文字は区別しない。
     ///
-    /// `nearest`、`box`、`bilinear` (`linear`、`triangle`)、`bicubic` (`cubic`、`catmullrom`)、
-    /// `mitchell`、`lanczos3` (`lanczos`)。
+    /// `nearest`、`box`、`bilinear` (`linear`、`triangle`)、`bicubic` (`cubic`、`catmullrom`、
+    /// `catmull-rom`)、`mitchell`、`lanczos3` (`lanczos`)。
     pub fn parse(name: &str) -> Result<Filter> {
         match name.trim().to_ascii_lowercase().as_str() {
             "nearest" => Ok(Filter::Nearest),
