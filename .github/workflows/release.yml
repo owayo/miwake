@@ -84,11 +84,30 @@ jobs:
         run: |
           python .github/scripts/release_version.py --apply "$VERSION"
           rustup target add "$TARGET"
-          cargo build --locked --release -p miwake-cli --target "$TARGET"
+          cargo build --locked --release -p miwake-cli --target "$TARGET" -v 2>&1 | tee "$RUNNER_TEMP/cli-build.log"
           mkdir dist
           options=()
           if [[ "$RUNNER_OS" == Linux ]]; then options+=(--compatibility linux); fi
-          maturin build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist "${options[@]}"
+          maturin build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v "${options[@]}" 2>&1 | tee "$RUNNER_TEMP/wheel-build.log"
+      - name: Check the loop alignment flag of both builds
+        run: |
+          # .cargo/config.toml の rustflags は、RUSTFLAGS などの環境変数があると丸ごと使われないのに、ビルドは通る。
+          # 機械語を作る最後の crate の rustc の呼び出しを verbose のログから拾い、x86_64 では -align-loops=64 が
+          # 付いたこと、測っていないほかのターゲットでは付いていないことを確かめる。呼び出しが見つからないときも失敗にする
+          check() {
+            calls=$(grep -F -- "--crate-name $2 " "$RUNNER_TEMP/$1" | grep -F -- "--crate-type $3 " | grep -F -- "--target $TARGET " || true)
+            if [[ "$TARGET" == x86_64-* ]]; then
+              wrong=$(grep -vcF -- '-C llvm-args=-align-loops=64' <<< "$calls" || true)
+            else
+              wrong=$(grep -cF -- '-align-loops' <<< "$calls" || true)
+            fi
+            if [[ -z "$calls" || "$wrong" != 0 ]]; then
+              echo "::error::$1: the rustc call for the $3 crate $2 is missing or has the wrong loop alignment flag"
+              exit 1
+            fi
+          }
+          check cli-build.log miwake bin
+          check wheel-build.log _miwake cdylib
       - name: Package CLI and check wheel
         id: package
         run: |
