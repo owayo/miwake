@@ -126,43 +126,41 @@ impl PyRect {
     }
 }
 
-/// 検出した 1 件のテンプレートの呼び名。
-#[derive(Clone, PartialEq)]
-enum Label {
-    /// `Template` に付けた名前。
-    Name(String),
-    /// テンプレートの番号 (名前が無いとき)。
-    Index(u32),
-}
-
 /// One match: where a template was found and its score.
 ///
 /// `template` is the name given to the Template, or its index in the Matcher when it has no
-/// name (0 for Image.find). `index` is always the index.
+/// name (0 for Image.find). `index` is always the index. In the constructor, a template given
+/// as a number is the index too, so an index given with it must be the same; a template given
+/// as a name leaves index as given (0 when omitted).
 #[pyclass(module = "miwake", name = "Match", frozen, eq)]
 #[derive(Clone, PartialEq)]
 pub(crate) struct PyMatch {
+    /// 位置、大きさ、スコア、テンプレートの番号 (`index`。名前の無いテンプレートでは `template`
+    /// も同じ番号)。番号はここにだけ持つので、食い違った値は表せない。
     m: Match,
-    label: Label,
+    /// `Template` に付けた名前。
+    name: Option<String>,
 }
 
 impl PyMatch {
     /// 単独のテンプレートの探索の結果 (テンプレートは番号 0)。
     pub(crate) fn single(m: Match) -> PyMatch {
-        PyMatch {
-            m,
-            label: Label::Index(m.template),
-        }
+        PyMatch { m, name: None }
     }
 
     /// `Matcher` の結果。テンプレートに名前があれば名前で呼ぶ。
     pub(crate) fn named(m: Match, names: &[Option<String>]) -> PyMatch {
-        let label = match names.get(m.template as usize) {
-            Some(Some(name)) => Label::Name(name.clone()),
-            _ => Label::Index(m.template),
-        };
-        PyMatch { m, label }
+        let name = names.get(m.template as usize).cloned().flatten();
+        PyMatch { m, name }
     }
+}
+
+/// コンストラクタに渡した `template`。
+enum GivenTemplate {
+    /// 名前。`index` とは別に持つ。
+    Name(String),
+    /// 番号。`index` も渡したなら、同じ番号でなければならない。
+    Number(u32),
 }
 
 #[pymethods]
@@ -173,6 +171,7 @@ impl PyMatch {
         text_signature = "(x, y, width, height, score, template=None, index=None)"
     )]
     fn py_new(
+        py: Python<'_>,
         x: &Bound<'_, PyAny>,
         y: &Bound<'_, PyAny>,
         width: &Bound<'_, PyAny>,
@@ -181,30 +180,51 @@ impl PyMatch {
         template: Option<&Bound<'_, PyAny>>,
         index: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyMatch> {
-        let index = match index {
-            Some(i) => Some(basic::u32(i, "index")?),
+        // 引数を並びの順に、それぞれ型、範囲の順に確かめ、最後に番号の template と index を
+        // 突き合わせる
+        let x = basic::u32(x, "x")?;
+        let y = basic::u32(y, "y")?;
+        let width = basic::u32(width, "width")?;
+        let height = basic::u32(height, "height")?;
+        let score = basic::f64(score, "score")?;
+        let template = match template {
             None => None,
+            Some(t) if t.is_instance_of::<PyString>() => {
+                Some(GivenTemplate::Name(basic::string(t, "template")?))
+            }
+            Some(t) => Some(GivenTemplate::Number(basic::int_in(
+                t,
+                "template",
+                "an int or a str",
+                u32::MIN,
+                u32::MAX,
+            )?)),
         };
-        let label = match template {
-            Some(t) if t.is_instance_of::<PyString>() => Label::Name(t.extract()?),
-            Some(t) => Label::Index(basic::u32(t, "template")?),
-            None => Label::Index(index.unwrap_or(0)),
-        };
-        let index = match (&label, index) {
-            (_, Some(i)) => i,
-            (Label::Index(i), None) => *i,
-            (Label::Name(_), None) => 0,
+        let index = index.map(|i| basic::u32(i, "index")).transpose()?;
+        let (name, number) = match (template, index) {
+            (Some(GivenTemplate::Name(name)), index) => (Some(name), index.unwrap_or(0)),
+            (Some(GivenTemplate::Number(t)), Some(i)) if t != i => {
+                return Err(errors::invalid(
+                    py,
+                    format!(
+                        "template {t} does not match index {i} (a template given as a number \
+                         is its index)"
+                    ),
+                ));
+            }
+            (Some(GivenTemplate::Number(t)), _) => (None, t),
+            (None, index) => (None, index.unwrap_or(0)),
         };
         Ok(PyMatch {
             m: Match {
-                x: basic::u32(x, "x")?,
-                y: basic::u32(y, "y")?,
-                width: basic::u32(width, "width")?,
-                height: basic::u32(height, "height")?,
-                score: basic::f64(score, "score")?,
-                template: index,
+                x,
+                y,
+                width,
+                height,
+                score,
+                template: number,
             },
-            label,
+            name,
         })
     }
 
@@ -241,9 +261,9 @@ impl PyMatch {
     /// Name of the template, or its index when it has no name.
     #[getter]
     fn template<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(match &self.label {
-            Label::Name(n) => PyString::new(py, n).into_any(),
-            Label::Index(i) => i.into_pyobject(py)?.into_any(),
+        Ok(match &self.name {
+            Some(n) => PyString::new(py, n).into_any(),
+            None => self.m.template.into_pyobject(py)?.into_any(),
         })
     }
 
@@ -273,9 +293,9 @@ impl PyMatch {
 
     fn __repr__(&self) -> String {
         let m = &self.m;
-        let template = match &self.label {
-            Label::Name(n) => format!("{n:?}"),
-            Label::Index(i) => i.to_string(),
+        let template = match &self.name {
+            Some(n) => format!("{n:?}"),
+            None => m.template.to_string(),
         };
         format!(
             "Match(x={}, y={}, width={}, height={}, score={}, template={template})",

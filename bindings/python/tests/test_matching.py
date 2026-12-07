@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import pickle
 import re
 import threading
 import time
@@ -159,6 +160,229 @@ def test_match_values(screen: mw.Image, icon_b: mw.Image) -> None:
     assert all(type(v) is int for v in m.center_pixel)
     assert (m.template, m.index) == (0, 0)
     assert repr(m).startswith("Match(x=40, y=20, width=9, height=9, score=")
+
+
+#: The largest number of a template, and of the coordinates and sizes of a Match.
+U32_MAX = 2**32 - 1
+#: Arguments of a Match before the template and the index.
+VALUES = (1, 2, 3, 4, 0.5)
+
+
+def mismatch(template: int, index: int) -> str:
+    """Write the message of a Match whose template number is not its index.
+
+    Args:
+        template: The template given as a number.
+        index: The index given.
+
+    Returns:
+        The message of the InvalidArgumentError.
+
+    """
+    return (
+        f"template {template} does not match index {index} "
+        "(a template given as a number is its index)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param({}, (0, 0), id="omitted"),
+        pytest.param({"template": None, "index": None}, (0, 0), id="None"),
+        pytest.param({"index": 4}, (4, 4), id="index"),
+        pytest.param({"template": None, "index": 4}, (4, 4), id="None-index"),
+        pytest.param({"template": 3}, (3, 3), id="number"),
+        pytest.param({"template": 3, "index": None}, (3, 3), id="number-None"),
+        pytest.param({"template": 3, "index": 3}, (3, 3), id="number-same-index"),
+        pytest.param(
+            {"template": np.int64(3), "index": np.uint8(3)}, (3, 3), id="numpy"
+        ),
+        pytest.param({"template": "ok"}, ("ok", 0), id="name"),
+        pytest.param({"template": "ok", "index": 2}, ("ok", 2), id="name-index"),
+    ],
+)
+def test_match_takes_the_template_by_name_or_by_number(
+    kwargs: dict[str, object], expected: tuple[str | int, int]
+) -> None:
+    """A template given as a number is the index; a name keeps the index given."""
+    m = mw.Match(*VALUES, **kwargs)  # type: ignore[arg-type]
+    assert (m.template, m.index) == expected
+    assert [type(v) for v in (m.template, m.index)] == [type(v) for v in expected]
+
+
+@pytest.mark.parametrize(
+    ("template", "index"),
+    [
+        pytest.param(3, 5, id="3-5"),
+        pytest.param(0, 1, id="0-1"),
+        pytest.param(5, 0, id="5-0"),
+        pytest.param(np.int64(2), np.uint8(7), id="numpy"),
+    ],
+)
+def test_match_refuses_a_template_number_other_than_the_index(
+    template: int, index: int
+) -> None:
+    """A template given as a number and another index raise InvalidArgumentError."""
+    with pytest.raises(
+        mw.InvalidArgumentError, match=exactly(mismatch(int(template), int(index)))
+    ):
+        mw.Match(*VALUES, template=template, index=index)
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "error", "message"),
+    [
+        pytest.param(
+            VALUES,
+            {"template": 1.5},
+            TypeError,
+            "template must be an int or a str, not float",
+            id="template-float",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": True},
+            TypeError,
+            "template must be an int or a str, not bool",
+            id="template-bool",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": b"ok"},
+            TypeError,
+            "template must be an int or a str, not bytes",
+            id="template-bytes",
+        ),
+        pytest.param(
+            VALUES,
+            {"index": "2"},
+            TypeError,
+            "index must be an int, not str",
+            id="index-str",
+        ),
+        pytest.param(
+            VALUES,
+            {"index": True},
+            TypeError,
+            "index must be an int, not bool",
+            id="index-bool",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": -1},
+            mw.InvalidArgumentError,
+            f"template must be between 0 and {U32_MAX} (got -1)",
+            id="template-negative",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": 2**70},
+            mw.InvalidArgumentError,
+            f"template must be between 0 and {U32_MAX} (got {2**70})",
+            id="template-2**70",
+        ),
+        pytest.param(
+            VALUES,
+            {"index": -1},
+            mw.InvalidArgumentError,
+            f"index must be between 0 and {U32_MAX} (got -1)",
+            id="index-negative",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": 3, "index": True},
+            TypeError,
+            "index must be an int, not bool",
+            id="type-before-comparison",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": 3, "index": -1},
+            mw.InvalidArgumentError,
+            f"index must be between 0 and {U32_MAX} (got -1)",
+            id="range-before-comparison",
+        ),
+        pytest.param(
+            VALUES,
+            {"template": -1, "index": True},
+            mw.InvalidArgumentError,
+            f"template must be between 0 and {U32_MAX} (got -1)",
+            id="template-before-index",
+        ),
+        pytest.param(
+            (-1, 2, 3, 4, 0.5),
+            {"template": 1.5},
+            mw.InvalidArgumentError,
+            f"x must be between 0 and {U32_MAX} (got -1)",
+            id="x-before-template",
+        ),
+        pytest.param(
+            (1, 2, 3, 4, "high"),
+            {"template": -1},
+            TypeError,
+            "score must be a number, not str",
+            id="score-before-template",
+        ),
+    ],
+)
+def test_match_checks_its_arguments_in_order(
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Each argument in turn is checked for its type and range, then the index."""
+    with pytest.raises(error, match=exactly(message)):
+        mw.Match(*args, **kwargs)  # type: ignore[arg-type]
+
+
+def test_matches_of_searches_are_made_again_by_the_constructor(
+    screen: mw.Image, icon_a: mw.Image, icon_b: mw.Image
+) -> None:
+    """A Match from a search equals the Match made from its values and its pickle."""
+    matcher = mw.Matcher([mw.Template(icon_a, name="ok"), icon_b])
+    found = [
+        screen.find(icon_b),
+        *screen.find_all(icon_a),
+        matcher.find(screen),
+        *matcher.find_all(screen),
+    ]
+    assert {(m.template, m.index) for m in found if m} == {(0, 0), ("ok", 0), (1, 1)}
+    for m in found:
+        assert m is not None
+        values = (m.x, m.y, m.width, m.height, m.score)
+        assert mw.Match(*values, template=m.template, index=m.index) == m
+        cls, args = m.__reduce__()
+        assert cls(*args) == m
+
+
+class OldPickle:
+    """A pickle of a Match whose template number is not its index (made by hand)."""
+
+    def __reduce__(self) -> tuple[type[mw.Match], tuple[object, ...]]:
+        """Give what pickle stores for a Match.
+
+        Returns:
+            The class and the arguments of its constructor.
+
+        """
+        return (mw.Match, (*VALUES, 3, 5))
+
+
+def test_match_pickles_go_through_the_constructor() -> None:
+    """Pickles of matches round-trip; one with another index than its number fails."""
+    for m in (
+        mw.Match(*VALUES),
+        mw.Match(*VALUES, template=7),
+        mw.Match(*VALUES, template="ok", index=2),
+    ):
+        assert pickle.loads(pickle.dumps(m)) == m
+    assert mw.Match(*VALUES, template=7).__reduce__()[1] == (*VALUES, 7, 7)
+    with pytest.raises(mw.InvalidArgumentError, match=exactly(mismatch(3, 5))):
+        mw.Match(*VALUES, 3, 5)  # what unpickling calls
+    with pytest.raises(mw.InvalidArgumentError, match=exactly(mismatch(3, 5))):
+        pickle.loads(pickle.dumps(OldPickle()))
 
 
 def test_matcher_accepts_arrays_with_explicit_layout(

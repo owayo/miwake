@@ -162,8 +162,8 @@ const AN_INT: &str = "an int";
 
 /// 範囲のある整数。範囲の外なら、どんな大きさでも
 /// `{name} must be between {min} and {max} (got {値})` の InvalidArgumentError。`expected` は
-/// 型の誤りの文に書く、受ける値の説明。
-fn int_in<T: TryFrom<i128> + fmt::Display>(
+/// 型の誤りの文に書く、受ける値の説明 (整数のほかの型も受ける引数では、それも書く)。
+pub(crate) fn int_in<T: TryFrom<i128> + fmt::Display>(
     v: &Bound<'_, PyAny>,
     name: &str,
     expected: &str,

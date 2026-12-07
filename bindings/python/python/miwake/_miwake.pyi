@@ -902,7 +902,9 @@ class Match:
     """One match: where a template was found and its score.
 
     `template` is the name given to the Template, or its index in the Matcher when it has no
-    name (0 for Image.find). `index` is always the index.
+    name (0 for Image.find). `index` is always the index. In the constructor, a template given
+    as a number is the index too, so an index given with it must be the same; a template given
+    as a name leaves index as given (0 when omitted).
     """
 
     def __init__(

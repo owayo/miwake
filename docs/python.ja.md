@@ -131,7 +131,9 @@ Pillow 画像なら `from miwake.pil import color_run_length` として
 | `mw.Matcher(templates, metric="auto", tolerance=0.0)` | 複数のテンプレートをまとめて探す (`find`、`find_all`) |
 
 `Match` は `x`、`y`、`width`、`height`、`score`、`rect`、`center`、`template` (テンプレートの名前。
-名前が無ければ番号)、`index` を持つ。`Matcher.find` と `Matcher.find_all` は、画像の代わりに
+名前が無ければ番号)、`index` を持つ。`Match` を自分で作るときは、`template` を名前か番号で渡す。
+番号はそのまま `index` でもあるので、一緒に渡す `index` は同じ番号にする (違えば
+`InvalidArgumentError`)。`Matcher.find` と `Matcher.find_all` は、画像の代わりに
 NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレームには `layout="bgr"`
 か `layout="bgra"` を付ける。
 
