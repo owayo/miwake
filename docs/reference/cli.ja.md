@@ -21,7 +21,7 @@
 - **ファイル名の `-`** は、標準入力から読むか、標準出力に書く。`-` にできる入力は 1 つだけ。画像を標準出力に書くときは `--format` が要り、標準出力が端末なら書かず、`--json` とは併用できない。
 - **オプションの値** は `-` で始まってもよく、負の数はオプションの直後に書ける。`--rotate90 -1`、`--brightness-contrast -0.2,0.1`、`--threshold -1e-3`。`--` で始まる値は、値が無いものとしてエラーにする。`--levels=` や `--gray=` のような空の値もエラー。
 - **画像の読み込み** は `miwake::open` と同じ。形式はファイル名ではなく中身で判定し、EXIF の向きを画素に反映する。
-- **エラー** は標準エラーに `error[KIND]: MESSAGE` の形で書く。`--json` のときは `{"error":{"kind":"KIND","message":"MESSAGE"}}`。種類は[エラー](#エラー) にある。
+- **エラー** は標準エラーに `error[KIND]: MESSAGE` の形で書く。`--json` と `recognize --format json` のときは、コマンドラインの誤りも含めて `{"error":{"kind":"KIND","message":"MESSAGE"}}` の形で書く。種類は[エラー](#エラー) にある。
 
 | 終了コード | 意味 |
 |---|---|
@@ -486,7 +486,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `miwake-ocr-ja.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。
+画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `miwake-ocr-ja.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。
 
 ## エラー
 

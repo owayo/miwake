@@ -177,6 +177,48 @@ fn command_line_errors_are_usage() {
     assert_eq!(run.error_json()["error"]["kind"], "usage");
 }
 
+/// recognize の `--format json` でも、`--json` と同じく、コマンドラインの誤りを JSON で書く。
+/// `--` より後の `--format json` と、convert の `--format` (画像の形式) では文のまま。
+#[test]
+fn recognize_format_json_writes_usage_errors_as_json() {
+    let (dir, _) = with_input("errors_format_json");
+    let expected = serde_json::json!({"error": {
+        "kind": "usage",
+        "message": "invalid value 'bogus' for '--mode <mode>'\n  [possible values: auto, accurate]"
+    }});
+    for args in [
+        &["recognize", "in.png", "--json", "--mode", "bogus"][..],
+        &["recognize", "in.png", "--format", "json", "--mode", "bogus"],
+        &["recognize", "in.png", "--format=json", "--mode", "bogus"],
+    ] {
+        let run = dir.run(args);
+        assert_eq!(run.error_json(), expected, "{args:?}");
+        assert!(run.stdout.is_empty(), "{args:?}: {run:?}");
+    }
+
+    let run = dir.run(&[
+        "recognize",
+        "in.png",
+        "--mode",
+        "bogus",
+        "--",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        run.failure(),
+        "error[usage]: unexpected argument '--format' found"
+    );
+    let run = dir.run(&[
+        "convert", "in.png", "out.png", "--format", "json", "--bogus",
+    ]);
+    assert_eq!(
+        run.failure(),
+        "error[usage]: unexpected argument '--bogus' found"
+    );
+    assert!(!dir.path("out.png").exists());
+}
+
 /// 標準入力 (`-`) を読む入力は 1 つだけ。2 つ以上なら、ファイルを読む前に、出力の形式や値の
 /// 誤りより先に、種類 usage の誤りにする。
 #[test]

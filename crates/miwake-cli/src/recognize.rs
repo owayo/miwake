@@ -1,5 +1,6 @@
 //! 1 枚の画像から文字を読み、読む順にテキストまたは JSON で出力する。
 
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,10 +64,26 @@ pub(crate) fn command() -> Command {
 }
 
 /// `--format json` で、結果とエラーを JSON で書くように指定したか。clap がコマンドラインを
-/// 読めた後の値で決める。
+/// 読めた後の値で決める。読む前の引数で決めるのは [`wants_json_before_parsing`] で、clap が
+/// 読めるコマンドラインでは同じ答えになる。
 pub(crate) fn wants_json(args: &ArgMatches) -> bool {
     args.get_one::<String>("format")
         .is_some_and(|format| format == "json")
+}
+
+/// [`wants_json`] と同じ指定 (`--format json`) を、clap が読む前の引数から探す。clap が読めない
+/// コマンドラインの誤りと、`main` まで届いたパニックも JSON で報告するため (`main` の
+/// `json_requested` が使う)。`args` はサブコマンド recognize の後の引数で、`--` より前のもの
+/// (後のものは値)。`--format json` (2 つの引数) か `--format=json` があれば真。recognize の
+/// オプションは `-` で始まる値を取らないので、`--format` がほかのオプションの値になることは無い。
+///
+/// `--format` を重ねたコマンドラインは clap が誤りにするが、どれかが `json` なら真にする。変わる
+/// のは、その誤りを JSON と文のどちらで書くかだけ。
+pub(crate) fn wants_json_before_parsing(args: &[OsString]) -> bool {
+    args.iter().any(|a| a == "--format=json")
+        || args
+            .windows(2)
+            .any(|pair| pair[0] == "--format" && pair[1] == "json")
 }
 
 pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Failure> {
@@ -100,20 +117,50 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
 mod tests {
     use super::*;
 
-    /// `--format json` だけを見る (`--json` は main が見る)。
+    /// 引数の列を `OsString` にする (`std::env::args_os` と同じ型)。
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// `--format json` だけを見る (`--json` は main が見る)。clap が読めるコマンドラインでは、
+    /// 読む前の引数から決める [`wants_json_before_parsing`] も同じ答え。
     #[test]
     fn json_by_format() {
         let wants = |args: &[&str]| {
             let line = [&["miwake", "recognize", "in.png"][..], args].concat();
             let m = crate::command()
-                .try_get_matches_from(line)
+                .try_get_matches_from(&line)
                 .unwrap_or_else(|e| panic!("{args:?}: {e}"));
-            wants_json(m.subcommand_matches("recognize").unwrap())
+            let parsed = wants_json(m.subcommand_matches("recognize").unwrap());
+            assert_eq!(
+                wants_json_before_parsing(&os_args(&line[2..])),
+                parsed,
+                "{args:?}"
+            );
+            parsed
         };
         assert!(wants(&["--format", "json"]));
         assert!(wants(&["--format=json"]));
+        assert!(wants(&["--mode", "accurate", "--format", "json", "--ruby"]));
         assert!(!wants(&["--format", "text"]));
+        assert!(!wants(&["--format=text", "--charset", "jis"]));
         assert!(!wants(&[]));
         assert!(!wants(&["--json"]));
+    }
+
+    /// clap が読めない引数でも、`--format json` と `--format=json` だけを探す。
+    #[test]
+    fn json_by_format_before_parsing() {
+        let wants = |args: &[&str]| wants_json_before_parsing(&os_args(args));
+        // 重ねたら clap の誤り。どれかが json なら JSON で報告する
+        assert!(wants(&["in.png", "--format", "text", "--format", "json"]));
+        assert!(wants(&["in.png", "--format=json", "--format", "text"]));
+        assert!(wants(&["in.png", "--format", "json", "--mode", "bogus"]));
+        assert!(!wants(&["in.png", "--format"]));
+        assert!(!wants(&["in.png", "--format="]));
+        assert!(!wants(&["in.png", "--format", "JSON"]));
+        assert!(!wants(&["in.png", "--format=json=x"]));
+        assert!(!wants(&["json", "--format"]));
+        assert!(!wants(&["--formats", "json"]));
     }
 }

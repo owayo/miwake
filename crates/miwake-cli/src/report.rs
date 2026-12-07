@@ -1,9 +1,9 @@
 //! 結果とエラーの書き出し。
 //!
-//! エラーは標準エラーに 1 件ずつ、人向けなら `error[KIND]: MESSAGE`、`--json` なら
-//! `{"error":{"kind":"KIND","message":"MESSAGE"}}` の 1 行で書く。KIND はライブラリのエラーの
-//! 種類 (`invalid_argument` など) か、コマンドラインの誤りを表す `usage`。エラーの終了コードは
-//! どのコマンドでも 2。
+//! エラーは標準エラーに 1 件ずつ、人向けなら `error[KIND]: MESSAGE`、`--json` (recognize では
+//! `--format json` も) なら `{"error":{"kind":"KIND","message":"MESSAGE"}}` の 1 行で書く。
+//! KIND はライブラリのエラーの種類 (`invalid_argument` など) か、コマンドラインの誤りを表す
+//! `usage`。エラーの終了コードはどのコマンドでも 2。
 
 use std::any::Any;
 use std::fmt::Display;
