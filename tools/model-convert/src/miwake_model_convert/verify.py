@@ -7,11 +7,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
-import onnx
 
 from miwake_model_convert import golden, mwk, ortexec, schema
 from miwake_model_convert.charset import read_charset
+from miwake_model_convert.errors import read_file
 from miwake_model_convert.golden import Tolerance
+from miwake_model_convert.onnx_import import read_onnx
 
 
 def verify(
@@ -29,6 +30,12 @@ def verify(
     - `onnx_path` があれば、元の ONNX とハッシュが一致し、argmax が変わらないこと
     - `charset_path` があれば、文字表とハッシュが一致し、クラスの表が同じになること
 
+    一致しないことは戻り値で返す。ファイルが規則に合わなければ `FormatError` か
+    `GraphError`、ファイルを読めなければ `FileAccessError`、元の ONNX を ONNX として
+    読めなければ `ConversionError`、ONNX Runtime がモデルを受け付けないか実行に失敗
+    すれば `OnnxRuntimeError`、文字表を UTF-8 として読めなければ `CharsetError` に
+    なる (どれも `InputError`)。
+
     Args:
         path: `.mwk` のファイル。
         onnx_path: 元の ONNX。
@@ -39,20 +46,26 @@ def verify(
         すべて一致すれば True。
 
     """
-    model = schema.read_model(mwk.unpack(path.read_bytes()))
+    model = schema.read_model(mwk.unpack(read_file(path)))
     meta, graph = model.meta, model.graph
     log(f"{path.name}: format {model.major}.{model.minor}, kind {meta['kind']}")
     tol = Tolerance(**meta["golden"]["tolerance"])
     provenance = meta["provenance"]
     ok = True
+    # 誤りの文でファイルのグラフを指す名前
+    converted = f"the graph of {path.name}"
 
+    # 元の ONNX のセッションと、誤りの文でそれを指す名前
     original = None
     if onnx_path is not None:
-        digest = hashlib.sha256(onnx_path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(read_file(onnx_path)).hexdigest()
         if digest != provenance["model"]["sha256"]:
             log(f"  NG: {onnx_path.name} is not the model this file was converted from")
             ok = False
-        original = ortexec.session(onnx.load(str(onnx_path)))
+        original = (
+            ortexec.session(read_onnx(onnx_path), onnx_path.name),
+            onnx_path.name,
+        )
     if charset_path is not None:
         charset = read_charset(charset_path)
         classes = meta.get("recognition", {}).get("classes")
@@ -67,9 +80,9 @@ def verify(
 
     for rec in meta["golden"]["records"]:
         width = rec["width"]
-        sess = ortexec.session_for(graph, width)
+        sess = ortexec.session_for(graph, width, converted)
         x = golden.input_for(graph, rec["seed"], width)
-        y = ortexec.run(sess, x)
+        y = ortexec.run(sess, x, f"{converted} at width {width}")
         res = golden.check(rec, y, tol)
         status = "ok" if res.mismatches == 0 else "NG"
         log(
@@ -78,7 +91,8 @@ def verify(
         )
         ok &= res.mismatches == 0
         if original is not None:
-            y0 = ortexec.run(original, x)
+            original_sess, original_name = original
+            y0 = ortexec.run(original_sess, x, f"{original_name} at width {width}")
             changed = golden.argmax_changes(y0, y).size
             diff = float(np.max(np.abs(y0 - y)))
             status = "ok" if changed == 0 else "NG"

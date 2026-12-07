@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from miwake_model_convert.errors import InputError
 from miwake_model_convert.graph import Graph, Tensor
 
 MAGIC = b"MWK\0"
@@ -38,7 +39,7 @@ _U64_MAX = (1 << 64) - 1
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-class FormatError(ValueError):
+class FormatError(InputError, ValueError):
     """壊れた、または対応しない `.mwk`。"""
 
 

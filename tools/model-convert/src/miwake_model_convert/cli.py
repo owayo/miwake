@@ -10,12 +10,9 @@ import sys
 from pathlib import Path
 
 from miwake_model_convert import mwk, schema
-from miwake_model_convert.charset import CharsetError
 from miwake_model_convert.convert import Options, convert
+from miwake_model_convert.errors import InputError, read_file, write_file
 from miwake_model_convert.golden import Tolerance
-from miwake_model_convert.graph import GraphError
-from miwake_model_convert.mwk import FormatError
-from miwake_model_convert.onnx_import import ConversionError
 from miwake_model_convert.verify import verify
 
 
@@ -68,7 +65,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _inspect(path: Path, as_json: bool) -> None:
-    container = mwk.unpack(path.read_bytes())
+    container = mwk.unpack(read_file(path))
     if as_json:
         # 検査の前の生のメタデータ (項目の欠けたファイルも調べられるように)。
         # 端末やパイプの文字コードによらず正しい JSON になるように、ASCII で書く
@@ -104,11 +101,14 @@ def _inspect(path: Path, as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     """コマンドラインの入口。
 
+    利用者が渡したものを扱えないこと (`InputError`) は `error: ...` の 1 行にして
+    終了コード 2 を返す。ほかの例外は変換器の中の誤りなので、そのまま外へ出す。
+
     Args:
         argv: 引数 (省略時は sys.argv)。
 
     Returns:
-        終了コード。
+        終了コード (成功は 0、検証の不一致は 1、エラーは 2)。
 
     """
     # 端末の文字コードで表せない文字 (文字表の絵文字など) は、止まらずに \U0001f1ef の
@@ -138,8 +138,7 @@ def main(argv: list[str] | None = None) -> int:
             result = convert(args.model, args.charset, options)
             for note in result.notes:
                 print(f"note: {note}")
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(result.data)
+            write_file(args.output, result.data)
             print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0
         if args.command == "verify":
@@ -148,6 +147,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if ok else 1
         _inspect(args.file, args.json)
         return 0
-    except (ConversionError, CharsetError, FormatError, GraphError) as e:
+    except InputError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

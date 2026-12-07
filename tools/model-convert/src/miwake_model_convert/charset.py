@@ -18,12 +18,14 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from miwake_model_convert.errors import InputError, read_file
+
 #: BOM (U+FEFF)。
 BOM = chr(0xFEFF)
 
 
-class CharsetError(ValueError):
-    """文字表を読めない。"""
+class CharsetError(InputError, ValueError):
+    """文字表を UTF-8 として読めない。"""
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,8 @@ def classes_from_text(text: str) -> tuple[list[str | None], list[int]]:
 def read_charset(path: Path) -> Charset:
     """文字表のファイルを読む。
 
+    ファイルを読めなければ `FileAccessError` になる。
+
     Args:
         path: 文字表のファイル。
 
@@ -87,7 +91,7 @@ def read_charset(path: Path) -> Charset:
         CharsetError: UTF-8 として読めない。
 
     """
-    raw = path.read_bytes()
+    raw = read_file(path)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as e:

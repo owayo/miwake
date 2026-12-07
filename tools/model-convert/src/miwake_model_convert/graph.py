@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from miwake_model_convert.errors import InputError
+
 #: 値とテンソルの軸の数の上限。
 MAX_RANK = 8
 #: 1 つの値 (と作業領域) の要素数の上限。
@@ -40,7 +42,7 @@ _I64_MAX = (1 << 63) - 1
 _U64_MAX = (1 << 64) - 1
 
 
-class GraphError(ValueError):
+class GraphError(InputError, ValueError):
     """グラフが規則に合わない。"""
 
 

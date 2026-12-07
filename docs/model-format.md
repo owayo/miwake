@@ -335,7 +335,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` writes the file. `verify` and `inspect` first check the file with the same rules as the Rust reader: the container, the keys, types and values of the [metadata](#metadata), and the graph at every accepted width. A file that breaks a rule stops with an error that names the item, such as `invalid metadata: meta: the key "golden" is required`. Then `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary. `inspect --json` prints the metadata as stored, without these checks, so that metadata with missing or invalid items can still be examined. Only the container has to be valid: the header, the sections and their checksums, and JSON that the reader can parse (see [Metadata](#metadata)). Numbers are shown as the reader reads them, so `-0` appears as `-0.0`. The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
+`convert` writes the file. `verify` and `inspect` first check the file with the same rules as the Rust reader: the container, the keys, types and values of the [metadata](#metadata), and the graph at every accepted width. A file that breaks a rule stops with an error that names the item, such as `invalid metadata: meta: the key "golden" is required`. Then `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary. `inspect --json` prints the metadata as stored, without these checks, so that metadata with missing or invalid items can still be examined. Only the container has to be valid: the header, the sections and their checksums, and JSON that the reader can parse (see [Metadata](#metadata)). Numbers are shown as the reader reads them, so `-0` appears as `-0.0`. The exit status is 0 on success, 1 when a verification fails, and 2 on an error. An error is one line `error: ...` on standard error that names the file and what failed: a file that cannot be read or written (`cannot read rec.onnx: No such file or directory`), a file that is not an ONNX model, a model that ONNX Runtime rejects or fails to run, or a file that breaks a rule.
 
 The options of `convert`:
 
@@ -355,7 +355,7 @@ The options of `convert`:
 
 ### What `convert` does
 
-1. Reads the ONNX model: one NCHW input with fixed C and H, one output, and only the default operator domain. `Constant` nodes become constants.
+1. Reads the ONNX model. The file is binary protobuf whatever its extension (ONNX text formats are not read), and external data is read from the directory of the model. ONNX Runtime must accept the model at this point. The model has one NCHW input with fixed C and H, one output, and only the default operator domain. `Constant` nodes become constants.
 2. Runs ONNX Runtime at the probe widths and records every intermediate value.
 3. Folds the nodes whose inputs are all constants into constants, when the result is the same at every probe width.
 4. Folds the shape computations that start from `Shape` (`Shape`, `Gather`, `Concat`, `Unsqueeze`, `Squeeze`, `Slice`, `Cast`, `Add`, `Sub`, `Mul`, `Div`) into dimensions `floor((W * mul + add) / div)` that fit the measured values.

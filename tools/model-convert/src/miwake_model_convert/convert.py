@@ -20,15 +20,24 @@ from miwake_model_convert import (
     schema,
 )
 from miwake_model_convert.charset import read_charset
+from miwake_model_convert.errors import read_file
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.graph import Graph, GraphError, Symbol, check_symbols
-from miwake_model_convert.onnx_import import ConversionError, import_onnx, load, probe
+from miwake_model_convert.onnx_import import (
+    ConversionError,
+    import_onnx,
+    load,
+    probe,
+    read_onnx,
+)
 
 #: 前処理の正規化 `p * (1 / 127.5) - 1` (float32)。
 NORMALIZE_SCALE = float(np.float32(1.0) / np.float32(127.5))
 NORMALIZE_OFFSET = -1.0
 #: 本体より右の埋め草 (正規化の後の値)。
 PAD_VALUE = -1.0
+#: 誤りの文で、変換したグラフを指す名前。
+_CONVERTED = "the converted graph"
 
 
 @dataclass
@@ -87,20 +96,24 @@ class Result:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(read_file(path)).hexdigest()
 
 
 def _golden(
     graph: Graph,
     original: ort.InferenceSession,
+    original_name: str,
     options: Options,
     log: Callable[[str], None],
 ) -> list[dict[str, Any]]:
     """Golden を記録し、元の ONNX と argmax が一致することを確かめる。
 
+    ONNX Runtime がグラフを受け付けないか、実行に失敗すれば `OnnxRuntimeError` になる。
+
     Args:
         graph: 変換したグラフ。
         original: 元の ONNX のセッション。
+        original_name: 元の ONNX のファイルの名前。
         options: オプション。
         log: 経過を書く関数。
 
@@ -117,16 +130,16 @@ def _golden(
         if not graph.symbols[0].accepts(width):
             raise ConversionError(f"golden width {width} is not accepted by the model")
         # 種を変えて試すあいだ、同じ幅のセッションを使い回す
-        sess = ortexec.session_for(graph, width)
+        sess = ortexec.session_for(graph, width, _CONVERTED)
         for k in range(options.seed_tries):
             seed = (options.seed + k) & 0xFFFFFFFF
             x = golden.input_for(graph, seed, width)
-            y = ortexec.run(sess, x)
+            y = ortexec.run(sess, x, f"{_CONVERTED} at width {width}")
             rec = golden.record(seed, width, y, options.tolerance)
             if rec is None:
                 continue
             # 変換の確認: 元の ONNX (float32 の重み) と順位が変わらないこと
-            y0 = ortexec.run(original, x)
+            y0 = ortexec.run(original, x, f"{original_name} at width {width}")
             changed = golden.argmax_changes(y0, y)
             if changed.size:
                 raise ConversionError(
@@ -154,6 +167,10 @@ def convert(
     log: Callable[[str], None] = print,
 ) -> Result:
     """文字認識の ONNX と文字表を `.mwk` にする。
+
+    ConversionError のほか、ファイルを読めなければ `FileAccessError`、ONNX Runtime が
+    モデルを受け付けないか実行に失敗すれば `OnnxRuntimeError`、文字表を UTF-8 として
+    読めなければ `CharsetError` になる (どれも `InputError`)。
 
     Args:
         onnx_path: ONNX のファイル。
@@ -185,7 +202,11 @@ def convert(
             "the minimum and maximum widths must be multiples of the width multiple"
         )
 
-    model, onnx_graph = load(onnx_path)
+    model = read_onnx(onnx_path)
+    # 変換器が定数を読む前に、ONNX Runtime がモデルを受け付けることを確かめる (壊れた
+    # テンソルや属性は、ここで ONNX Runtime の文で報告する)。golden の確認にも使う
+    original = ortexec.session(model, onnx_path.name)
+    onnx_graph = load(model)
     log(
         f"read {onnx_path.name}: {len(onnx_graph.nodes)} operators, "
         f"opset {onnx_graph.opset}"
@@ -193,7 +214,9 @@ def convert(
     for w in options.probe_widths:
         if not width.accepts(w):
             raise ConversionError(f"probe width {w} is not accepted by the model")
-    probes = probe(model, onnx_graph, options.probe_widths, options.seed)
+    probes = probe(
+        model, onnx_graph, options.probe_widths, options.seed, onnx_path.name
+    )
     imported = import_onnx(onnx_graph, probes, options.dtype, width)
     graph = imported.graph
     log(
@@ -232,8 +255,7 @@ def convert(
             f"{charset.long_lines[:10]}{more}"
         )
 
-    original = ortexec.session(model)
-    records = _golden(graph, original, options, log)
+    records = _golden(graph, original, onnx_path.name, options, log)
 
     graph_part, payload = mwk.graph_meta(graph)
     meta: dict[str, Any] = {

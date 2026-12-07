@@ -322,7 +322,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナが正しければ調べられる。コンテナが正しいとは、ヘッダー、セクションと CRC が正しく、読み手が読める JSON であること ([メタデータ](#メタデータ) を参照)。数は読み手と同じ値で表示する (`-0` は `-0.0`)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
+`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナが正しければ調べられる。コンテナが正しいとは、ヘッダー、セクションと CRC が正しく、読み手が読める JSON であること ([メタデータ](#メタデータ) を参照)。数は読み手と同じ値で表示する (`-0` は `-0.0`)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。エラーは、どのファイルの何が失敗したかを、標準エラーに `error: ...` の 1 行で書く。読めない・書けないファイル (`cannot read rec.onnx: No such file or directory`)、ONNX のモデルとして読めないファイル、ONNX Runtime が受け付けないか実行に失敗するモデル、規則に合わないファイルがエラーになる。
 
 `convert` のオプション:
 
@@ -342,7 +342,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 
 ### `convert` の処理
 
-1. ONNX のモデルを読む。入力は C と H が決まった NCHW の 1 つ、出力も 1 つで、演算は既定のドメインだけ。`Constant` ノードは定数にする。
+1. ONNX のモデルを読む。ファイルは protobuf のバイナリで、拡張子は問わない (テキスト形式の ONNX は読まない)。外部データは、モデルと同じディレクトリから読む。ONNX Runtime がモデルを受け付けることも、ここで確かめる。入力は C と H が決まった NCHW の 1 つ、出力も 1 つで、演算は既定のドメインだけ。`Constant` ノードは定数にする。
 2. 測る幅で ONNX Runtime を動かし、すべての中間値を記録する。
 3. 入力がすべて定数のノードを、どの幅でも結果が同じなら定数に畳む。
 4. `Shape` から始まる形の計算 (`Shape`、`Gather`、`Concat`、`Unsqueeze`、`Squeeze`、`Slice`、`Cast`、`Add`、`Sub`、`Mul`、`Div`) を、測った値に合う次元 `floor((W * mul + add) / div)` に畳む。
