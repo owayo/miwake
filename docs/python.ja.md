@@ -219,7 +219,10 @@ _, score, _, (x, y) = cv2.min_max_loc(result)
 
 miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ごとに 1 つのクラスがある。組み込みの
 例外を捕まえるコードがそのまま動くよう、対応する組み込みの例外も継承する。型の誤った引数は、
-組み込みの `TypeError` になる。
+組み込みの `TypeError` になる。整数の引数は `int` と NumPy の整数 (`__index__` を持つ値) を受け、
+`bool` は受けない。範囲の外の整数は、どんな大きさでも `InvalidArgumentError` になる。数の引数は
+`int`、`float`、NumPy の数を受け、`bool` は受けない。表せないほど大きな数も
+`InvalidArgumentError` になる。
 
 | クラス | 継承する組み込みの例外 | 起きるとき |
 |---|---|---|

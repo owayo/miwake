@@ -1,11 +1,13 @@
 //! Python bindings for the recognition engine and its immutable results.
+//!
+//! 引数は、ほかのクラスと同じく `convert` の変換で読む (型の誤りは TypeError、範囲の外の値は
+//! InvalidArgumentError)。
 
-use crate::image::PyImage;
+use crate::convert::{self, Kw};
 use crate::types::PyRect;
 use crate::{errors, run};
 use miwake::ocr::{Charset, Direction, Engine, Mode, OcrResult, Options, TextLine};
 use pyo3::prelude::*;
-use std::path::PathBuf;
 
 /// A reusable OCR engine. With no model path, load the default recognition model.
 #[pyclass(module = "miwake", name = "OcrEngine", frozen)]
@@ -15,7 +17,8 @@ pub(crate) struct PyOcrEngine(Engine);
 impl PyOcrEngine {
     #[new]
     #[pyo3(signature = (model=None))]
-    fn new(py: Python<'_>, model: Option<PathBuf>) -> PyResult<Self> {
+    fn new(py: Python<'_>, model: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let model = model.map(|m| convert::path(m, "model")).transpose()?;
         run::compute(py, move || match model {
             Some(path) => Engine::open(path),
             None => Engine::load_default(),
@@ -26,21 +29,48 @@ impl PyOcrEngine {
     /// Read text lines from an image in reading order.
     ///
     /// Set allowed_chars to restrict the decoder to the characters of a counter or label.
-    #[pyo3(signature = (image, *, mode="auto", charset="full", ruby_separation=false, beam_width=5, beam_threshold=0.5, allowed_chars=None))]
-    fn recognize(
+    #[pyo3(
+        signature = (image, *, mode = Kw::omitted(), charset = Kw::omitted(), ruby_separation = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
+        text_signature = "($self, image, *, mode='auto', charset='full', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+    )]
+    fn recognize<'py>(
         &self,
-        py: Python<'_>,
-        image: &PyImage,
-        mode: &str,
-        charset: &str,
-        ruby_separation: bool,
-        beam_width: usize,
-        beam_threshold: f32,
-        allowed_chars: Option<String>,
+        py: Python<'py>,
+        image: &Bound<'py, PyAny>,
+        mode: Kw<'py>,
+        charset: Kw<'py>,
+        ruby_separation: Kw<'py>,
+        beam_width: Kw<'py>,
+        beam_threshold: Kw<'py>,
+        allowed_chars: Kw<'py>,
     ) -> PyResult<PyOcrResult> {
+        let image = convert::image(image, "image")?;
+        // 既定値はシグネチャ (text_signature と型スタブ) に書いたもの
+        let mode = convert::or_default(
+            mode,
+            "mode",
+            || Mode::Auto,
+            |v, name| Mode::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
+        )?;
+        let charset = convert::or_default(
+            charset,
+            "charset",
+            || Charset::Full,
+            |v, name| Charset::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
+        )?;
+        let ruby_separation = convert::or_default(
+            ruby_separation,
+            "ruby_separation",
+            || false,
+            convert::boolean,
+        )?;
+        let beam_width = convert::or_default(beam_width, "beam_width", || 5, convert::usize)?;
+        let beam_threshold =
+            convert::or_default(beam_threshold, "beam_threshold", || 0.5, convert::f32)?;
+        let allowed_chars = convert::optional(allowed_chars, "allowed_chars", convert::string)?;
         let mut options = Options {
-            mode: Mode::parse(mode).map_err(|e| errors::to_py(py, e))?,
-            charset: Charset::parse(charset).map_err(|e| errors::to_py(py, e))?,
+            mode,
+            charset,
             ruby_separation,
             beam_width,
             beam_threshold,
@@ -49,7 +79,7 @@ impl PyOcrEngine {
         };
         run::cancellable(py, |cancel| {
             options.execution.cancel = Some(cancel);
-            self.0.recognize(image.image(), &options)
+            self.0.recognize(&image, &options)
         })
         .map(PyOcrResult)
     }

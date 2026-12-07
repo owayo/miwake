@@ -1,14 +1,16 @@
 //! miwake のクラスを知らない値の変換: 省略できる引数、型の誤り、数、真偽値、列、チャネル、秒、色、
 //! パス、列挙の名前。
 
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use miwake::Channels;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyString};
 
 use crate::errors;
 
@@ -90,29 +92,86 @@ pub(crate) fn type_error(name: &str, expected: &str, v: &Bound<'_, PyAny>) -> Py
     PyTypeError::new_err(format!("{name} must be {expected}, not {}", type_name(v)))
 }
 
-/// 整数。範囲は呼ぶ側で確かめる。
-fn int(v: &Bound<'_, PyAny>, name: &str) -> PyResult<i128> {
-    if v.is_instance_of::<PyBool>() {
-        return Err(type_error(name, "an int", v));
-    }
-    match v.extract::<i128>() {
-        Ok(n) => Ok(n),
-        Err(e) if e.is_instance_of::<PyOverflowError>(v.py()) => {
-            Err(errors::invalid(v.py(), format!("{name} is out of range")))
+/// 値の取り出しの結果。取り出しが型を受けなかった誤り (TypeError) だけを
+/// `{name} must be {expected}, not {型}` の TypeError にし、ほかの誤り (`__index__` や
+/// `__fspath__` が投げた例外、解放したバッファなど) はそのまま返す。
+///
+/// 取り出しが成功したかどうかで型を決めると、型の合った値の誤りまで TypeError になる。型の
+/// 誤りは、取り出しが投げた TypeError で見分ける。
+pub(crate) fn type_checked<T, E: Into<PyErr>>(
+    result: Result<T, E>,
+    v: &Bound<'_, PyAny>,
+    name: &str,
+    expected: &str,
+) -> PyResult<T> {
+    result.map_err(|e| {
+        let e = e.into();
+        if e.is_instance_of::<PyTypeError>(v.py()) {
+            type_error(name, expected, v)
+        } else {
+            e
         }
-        Err(_) => Err(type_error(name, "an int", v)),
+    })
+}
+
+/// 整数の引数の値。`__index__` が返した Python の int で、大きさに制限は無い。
+pub(crate) struct Int<'py>(Bound<'py, PyInt>);
+
+impl Int<'_> {
+    /// `T` に入る値なら、その値。入らなければ `None`。
+    pub(crate) fn get<T: TryFrom<i128>>(&self) -> PyResult<Option<T>> {
+        match self.0.extract::<i128>() {
+            Ok(n) => Ok(T::try_from(n).ok()),
+            // i128 に入らない値は、どの T にも入らない
+            Err(e) if e.is_instance_of::<PyOverflowError>(self.0.py()) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
-/// 範囲のある整数。
-fn int_in<T: TryFrom<i128> + std::fmt::Display>(
+/// 誤りの文に書く 10 進表記 (Python の str と同じ)。
+impl fmt::Display for Int<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.str() {
+            Ok(s) => f.write_str(&s.to_string_lossy()),
+            // 桁が sys.get_int_max_str_digits() を超える値は、Python が 10 進に直さない
+            Err(_) => f.write_str("an int with too many digits to show"),
+        }
+    }
+}
+
+/// 整数の引数: `__index__` を持つ値 (int、numpy の整数など)。bool は受けない。値の大きさは
+/// 見ない (範囲は [`Int::get`] で確かめる)。`__index__` を持たない値は
+/// `{name} must be {expected}, not {型}` の TypeError。
+pub(crate) fn int<'py>(v: &Bound<'py, PyAny>, name: &str, expected: &str) -> PyResult<Int<'py>> {
+    if v.is_instance_of::<PyBool>() {
+        return Err(type_error(name, expected, v));
+    }
+    // operator.index と同じ。i128 などへの取り出しと違って大きさに上限が無いので、範囲の外の
+    // 値でも型の誤りにならない
+    // SAFETY: `v` は生きているオブジェクト。PyNumber_Index は新しい参照を返すか、例外を立てて
+    // NULL を返す
+    let n = unsafe { Bound::from_owned_ptr_or_err(v.py(), ffi::PyNumber_Index(v.as_ptr())) };
+    let n = type_checked(n, v, name, expected)?;
+    // PyNumber_Index は int を返す (3.10 から、int のサブクラスではなく int そのもの)
+    Ok(Int(n.cast_into::<PyInt>()?))
+}
+
+/// 整数として受ける値の説明 (型の誤りの文に書く)。
+const AN_INT: &str = "an int";
+
+/// 範囲のある整数。範囲の外なら、どんな大きさでも
+/// `{name} must be between {min} and {max} (got {値})` の InvalidArgumentError。`expected` は
+/// 型の誤りの文に書く、受ける値の説明。
+fn int_in<T: TryFrom<i128> + fmt::Display>(
     v: &Bound<'_, PyAny>,
     name: &str,
+    expected: &str,
     min: T,
     max: T,
 ) -> PyResult<T> {
-    let n = int(v, name)?;
-    T::try_from(n).map_err(|_| {
+    let n = int(v, name, expected)?;
+    n.get()?.ok_or_else(|| {
         errors::invalid(
             v.py(),
             format!("{name} must be between {min} and {max} (got {n})"),
@@ -121,23 +180,23 @@ fn int_in<T: TryFrom<i128> + std::fmt::Display>(
 }
 
 pub(crate) fn u8(v: &Bound<'_, PyAny>, name: &str) -> PyResult<u8> {
-    int_in(v, name, u8::MIN, u8::MAX)
+    int_in(v, name, AN_INT, u8::MIN, u8::MAX)
 }
 
 pub(crate) fn u32(v: &Bound<'_, PyAny>, name: &str) -> PyResult<u32> {
-    int_in(v, name, u32::MIN, u32::MAX)
+    int_in(v, name, AN_INT, u32::MIN, u32::MAX)
 }
 
 pub(crate) fn u64(v: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
-    int_in(v, name, u64::MIN, u64::MAX)
+    int_in(v, name, AN_INT, u64::MIN, u64::MAX)
 }
 
 pub(crate) fn usize(v: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
-    int_in(v, name, usize::MIN, usize::MAX)
+    int_in(v, name, AN_INT, usize::MIN, usize::MAX)
 }
 
 pub(crate) fn i32(v: &Bound<'_, PyAny>, name: &str) -> PyResult<i32> {
-    int_in(v, name, i32::MIN, i32::MAX)
+    int_in(v, name, AN_INT, i32::MIN, i32::MAX)
 }
 
 /// 真偽値 (bool と numpy.bool_)。
@@ -148,16 +207,37 @@ pub(crate) fn boolean(v: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
 
 /// 数。
 pub(crate) fn f64(v: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    number(v, name, "a number")
+}
+
+/// 数 (f32 の引数)。f64 で読んでから f32 にする。f32 で無限大になる有限の値は、float に入らない
+/// 値と同じく `{name} is out of range` の InvalidArgumentError (無限大と NaN は、そのまま値の検査に
+/// 渡す)。
+pub(crate) fn f32(v: &Bound<'_, PyAny>, name: &str) -> PyResult<f32> {
+    let x = f64(v, name)?;
+    let narrowed = x as f32;
+    if narrowed.is_infinite() && x.is_finite() {
+        return Err(errors::invalid(v.py(), format!("{name} is out of range")));
+    }
+    Ok(narrowed)
+}
+
+/// 数: float と、`__float__` か `__index__` を持つ値 (int、numpy の数、Decimal など)。bool と
+/// str は受けない。float に入らない大きさの値は `{name} is out of range` の
+/// InvalidArgumentError。`expected` は型の誤りの文に書く、受ける値の説明。
+fn number(v: &Bound<'_, PyAny>, name: &str, expected: &str) -> PyResult<f64> {
     if v.is_instance_of::<PyBool>() || v.is_instance_of::<PyString>() {
-        return Err(type_error(name, "a number", v));
+        return Err(type_error(name, expected, v));
     }
-    match v.extract::<f64>() {
-        Ok(x) => Ok(x),
-        Err(e) if e.is_instance_of::<PyOverflowError>(v.py()) => {
-            Err(errors::invalid(v.py(), format!("{name} is out of range")))
+    let py = v.py();
+    let x = v.extract::<f64>().map_err(|e| {
+        if e.is_instance_of::<PyOverflowError>(py) {
+            errors::invalid(py, format!("{name} is out of range"))
+        } else {
+            e
         }
-        Err(_) => Err(type_error(name, "a number", v)),
-    }
+    });
+    type_checked(x, v, name, expected)
 }
 
 /// 列の要素。文字列とバイト列は列として受けない。
@@ -172,8 +252,25 @@ pub(super) fn items<'py>(
     {
         return Err(type_error(name, expected, v));
     }
-    let iter = v.try_iter().map_err(|_| type_error(name, expected, v))?;
+    let iter = type_checked(v.try_iter(), v, name, expected)?;
     iter.collect()
+}
+
+/// 0 以上 2^64 未満の整数の列の列 (`Histogram` の counts)。誤りの文には、どの要素か
+/// (`counts[1][3]`) を書く。
+pub(crate) fn u64_lists(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<u64>>> {
+    items(v, name, "a sequence of sequences of ints")?
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let row_name = format!("{name}[{i}]");
+            items(row, &row_name, "a sequence of ints")?
+                .iter()
+                .enumerate()
+                .map(|(j, x)| u64(x, &format!("{row_name}[{j}]")))
+                .collect()
+        })
+        .collect()
 }
 
 /// 数の列。
@@ -222,10 +319,7 @@ pub(crate) fn channels(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Channels> {
             )
         });
     }
-    if v.is_instance_of::<PyBool>() || v.extract::<i128>().is_err() {
-        return Err(type_error(name, "a str or an int", v));
-    }
-    Ok(Channels::Mask(u8(v, name)?))
+    int_in(v, name, "a str or an int", u8::MIN, u8::MAX).map(Channels::Mask)
 }
 
 /// 秒: 0 以上の数か `datetime.timedelta`。
@@ -237,15 +331,8 @@ pub(crate) fn seconds(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Duration> {
     })?;
     let secs = if v.is_instance(timedelta.bind(py))? {
         v.call_method0("total_seconds")?.extract::<f64>()?
-    } else if v.is_instance_of::<PyBool>() || v.is_instance_of::<PyString>() {
-        return Err(type_error(
-            name,
-            "a number of seconds or a datetime.timedelta",
-            v,
-        ));
     } else {
-        v.extract::<f64>()
-            .map_err(|_| type_error(name, "a number of seconds or a datetime.timedelta", v))?
+        number(v, name, "a number of seconds or a datetime.timedelta")?
     };
     if secs.is_nan() || secs < 0.0 {
         return Err(errors::invalid(
@@ -258,7 +345,7 @@ pub(crate) fn seconds(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Duration> {
 }
 
 pub(crate) fn color_name(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
-    v.extract().map_err(|_| type_error(name, "a color name", v))
+    type_checked(v.extract::<String>(), v, name, "a color name")
 }
 
 /// Python の辞書の挿入順を、同距離の色を判定する順序として保つ。
@@ -284,8 +371,7 @@ pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String,
 
 /// ファイルのパス: str か os.PathLike。
 pub(crate) fn path(v: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
-    v.extract::<PathBuf>()
-        .map_err(|_| type_error(name, "a str or os.PathLike", v))
+    type_checked(v.extract::<PathBuf>(), v, name, "a str or os.PathLike")
 }
 
 /// 列挙の名前の文字列。
@@ -297,6 +383,11 @@ pub(crate) fn choice<'a>(
         Ok(s) => Ok(s.to_cow()?),
         Err(_) => Err(type_error(name, "a str", v)),
     }
+}
+
+/// 文字列 (str だけを受ける)。
+pub(crate) fn string(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+    choice(v, name).map(std::borrow::Cow::into_owned)
 }
 
 /// 未知の名前の InvalidArgumentError。

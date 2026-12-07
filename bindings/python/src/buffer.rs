@@ -25,7 +25,7 @@ use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBytes, PyMemoryView};
 
-use crate::convert::basic::{type_error, type_name};
+use crate::convert::basic::{type_checked, type_name};
 use crate::errors;
 use crate::image::PyImage;
 
@@ -64,8 +64,7 @@ pub(crate) enum Bytes {
 
 impl Bytes {
     pub(crate) fn borrow(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Bytes> {
-        let buf =
-            PyUntypedBuffer::get(v).map_err(|_| type_error(name, "a bytes-like object", v))?;
+        let buf = type_checked(PyUntypedBuffer::get(v), v, name, "a bytes-like object")?;
         if !buf.is_c_contiguous() {
             return Err(errors::invalid(
                 v.py(),
@@ -328,13 +327,13 @@ fn sample_type_mismatch(py: Python<'_>, given: SampleType, actual: SampleType, o
 /// バッファを取り、suboffsets と要素の型を確かめて、次元の数で並びの読み方を分ける。
 fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source> {
     let py = data.py();
-    let buf = PyUntypedBuffer::get(data).map_err(|_| {
-        type_error(
-            name,
-            "a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...)",
-            data,
-        )
-    })?;
+    // バッファを渡せない型だけを型の誤りにする (解放した memoryview などは、その誤りのまま)
+    let buf = type_checked(
+        PyUntypedBuffer::get(data),
+        data,
+        name,
+        "a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...)",
+    )?;
     if buf.suboffsets().is_some() {
         return Err(errors::unsupported(
             py,

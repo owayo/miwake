@@ -133,9 +133,7 @@ impl PyMatcher {
         if templates.is_instance_of::<PyString>() {
             return Err(convert::type_error("templates", expected, templates));
         }
-        let items = templates
-            .try_iter()
-            .map_err(|_| convert::type_error("templates", expected, templates))?;
+        let items = convert::type_checked(templates.try_iter(), templates, "templates", expected)?;
         let mut objects = Vec::new();
         for (i, item) in items.enumerate() {
             let item = item?;

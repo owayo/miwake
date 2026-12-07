@@ -222,7 +222,10 @@ because its score is undefined (unmasked OpenCV matching returns one at every po
 
 Every error of miwake is a subclass of `mw.Error`, one class per kind. Each also derives from
 the built-in exception that code catching built-in errors expects. Arguments of a wrong type
-raise the built-in `TypeError`.
+raise the built-in `TypeError`. Integer parameters take `int` and NumPy integers (any value with
+`__index__`) but not `bool`, and an integer out of range raises `InvalidArgumentError`, however
+large it is. Number parameters take `int`, `float` and NumPy numbers but not `bool`, and a number
+too large to represent raises `InvalidArgumentError` too.
 
 | Class | Also | Raised when |
 |---|---|---|
