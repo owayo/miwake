@@ -36,3 +36,6 @@ rustc-ice-*.txt
 /bindings/python/**/__pycache__/
 /bindings/python/.pytest_cache/
 /bindings/python/.ruff_cache/
+
+# .github/scripts の試験 (python -m unittest) の生成物
+/.github/scripts/**/__pycache__/
