@@ -2,8 +2,11 @@
 //!
 //! 全位置のスコアを基準実装で計算し、ここで素朴に選んだ結果 (しきい値 → 並べ替え → 素朴な NMS → limit) と、
 //! 各経路の `find`・`find_all`・`score_map` の結果が、座標・順序・スコアのビット列まで一致することを確かめる。
+//!
+//! SIMD の水準 (`miwake_core::simd::set_level`) はプロセス全体の設定なので、ここの試験では変えない
+//! (並行して走るほかの試験のカーネルまで変わる)。変える試験は `tests/simd_override.rs` に置く。
 
-use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType, simd};
+use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType};
 
 use crate::bound::{BlockPlan, BoundScratch};
 use crate::kernels::Kernels;
@@ -1049,7 +1052,10 @@ fn assert_bound_in_tile(
 /// 下回らず、上界のキーは `corr_score` と同じビット列になる。境目の 22,017 も見る。
 #[test]
 fn bound_holds_when_square_sums_exceed_u32() {
-    let kernel_sets = [Kernels::select(), Kernels::scalar()];
+    let kernel_sets = [
+        Kernels::simd_for_test("bound_holds_when_square_sums_exceed_u32"),
+        Some(Kernels::scalar()),
+    ];
     let mut cases: Vec<(Image, Image, MaskMode)> = Vec::new();
     for (layout, tw, th) in [
         (Layout::Rgb, 202u32, 109u32),
@@ -1078,6 +1084,7 @@ fn bound_holds_when_square_sums_exceed_u32() {
         for mb in [1usize, 4, 16] {
             let plan = BlockPlan::new(&prep, mb);
             for (ki, ks) in kernel_sets.iter().enumerate() {
+                let Some(ks) = ks else { continue };
                 let metric = CORR[(ci + mb + ki) % CORR.len()];
                 for tile in [(0, 0, nx, ny), (1, 1, nx - 1, ny - 1)] {
                     assert_bound_in_tile(
@@ -1087,7 +1094,7 @@ fn bound_holds_when_square_sums_exceed_u32() {
                         metric,
                         ks,
                         tile,
-                        &format!("case={ci} mb={mb}"),
+                        &format!("case={ci} mb={mb} kernels={}", ks.level.name()),
                     );
                 }
             }
@@ -1096,11 +1103,14 @@ fn bound_holds_when_square_sums_exceed_u32() {
 }
 
 /// 全位置で `P ≤ P_hi` を確かめ、上界のキーが `corr_score` と同じビット列になることを確かめる
-/// (0・1・255 の画像、いろいろなブロックとマスク、タイルの位置、両方のカーネル)。
+/// (0・1・255 の画像、いろいろなブロックとマスク、タイルの位置、SIMD とスカラの両方のカーネル)。
 #[test]
 fn bound_is_an_upper_bound_everywhere() {
     let mut rng = Rng(2024);
-    let kernel_sets = [Kernels::select(), Kernels::scalar()];
+    let kernel_sets = [
+        Kernels::simd_for_test("bound_is_an_upper_bound_everywhere"),
+        Some(Kernels::scalar()),
+    ];
     for case in 0..60 {
         let kind = [Kind::Ternary, Kind::Noise, Kind::Flat][case % 3];
         let layout = [Layout::Gray, Layout::Rgb, Layout::Bgra][case % 3];
@@ -1126,6 +1136,7 @@ fn bound_is_an_upper_bound_everywhere() {
         for mb in 1..=6usize {
             let plan = BlockPlan::new(&prep, mb);
             for (ki, ks) in kernel_sets.iter().enumerate() {
+                let Some(ks) = ks else { continue };
                 let metric = CORR[(case + mb + ki) % CORR.len()];
                 for &tile in &tiles {
                     assert_bound_in_tile(
@@ -1135,7 +1146,7 @@ fn bound_is_an_upper_bound_everywhere() {
                         metric,
                         ks,
                         tile,
-                        &format!("case={case} mb={mb}"),
+                        &format!("case={case} mb={mb} kernels={}", ks.level.name()),
                     );
                 }
             }
@@ -1742,23 +1753,6 @@ fn a_cancel_during_the_search_never_gives_a_partial_result() {
             Err(e) => cancelled(e),
         }
     }
-}
-
-#[test]
-fn scalar_kernels_give_the_same_results() {
-    let mut rng = Rng(6);
-    let img = make_u8(&mut rng, 90, 40, Layout::Rgba, Kind::Smooth);
-    let t = cut(&img, Rect::new(30, 12, 20, 15), &mut rng, 4);
-    let opts = MatchOptions {
-        threshold: Threshold::Value(0.5),
-        limit: Some(5),
-        ..MatchOptions::default()
-    };
-    let fast = find_all(&img, &t, &opts).unwrap();
-    simd::set_level(Some(simd::SimdLevel::Scalar)).unwrap();
-    let slow = find_all(&img, &t, &opts);
-    simd::set_level(None).unwrap();
-    assert_eq!(hits(&fast), hits(&slow.unwrap()));
 }
 
 #[test]

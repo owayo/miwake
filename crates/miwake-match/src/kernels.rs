@@ -64,8 +64,16 @@ pub(crate) struct Kernels {
 }
 
 impl Kernels {
+    /// プロセスの水準 ([`simd::level`]) で選ぶ。
     pub(crate) fn select() -> Kernels {
-        let level = simd::level();
+        Kernels::for_level(simd::level())
+    }
+
+    /// 水準 `level` と CPU の機能から選ぶ。プロセスの水準は読まない。
+    ///
+    /// `level` が AVX2 以上で CPU が AVX2 を持てば AVX2 の版 (上界は、FMA も持てば FMA の版)、
+    /// それ以外はスカラ。
+    pub(crate) fn for_level(level: SimdLevel) -> Kernels {
         #[cfg(target_arch = "x86_64")]
         if matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512)
             && std::arch::is_x86_feature_detected!("avx2")
@@ -88,6 +96,8 @@ impl Kernels {
                 level: SimdLevel::Avx2,
             };
         }
+        // x86-64 のほかでは `level` を使わない
+        let _ = level;
         Kernels::scalar()
     }
 
@@ -100,6 +110,30 @@ impl Kernels {
             keys: bound::keys_scalar,
             level: SimdLevel::Scalar,
         }
+    }
+
+    /// 試験でスカラの版と比べる SIMD の版。CPU が対応する最も高い水準 ([`simd::detected`]) で選び、
+    /// プロセスの水準は読まない (並行して走る試験が水準を変えても、比べる相手が変わらないように)。
+    ///
+    /// SIMD の版が無い CPU では、`test` の SIMD の版の確認を飛ばすことを標準エラーに書いて `None` を
+    /// 返す。AVX2 以上の x86-64 には SIMD の版があるので、そこでスカラが選ばれたら panic する。
+    #[cfg(test)]
+    pub(crate) fn simd_for_test(test: &str) -> Option<Kernels> {
+        let cpu = simd::detected();
+        let kernels = Kernels::for_level(cpu);
+        if kernels.level != SimdLevel::Scalar {
+            return Some(kernels);
+        }
+        assert!(
+            !(cfg!(target_arch = "x86_64") && matches!(cpu, SimdLevel::Avx2 | SimdLevel::Avx512)),
+            "{test}: the scalar kernels were selected on a CPU with {}",
+            cpu.name()
+        );
+        eprintln!(
+            "{test}: skipping the SIMD kernels (none for {} on this CPU)",
+            cpu.name()
+        );
+        None
     }
 }
 
@@ -184,10 +218,10 @@ mod x86 {
 
     use super::Win;
 
-    // 以下の安全な入口は、`Kernels::select` が AVX2 を確かめたときだけ選ばれる。
+    // 以下の安全な入口は、`Kernels::for_level` が AVX2 を確かめたときだけ選ばれる。
 
     pub(super) fn dot_win(w: &Win) -> u64 {
-        // SAFETY: select() が AVX2 の存在を確かめてから選ぶ。
+        // SAFETY: for_level() が AVX2 の存在を確かめてから選ぶ。
         unsafe { dot_win_avx2(w) }
     }
 
@@ -380,7 +414,9 @@ mod tests {
 
     #[test]
     fn simd_kernels_match_scalar() {
-        let k = Kernels::select();
+        let Some(k) = Kernels::simd_for_test("simd_kernels_match_scalar") else {
+            return;
+        };
         let s = Kernels::scalar();
         let mut seed = 7u64;
         for rl in [
@@ -443,24 +479,35 @@ mod tests {
 
     #[test]
     fn dot_folds_before_lane_overflow() {
-        // 8,192 回 (262,144 要素) を超える長さで、全 255 の積和を確かめる
-        let k = Kernels::select();
-        for (rl, h) in [
-            (262_144usize, 1usize),
-            (262_176, 1),
-            (300_000, 2),
-            (40, 20_000),
-        ] {
-            let a = vec![255u8; rl * h];
-            let w = Win {
-                img: &a,
-                stride: rl,
-                tpl: &a,
-                mask: None,
-                rl,
-                h,
-            };
-            assert_eq!((k.dot_win)(&w), 65_025 * (rl * h) as u64);
+        // 8,192 回 (262,144 要素) を超える長さで、全 255 の積和を確かめる。SIMD の版が無い CPU でも、
+        // スカラの版は確かめる
+        let kernel_sets = [
+            Kernels::simd_for_test("dot_folds_before_lane_overflow"),
+            Some(Kernels::scalar()),
+        ];
+        for k in kernel_sets.iter().flatten() {
+            for (rl, h) in [
+                (262_144usize, 1usize),
+                (262_176, 1),
+                (300_000, 2),
+                (40, 20_000),
+            ] {
+                let a = vec![255u8; rl * h];
+                let w = Win {
+                    img: &a,
+                    stride: rl,
+                    tpl: &a,
+                    mask: None,
+                    rl,
+                    h,
+                };
+                assert_eq!(
+                    (k.dot_win)(&w),
+                    65_025 * (rl * h) as u64,
+                    "kernels={} rl={rl} h={h}",
+                    k.level.name()
+                );
+            }
         }
     }
 }

@@ -754,11 +754,11 @@ pub(crate) mod x86 {
 
     use super::{LANES, RowIn, RowWork, Taps};
 
-    // 以下の安全な入口は、`Kernels::select` が AVX2 と FMA を確かめたときだけ選ばれる。
+    // 以下の安全な入口は、`Kernels::for_level` が AVX2 と FMA を確かめたときだけ選ばれる。
 
     pub(crate) fn taps(t: &Taps, u: &mut [f32], v: Option<&mut [f32]>, w: Option<&mut [f32]>) {
         match v {
-            // SAFETY: select() が AVX2 と FMA の存在を確かめてから選ぶ。
+            // SAFETY: for_level() が AVX2 と FMA の存在を確かめてから選ぶ。
             Some(v) => unsafe { taps_avx2(t, u, v, w) },
             None => {
                 assert!(w.is_none(), "W is computed together with V");
