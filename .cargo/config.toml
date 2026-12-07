@@ -1,3 +1,23 @@
 [alias]
 # 操作の定義からのコード生成などの開発用の処理 (xtask/)。`cargo xtask codegen [--check]`
 xtask = "run --package xtask --"
+
+# x86_64 では、ループの先頭を 64 バイト境界にそろえる (https://github.com/owayo/miwake/issues/28)。
+#
+# LLVM の x86 の既定は 16 バイト境界で、ループの先頭が 64 バイトの中のどこに来るかは、前にあるコードの
+# 大きさで決まる。画素を 1 つずつ処理する狭いループは、この位置だけで速さが 1.1〜1.4 倍変わった。
+# 関係のない変更でも位置がずれるので、変更の前後の速さを比べられなかった。64 にそろえると、この差は
+# 数 % に収まった (32 では 1 割ほど残った)。実行ファイルは約 4% 大きくなる。
+#
+# - 測ったのは Windows の Zen 3 だけ。aarch64 は測っていないので、対象にしていない。
+# - ループの先頭の位置で決まらない差は残る (`--depth f32` の変換は、そろえてもビルドによって 7% ほど違う)。
+# - 最適化しないビルド (dev) の機械語は変わらない。release・test・bench のビルドに効く。
+# - 環境変数 RUSTFLAGS か CARGO_ENCODED_RUSTFLAGS があると、値が空でも、ここのフラグは使われない。
+#   フラグを足すときは CARGO_TARGET_<TRIPLE>_RUSTFLAGS を使う (ここのフラグに足される)。
+# - この表が当てはまるビルドでは、利用者の設定の `[build] rustflags` は使われない。
+# - miwake に依存する側のビルドには効かない。同じにするには、この表を依存する側の設定に書く。
+# - `-align-loops` は LLVM のオプションで、rustc は互換性を保証しない。無くなると、rustc が
+#   「Unknown command line argument」で止まる。そのときは後継のオプションを探して、速さを測り直す。
+# - 配布する CLI と wheel に付いたことは、Release ワークフローが確かめる (.github/workflows/release.yml)。
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "llvm-args=-align-loops=64"]

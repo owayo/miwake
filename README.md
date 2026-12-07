@@ -201,6 +201,14 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+On x86_64, [`.cargo/config.toml`](.cargo/config.toml) aligns the start of loops to 64-byte
+boundaries (`-C llvm-args=-align-loops=64`). Without it, the speed of the tight per-pixel loops
+depended on where a loop landed in the executable (measured on a Zen 3 CPU), so an unrelated
+change could look faster or slower ([#28](https://github.com/owayo/miwake/issues/28)). Setting
+`RUSTFLAGS` drops the flag; to add flags, use `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Projects that
+depend on miwake do not inherit the flag: copy the table into their own Cargo configuration to
+build the same way.
+
 The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream weights and dictionary, restores the validated fine-tuned classifier from a pinned private delta, and checks the SHA-256 of the reconstructed weights. It builds a single MWK v2 model and verifies inference with ONNX Runtime and Rust. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
 
 ## License
