@@ -79,6 +79,73 @@ fn the_shared_metadata_cases_load_as_listed() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// メタデータの JSON の文字列の違いを表す共有の表。変換器の試験
+/// (`tools/model-convert/tests/test_json.py`) も同じ表を読み、読み込みの成否をそろえる。
+///
+/// 各行は `{"id", "find", "replace" か "replace_hex", "accept"}`。`tiny.mwk` に保存されている JSON の
+/// セクションのバイト列で、`find` (UTF-8) にちょうど 1 か所当たる所を、`replace` (UTF-8) か
+/// `replace_hex` (16 進のバイト列。UTF-8 として読めないバイト列のため) に置き換える。`accept` は
+/// 読み込みが通るかどうか。
+const METADATA_JSON_CASES: &str = include_str!("data/metadata-json-cases.json");
+
+/// 表の行の置き換えのバイト列。
+fn replacement(case: &Value) -> Vec<u8> {
+    if let Some(text) = case.get("replace") {
+        return text.as_str().expect("a string").as_bytes().to_vec();
+    }
+    let hex = case["replace_hex"]
+        .as_str()
+        .expect("replace or replace_hex");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex digits"))
+        .collect()
+}
+
+/// `tiny.mwk` の JSON のセクションのうち、`find` にちょうど 1 か所当たる所を置き換えたファイル
+/// (CRC は計算し直す)。
+fn replace_once(find: &[u8], replace: &[u8]) -> Vec<u8> {
+    let mut sections = split_sections(TINY);
+    let hits: Vec<(usize, usize)> = sections
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| *id != 6)
+        .flat_map(|(s, (_, bytes))| {
+            bytes
+                .windows(find.len())
+                .enumerate()
+                .filter(|&(_, w)| w == find)
+                .map(move |(at, _)| (s, at))
+        })
+        .collect();
+    let text = String::from_utf8_lossy(find);
+    assert_eq!(hits.len(), 1, "{text:?} must occur exactly once");
+    let (s, at) = hits[0];
+    sections[s]
+        .1
+        .splice(at..at + find.len(), replace.iter().copied());
+    build_sections(sections)
+}
+
+#[test]
+fn the_shared_metadata_json_cases_load_as_listed() {
+    let cases: Vec<Value> = serde_json::from_str(METADATA_JSON_CASES).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let id = case["id"].as_str().expect("an id");
+        assert!(ids.insert(id), "{id} is listed twice");
+        let find = case["find"].as_str().expect("find").as_bytes();
+        let accept = case["accept"].as_bool().expect("accept");
+        match Model::from_bytes(replace_once(find, &replacement(case))) {
+            Ok(_) if !accept => wrong.push(format!("{id}: accepted")),
+            Err(e) if accept => wrong.push(format!("{id}: rejected ({e})")),
+            _ => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_missing_section_is_named() {
     for (key, message) in [
