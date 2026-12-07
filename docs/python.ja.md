@@ -190,6 +190,10 @@ out = mw.Pipeline.from_json(text).run(img)
 - 負のストライドの配列、転置した配列など、詰まっていない配列はコピーして受け取る。
 - 1 次元の生の画素列は `layout`、`width`、`height` が要り、`stride` (行の間のバイト数) と
   `sample_type` も受ける。
+- ほかの次元の数のバッファ (0 次元、4 次元以上) は `InvalidArgumentError`、buffer protocol を
+  持たない値は `TypeError` になる。
+- `decode` と `icc_profile` は、C の順に連続なバッファなら、次元の数によらず (0 次元も) メモリの
+  順のバイト列として読む。
 
 ## Pillow
 

@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import pickle
 import re
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
 import miwake as mw
 import numpy as np
 import pytest
-from miwake import _miwake
+from miwake import _miwake, compat
 from PIL import Image as PILImage
 
 RAW = bytes(range(256)) * 3  # 16x16 RGB
@@ -469,11 +471,25 @@ def test_negative_strides_are_copied(dtype: type) -> None:
             id="byte-swapped",
         ),
         pytest.param(
+            lambda: np.array(5.0),
+            {},
+            mw.UnsupportedFormatError,
+            f'unsupported element format "d" of 8 bytes {ELEMENTS}',
+            id="element-before-0d",
+        ),
+        pytest.param(
             lambda: np.zeros((2, 2, 1, 1), np.uint8),
             {},
             mw.InvalidArgumentError,
             "a buffer must have 1, 2 or 3 dimensions (got 4)",
             id="4d",
+        ),
+        pytest.param(
+            lambda: np.array(5, np.uint8),
+            {},
+            mw.InvalidArgumentError,
+            "a buffer must have 1, 2 or 3 dimensions (got 0)",
+            id="0d",
         ),
         pytest.param(
             lambda: np.zeros((2, 2), np.uint8),
@@ -685,6 +701,199 @@ def test_byte_arguments_are_contiguous_buffers(rgb: mw.Image) -> None:
     assert img.icc_profile == b"profile"
     assert rgb.with_icc_profile(b"").icc_profile == b""
     assert img.with_icc_profile(None).icc_profile is None
+
+
+#: A template for the Matcher of the buffer tests.
+TILE = mw.Image.from_buffer(np.zeros((2, 2), np.uint8))
+#: An image to search in the buffer tests.
+PLAIN = np.zeros((8, 8), np.uint8)
+#: The text of the type error of an argument that takes an image as a buffer.
+A_BUFFER = "a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...)"
+#: Arguments that read an image from a buffer, and their names.
+IMAGE_BUFFERS = [
+    pytest.param(lambda v: mw.Image.from_buffer(v), "data", id="Image.from_buffer"),
+    pytest.param(lambda v: mw.Matcher([TILE]).find(v), "image", id="Matcher.find"),
+    pytest.param(
+        lambda v: mw.Matcher([TILE]).find_all(v), "image", id="Matcher.find_all"
+    ),
+    pytest.param(
+        lambda v: compat.match_template(v, PLAIN[:2, :2], compat.TM_SQDIFF),
+        "image",
+        id="match_template-image",
+    ),
+    pytest.param(
+        lambda v: compat.match_template(PLAIN, v, compat.TM_SQDIFF),
+        "templ",
+        id="match_template-templ",
+    ),
+    pytest.param(
+        lambda v: compat.match_template(PLAIN, PLAIN[:2, :2], compat.TM_SQDIFF, mask=v),
+        "mask",
+        id="match_template-mask",
+    ),
+    pytest.param(lambda v: compat.min_max_loc(v), "src", id="min_max_loc-src"),
+    pytest.param(lambda v: compat.min_max_loc(PLAIN, v), "mask", id="min_max_loc-mask"),
+]
+#: Arguments that read bytes (the contents of a file or a profile) from a buffer.
+BYTE_BUFFERS = [
+    pytest.param(lambda v: mw.decode(v), "bytes", id="decode"),
+    pytest.param(lambda v: TILE.with_icc_profile(v), "icc_profile", id="icc_profile"),
+]
+#: Buffers of 0 dimensions (a single uint8 value 5).
+ZERO_DIMENSIONAL = [
+    pytest.param(lambda: np.array(5, np.uint8), id="numpy"),
+    pytest.param(lambda: memoryview(np.array(5, np.uint8)), id="memoryview"),
+    pytest.param(lambda: ctypes.c_uint8(5), id="ctypes"),
+]
+#: Values without the buffer protocol, and the names of their types.
+NOT_BUFFERS = [
+    pytest.param(object(), "object", id="object"),
+    pytest.param(5, "int", id="int"),
+    pytest.param(5.0, "float", id="float"),
+    pytest.param("text", "str", id="str"),
+]
+
+
+class RefusingExporter:
+    """An object with the buffer protocol that refuses to give its buffer."""
+
+    def __buffer__(self, flags: int) -> memoryview:
+        """Refuse.
+
+        Args:
+            flags: The kind of buffer asked for.
+
+        Raises:
+            BufferError: Always.
+
+        """
+        raise BufferError("no buffer today")
+
+
+def released_view() -> memoryview:
+    """Make a memoryview that was released.
+
+    Returns:
+        A memoryview that no longer gives its buffer.
+
+    """
+    view = memoryview(b"\0" * 16)
+    view.release()
+    return view
+
+
+@pytest.mark.parametrize("make", ZERO_DIMENSIONAL)
+@pytest.mark.parametrize(("call", "name"), IMAGE_BUFFERS)
+def test_zero_dimensional_images_have_the_wrong_dimensions(
+    call: Callable[[object], object], name: str, make: Callable[[], object]
+) -> None:
+    """A 0-D buffer raises the error of the other wrong numbers of dimensions."""
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly("a buffer must have 1, 2 or 3 dimensions (got 0)"),
+    ):
+        call(make())
+
+
+def test_bytes_of_any_shape_are_read_in_memory_order(rgb: mw.Image) -> None:
+    """Byte arguments read the bytes of any contiguous buffer, 0-D ones too."""
+    png = rgb.encode("png")
+    assert mw.decode(np.array(png)).same_pixels(rgb)  # 0-D, one item of all the bytes
+    assert mw.decode(np.frombuffer(png, np.uint8).reshape(1, -1)).same_pixels(rgb)
+    for case in ZERO_DIMENSIONAL:
+        (make,) = case.values
+        assert rgb.with_icc_profile(make()).icc_profile == b"\x05", case.id
+    with pytest.raises(
+        mw.UnsupportedFormatError,
+        match=exactly("unrecognized image data (expected PNG, JPEG, WebP or BMP)"),
+    ):
+        mw.decode(np.array(5, np.uint8))
+
+
+@pytest.mark.parametrize(("value", "type_name"), NOT_BUFFERS)
+@pytest.mark.parametrize(("call", "name"), IMAGE_BUFFERS)
+def test_values_without_the_buffer_protocol_are_not_images(
+    call: Callable[[object], object], name: str, value: object, type_name: str
+) -> None:
+    """Only a value whose type has no buffer protocol raises the type error."""
+    with pytest.raises(
+        TypeError, match=exactly(f"{name} must be {A_BUFFER}, not {type_name}")
+    ):
+        call(value)
+
+
+@pytest.mark.parametrize(("value", "type_name"), NOT_BUFFERS)
+@pytest.mark.parametrize(("call", "name"), BYTE_BUFFERS)
+def test_values_without_the_buffer_protocol_are_not_bytes(
+    call: Callable[[object], object], name: str, value: object, type_name: str
+) -> None:
+    """Byte arguments take only values with the buffer protocol."""
+    with pytest.raises(
+        TypeError, match=exactly(f"{name} must be a bytes-like object, not {type_name}")
+    ):
+        call(value)
+
+
+def test_none_is_not_a_buffer() -> None:
+    """None is a type error where a buffer is required (an optional mask takes it)."""
+    for call, name in (
+        (mw.Image.from_buffer, "data"),
+        (mw.Matcher([TILE]).find, "image"),
+        (lambda v: compat.match_template(v, PLAIN, 0), "image"),
+        (lambda v: compat.min_max_loc(v), "src"),
+    ):
+        with pytest.raises(
+            TypeError, match=exactly(f"{name} must be {A_BUFFER}, not NoneType")
+        ):
+            call(None)  # type: ignore[operator]
+    with pytest.raises(
+        TypeError, match=exactly("bytes must be a bytes-like object, not NoneType")
+    ):
+        mw.decode(None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("make", "error", "message"),
+    [
+        pytest.param(
+            released_view,
+            ValueError,
+            "operation forbidden on released memoryview object",
+            id="released",
+        ),
+        pytest.param(
+            RefusingExporter,
+            BufferError,
+            "no buffer today",
+            id="refusing",
+            marks=pytest.mark.skipif(
+                not hasattr(bytes, "__buffer__"), reason="requires PEP 688"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(("call", "name"), IMAGE_BUFFERS + BYTE_BUFFERS)
+def test_errors_of_the_exporter_are_kept(
+    call: Callable[[object], object],
+    name: str,
+    make: Callable[[], object],
+    error: type[Exception],
+    message: str,
+) -> None:
+    """A buffer that its exporter refuses to give raises the exporter's error."""
+    with pytest.raises(error, match=exactly(message)) as caught:
+        call(make())
+    assert type(caught.value) is error
+
+
+def test_image_find_takes_images_not_buffers() -> None:
+    """Image.find takes its template as a miwake.Image, not as a buffer."""
+    wrap = "wrap arrays with miwake.Image.from_buffer"
+    with pytest.raises(
+        TypeError,
+        match=exactly(f"template must be a miwake.Image ({wrap}), not numpy.ndarray"),
+    ):
+        TILE.find(np.array(5, np.uint8))  # type: ignore[arg-type]
 
 
 # NumPy views -------------------------------------------------------------------------
