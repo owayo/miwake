@@ -375,7 +375,7 @@ The converter stops with an error rather than guess. The same model, charset and
 | `Softmax` | `softmax` | Before opset 13, only over the last axis |
 | `Reshape`, `Squeeze`, `Unsqueeze` | `reshape` | The target shape does not depend on the data |
 | `Transpose`, `Concat` | `transpose`, `concat` | |
-| `Slice` | `slice` | Opset 10 or later, one axis, a positive step, bounds that are constants or come from shapes |
+| `Slice` | `slice` | Opset 10 or later, one axis, a positive step, bounds that are constants or come from shapes. The axis and the step are constants, or come from shapes and are the same at every width |
 | `Add`, `Mul`, `Sigmoid` | `add`, `mul`, `sigmoid` | |
 | `BatchNormalization`, `Relu` | fused | Only right after a `Conv` |
 

@@ -962,31 +962,37 @@ class _Builder:
         if graph.opset < 10:
             raise ConversionError(f"{name}: Slice before opset 10 is not supported")
 
-        def bound(slot: int) -> list[Dim]:
+        def bound(slot: int, what: str) -> list[Dim]:
+            # 定数か、形から決まる値 (幅の式)
             src = node.input[slot]
             if src in self.shapes:
                 return self.shapes[src]
             if src in graph.consts:
                 return [Dim(const=int(v)) for v in np.ravel(graph.consts[src])]
-            raise ConversionError(f"{name}: the slice bounds depend on the data")
+            raise ConversionError(f"{name}: the slice {what} depend on the data")
 
-        starts, ends = bound(1), bound(2)
-        r = self.rank(node.input[0])
-        axes = (
-            [int(v) for v in np.ravel(graph.consts[node.input[3]])]
-            if len(node.input) > 3 and node.input[3]
-            else list(range(len(starts)))
-        )
-        steps = (
-            [int(v) for v in np.ravel(graph.consts[node.input[4]])]
-            if len(node.input) > 4 and node.input[4]
-            else [1] * len(starts)
-        )
+        def fixed(slot: int, what: str) -> list[int] | None:
+            # 省略できる入力。`.mwk` の slice は軸と step を定数で持つので、どの幅でも
+            # 同じ値になるものだけを受ける (定数か、形から決まって幅で変わらない値)
+            if len(node.input) <= slot or not node.input[slot]:
+                return None
+            dims = bound(slot, what)
+            if not all(d.is_const() for d in dims):
+                raise ConversionError(f"{name}: the slice {what} depend on W")
+            return [d.eval([]) for d in dims]
+
+        starts, ends = bound(1, "bounds"), bound(2, "bounds")
+        axes = fixed(3, "axes")
+        if axes is None:
+            axes = list(range(len(starts)))
+        steps = fixed(4, "steps")
+        if steps is None:
+            steps = [1] * len(starts)
         if not (len(axes) == len(starts) == len(ends) == len(steps) == 1):
             raise ConversionError(f"{name}: only single-axis slices are supported")
         if steps[0] < 1:
             raise ConversionError(f"{name}: only positive steps are supported")
-        axis = axes[0] % r
+        axis = self.axis_of(node, axes[0], node.input[0])
         begin, stop = {}, {}
         for w in sorted(self.probes):
             n = self.probes[w][node.input[0]].shape[axis]
