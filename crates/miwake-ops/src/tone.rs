@@ -688,7 +688,7 @@ mod tests {
             // 実装と同じ順に計算する
             let t = ((v as f64 / 255.0 - 0.2) / (0.6 - 0.2)).clamp(0.0, 1.0);
             let y = lerp(0.1, 0.9, libm::pow(t, 1.0 / 2.0));
-            assert_eq!(out[v], pixel::quantize(y, 255) as u8, "v = {v}");
+            assert_eq!(out[v], u8::from_unit(y), "v = {v}");
         }
         assert_eq!(out[0], 26);
         assert_eq!(out[255], 230);
@@ -701,10 +701,7 @@ mod tests {
         let out = bytes(&levels(&gray_u8(2, 1, &[0, 255]), &edge, Channels::Color).unwrap());
         assert_eq!(
             out,
-            [
-                pixel::quantize(254.5 / 255.0, 255) as u8,
-                pixel::quantize(0.5 / 255.0, 255) as u8
-            ]
+            [u8::from_unit(254.5 / 255.0), u8::from_unit(0.5 / 255.0)]
         );
         assert!(
             levels(
@@ -1119,17 +1116,14 @@ mod tests {
         assert_eq!(l, [255, 127, 1, 255]);
         // 端ではちょうど表の値になる (0.5 / 255 は 0.5 段で、切り上げて 1)
         let l = bytes(&lut(&gray_u8(1, 1, &[255]), &[1.0, 0.5 / 255.0], Channels::Color).unwrap());
-        assert_eq!(l, [pixel::quantize(0.5 / 255.0, 255) as u8]);
+        assert_eq!(l, [u8::from_unit(0.5 / 255.0)]);
         assert_eq!(l, [1]);
         // 256 項目の表は、u8 の値ごとにちょうど表の値を引く
         let table: Vec<f64> = (0..256)
             .map(|i| testutil::hash(i, 0, 0, 5) as f64 / u32::MAX as f64)
             .collect();
         let l = bytes(&lut(&ramp(), &table, Channels::Color).unwrap());
-        let want: Vec<u8> = table
-            .iter()
-            .map(|&v| pixel::quantize(v, 255) as u8)
-            .collect();
+        let want: Vec<u8> = table.iter().map(|&v| u8::from_unit(v)).collect();
         assert_eq!(l, want);
         assert!(lut(&ramp(), &[0.5], Channels::Color).is_err());
         assert!(lut(&ramp(), &[0.5, f64::NAN], Channels::Color).is_err());
@@ -1209,10 +1203,7 @@ mod tests {
             [0, 65535, 65535]
         );
         let g = testutil::values::<u16>(&gamma(&u, 2.0, Channels::Color).unwrap());
-        assert_eq!(
-            g[1],
-            pixel::quantize(libm::pow(32768.0 / 65535.0, 0.5), 65535) as u16
-        );
+        assert_eq!(g[1], u16::from_unit(libm::pow(32768.0 / 65535.0, 0.5)));
         let f = testutil::from_fn::<f32>(3, 1, Layout::Gray, |x, _, _| [0.0, 0.5, 1.5][x as usize]);
         assert_eq!(
             testutil::values::<f32>(&invert(&f, Channels::Color).unwrap()),

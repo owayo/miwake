@@ -114,25 +114,27 @@ pub(crate) fn cast_mut<T: bytemuck::Pod>(bytes: &mut [u8]) -> &mut [T] {
     bytemuck::cast_slice_mut(bytes)
 }
 
-/// 0〜1 に正規化した値を 0〜`max` の整数に丸める。最近接で、ちょうど半分は切り上げる
-/// (`floor(v * max + 0.5)` を 0〜`max` に収める)。NaN は 0。
-#[inline]
-pub(crate) fn quantize(v: f64, max: u32) -> u32 {
-    round_raw(v * max as f64, max)
-}
-
 /// サンプルの型ごとの、加工に要る計算 (正規化、丸め、アルファ、sRGB)。
 ///
 /// サンプルの型そのもの (`u8`/`u16`/`f32`) は [`miwake_core::Sample`] が表す。
 pub(crate) trait SampleMath: Sample {
     /// 正規化した値を返す (整数は最大値で割る。`f32` はそのまま)。
     fn unit(self) -> f64;
-    /// 正規化した値から作る。整数は丸めて収め、`f32` はそのまま (範囲外も残す)。
+    /// 正規化した値から作る。整数は最大値を掛けて [`from_raw`](Self::from_raw) と同じに丸め、
+    /// `f32` はそのまま (範囲外も残す)。
     fn from_unit(v: f64) -> Self;
     /// 生の値を返す (整数は値そのもの、`f32` は値)。
     fn raw(self) -> f64;
     /// 生の値から作る。整数は最近接 (ちょうど半分は切り上げ) に丸めて 0〜最大値に収め
     /// (NaN は 0)、`f32` はそのまま。
+    ///
+    /// 整数の丸めは `floor(v + 0.5)` を 0〜最大値に収めた値で、実装は `(v + 0.5) as 型` と書く。
+    /// 整数への `as` は、0 の方向へ切り捨て、範囲の外を端の値にし、NaN を 0 にする。`v + 0.5` が
+    /// 0 以上なら切り捨ては `floor` と同じで、負ならどちらも 0 なので、どの `v` でも同じ値になる。
+    ///
+    /// `floor` は呼ばない。x86_64 の既定 (SSE4.1 なし) では C ランタイムの関数の呼び出しになり、
+    /// サンプルごとに呼ぶと遅く、時間も実行ファイルの中の配置と読み込まれるアドレスで変わる
+    /// (<https://github.com/owayo/miwake/issues/29>)。
     fn from_raw(v: f64) -> Self;
     /// アルファとして透明かどうか (整数は 0、`f32` は 0 以下か NaN)。
     fn is_clear(self) -> bool;
@@ -141,19 +143,6 @@ pub(crate) trait SampleMath: Sample {
     fn premultiplied(s: f64, a: Self) -> Self;
     /// sRGB で符号化した値として読み、リニアにする (整数は表を引く)。
     fn to_linear(self) -> f64;
-}
-
-/// 生の値 `v` を 0〜`max` の整数に丸める。最近接で、ちょうど半分は切り上げる。NaN は 0。
-#[inline]
-fn round_raw(v: f64, max: u32) -> u32 {
-    let x = (v + 0.5).floor();
-    if x >= max as f64 {
-        max
-    } else if x >= 0.0 {
-        x as u32
-    } else {
-        0
-    }
 }
 
 /// `u8` の値ごとの、sRGB からリニアにした値。
@@ -193,7 +182,7 @@ impl SampleMath for u8 {
     }
     #[inline]
     fn from_unit(v: f64) -> u8 {
-        quantize(v, 255) as u8
+        u8::from_raw(v * 255.0)
     }
     #[inline]
     fn raw(self) -> f64 {
@@ -201,7 +190,7 @@ impl SampleMath for u8 {
     }
     #[inline]
     fn from_raw(v: f64) -> u8 {
-        round_raw(v, 255) as u8
+        (v + 0.5) as u8
     }
     #[inline]
     fn is_clear(self) -> bool {
@@ -236,7 +225,7 @@ impl SampleMath for u16 {
     }
     #[inline]
     fn from_unit(v: f64) -> u16 {
-        quantize(v, 65535) as u16
+        u16::from_raw(v * 65535.0)
     }
     #[inline]
     fn raw(self) -> f64 {
@@ -244,7 +233,7 @@ impl SampleMath for u16 {
     }
     #[inline]
     fn from_raw(v: f64) -> u16 {
-        round_raw(v, 65535) as u16
+        (v + 0.5) as u16
     }
     #[inline]
     fn is_clear(self) -> bool {
@@ -409,21 +398,105 @@ pub(crate) fn all_bits(layout: Layout) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
-    fn quantize_rounds_half_up_and_clamps() {
-        assert_eq!(quantize(0.5 / 255.0, 255), 1);
-        assert_eq!(quantize(0.499 / 255.0, 255), 0);
-        assert_eq!(quantize(-0.1, 255), 0);
-        assert_eq!(quantize(1.5, 255), 255);
-        assert_eq!(quantize(f64::NAN, 255), 0);
-        assert_eq!(quantize(f64::INFINITY, 65535), 65535);
-        for v in 0..=255u32 {
-            assert_eq!(quantize(v as f64 / 255.0, 255), v);
+    fn from_unit_rounds_half_up_and_clamps() {
+        assert_eq!(u8::from_unit(0.5 / 255.0), 1);
+        assert_eq!(u8::from_unit(0.499 / 255.0), 0);
+        assert_eq!(u8::from_unit(-0.1), 0);
+        assert_eq!(u8::from_unit(1.5), 255);
+        assert_eq!(u8::from_unit(f64::NAN), 0);
+        assert_eq!(u16::from_unit(f64::INFINITY), 65535);
+        for v in 0..=255u8 {
+            assert_eq!(u8::from_unit(v as f64 / 255.0), v);
         }
-        for v in 0..=65535u32 {
-            assert_eq!(quantize(v as f64 / 65535.0, 65535), v);
+        for v in 0..=65535u16 {
+            assert_eq!(u16::from_unit(v as f64 / 65535.0), v);
+        }
+    }
+
+    /// 丸めの基準。`floor(v + 0.5)` を 0〜`max` に収める。NaN は 0。
+    ///
+    /// 実装は `floor` を呼ばない式で書いてある ([`SampleMath::from_raw`])。
+    fn round_reference(v: f64, max: u32) -> u32 {
+        let x = (v + 0.5).floor();
+        if x >= max as f64 {
+            max
+        } else if x >= 0.0 {
+            x as u32
+        } else {
+            0
+        }
+    }
+
+    /// `v` を生の値として丸めた結果と、正規化した値として丸めた結果が、`u8` と `u16` の
+    /// どちらでも基準と同じなら `None`。違えば、その内容。
+    fn rounding_mismatch(v: f64) -> Option<String> {
+        let got = [
+            u8::from_raw(v) as u32,
+            u16::from_raw(v) as u32,
+            u8::from_unit(v) as u32,
+            u16::from_unit(v) as u32,
+        ];
+        let want = [
+            round_reference(v, 255),
+            round_reference(v, 65535),
+            round_reference(v * 255.0, 255),
+            round_reference(v * 65535.0, 65535),
+        ];
+        (got != want).then(|| format!("{v:?} ({:#018x}): {got:?}, expected {want:?}", v.to_bits()))
+    }
+
+    #[test]
+    fn rounding_matches_the_floor_reference() {
+        let check = |v: f64| assert_eq!(rounding_mismatch(v), None);
+        for v in [
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            // 最小の非正規化数
+            f64::from_bits(1),
+            // u32 と u64 の端
+            4294967295.0,
+            4294967296.0,
+            18446744073709551616.0,
+        ] {
+            check(v);
+            check(-v);
+        }
+        // 足すと 1.0 に丸まる (0.5 のすぐ下)
+        assert_eq!(u8::from_raw(0.5f64.next_down()), 1);
+        // 丸めの境目 (整数と、整数 + 0.5) と、その前後の値。正規化した値は、最大値で割った
+        // 値とその前後 (掛け算の丸めも通る)
+        for k in -2..=65538 {
+            for half in [0.0, 0.5] {
+                let raw = k as f64 + half;
+                for v in [raw, raw / 255.0, raw / 65535.0] {
+                    check(v.next_down());
+                    check(v);
+                    check(v.next_up());
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn rounding_matches_the_floor_reference_for_any_value(
+            bits in any::<u64>(),
+            single in any::<u32>(),
+            raw in -4.0..70000.0f64,
+            unit in -0.5..1.5f64,
+        ) {
+            // f64 のすべてのビット列、f32 から広げた値 (f32 から整数への変換が通る)、範囲の近くの値
+            for v in [f64::from_bits(bits), f32::from_bits(single) as f64, raw, unit] {
+                prop_assert_eq!(rounding_mismatch(v), None);
+            }
         }
     }
 

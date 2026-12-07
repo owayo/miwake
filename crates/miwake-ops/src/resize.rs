@@ -1691,7 +1691,7 @@ mod tests {
         assert_eq!(bytes(&resize(&marked, &lin).unwrap()), [128]);
         let u = testutil::from_fn::<u16>(2, 1, Layout::Gray, |x, _, _| [0, 65535][x as usize]);
         let v = testutil::values::<u16>(&resize(&u, &lin).unwrap())[0];
-        assert_eq!(v, pixel::quantize(pixel::linear_to_srgb(0.5), 65535) as u16);
+        assert_eq!(v, u16::from_unit(pixel::linear_to_srgb(0.5)));
         let f = testutil::from_fn::<f32>(2, 1, Layout::Gray, |x, _, _| x as f32);
         let v = testutil::values::<f32>(&resize(&f, &lin).unwrap())[0];
         assert!((v as f64 - pixel::linear_to_srgb(0.5)).abs() < 1e-6);
