@@ -1,17 +1,30 @@
 //! 小書きの仮名の補正。
 //!
 //! モデルは行をどれも同じ高さに縮尺するので、1 文字だけの行では「あ」と「ぁ」の見分けが付かない。
-//! 大きさでは分けられないが、小書きの仮名は字面の下寄りに書くので、ページの中の行の上下の位置で
-//! 分けられる。1 文字の行で、行の中心がページの高さの [`SMALL_KANA_CENTER`] 以上の下にあれば、
-//! 小書きに直す (旧エンジンと同じ規則と値)。
+//! 大きさでは分けられないが、小書きの仮名は字面の下寄りに書く。1 字だけを切り出した画像
+//! (行が 1 つだけのページ) では、ページが字の枠になるので、枠の中の上下の位置で分けられる。
+//! 行が 1 つだけのページの 1 文字の行で、行の中心がページの高さの [`SMALL_KANA_CENTER`] 以上の
+//! 下にあれば、小書きに直す (下限の値は旧エンジンと同じ)。
 //!
-//! 2 文字以上の行には当てない。行には複数の字があり、1 字ごとの位置は分からない (隣の字と比べられる
+//! 行が 2 つ以上あるページには当てない。行の上下の位置はページのどこに書いたかで決まり、字の大きさを
+//! 表さない (ページの下半分にある 1 文字の行が、どれも小書きになってしまう)。
+//!
+//! 2 文字以上の行にも当てない。行には複数の字があり、1 字ごとの位置は分からない (隣の字と比べられる
 //! ので、モデルはそこを正しく読む)。
 
 use miwake_core::Rect;
 
 /// 小書きとみなす、ページの高さに対する行の中心の位置の下限。
 pub(crate) const SMALL_KANA_CENTER: f32 = 0.525;
+
+/// 小書きの補正が見るページ。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Page {
+    /// ページの高さ。
+    pub height: u32,
+    /// ページの行の数。
+    pub lines: usize,
+}
 
 /// 仮名の小書きの形。対応が無ければ `None`。
 fn small_form(c: char) -> Option<char> {
@@ -54,9 +67,13 @@ pub(crate) fn line_center(text: &str, bbox: &Rect, page_height: u32) -> Option<f
     Some((bbox.y as f32 + bbox.height as f32 / 2.0) / page_height as f32)
 }
 
-/// 1 文字の行の仮名を、行が下寄りなら小書きにした文字列。直さないときは `None`。
-pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page_height: u32) -> Option<String> {
-    let center = line_center(text, bbox, page_height)?;
+/// 行が 1 つだけのページの、1 文字の行の仮名を、行が下寄りなら小書きにした文字列。直さないときは
+/// `None`。
+pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
+    if page.lines != 1 {
+        return None;
+    }
+    let center = line_center(text, bbox, page.height)?;
     let small = small_form(text.chars().next()?)?;
     (center >= SMALL_KANA_CENTER).then(|| small.to_string())
 }
@@ -65,18 +82,29 @@ pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page_height: u32) -> O
 mod tests {
     use super::*;
 
+    /// 行が 1 つだけの、高さ `height` のページ。
+    fn frame(height: u32) -> Page {
+        Page { height, lines: 1 }
+    }
+
     #[test]
     fn a_single_low_kana_becomes_small() {
         let low = Rect::new(0, 60, 20, 20);
         let high = Rect::new(0, 10, 20, 20);
-        assert_eq!(correct_small_kana("つ", &low, 100).as_deref(), Some("っ"));
-        assert_eq!(correct_small_kana("ヨ", &low, 100).as_deref(), Some("ョ"));
-        assert_eq!(correct_small_kana("つ", &high, 100), None);
+        assert_eq!(
+            correct_small_kana("つ", &low, frame(100)).as_deref(),
+            Some("っ")
+        );
+        assert_eq!(
+            correct_small_kana("ヨ", &low, frame(100)).as_deref(),
+            Some("ョ")
+        );
+        assert_eq!(correct_small_kana("つ", &high, frame(100)), None);
         // 対応の無い字、2 文字以上、高さ 0 は直さない
-        assert_eq!(correct_small_kana("ん", &low, 100), None);
-        assert_eq!(correct_small_kana("つつ", &low, 100), None);
-        assert_eq!(correct_small_kana("", &low, 100), None);
-        assert_eq!(correct_small_kana("つ", &low, 0), None);
+        assert_eq!(correct_small_kana("ん", &low, frame(100)), None);
+        assert_eq!(correct_small_kana("つつ", &low, frame(100)), None);
+        assert_eq!(correct_small_kana("", &low, frame(100)), None);
+        assert_eq!(correct_small_kana("つ", &low, frame(0)), None);
     }
 
     #[test]
@@ -84,9 +112,25 @@ mod tests {
         // 中心 52.5 / 100
         let at = Rect::new(0, 50, 10, 5);
         assert_eq!(line_center("あ", &at, 100), Some(0.525));
-        assert_eq!(correct_small_kana("あ", &at, 100).as_deref(), Some("ぁ"));
+        assert_eq!(
+            correct_small_kana("あ", &at, frame(100)).as_deref(),
+            Some("ぁ")
+        );
         let above = Rect::new(0, 49, 10, 5);
-        assert_eq!(correct_small_kana("あ", &above, 100), None);
+        assert_eq!(correct_small_kana("あ", &above, frame(100)), None);
         assert_eq!(line_center("ab", &at, 100), None);
+    }
+
+    #[test]
+    fn a_page_with_other_lines_keeps_the_large_kana() {
+        // 同じ位置の同じ字でも、ページにほかの行があれば、位置は字の大きさを表さない
+        let low = Rect::new(0, 60, 20, 20);
+        for lines in [0, 2, 3, 40] {
+            let page = Page { height: 100, lines };
+            assert_eq!(correct_small_kana("つ", &low, page), None, "{lines} lines");
+            assert_eq!(correct_small_kana("ヨ", &low, page), None, "{lines} lines");
+        }
+        // 行の中心は、ページの行の数に関係なく決まる
+        assert_eq!(line_center("つ", &low, 100), Some(0.7));
     }
 }

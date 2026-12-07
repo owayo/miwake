@@ -152,6 +152,10 @@ impl Engine {
         execution.check()?;
         let variants = variants(page.gray, options.mode);
         let mask = self.decode_mask(options);
+        let kana_page = kana::Page {
+            height: page.height,
+            lines: page.lines.candidates.len(),
+        };
         let mut candidates = page.lines.candidates.into_iter();
         let mut lines = Vec::with_capacity(candidates.len());
         // 行の入力とモデルの出力を抱える数を抑えるために、行を LINES_IN_FLIGHT 個ずつ取り出して、
@@ -169,7 +173,7 @@ impl Engine {
                     execution.check()?;
                     let line = self.prepare_line(&variants, candidate, options.mode)?;
                     Ok(self
-                        .read_line(&line, page.height, options, mask.as_deref(), false)?
+                        .read_line(&line, kana_page, options, mask.as_deref(), false)?
                         .line)
                 },
             )?;
@@ -247,7 +251,11 @@ impl Engine {
             ))
         })?;
         let mask = self.decode_mask(options);
-        self.read_line(line, preparation.height, options, mask.as_deref(), true)
+        let kana_page = kana::Page {
+            height: preparation.height,
+            lines: preparation.lines.len(),
+        };
+        self.read_line(line, kana_page, options, mask.as_deref(), true)
     }
 
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
@@ -309,12 +317,14 @@ impl Engine {
     /// 文字を指定したとき ([`Options::allowed_chars`]) は、空白・小書きの仮名・辞書を通さない。
     /// 文字の幅は、そのときも最後にそろえる。辞書は幅をそろえる前の文字列に当たる。
     ///
+    /// 小書きの仮名に直すのは、行が 1 つだけのページ (`kana_page`) の、下寄りの 1 文字の行だけ。
+    ///
     /// 中断と期限は、モデルの実行の中で確かめる。モデルの出力 (`outputs`) は、`record` のときだけ
     /// 残す (行ごとに最大で数十 MB ある)。
     fn read_line(
         &self,
         line: &PreparedLine,
-        page_height: u32,
+        kana_page: kana::Page,
         options: &Options,
         mask: Option<&[bool]>,
         record: bool,
@@ -351,10 +361,10 @@ impl Engine {
         let text = spaces.after.clone();
         // 行の中心は、小書きに直さないときも記録する
         let corrected = free_text
-            .then(|| kana::correct_small_kana(&text, &line.rect, page_height))
+            .then(|| kana::correct_small_kana(&text, &line.rect, kana_page))
             .flatten();
         let small_kana = SmallKana {
-            center: kana::line_center(&text, &line.rect, page_height),
+            center: kana::line_center(&text, &line.rect, kana_page.height),
             corrected: corrected.is_some(),
         };
         let text = corrected.unwrap_or(text);
@@ -845,9 +855,9 @@ mod tests {
         let engine = relabeled(&[(2, "b"), (3, "Ａ"), (4, "あ")]).with_dictionary(dictionary);
         let image = two_panels();
         let centers = [None, Some(53.0 / 240.0), Some(166.0 / 240.0)];
-        // 文字を絞らなければ、下寄りの 1 文字の仮名を小書きにし、辞書を当て、最後に幅をそろえる。
-        // 辞書のキーは幅をそろえる前の文字列に当たるので、全角の A の規則だけが当たる。JIS の文字に
-        // 絞っても同じ
+        // 文字を絞らなければ、辞書を当て、最後に幅をそろえる。辞書のキーは幅をそろえる前の文字列に
+        // 当たるので、全角の A の規則だけが当たる。行が 3 つあるページなので、下寄りの 1 文字の「あ」は
+        // 小書きにしない (小書きの規則も当たらない)。JIS の文字に絞っても同じ
         for charset in [Charset::Full, Charset::Jis] {
             let options = Options {
                 charset,
@@ -855,18 +865,18 @@ mod tests {
             };
             let free = traces(&engine, &image, &options);
             assert_eq!(voted(&free), ["ＡあＡ", "Ａ", "あ"], "{charset:?}");
-            assert_eq!(texts(&free), ["zあz", "z", "Y"], "{charset:?}");
+            assert_eq!(texts(&free), ["zあz", "z", "あ"], "{charset:?}");
             for (trace, center) in free.iter().zip(centers) {
-                assert_eq!(trace.small_kana.center, center);
+                assert_eq!(
+                    trace.small_kana,
+                    SmallKana {
+                        center,
+                        corrected: false
+                    }
+                );
             }
-            assert_eq!(
-                free.iter()
-                    .map(|t| t.small_kana.corrected)
-                    .collect::<Vec<_>>(),
-                [false, false, true]
-            );
         }
-        // 文字を指定すると、小書きにも辞書にも通さない。行の中心は記録し、幅はそろえる
+        // 文字を指定すると、辞書に通さない。行の中心は記録し、幅はそろえる
         let options = Options {
             allowed_chars: Some("Aあ".into()),
             ..Options::default()
@@ -883,6 +893,47 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// 白いページの下寄りに、細い縦線を並べた 1 行。`upper` なら、その上にもう 1 行ある。
+    fn low_line(upper: bool) -> Image {
+        Image::from_fn_u8(120, 64, Layout::Gray, |x, y, _| {
+            let low = (40..52).contains(&y) && (30..86).contains(&x) && (x - 30) % 7 < 3;
+            let top = upper && (6..18).contains(&y) && (10..110).contains(&x) && x % 20 < 9;
+            if low || top { 0 } else { 255 }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_low_single_kana_is_small_only_on_a_page_with_one_line() {
+        // 国旗の代わりに「つ」を読むエンジン。辞書は小書きの「っ」だけを置き換える
+        let dictionary = Dictionary::parse("っ\tＹ\n").unwrap();
+        let engine = relabeled(&[(3, "つ")]).with_dictionary(dictionary);
+        let small = |center: f32, corrected| SmallKana {
+            center: Some(center),
+            corrected,
+        };
+        // 行が 1 つだけのページ (1 字の枠) では、下寄りの 1 文字の仮名を小書きにしてから、辞書を当て、
+        // 幅をそろえる
+        let alone = traces(&engine, &low_line(false), &Options::default());
+        assert_eq!(voted(&alone), ["つ"]);
+        assert_eq!(texts(&alone), ["Y"]);
+        assert_eq!(alone[0].small_kana, small(46.0 / 64.0, true));
+        // 文字を指定すると、行が 1 つだけのページでも小書きにしない
+        let options = Options {
+            allowed_chars: Some("つ".into()),
+            ..Options::default()
+        };
+        let restricted = traces(&engine, &low_line(false), &options);
+        assert_eq!(texts(&restricted), ["つ"]);
+        assert_eq!(restricted[0].small_kana, small(46.0 / 64.0, false));
+        // 上にもう 1 行あるページでは、同じ高さにある同じ行を小書きにしない (行の中心は記録する)
+        let stacked = traces(&engine, &low_line(true), &Options::default());
+        assert_eq!(voted(&stacked), ["つ", "つ"]);
+        assert_eq!(texts(&stacked), ["つ", "つ"]);
+        assert_eq!(stacked[0].small_kana, small(12.0 / 64.0, false));
+        assert_eq!(stacked[1].small_kana, small(46.0 / 64.0, false));
     }
 
     #[test]
