@@ -43,6 +43,7 @@
   {"id": "symbol-max-above-the-limit", "patch": [{"op": "replace", "path": "/symbols/0/max", "value": 1048577}], "accept": false},
   {"id": "symbol-multiple-of-zero", "patch": [{"op": "replace", "path": "/symbols/0/multiple_of", "value": 0}], "accept": false},
   {"id": "symbol-without-a-value", "patch": [{"op": "replace", "path": "/symbols/0/min", "value": 9}, {"op": "replace", "path": "/symbols/0/max", "value": 15}], "accept": false},
+  {"id": "symbol-with-one-value", "patch": [{"op": "replace", "path": "/symbols/0/max", "value": 8}, {"op": "remove", "path": "/golden/records/2"}, {"op": "remove", "path": "/golden/records/1"}], "accept": true},
 
   {"id": "values-empty", "patch": [{"op": "replace", "path": "/values", "value": []}], "accept": false},
   {"id": "value-null", "patch": [{"op": "replace", "path": "/values/1", "value": null}], "accept": false},
@@ -69,6 +70,9 @@
   {"id": "value-dim-add-above-64-bits", "patch": [{"op": "replace", "path": "/values/1/shape/3/add", "value": 9223372036854775808}], "accept": false},
   {"id": "value-declared-shape-differs", "patch": [{"op": "replace", "path": "/values/1/shape/1", "value": 9}], "accept": false},
   {"id": "graph-input-dim-not-a-plain-symbol", "patch": [{"op": "replace", "path": "/values/0/shape/3", "value": {"sym": 0, "mul": 2, "add": 0, "div": 2}}], "accept": false},
+  {"id": "value-dim-overflows-64-bits", "patch": [{"op": "replace", "path": "/symbols/0/max", "value": 8}, {"op": "remove", "path": "/golden/records/2"}, {"op": "remove", "path": "/golden/records/1"}, {"op": "replace", "path": "/values/1/shape/3", "value": {"sym": 0, "mul": 1152921504606846976, "add": -9223372036854775800, "div": 1}}], "accept": false},
+  {"id": "value-rank-8", "patch": [{"op": "add", "path": "/values/-", "value": {"name": "wide", "shape": [1, 1, 1, 1, 1, 1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]}}, {"op": "add", "path": "/values/-", "value": {"name": "back", "shape": [1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]}}, {"op": "add", "path": "/nodes/-", "value": {"name": "to_wide", "op": "reshape", "inputs": [{"value": 35}], "output": 36, "params": {}}}, {"op": "add", "path": "/nodes/-", "value": {"name": "to_back", "op": "reshape", "inputs": [{"value": 36}], "output": 37, "params": {}}}, {"op": "replace", "path": "/outputs", "value": [37]}], "accept": true},
+  {"id": "value-rank-9", "patch": [{"op": "add", "path": "/values/-", "value": {"name": "wide", "shape": [1, 1, 1, 1, 1, 1, 1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]}}, {"op": "add", "path": "/values/-", "value": {"name": "back", "shape": [1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]}}, {"op": "add", "path": "/nodes/-", "value": {"name": "to_wide", "op": "reshape", "inputs": [{"value": 35}], "output": 36, "params": {}}}, {"op": "add", "path": "/nodes/-", "value": {"name": "to_back", "op": "reshape", "inputs": [{"value": 36}], "output": 37, "params": {}}}, {"op": "replace", "path": "/outputs", "value": [37]}], "accept": false},
 
   {"id": "tensors-empty", "patch": [{"op": "replace", "path": "/tensors", "value": []}], "accept": false},
   {"id": "tensor-null", "patch": [{"op": "replace", "path": "/tensors/0", "value": null}], "accept": false},
@@ -95,6 +99,8 @@
   {"id": "tensor-offset-negative", "patch": [{"op": "replace", "path": "/tensors/1/offset", "value": -64}], "accept": false},
   {"id": "tensor-past-the-payload", "patch": [{"op": "replace", "path": "/tensors/16/shape", "value": [6]}, {"op": "replace", "path": "/tensors/16/length", "value": 12}], "accept": false},
   {"id": "tensor-never-read", "patch": [{"op": "replace", "path": "/nodes/26/inputs/1", "value": {"tensor": 16}}], "accept": false},
+  {"id": "tensor-rank-8", "patch": [{"op": "replace", "path": "/tensors/14/shape", "value": [1, 1, 1, 1, 1, 1, 1, 1]}, {"op": "add", "path": "/values/-", "value": {"name": "c85.scalar", "shape": []}}, {"op": "add", "path": "/nodes/26", "value": {"name": "c85.reshape", "op": "reshape", "inputs": [{"tensor": 14}], "output": 36, "params": {}}}, {"op": "replace", "path": "/nodes/27/inputs/1", "value": {"value": 36}}], "accept": true},
+  {"id": "tensor-rank-9", "patch": [{"op": "replace", "path": "/tensors/14/shape", "value": [1, 1, 1, 1, 1, 1, 1, 1, 1]}, {"op": "add", "path": "/values/-", "value": {"name": "c85.scalar", "shape": []}}, {"op": "add", "path": "/nodes/26", "value": {"name": "c85.reshape", "op": "reshape", "inputs": [{"tensor": 14}], "output": 36, "params": {}}}, {"op": "replace", "path": "/nodes/27/inputs/1", "value": {"value": 36}}], "accept": false},
 
   {"id": "nodes-empty", "patch": [{"op": "replace", "path": "/nodes", "value": []}], "accept": false},
   {"id": "node-null", "patch": [{"op": "replace", "path": "/nodes/0", "value": null}], "accept": false},
@@ -180,6 +186,7 @@
   {"id": "slice-end-true", "patch": [{"op": "replace", "path": "/nodes/18/params/end", "value": true}], "accept": false},
   {"id": "slice-end-unknown-symbol", "patch": [{"op": "replace", "path": "/nodes/18/params/end", "value": {"sym": 5, "mul": 0, "add": 1, "div": 1}}], "accept": false},
   {"id": "slice-end-past-the-axis", "patch": [{"op": "replace", "path": "/nodes/18/params/end", "value": 4}], "accept": false},
+  {"id": "slice-end-overflows-64-bits", "patch": [{"op": "replace", "path": "/symbols/0/max", "value": 8}, {"op": "remove", "path": "/golden/records/2"}, {"op": "remove", "path": "/golden/records/1"}, {"op": "replace", "path": "/nodes/18/params/end", "value": {"sym": 0, "mul": 1152921504606846976, "add": -9223372036854775807, "div": 1}}], "accept": false},
 
   {"id": "inputs-empty", "patch": [{"op": "replace", "path": "/inputs", "value": []}], "accept": false},
   {"id": "inputs-two", "patch": [{"op": "replace", "path": "/inputs", "value": [0, 0]}], "accept": false},

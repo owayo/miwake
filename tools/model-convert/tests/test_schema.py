@@ -262,6 +262,60 @@ def test_inspect_and_verify_name_a_broken_graph(
         assert capsys.readouterr() == ("", f"error: {message}\n"), command
 
 
+def _patch_of(case_id: str) -> list[dict[str, Any]]:
+    """共有の表の行の変更を返す。
+
+    Args:
+        case_id: 行の名前。
+
+    Returns:
+        変更の並び。
+
+    """
+    return next(c["patch"] for c in CASES if c["id"] == case_id)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "message"),
+    [
+        ("value-rank-8", None),
+        ("tensor-rank-8", None),
+        (
+            "value-rank-9",
+            "invalid metadata: meta.values[36].shape: rank is above 8",
+        ),
+        (
+            "tensor-rank-9",
+            "invalid metadata: meta.tensors[14].shape: rank is above 8",
+        ),
+    ],
+)
+def test_verify_accepts_8_axes_and_rejects_9(
+    case_id: str,
+    message: str | None,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """軸が 8 個の値と定数は照合まで通り、9 個なら inspect と verify が止まる。
+
+    Args:
+        case_id: 共有の表の行 (値か定数の軸の数を変えたもの)。
+        message: エラーの文 (受け付けるなら None)。
+        tmp_path: 一時ディレクトリ。
+        capsys: 標準出力と標準エラーを捕まえる。
+
+    """
+    path = tmp_path / f"{case_id}.mwk"
+    path.write_bytes(_patched(_patch_of(case_id))[1])
+    if message is None:
+        assert main(["verify", str(path)]) == 0
+        assert capsys.readouterr().out.rstrip().endswith("verified")
+        return
+    for command in ("inspect", "verify"):
+        assert main([command, str(path)]) == 2, command
+        assert capsys.readouterr() == ("", f"error: {message}\n"), command
+
+
 @pytest.mark.parametrize(
     ("pointer", "message"),
     [
@@ -646,6 +700,47 @@ _OUTPUT_DIMS = '[1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]'
             "invalid metadata: meta.tensors[14].shape[0]: "
             "expected a non-negative integer",
             id="tensor-dim-true",
+        ),
+        # 軸の数の上限。テンソルは次元より先、値は次元の後に見る (Rust と同じ)
+        pytest.param(
+            [_replace("/tensors/1/shape", [1, 1, 1, 1, 1, 1, 1, 1, "x"])],
+            "invalid metadata: meta.tensors[1].shape: rank is above 8",
+            id="the-rank-before-the-dimensions",
+        ),
+        pytest.param(
+            [_replace("/values/1/shape", [1, 1, 1, 1, 1, 1, 8, 8, 8])],
+            "invalid metadata: meta.values[1].shape: rank is above 8",
+            id="a-value-rank-above-8",
+        ),
+        pytest.param(
+            [_replace("/values/1/shape", [1, 1, 1, 1, 1, 1, 1, 1, "x"])],
+            "invalid metadata: meta.values[1].shape[8]: "
+            "expected a non-negative integer",
+            id="the-dimensions-before-the-value-rank",
+        ),
+        # 次元の式は 64 bit の整数で計算する (記号の値が 8 だけのモデルで)
+        pytest.param(
+            _patch_of("value-dim-overflows-64-bits"),
+            "value 1 (t2) has an invalid dimension (with W=8)",
+            id="a-dimension-that-overflows-64-bits",
+        ),
+        pytest.param(
+            _patch_of("slice-end-overflows-64-bits"),
+            'node 18 (slice "Slice.71"): slice bounds overflow (with W=8)',
+            id="a-slice-end-that-overflows-64-bits",
+        ),
+        # 形の誤りは記号の値を添える
+        pytest.param(
+            [_replace("/values/1/shape/1", 9)],
+            'node 0 (conv2d "Conv.2"): the output shape is [1, 8, 8, 8] but the '
+            "model declares [1, 9, 8, 8] (with W=8)",
+            id="a-declared-shape-that-differs",
+        ),
+        pytest.param(
+            [_replace("/nodes/18/params/end", 4)],
+            'node 18 (slice "Slice.71"): slice [0, 4) is outside axis 0 of size 3 '
+            "(with W=8)",
+            id="a-slice-outside-the-axis",
         ),
         # ノード (Rust の a_node_reports_its_first_error と同じ)
         pytest.param(

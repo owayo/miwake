@@ -515,7 +515,7 @@ def _parse_dim(field: _Field, nsymbols: int) -> Dim:
 
 
 def _parse_value(field: _Field, nsymbols: int) -> Value:
-    """値の宣言 (名前と形) を読む。
+    """値の宣言 (名前と形) を読む。軸の数は、次元を読んだ後に確かめる。
 
     Args:
         field: `meta.values[i]`。
@@ -524,12 +524,18 @@ def _parse_value(field: _Field, nsymbols: int) -> Value:
     Returns:
         値の宣言。
 
+    Raises:
+        FormatError: 軸の数が `MAX_RANK` を超える。
+
     """
     o = field.obj(strict=True)
     name = o.req("name").string()
     shape = o.req("shape")
     o.finish()
-    return Value(name, [_parse_dim(d, nsymbols) for d in shape.array()])
+    dims = [_parse_dim(d, nsymbols) for d in shape.array()]
+    if len(dims) > MAX_RANK:
+        raise FormatError(_invalid(shape.path, f"rank is above {MAX_RANK}"))
+    return Value(name, dims)
 
 
 def _parse_tensors(field: _Field, payload: bytes) -> list[Tensor]:
@@ -562,8 +568,8 @@ def _parse_tensors(field: _Field, payload: bytes) -> list[Tensor]:
 def _parse_tensor(item: _Field, payload: bytes, end: int) -> tuple[Tensor, int]:
     """テンソルを 1 つ読む。
 
-    型、形、長さ、位置 (前のテンソルの終わり `end` の後の 64 バイト境界)、payload の
-    終わり、埋め草、値の有限性の順に確かめる (Rust の読み手と同じ)。
+    型、形 (軸の数、次元)、長さ、位置 (前のテンソルの終わり `end` の後の 64 バイト
+    境界)、payload の終わり、埋め草、値の有限性の順に確かめる (Rust の読み手と同じ)。
 
     Args:
         item: `meta.tensors[i]`。
@@ -574,8 +580,8 @@ def _parse_tensor(item: _Field, payload: bytes, end: int) -> tuple[Tensor, int]:
         テンソル (保存した型の配列) と、その終わり。
 
     Raises:
-        FormatError: 要素の数があふれるか、長さ・位置・埋め草・値が規則に合わないか、
-            NumPy の配列で表せない形。
+        FormatError: 軸の数が上限を超えるか、要素の数があふれるか、長さ・位置・
+            埋め草・値が規則に合わないか、NumPy の配列で表せない形。
 
     """
     o = item.obj(strict=True)
@@ -587,9 +593,13 @@ def _parse_tensor(item: _Field, payload: bytes, end: int) -> tuple[Tensor, int]:
     o.finish()
 
     dtype = DTYPES[dtype_field.choice("tensor dtype", tuple(DTYPES))]
+    dims = shape_field.array()
+    # 軸の数は、次元を読む前に確かめる (NumPy の配列を作るより前に)
+    if len(dims) > MAX_RANK:
+        raise FormatError(_invalid(shape_field.path, f"rank is above {MAX_RANK}"))
     shape = []
     count = 1
-    for d in shape_field.array():
+    for d in dims:
         n = d.u64()
         count *= n
         if count > _U64_MAX:

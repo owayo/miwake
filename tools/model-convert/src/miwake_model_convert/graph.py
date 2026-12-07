@@ -28,6 +28,16 @@ MAX_SYMBOL_COMBINATIONS = 4096
 MAX_SHAPE_CHECKS = 1 << 26
 #: 行列の積で右の行列を並べ直す帯の幅 (作業領域の列はこの倍数に切り上げる)。
 PACK_WIDTH = 16
+#: 行列の積で k を区切る長さ (畳み込みが f16 の重みを区間ごとに広げる)。
+PANEL_DEPTH = 256
+#: この要素の数以上の f16 の定数は、読み手が f16 のまま持ち、読むノードが動くときに
+#: f32 に広げる (少ない定数は、読み込むときに f32 にする)。
+COMPACT_HALF_MIN_ELEMENTS = 4096
+#: 次元の式を計算する整数 (64 bit の符号つき) の範囲。
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+#: 読み手が要素の数を数える整数 (64 bit の符号なし) の最大。超える数はこの値で止まる。
+_U64_MAX = (1 << 64) - 1
 
 
 class GraphError(ValueError):
@@ -98,6 +108,9 @@ class Dim:
     def eval(self, symbols: list[int]) -> int:
         """記号の値を入れて評価する。
 
+        変換の途中で式を当てはめるための計算で、桁があふれない。読み手と同じ規則で
+        確かめるときは `eval_checked` を使う。
+
         Args:
             symbols: 記号の値。
 
@@ -108,6 +121,29 @@ class Dim:
         if self.const is not None:
             return self.const
         return (symbols[self.sym] * self.mul + self.add) // self.div
+
+    def eval_checked(self, symbols: list[int]) -> int | None:
+        """Rust の読み手と同じく、64 bit の符号つき整数で評価する。
+
+        Args:
+            symbols: 記号の値。
+
+        Returns:
+            次元の値。記号がないか、`S * mul` か `+ add` が 64 bit の範囲を出るか、
+            `div` が 1 未満なら None。
+
+        """
+        if self.const is not None:
+            return self.const
+        if not _is_index(self.sym, len(symbols)) or self.div < 1:
+            return None
+        v = symbols[self.sym] * self.mul
+        if not _I64_MIN <= v <= _I64_MAX:
+            return None
+        v += self.add
+        if not _I64_MIN <= v <= _I64_MAX:
+            return None
+        return v // self.div
 
     def plus(self, offset: int) -> Dim:
         """定数を足した次元を作る。
@@ -287,6 +323,8 @@ class Graph:
     def shapes(self, symbols: list[int]) -> list[list[int]]:
         """記号の値を入れて、すべての値の宣言された形を求める。
 
+        次元は Rust の読み手と同じく 64 bit の整数で計算する (`Dim.eval_checked`)。
+
         Args:
             symbols: 記号の値。
 
@@ -294,18 +332,26 @@ class Graph:
             値ごとの形。
 
         Raises:
-            GraphError: 次元か要素数が上限を超える。
+            GraphError: 次元が計算できないか上限を超えるか、要素の数が上限を超える。
 
         """
         out = []
-        for v in self.values:
-            dims = [d.eval(symbols) for d in v.dims]
-            if any(d < 0 or d > MAX_VALUE_ELEMENTS for d in dims):
+        for v, value in enumerate(self.values):
+            dims = []
+            for d in value.dims:
+                n = d.eval_checked(symbols)
+                if n is None or not 0 <= n <= MAX_VALUE_ELEMENTS:
+                    raise GraphError(
+                        f"value {v} ({value.name}) has an invalid dimension"
+                    )
+                dims.append(n)
+            # 読み手と同じく、64 bit を超える数は 64 bit の最大で止めて報告する
+            count = min(math.prod(dims), _U64_MAX)
+            if count > MAX_VALUE_ELEMENTS:
                 raise GraphError(
-                    f"value {v.name!r} has an invalid dimension {dims} at {symbols}"
+                    f"value {v} ({value.name}) has {count} elements "
+                    f"(limit {MAX_VALUE_ELEMENTS})"
                 )
-            if math.prod(dims) > MAX_VALUE_ELEMENTS:
-                raise GraphError(f"value {v.name!r} has too many elements at {symbols}")
             out.append(dims)
         return out
 
@@ -338,46 +384,138 @@ class Graph:
         return list(self.tensors[idx].array.shape)
 
     def validate(self) -> None:
-        """参照・順序と、すべての記号の値での形とメモリの量を確かめる。
+        """軸の数、参照・順序と、すべての記号の値での形とメモリの量を確かめる。
 
-        規則は Rust の読み手と同じ。
+        規則と順は Rust の読み手と同じ (schema.rs の軸の数の上限と、graph.rs の
+        validate)。メモリの量は、生きている値、ノードの出力と作業領域に、f16 のまま持つ
+        定数をノードが f32 に広げる量を足して、ノードごとに見積もる。規則に合わなければ
+        GraphError になる。
+        """
+        self._check_ranks()
+        self._check_references()
+        frees = self._frees()
+        self._check_symbols()
+        for symbols in self.symbol_values():
+            self._check_shapes_for(symbols, frees)
+
+    def _check_ranks(self) -> None:
+        """値と定数の軸の数が `MAX_RANK` 以下であることを確かめる。
 
         Raises:
-            GraphError: 規則に合わない。
+            GraphError: 軸の数が上限を超える。
 
         """
-        self._check_references()
-        self._check_symbols()
-        last = self._last_uses()
-        for symbols in self.symbol_values():
-            declared = self.shapes(symbols)
-            live = math.prod(declared[self.input])
-            peak = live
-            for i, node in enumerate(self.nodes):
-                label = _node_label(i, node)
-                try:
-                    shape, scratch = infer(self, node, declared, symbols)
-                except GraphError as e:
-                    raise GraphError(f"{label}: {e} (at {symbols})") from None
-                if shape != declared[node.output]:
-                    raise GraphError(
-                        f"{label}: the output shape is {shape} but "
-                        f"{declared[node.output]} is declared (at {symbols})"
-                    )
-                if scratch > MAX_VALUE_ELEMENTS:
-                    raise GraphError(
-                        f"{label}: needs too much work memory at {symbols}"
-                    )
-                out = math.prod(declared[node.output])
-                peak = max(peak, live + out + scratch)
-                live += out
-                for v, at in enumerate(last):
-                    if at == i and v != self.output:
-                        live -= math.prod(declared[v])
-            if peak > MAX_LIVE_ELEMENTS:
+        for v, value in enumerate(self.values):
+            if len(value.dims) > MAX_RANK:
+                raise GraphError(f"value {v} ({value.name}): rank is above {MAX_RANK}")
+        for t, tensor in enumerate(self.tensors):
+            if tensor.array.ndim > MAX_RANK:
                 raise GraphError(
-                    f"running the model needs too much memory at {symbols}"
+                    f"tensor {t} ({tensor.name}): rank is above {MAX_RANK}"
                 )
+
+    def _frees(self) -> list[list[int]]:
+        """ノードごとに、そのノードの後で要らなくなる値を返す。
+
+        値は、最後に読むノードの後で要らなくなる。グラフの出力は残す。Rust の読み手
+        (graph.rs の compute_lifetimes) と同じ。
+
+        Returns:
+            ノードごとの値の番号。
+
+        """
+        last = [0] * len(self.values)
+        for i, node in enumerate(self.nodes):
+            for kind, idx in node.inputs:
+                if kind == "value":
+                    last[idx] = i
+        frees: list[list[int]] = [[] for _ in self.nodes]
+        for v, at in enumerate(last):
+            if v != self.output:
+                frees[at].append(v)
+        return frees
+
+    def _check_shapes_for(self, symbols: list[int], frees: list[list[int]]) -> None:
+        """記号の値の 1 つの組で、形を推論して宣言と照らし、メモリの量を確かめる。
+
+        Args:
+            symbols: 記号の値。
+            frees: ノードごとに、そのノードの後で要らなくなる値。
+
+        Raises:
+            GraphError: 形が宣言と合わないか、作業領域か同時に要る要素の数が上限を
+                超える。
+
+        """
+        at = ", ".join(
+            f"{s.name}={v}" for s, v in zip(self.symbols, symbols, strict=True)
+        )
+        try:
+            declared = self.shapes(symbols)
+        except GraphError as e:
+            raise GraphError(f"{e} (with {at})") from None
+        live = math.prod(declared[self.input])
+        peak = live
+        for i, node in enumerate(self.nodes):
+            label = _node_label(i, node)
+            try:
+                shape, scratch = infer(self, node, declared, symbols)
+            except GraphError as e:
+                raise GraphError(f"{label}: {e} (with {at})") from None
+            out = declared[node.output]
+            if shape != out:
+                raise GraphError(
+                    f"{label}: the output shape is {shape} but the model declares "
+                    f"{out} (with {at})"
+                )
+            if scratch > MAX_VALUE_ELEMENTS:
+                raise GraphError(
+                    f"{label}: needs {scratch} work elements "
+                    f"(limit {MAX_VALUE_ELEMENTS}) with {at}"
+                )
+            out_elements = math.prod(out)
+            peak = max(peak, live + out_elements + scratch + self._widened(node, out))
+            live += out_elements
+            for v in frees[i]:
+                live -= math.prod(declared[v])
+        if peak > MAX_LIVE_ELEMENTS:
+            raise GraphError(
+                f"running the model needs {peak} elements at once "
+                f"(limit {MAX_LIVE_ELEMENTS}) with {at}"
+            )
+
+    def _widened(self, node: Node, out: list[int]) -> int:
+        """ノードが f16 のまま持つ定数を f32 に広げる量 (要素の数) を返す。
+
+        読み手は、f16 で `COMPACT_HALF_MIN_ELEMENTS` 要素以上の定数を f16 のまま持ち、
+        読むノードが動くあいだだけ f32 に広げる。入力の枠ごとに数える (同じ定数を
+        2 つの枠で読めば 2 回)。畳み込みの重みは畳み込みが自分で広げる量で、通常の
+        畳み込みは `half_panel_scratch`、depthwise は重みの要素の数 × バッチ。ほかは
+        定数の要素の数。Rust の読み手 (graph.rs の validate) と同じ。
+
+        Args:
+            node: ノード。
+            out: ノードの出力の形。
+
+        Returns:
+            要素の数。
+
+        """
+        total = 0
+        for slot, (kind, idx) in enumerate(node.inputs):
+            if kind != "tensor":
+                continue
+            array = self.tensors[idx].array
+            if array.dtype != np.float16 or array.size < COMPACT_HALF_MIN_ELEMENTS:
+                continue
+            if node.op == "conv2d" and slot == 1 and node.params["groups"] == 1:
+                rows, k = array.shape[0], math.prod(array.shape[1:])
+                total += half_panel_scratch(rows, k, math.prod(out[2:]))
+            elif node.op == "conv2d" and slot == 1:
+                total += array.size * out[0]
+            else:
+                total += array.size
+        return total
 
     def _check_references(self) -> None:
         """参照先、単一代入、生成の順、使われない値とテンソルを確かめる。
@@ -490,15 +628,6 @@ class Graph:
                 "are supported"
             )
 
-    def _last_uses(self) -> list[int]:
-        last = [0] * len(self.values)
-        for i, node in enumerate(self.nodes):
-            for kind, idx in node.inputs:
-                if kind == "value":
-                    last[idx] = i
-        last[self.output] = len(self.nodes)
-        return last
-
 
 def _window(size: int, before: int, after: int, kernel: int, stride: int) -> int:
     padded = size + before + after
@@ -587,6 +716,26 @@ def packed_len(k: int, n: int) -> int:
 
     """
     return k * (-(-n // PACK_WIDTH) * PACK_WIDTH)
+
+
+def half_panel_scratch(rows: int, k: int, columns: int) -> int:
+    """畳み込みが f16 の重みを f32 に広げる作業領域の要素数の上限を返す。
+
+    重みの行 (出力のチャネル) ごとに k の区間 (`PANEL_DEPTH` まで) を、出力の列の帯
+    (`PACK_WIDTH` 列ずつ) ごとに広げる。すべての帯が同時に動いても足りる量で、重みの
+    1 行 (k) を下回らない。Rust の読み手 (kernels/gemm.rs の half_panel_scratch) と
+    同じ。
+
+    Args:
+        rows: 重みの行数 (出力のチャネル数)。
+        k: 重みの 1 行の要素数 (入力のチャネル × 窓)。
+        columns: 出力の列数 (出力の高さ × 幅)。
+
+    Returns:
+        要素数。
+
+    """
+    return max(k, rows * min(k, PANEL_DEPTH) * -(-columns // PACK_WIDTH))
 
 
 def _infer_conv2d(
@@ -788,8 +937,10 @@ def _infer_slice(
     p = node.params
     axis = p["axis"]
     _check_axis(axis, x)
-    s = Dim.from_json(p["start"]).eval(symbols)
-    e = Dim.from_json(p["end"]).eval(symbols)
+    s = Dim.from_json(p["start"]).eval_checked(symbols)
+    e = Dim.from_json(p["end"]).eval_checked(symbols)
+    if s is None or e is None:
+        raise GraphError("slice bounds overflow")
     if not 0 <= s <= e <= x[axis]:
         raise GraphError(f"slice [{s}, {e}) is outside axis {axis} of size {x[axis]}")
     out = list(x)
