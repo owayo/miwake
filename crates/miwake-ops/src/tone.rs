@@ -488,9 +488,18 @@ pub fn posterize(img: &Image, levels: u32, ch: Channels) -> Result<Image> {
             "posterize needs at least 2 levels (got {levels})"
         )));
     }
+    /// 2^52。これ以上の大きさの `f64` は、隣どうしの間隔が 1 以上になる。
+    const TWO52: f64 = (1u64 << 52) as f64;
     let steps = (levels - 1) as f64;
     apply(img, ch, move |v: f64| {
-        (v.clamp(0.0, 1.0) * steps + 0.5).floor() / steps
+        let x = v.clamp(0.0, 1.0) * steps + 0.5;
+        // `floor(x)` を、`floor` を呼ばずに計算する (`f32` の画像ではサンプルごとの関数の呼び出しに
+        // なる。`SampleMath::from_raw` の説明を参照)。NaN でなければ 0.5 <= x < 2^32。2^52 を足した
+        // 和は `f64` の間隔が 1 の範囲に入って最近接の整数に丸まるので、引き戻した `r` は `x` に
+        // 最も近い整数。`r` が `x` より大きいときだけ 1 を引く。NaN はそのまま通る
+        let r = (x + TWO52) - TWO52;
+        let q = if r > x { r - 1.0 } else { r };
+        q / steps
     })
 }
 
@@ -518,7 +527,8 @@ pub fn lut(img: &Image, table: &[f64], ch: Channels) -> Result<Image> {
             return v;
         }
         let pos = v.clamp(0.0, 1.0) * last as f64;
-        let i = (pos.floor() as usize).min(last - 1);
+        // `pos` は 0 以上なので、整数への変換が切り捨てになる (`floor` は呼ばない)
+        let i = (pos as usize).min(last - 1);
         lerp(table[i], table[i + 1], pos - i as f64)
     })
 }
@@ -1146,6 +1156,130 @@ mod tests {
         ));
     }
 
+    /// `posterize` の基準の式。実装は `floor` を呼ばない形で書いてある。
+    fn posterize_reference(v: f32, levels: u32) -> f32 {
+        let steps = (levels - 1) as f64;
+        (((v as f64).clamp(0.0, 1.0) * steps + 0.5).floor() / steps) as f32
+    }
+
+    /// `lut` の基準の式。実装は `floor` を呼ばない形で書いてある。
+    fn lut_reference(v: f32, table: &[f64]) -> f32 {
+        if v.is_nan() {
+            return v;
+        }
+        let last = table.len() - 1;
+        let pos = (v as f64).clamp(0.0, 1.0) * last as f64;
+        let i = (pos.floor() as usize).min(last - 1);
+        lerp(table[i], table[i + 1], pos - i as f64) as f32
+    }
+
+    /// `f32` の値の列を 1 行の画像にして `op` を当てた結果が、値ごとの `reference` と同じビット列。
+    /// NaN は、NaN のままであることだけを確かめる (符号とペイロードは言語が決めていない)。
+    fn assert_f32_matches(
+        values: &[f32],
+        what: &str,
+        op: impl Fn(&Image) -> Image,
+        reference: impl Fn(f32) -> f32,
+    ) {
+        let img = testutil::from_fn::<f32>(values.len() as u32, 1, Layout::Gray, |x, _, _| {
+            values[x as usize]
+        });
+        let got = testutil::values::<f32>(&op(&img));
+        for (&v, &g) in values.iter().zip(&got) {
+            let want = reference(v);
+            assert!(
+                g.to_bits() == want.to_bits() || (g.is_nan() && want.is_nan()),
+                "{what}: {v:?} ({:#010x}) gave {g:?}, expected {want:?}",
+                v.to_bits()
+            );
+        }
+    }
+
+    /// 特別な値 (±0、端、範囲外、±∞、非正規化数、符号とペイロードの違う NaN)。
+    fn special_f32() -> Vec<f32> {
+        vec![
+            0.0,
+            -0.0,
+            0.5,
+            1.0,
+            1.0f32.next_down(),
+            1.0f32.next_up(),
+            -1.0,
+            2.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFC1_2345),
+        ]
+    }
+
+    /// `value` と、その前後の `f32`。
+    fn around(value: f64) -> [f32; 3] {
+        let v = value as f32;
+        [v.next_down(), v, v.next_up()]
+    }
+
+    /// 0〜`n` から、両端を含めて多くても `limit` 個ほどを等間隔に選ぶ。
+    fn spread(n: u64, limit: u64) -> impl Iterator<Item = u64> {
+        let step = n.div_ceil(limit).max(1);
+        (0..=n).step_by(step as usize).chain([n])
+    }
+
+    #[test]
+    fn f32_posterize_matches_the_floor_reference() {
+        for levels in [2, 3, 4, 5, 7, 16, 256, 257, 65536, u32::MAX] {
+            let steps = (levels - 1) as u64;
+            let mut values = special_f32();
+            // 段の境目 ((k + 0.5) / steps) と、段の値 (k / steps) の前後
+            for k in spread(steps, 1500) {
+                values.extend(around((k as f64 + 0.5) / steps as f64));
+                values.extend(around(k as f64 / steps as f64));
+            }
+            assert_f32_matches(
+                &values,
+                &format!("posterize {levels}"),
+                |img| posterize(img, levels, Channels::Color).unwrap(),
+                |v| posterize_reference(v, levels),
+            );
+        }
+        // 境目のちょうど上は切り上げ、すぐ下は切り捨て (3 段なら 0.25 と 0.75)
+        let f = testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| {
+            [0.25f32.next_down(), 0.25, 0.75f32.next_down(), 0.75][x as usize]
+        });
+        assert_eq!(
+            testutil::values::<f32>(&posterize(&f, 3, Channels::Color).unwrap()),
+            [0.0, 0.5, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn f32_lut_matches_the_floor_reference() {
+        for len in [2usize, 3, 5, 256, 1001] {
+            let table: Vec<f64> = (0..len as u32)
+                .map(|i| testutil::hash(i, len as u32, 0, 9) as f64 / u32::MAX as f64)
+                .collect();
+            let last = (len - 1) as u64;
+            let mut values = special_f32();
+            // 表の標本の位置 (k / last) の前後
+            for k in spread(last, 1500) {
+                values.extend(around(k as f64 / last as f64));
+            }
+            assert_f32_matches(
+                &values,
+                &format!("lut with {len} entries"),
+                |img| lut(img, &table, Channels::Color).unwrap(),
+                |v| lut_reference(v, &table),
+            );
+        }
+    }
+
     #[test]
     fn channels_select_what_changes() {
         let img = Image::from_fn_u8(2, 1, Layout::Bgra, |x, _, c| (x * 10 + c as u32 * 50) as u8)
@@ -1409,6 +1543,29 @@ mod tests {
             prop_assert!(out.windows(2).all(|w| w[0] <= w[1]));
             let out = bytes(&lut(&ramp(), &sorted, Channels::Color).unwrap());
             prop_assert!(out.windows(2).all(|w| w[0] <= w[1]));
+        }
+
+        #[test]
+        fn f32_posterize_and_lut_match_the_floor_reference_for_any_value(
+            bits in any::<u32>(),
+            unit in -0.25f32..1.25,
+            levels in 2u32..,
+            table in proptest::collection::vec(0.0f64..1.0, 2..40),
+        ) {
+            // f32 の任意のビット列と、範囲の近くの値
+            let values = [f32::from_bits(bits), unit];
+            assert_f32_matches(
+                &values,
+                "posterize",
+                |img| posterize(img, levels, Channels::Color).unwrap(),
+                |v| posterize_reference(v, levels),
+            );
+            assert_f32_matches(
+                &values,
+                "lut",
+                |img| lut(img, &table, Channels::Color).unwrap(),
+                |v| lut_reference(v, &table),
+            );
         }
     }
 }

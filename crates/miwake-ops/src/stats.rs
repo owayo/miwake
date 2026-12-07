@@ -206,7 +206,10 @@ fn float_histogram(img: &Image, bins: usize) -> Vec<Vec<u64>> {
         if v.is_nan() {
             return None;
         }
-        let x = (v as f64 * scale).floor();
+        // 番号は `floor(v × bins)`。`floor` は呼ばない (サンプルごとの関数の呼び出しになる。
+        // `SampleMath::from_raw` の説明を参照)。`scale` は整数なので、端の判定は切り捨てる前の値でも
+        // 同じで、間の値は整数への変換が切り捨てになる
+        let x = v as f64 * scale;
         Some(if x < 0.0 {
             0
         } else if x >= scale {
@@ -368,6 +371,7 @@ fn float_median(img: &Image, c: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use miwake_core::{Layout, PixelFormat};
+    use proptest::prelude::*;
 
     use super::*;
     use crate::testutil::{self, gray_u8, noise_u8};
@@ -407,6 +411,74 @@ mod tests {
             [-0.5, 0.0, 0.49, 0.5, 1.0, 2.0, f32::NAN][x as usize]
         });
         assert_eq!(histogram(&f, 2).unwrap().counts, vec![vec![3, 3]]);
+    }
+
+    /// `f32` の値のビンの番号の基準。`floor(v × bins)` を 0〜`bins - 1` に収める。NaN は数えない。
+    ///
+    /// 実装は `floor` を呼ばない形で書いてある ([`float_histogram`])。
+    fn float_bin_reference(v: f32, bins: usize) -> Option<usize> {
+        if v.is_nan() {
+            return None;
+        }
+        let x = (v as f64 * bins as f64).floor();
+        Some(if x < 0.0 {
+            0
+        } else if x >= bins as f64 {
+            bins - 1
+        } else {
+            x as usize
+        })
+    }
+
+    /// `values` の `f32` のヒストグラムが、値ごとに基準の番号を数えた度数と同じ。
+    fn assert_float_histogram(values: &[f32], bins: usize) {
+        let img = testutil::from_fn::<f32>(values.len() as u32, 1, Layout::Gray, |x, _, _| {
+            values[x as usize]
+        });
+        let mut want = vec![0u64; bins];
+        for &v in values {
+            if let Some(b) = float_bin_reference(v, bins) {
+                want[b] += 1;
+            }
+        }
+        assert_eq!(
+            histogram(&img, bins).unwrap().counts,
+            vec![want],
+            "bins = {bins}"
+        );
+    }
+
+    #[test]
+    fn float_histogram_matches_the_floor_reference() {
+        for bins in [1, 2, 3, 7, 10, 255, 256, 1000, 65536, MAX_BINS] {
+            // 特別な値 (±0、範囲外、±∞、非正規化数、NaN)
+            let mut values = vec![
+                0.0,
+                -0.0,
+                1.0,
+                1.0f32.next_down(),
+                1.0f32.next_up(),
+                -1.0,
+                2.0,
+                f32::MIN_POSITIVE,
+                -f32::MIN_POSITIVE,
+                f32::from_bits(1),
+                -f32::from_bits(1),
+                f32::MAX,
+                f32::MIN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                -f32::NAN,
+            ];
+            // ビンの境目 (k / bins) と、その前後の値
+            let step = bins.div_ceil(1500);
+            for k in (0..=bins).step_by(step).chain([bins]) {
+                let edge = (k as f64 / bins as f64) as f32;
+                values.extend([edge.next_down(), edge, edge.next_up()]);
+            }
+            assert_float_histogram(&values, bins);
+        }
     }
 
     #[test]
@@ -630,5 +702,17 @@ mod tests {
                 ("stats", 0x886D19F157A14E4D),
             ],
         );
+    }
+
+    proptest! {
+        #[test]
+        fn float_histogram_matches_the_floor_reference_for_any_value(
+            bits in any::<u32>(),
+            unit in -0.25f32..1.25,
+            bins in 1usize..=4096,
+        ) {
+            // f32 の任意のビット列と、範囲の近くの値
+            assert_float_histogram(&[f32::from_bits(bits), unit], bins);
+        }
     }
 }
