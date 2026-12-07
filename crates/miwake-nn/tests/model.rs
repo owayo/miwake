@@ -107,6 +107,37 @@ fn a_missing_section_is_named() {
 }
 
 #[test]
+fn a_broken_graph_is_named() {
+    use ErrorKind::{Decode, UnsupportedFormat};
+    assert_first_errors(&[
+        (
+            "an unknown operator",
+            |m| m["nodes"][0]["op"] = json!("bogus"),
+            UnsupportedFormat,
+            "meta.nodes[0].op: unknown operator \"bogus\"",
+        ),
+        (
+            "an unknown value",
+            |m| m["nodes"][0]["inputs"][0] = json!({"value": 10000}),
+            Decode,
+            "node 0 (conv2d \"Conv.2\"): input 0 refers to unknown value 10000",
+        ),
+        (
+            "two graph inputs",
+            |m| m["inputs"] = json!([0, 0]),
+            Decode,
+            "invalid metadata: meta.inputs: exactly one entry is required, not 2",
+        ),
+        (
+            "an unknown graph input",
+            |m| m["inputs"] = json!([10000]),
+            Decode,
+            "graph input refers to unknown value 10000",
+        ),
+    ]);
+}
+
+#[test]
 fn the_converted_model_loads_with_its_metadata() {
     let model = Model::from_bytes(TINY).unwrap();
     let meta = model.meta();

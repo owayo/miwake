@@ -7,7 +7,7 @@ import struct
 import numpy as np
 import pytest
 
-from miwake_model_convert import mwk
+from miwake_model_convert import mwk, schema
 from miwake_model_convert.graph import Tensor
 
 META = {"tensors": [], "kind": "test", "values": [1, 2.5, None], "name": "文字"}
@@ -130,7 +130,7 @@ def test_tensors_are_packed_in_order_at_64_byte_boundaries() -> None:
     assert [e["shape"] for e in entries] == [[3], [2, 3], []]
     assert len(payload) == 132
     assert not any(payload[6:64]) and not any(payload[88:128])
-    for t, back in zip(tensors, mwk.unpack_tensors(entries, payload), strict=True):
+    for t, back in zip(tensors, schema.read_tensors(entries, payload), strict=True):
         assert back.name == t.name
         assert back.array.dtype == t.array.dtype
         assert back.array.shape == t.array.shape
@@ -138,28 +138,35 @@ def test_tensors_are_packed_in_order_at_64_byte_boundaries() -> None:
 
 
 def test_non_canonical_tensors_are_rejected() -> None:
-    """位置・長さ・埋め草・型・末尾が規則に合わなければ拒む。"""
+    """位置・長さ・埋め草・型・末尾・値が規則に合わなければ、項目を名指しして拒む。"""
     entries, payload = mwk.pack_tensors(_tensors())
     bad_offset = [dict(e) for e in entries]
     bad_offset[1]["offset"] = 8
-    with pytest.raises(mwk.FormatError, match="canonically"):
-        mwk.unpack_tensors(bad_offset, payload)
+    with pytest.raises(mwk.FormatError, match="tensors.1.: offset must be 64 "):
+        schema.read_tensors(bad_offset, payload)
     bad_length = [dict(e) for e in entries]
     bad_length[0]["length"] = 8
-    with pytest.raises(mwk.FormatError, match="canonically"):
-        mwk.unpack_tensors(bad_length, payload)
+    with pytest.raises(
+        mwk.FormatError, match="length is 8 bytes but the shape needs 6"
+    ):
+        schema.read_tensors(bad_length, payload)
     bad_dtype = [dict(e) for e in entries]
     bad_dtype[2]["dtype"] = "bf16"
-    with pytest.raises(mwk.FormatError, match="dtype"):
-        mwk.unpack_tensors(bad_dtype, payload)
+    with pytest.raises(mwk.FormatError, match='unknown tensor dtype "bf16"'):
+        schema.read_tensors(bad_dtype, payload)
     dirty = bytearray(payload)
     dirty[10] = 1
-    with pytest.raises(mwk.FormatError, match="padding"):
-        mwk.unpack_tensors(entries, bytes(dirty))
-    with pytest.raises(mwk.FormatError, match="after the last tensor"):
-        mwk.unpack_tensors(entries, payload + b"\0")
-    with pytest.raises(mwk.FormatError, match="runs past"):
-        mwk.unpack_tensors(entries, payload[:-1])
+    with pytest.raises(mwk.FormatError, match="padding before the tensor is not zero"):
+        schema.read_tensors(entries, bytes(dirty))
+    with pytest.raises(mwk.FormatError, match="end at byte 132 .* has 133 bytes"):
+        schema.read_tensors(entries, payload + b"\0")
+    with pytest.raises(mwk.FormatError, match="runs past the end of the payload"):
+        schema.read_tensors(entries, payload[:-1])
+    # 有限でない値は、書くときだけでなく読むときも拒む
+    nan = bytearray(payload)
+    nan[64:68] = np.float32(np.nan).tobytes()
+    with pytest.raises(mwk.FormatError, match=r"tensors\[1\]: contains a non-finite"):
+        schema.read_tensors(entries, bytes(nan))
 
 
 def test_only_finite_float_tensors_can_be_packed() -> None:
