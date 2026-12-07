@@ -8,14 +8,14 @@
 use std::time::Instant;
 
 use miwake_core::{Execution, Image, Layout, Parallelism};
-use miwake_ocr::{Charset, Engine, Mode, OcrResult, Options};
+use miwake_ocr::{Charset, DEFAULT_MODEL_FILE, Engine, Mode, OcrResult, Options};
 
 fn load() -> Option<Engine> {
     let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") else {
         eprintln!("MIWAKE_MODEL_DIR is not set; skipping");
         return None;
     };
-    let path = std::path::Path::new(&dir).join("miwake-ocr-ja.mwk");
+    let path = std::path::Path::new(&dir).join(DEFAULT_MODEL_FILE);
     let started = Instant::now();
     let engine = Engine::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     eprintln!("loaded in {:?}", started.elapsed());

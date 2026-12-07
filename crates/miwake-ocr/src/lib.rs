@@ -76,6 +76,7 @@ mod width;
 
 pub use dictionary::Dictionary;
 pub use engine::Engine;
+pub use model_path::DEFAULT_MODEL_FILE;
 pub use options::{Charset, Mode, Options};
 pub use result::{Direction, OcrResult, TextLine};
 

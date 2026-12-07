@@ -4,7 +4,7 @@
 mod ocr_json;
 
 use clap::Parser;
-use miwake::ocr::{Engine, Options};
+use miwake::ocr::{DEFAULT_MODEL_FILE, Engine, Options};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let paths: Vec<PathBuf> = serde_json::from_reader(io::stdin().lock())?;
     miwake_core::parallel::set_threads(args.threads.get())?;
-    let engine = Engine::open(args.model_dir.join("miwake-ocr-ja.mwk"))?;
+    let engine = Engine::open(args.model_dir.join(DEFAULT_MODEL_FILE))?;
     let options = Options::default();
     let mut documents = Vec::with_capacity(paths.len());
     for path in paths {

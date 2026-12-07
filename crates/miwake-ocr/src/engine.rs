@@ -19,6 +19,7 @@ use crate::gray::to_gray;
 use crate::input::line_input;
 use crate::kana;
 use crate::layout::{self, Candidate, Lines};
+use crate::model_path::DEFAULT_MODEL_FILE;
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
 use crate::plane::Plane;
@@ -60,13 +61,14 @@ impl Engine {
             .map_err(|e| e.with_context(path.display().to_string()))
     }
 
-    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから `miwake-ocr-ja.mwk` を読む。
+    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定のモデル
+    /// ([`DEFAULT_MODEL_FILE`]、`miwake-ocr-ja.mwk`) を読む。
     pub fn load_default() -> Result<Engine> {
         let path = crate::model_path::default_model_path()?;
         Engine::open(path).map_err(|e| {
-            e.with_context(
-                "default OCR model (set MIWAKE_MODEL_DIR to the directory containing miwake-ocr-ja.mwk)",
-            )
+            e.with_context(format!(
+                "default OCR model (set MIWAKE_MODEL_DIR to the directory containing {DEFAULT_MODEL_FILE})"
+            ))
         })
     }
 

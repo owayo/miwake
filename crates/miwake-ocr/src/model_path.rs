@@ -3,18 +3,29 @@
 use miwake_core::{Error, Result};
 use std::path::PathBuf;
 
+/// 既定の認識モデルのファイル名。
+///
+/// [`Engine::load_default`](crate::Engine::load_default) は、`MIWAKE_MODEL_DIR` のディレクトリ、または
+/// OS のユーザーデータディレクトリの下の `miwake/models` から、この名前のファイルを読む。
+pub const DEFAULT_MODEL_FILE: &str = "miwake-ocr-ja.mwk";
+
+/// 既定の認識モデルの場所。
 pub(crate) fn default_model_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") {
         if dir.is_empty() {
             return Err(Error::invalid("MIWAKE_MODEL_DIR is empty"));
         }
-        return Ok(PathBuf::from(dir).join("miwake-ocr-ja.mwk"));
+        return Ok(PathBuf::from(dir).join(DEFAULT_MODEL_FILE));
     }
-    let data = user_data_dir().ok_or_else(|| std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "cannot locate user data directory; set MIWAKE_MODEL_DIR to the directory containing miwake-ocr-ja.mwk",
-    ))?;
-    Ok(data.join("miwake").join("models").join("miwake-ocr-ja.mwk"))
+    let data = user_data_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "cannot locate user data directory; set MIWAKE_MODEL_DIR to the directory containing {DEFAULT_MODEL_FILE}"
+            ),
+        )
+    })?;
+    Ok(data.join("miwake").join("models").join(DEFAULT_MODEL_FILE))
 }
 
 #[cfg(windows)]
