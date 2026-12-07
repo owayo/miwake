@@ -15,7 +15,7 @@ mod recognize;
 mod report;
 mod syntax;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, Command};
@@ -48,13 +48,36 @@ pub(crate) fn command() -> Command {
         .subcommand(recognize::command())
 }
 
-/// コマンドラインに `--json` があるか (`--` より前)。コマンドラインが読めないときのエラーも、
-/// これで JSON にする。
+/// エラーを JSON で書くか。clap に読ませる前の引数で決めるので、コマンドラインが読めないときの
+/// エラーと、`main` まで届いたパニックの報告にも使える。見るのは `--` より前の引数で (後のものは
+/// 値)、次のどちらかがあれば真。
+///
+/// - `--json` (どのサブコマンドでも、どこに置いてもよい)。
+/// - サブコマンドが recognize のときの、その後の `--format json`
+///   ([`recognize::wants_json_before_parsing`])。
+///
+/// サブコマンドは、プログラム名の後の、オプションでない最初の引数とする。全体のオプション
+/// (`--json`、`--help`、`--version`) は値を取らないので、その前にオプションの値が来ることは無い。
+/// サブコマンドより前の `--format` は clap の誤りで、convert の `--format` は画像の形式なので、
+/// どちらも見ない。clap が読めたときの判定 ([`run`]) と同じ決まり。
 fn json_requested(args: &[OsString]) -> bool {
-    args.iter()
-        .skip(1)
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--json")
+    let args = args.get(1..).unwrap_or_default();
+    let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+    if args.iter().any(|a| a == "--json") {
+        return true;
+    }
+    match args.iter().position(|a| !is_option(a)) {
+        Some(at) => {
+            args[at] == "recognize" && recognize::wants_json_before_parsing(&args[at + 1..])
+        }
+        None => false,
+    }
+}
+
+/// オプション (`-` で始まる引数) か。`-` だけのものは標準入出力を表す値で、clap もオプションと
+/// しない (サブコマンドの位置なら、未知のサブコマンドの誤りにする)。
+fn is_option(arg: &OsStr) -> bool {
+    arg != "-" && arg.as_encoded_bytes().starts_with(b"-")
 }
 
 fn main() -> ExitCode {
@@ -72,6 +95,7 @@ fn run(args: Vec<OsString>, json: bool) -> ExitCode {
         Err(e) => return report::clap_error(&e, json),
     };
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
+    // json_requested と同じ決まりを、clap が読んだ値で
     let json = sub.get_flag("json") || (name == "recognize" && recognize::wants_json(sub));
     let result = match name {
         "convert" => convert::run(sub, json),
@@ -101,5 +125,44 @@ mod tests {
         assert!(json_requested(&args(&["miwake", "--json", "info"])));
         assert!(!json_requested(&args(&["miwake", "info", "--", "--json"])));
         assert!(!json_requested(&args(&["miwake", "info", "--jsonx"])));
+    }
+
+    /// recognize の `--format json` でも、clap が読む前に JSON と決める。見るのはサブコマンドが
+    /// recognize のときの、その後で `--` より前の `--format` だけ。
+    #[test]
+    fn format_json_of_recognize() {
+        for (line, json) in [
+            (&["recognize", "in.png", "--format", "json"][..], true),
+            (&["recognize", "in.png", "--format=json"], true),
+            (&["recognize", "--format", "json", "in.png"], true),
+            (&["--json", "recognize", "in.png", "--format", "text"], true),
+            (&["recognize", "in.png", "--format", "text", "--json"], true),
+            // 標準入力の `-` は値
+            (&["recognize", "-", "--format", "json"], true),
+            // 重ねたら (clap の誤り)、どれかが json なら JSON
+            (&["recognize", "--format", "text", "--format", "json"], true),
+            (&["recognize", "in.png", "--format", "text"], false),
+            (&["recognize", "in.png", "--format"], false),
+            (&["recognize", "in.png"], false),
+            // `--` より後は値
+            (&["recognize", "in.png", "--", "--format", "json"], false),
+            (&["recognize", "--", "--format=json"], false),
+            // convert の --format は画像の形式
+            (&["convert", "in.png", "out.png", "--format", "json"], false),
+            // 以下は clap の誤り。サブコマンドより前の --format は recognize のものではない
+            (&["--format", "json", "recognize", "in.png"], false),
+            (&["--format=json", "recognize", "in.png"], false),
+            // サブコマンドの位置の `-` は値で、`--` の後の recognize も値
+            (&["-", "recognize", "in.png", "--format", "json"], false),
+            (&["--", "recognize", "in.png", "--format", "json"], false),
+            // サブコマンドは help
+            (&["help", "recognize", "--format", "json"], false),
+        ] {
+            let args: Vec<OsString> = std::iter::once("miwake")
+                .chain(line.iter().copied())
+                .map(OsString::from)
+                .collect();
+            assert_eq!(json_requested(&args), json, "{line:?}");
+        }
     }
 }

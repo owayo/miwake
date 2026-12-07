@@ -132,7 +132,7 @@ impl Run {
         self.stderr.lines().next().unwrap_or_default()
     }
 
-    /// `--json` のエラー (標準エラーの 1 行)。
+    /// JSON のエラー (`--json` か、recognize の `--format json`。標準エラーの 1 行)。
     #[track_caller]
     pub fn error_json(&self) -> serde_json::Value {
         assert_eq!(self.code, 2, "{self:?}");
