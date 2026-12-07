@@ -14,6 +14,98 @@ use serde_json::{Value, json};
 /// meta の書き換え。
 type Edit = fn(&mut Value);
 
+/// 受け付ける・拒む meta の共有の表。変換器の試験 (`tools/model-convert/tests/test_schema.py`) も
+/// 同じ表を読み、読み込みの成否をそろえる。
+///
+/// 各行は `{"id", "patch", "accept"}`。`patch` は `tiny.mwk` の meta に当てる変更 (JSON Patch の
+/// `add`・`remove`・`replace`。場所は JSON Pointer)、`accept` は読み込みが通るかどうか。エラーの文は
+/// 表に入れず、項目の名指しは各言語の試験で確かめる。
+const METADATA_CASES: &str = include_str!("data/metadata-cases.json");
+
+/// meta に JSON Patch (RFC 6902) の `add`・`remove`・`replace` を当てる。当てられない変更は表の誤り。
+fn apply_patch(meta: &mut Value, patch: &[Value]) {
+    for op in patch {
+        let path = op["path"].as_str().expect("a JSON Pointer");
+        let value = || op["value"].clone();
+        if op["op"] == "replace" {
+            let target = meta.pointer_mut(path);
+            *target.unwrap_or_else(|| panic!("{path}: nothing to replace")) = value();
+            continue;
+        }
+        let (parent, last) = path.rsplit_once('/').expect("a JSON Pointer");
+        let key = last.replace("~1", "/").replace("~0", "~");
+        match (op["op"].as_str(), meta.pointer_mut(parent)) {
+            (Some("add"), Some(Value::Object(map))) => {
+                map.insert(key, value());
+            }
+            (Some("add"), Some(Value::Array(items))) => {
+                let at = if key == "-" {
+                    items.len()
+                } else {
+                    key.parse().expect("an index")
+                };
+                assert!(at <= items.len(), "{path}: out of range");
+                items.insert(at, value());
+            }
+            (Some("remove"), Some(Value::Object(map))) => {
+                assert!(map.remove(&key).is_some(), "{path}: nothing to remove");
+            }
+            (Some("remove"), Some(Value::Array(items))) => {
+                let at: usize = key.parse().expect("an index");
+                assert!(at < items.len(), "{path}: nothing to remove");
+                items.remove(at);
+            }
+            _ => panic!("{path}: cannot apply {op}"),
+        }
+    }
+}
+
+#[test]
+fn the_shared_metadata_cases_load_as_listed() {
+    let cases: Vec<Value> = serde_json::from_str(METADATA_CASES).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let id = case["id"].as_str().expect("an id");
+        assert!(ids.insert(id), "{id} is listed twice");
+        let patch = case["patch"].as_array().expect("a patch");
+        let accept = case["accept"].as_bool().expect("accept");
+        match Model::from_bytes(tiny_with(|m| apply_patch(m, patch))) {
+            Ok(_) if !accept => wrong.push(format!("{id}: accepted")),
+            Err(e) if accept => wrong.push(format!("{id}: rejected ({e})")),
+            _ => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_missing_section_is_named() {
+    for (key, message) in [
+        (
+            "kind",
+            "invalid metadata: meta: the key \"kind\" is required",
+        ),
+        (
+            "golden",
+            "invalid metadata: meta: the key \"golden\" is required",
+        ),
+        (
+            "provenance",
+            "invalid metadata: meta: the key \"provenance\" is required",
+        ),
+        (
+            "recognition",
+            "invalid metadata: meta.recognition is required for kind \"ocr.recognition.ctc\"",
+        ),
+    ] {
+        let (kind, msg) = load_error(&tiny_with(|m| {
+            m.as_object_mut().unwrap().remove(key);
+        }));
+        assert_eq!((kind, msg.as_str()), (ErrorKind::Decode, message), "{key}");
+    }
+}
+
 #[test]
 fn the_converted_model_loads_with_its_metadata() {
     let model = Model::from_bytes(TINY).unwrap();
@@ -621,6 +713,15 @@ fn the_recognition_section_reports_its_first_error() {
             },
             UnsupportedFormat,
             "unknown metadata key meta.recognition.zz (the model may need a newer reader)",
+        ),
+        (
+            "unknown keys in the order of their names",
+            |m| {
+                m["recognition"]["zz"] = json!(1);
+                m["recognition"]["aa"] = json!(1);
+            },
+            UnsupportedFormat,
+            "unknown metadata key meta.recognition.aa (the model may need a newer reader)",
         ),
         (
             "the color before an unknown key",
