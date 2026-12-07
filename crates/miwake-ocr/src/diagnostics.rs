@@ -282,6 +282,6 @@ pub struct Spaces {
 pub struct SmallKana {
     /// 1 文字の行の、ページの高さに対する行の中心の位置。1 文字でなければ `None`。
     pub center: Option<f32>,
-    /// 小書きに直したか。
+    /// 小書きに直したか。直すのは、行が 1 つだけのページの、下寄りの 1 文字の行だけ。
     pub corrected: bool,
 }
