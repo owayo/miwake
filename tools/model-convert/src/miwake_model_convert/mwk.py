@@ -432,23 +432,23 @@ def _ref(v: dict[str, int]) -> tuple[str, int]:
 
 
 def read_graph(container: Container) -> Graph:
-    """Meta と payload からグラフを作る。
+    """Meta のグラフの項目と payload からグラフを作る。
+
+    Meta の検査 (必須の機能、種類、各節の規則) とグラフの検証は
+    `schema.read_model` が行い、その途中でここを呼ぶ。ファイルを読むときは
+    `schema.read_model` を使う。
 
     Args:
         container: 検証済みの区間。
 
     Returns:
-        グラフ。
+        グラフ (検証の前)。
 
     Raises:
-        FormatError: 必須の機能に対応しないか、meta の項目が足りない。
+        FormatError: グラフの項目が足りないか、型が合わない。
 
     """
     meta = container.meta
-    if meta.get("required_features"):
-        raise FormatError(
-            f"unsupported required features {meta['required_features']!r}"
-        )
     try:
         graph = Graph(
             symbols=[

@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from miwake_model_convert import mwk
+from miwake_model_convert import mwk, schema
 from miwake_model_convert.charset import CharsetError
 from miwake_model_convert.convert import Options, convert
 from miwake_model_convert.golden import Tolerance
@@ -69,13 +69,15 @@ def _parser() -> argparse.ArgumentParser:
 
 def _inspect(path: Path, as_json: bool) -> None:
     container = mwk.unpack(path.read_bytes())
-    meta = container.meta
     if as_json:
+        # 検査の前の生のメタデータ (項目の欠けたファイルも調べられるように)。
         # 端末やパイプの文字コードによらず正しい JSON になるように、ASCII で書く
-        print(json.dumps(meta, indent=1))
+        print(json.dumps(container.meta, indent=1))
         return
-    graph = mwk.read_graph(container)
-    print(f"format    {container.major}.{container.minor}")
+    # 概要は、読み手と同じ検査を通ったモデルから書く
+    model = schema.read_model(container)
+    meta, graph = model.meta, model.graph
+    print(f"format    {model.major}.{model.minor}")
     print(f"kind      {meta['kind']}")
     for s in graph.symbols:
         print(f"symbol    {s.name} in {s.min}..={s.max}, multiple of {s.multiple_of}")

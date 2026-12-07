@@ -11,7 +11,14 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 
-from miwake_model_convert import CONVERTER_NAME, __version__, golden, mwk, ortexec
+from miwake_model_convert import (
+    CONVERTER_NAME,
+    __version__,
+    golden,
+    mwk,
+    ortexec,
+    schema,
+)
 from miwake_model_convert.charset import read_charset
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.graph import Graph, GraphError, Symbol, check_symbols
@@ -269,8 +276,8 @@ def convert(
         },
     }
     data = mwk.pack(meta, payload)
-    # 書いたものを読み直し、同じグラフになることを確かめる
-    again = mwk.read_graph(mwk.unpack(data))
+    # 書いたものを読み手と同じ検査を通して読み直し、同じグラフになることを確かめる
+    again = schema.read_model(mwk.unpack(data)).graph
     for a, b in zip(again.tensors, graph.tensors, strict=True):
         if a.array.tobytes() != b.array.tobytes():
             raise ConversionError(f"tensor {a.name!r} does not round-trip")
