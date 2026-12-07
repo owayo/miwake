@@ -4,6 +4,10 @@
 重みは `.mwk` に保存した値 (float16 なら float32 に広げた値) をそのまま使うので、
 Rust の実行系と同じ重みで比べられる。グラフの最適化は切り、演算を書いたとおりに
 実行させる。
+
+ONNX Runtime がモデルを受け付けないときと、実行に失敗したときは、`OnnxRuntimeError`
+にする。文には、どのモデル (ファイルの名前など) の何が失敗したかと、ONNX Runtime の
+文の先頭の行を入れる。
 """
 
 from __future__ import annotations
@@ -12,11 +16,28 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
+from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
 
+from miwake_model_convert.errors import OnnxRuntimeError, first_line
 from miwake_model_convert.graph import Dim, Graph
 
 #: 組み立てる ONNX の opset (LayerNormalization に 17 が要る)。
 OPSET = 17
+
+#: ONNX Runtime がモデルか入力を受け付けないときの例外。失敗の状態ごとに型があり、
+#: 共通の基底は Exception しかない (onnxruntime 1.32.0)。ここに無い状態
+#: (NoModel・ModelLoaded・EPFail など) は呼び方か実行環境の誤りなので、捕まえない。
+#: UnicodeDecodeError は、ONNX Runtime の文に UTF-8 でないバイトがある (モデルの中の
+#: 名前から来る) ときに、文を str にできずに上がる。
+REJECTIONS: tuple[type[Exception], ...] = (
+    ort_state.Fail,
+    ort_state.InvalidArgument,
+    ort_state.InvalidGraph,
+    ort_state.InvalidProtobuf,
+    ort_state.NotImplemented,
+    ort_state.RuntimeException,
+    UnicodeDecodeError,
+)
 
 
 def _const(name: str, values: list[int]) -> TensorProto:
@@ -151,49 +172,90 @@ def to_onnx(graph: Graph, symbols: list[int]) -> onnx.ModelProto:
     return model
 
 
-def session(model: onnx.ModelProto | bytes) -> ort.InferenceSession:
+def session(model: onnx.ModelProto | bytes, name: str) -> ort.InferenceSession:
     """最適化を切った 1 スレッドのセッションを作る。
 
     Args:
         model: ONNX のモデルかそのバイト列。
+        name: 誤りの文でモデルを指す名前 (ファイルの名前など)。
 
     Returns:
         セッション。
 
+    Raises:
+        OnnxRuntimeError: ONNX Runtime がモデルを受け付けない。
+
     """
     opts = ort.SessionOptions()
-    opts.log_severity_level = 3
+    # 失敗は例外の文で報告するので、同じ内容を ONNX Runtime の記録 (ERROR) として
+    # 標準エラーに書かせない
+    opts.log_severity_level = 4
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     data = model if isinstance(model, bytes) else model.SerializeToString()
-    return ort.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+    try:
+        return ort.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+    except REJECTIONS as e:
+        raise OnnxRuntimeError(
+            f"ONNX Runtime rejected {name}: {first_line(e)}"
+        ) from None
 
 
-def session_for(graph: Graph, width: int) -> ort.InferenceSession:
+def session_for(graph: Graph, width: int, name: str) -> ort.InferenceSession:
     """幅を決めた `.mwk` のグラフのセッションを作る。
+
+    ONNX Runtime がグラフを受け付けなければ `OnnxRuntimeError` になる。
 
     Args:
         graph: `.mwk` のグラフ。
         width: 幅 (記号の値)。
+        name: 誤りの文でグラフを指す名前。
 
     Returns:
         セッション。
 
     """
-    return session(to_onnx(graph, [width]))
+    return session(to_onnx(graph, [width]), f"{name} at width {width}")
 
 
-def run(sess: ort.InferenceSession, x: np.ndarray) -> np.ndarray:
-    """1 入力 1 出力のモデルを実行する。
+def run_all(sess: ort.InferenceSession, x: np.ndarray, name: str) -> list[np.ndarray]:
+    """1 入力のモデルを実行し、すべての出力を返す。
 
     Args:
         sess: セッション。
         x: 入力。
+        name: 誤りの文で、何を実行したかを指す名前 (モデルの名前と幅など)。
+
+    Returns:
+        出力 (セッションの出力の順)。
+
+    Raises:
+        OnnxRuntimeError: ONNX Runtime が実行に失敗した。
+
+    """
+    feed = {sess.get_inputs()[0].name: x}
+    try:
+        values = sess.run(None, feed)
+    except REJECTIONS as e:
+        raise OnnxRuntimeError(
+            f"ONNX Runtime failed to run {name}: {first_line(e)}"
+        ) from None
+    return [np.asarray(v) for v in values]
+
+
+def run(sess: ort.InferenceSession, x: np.ndarray, name: str) -> np.ndarray:
+    """1 入力 1 出力のモデルを実行する。
+
+    ONNX Runtime が実行に失敗すれば `OnnxRuntimeError` になる。
+
+    Args:
+        sess: セッション。
+        x: 入力。
+        name: 誤りの文で、何を実行したかを指す名前 (モデルの名前と幅など)。
 
     Returns:
         出力。
 
     """
-    name = sess.get_inputs()[0].name
-    return np.asarray(sess.run(None, {name: x})[0])
+    return run_all(sess, x, name)[0]

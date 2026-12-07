@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,10 @@ import pytest
 from onnx import helper, numpy_helper
 
 import tiny
-from miwake_model_convert import mwk
+from miwake_model_convert import mwk, schema
 from miwake_model_convert.cli import main
 from miwake_model_convert.convert import Result, convert
+from miwake_model_convert.errors import FileAccessError, InputError, OnnxRuntimeError
 from miwake_model_convert.onnx_import import ConversionError
 from miwake_model_convert.verify import verify
 
@@ -359,6 +361,35 @@ class _Extra:
         return self.node("Unsqueeze", [one], axes=[0])
 
 
+def _through(directory: Path, name: str, make: Any) -> Path:
+    """`seq` を最後の Add が読む前に、足したノードに通した ONNX を書く。
+
+    Args:
+        directory: 書く場所。
+        name: ファイルの名前。
+        make: `_Extra` を受けて `seq` を読むノードを足し、Add に読ませる値の名前を
+            返す関数。
+
+    Returns:
+        ONNX のファイル。
+
+    """
+    model = tiny.build()
+    extra = _Extra(model)
+    value = make(extra)
+    nodes = list(model.graph.node)
+    add = [n for n in nodes if n.op_type == "Add" and extra.seq in n.input][-1]
+    add.input[list(add.input).index(extra.seq)] = value
+    at = nodes.index(add)
+    nodes[at:at] = extra.nodes
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    onnx.checker.check_model(model)
+    path = directory / name
+    onnx.save(model, str(path))
+    return path
+
+
 def _sliced(directory: Path, inputs: Any) -> Path:
     """`seq` を最後の Add が読む前に Slice に通した ONNX を書く。
 
@@ -373,24 +404,18 @@ def _sliced(directory: Path, inputs: Any) -> Path:
         ONNX のファイル。
 
     """
-    model = tiny.build()
-    extra = _Extra(model)
-    axes, steps = inputs(extra)
-    bounds = [extra.ints(0), extra.ints(2**40)]
-    probe = helper.make_node(
-        "Slice", [extra.seq, *bounds, axes, steps], ["sliced"], name="probe"
-    )
-    nodes = list(model.graph.node)
-    add = [n for n in nodes if n.op_type == "Add" and extra.seq in n.input][-1]
-    add.input[list(add.input).index(extra.seq)] = "sliced"
-    at = nodes.index(add)
-    nodes[at:at] = [*extra.nodes, probe]
-    del model.graph.node[:]
-    model.graph.node.extend(nodes)
-    onnx.checker.check_model(model)
-    path = directory / "sliced.onnx"
-    onnx.save(model, str(path))
-    return path
+
+    def make(extra: _Extra) -> str:
+        axes, steps = inputs(extra)
+        bounds = [extra.ints(0), extra.ints(2**40)]
+        extra.nodes.append(
+            helper.make_node(
+                "Slice", [extra.seq, *bounds, axes, steps], ["sliced"], name="probe"
+            )
+        )
+        return "sliced"
+
+    return _through(directory, "sliced.onnx", make)
 
 
 def test_slice_axes_and_steps_can_come_from_the_shape(
@@ -502,6 +527,19 @@ def test_verify_detects_a_different_source(
     assert any("is not the charset" in line for line in lines)
 
 
+#: CLI の convert に付ける、試験用のモデルの変換のオプション (`tiny.options()` と同じ)。
+TINY_CONVERT_OPTIONS = [
+    "--max-width",
+    "64",
+    "--probe-widths",
+    ",".join(str(w) for w in range(8, 65, 8)),
+    "--golden-widths",
+    "8,32,64",
+    "--license",
+    "MIT OR Apache-2.0",
+]
+
+
 def test_cli(
     tiny_f16: tuple[Result, Path],
     tiny_files: tuple[Path, Path],
@@ -519,7 +557,6 @@ def test_cli(
     """
     onnx_path, charset_path = (str(p) for p in tiny_files)
     out = tmp_path / "out" / "tiny.mwk"
-    widths = ",".join(str(w) for w in range(8, 65, 8))
     code = main(
         [
             "convert",
@@ -528,14 +565,7 @@ def test_cli(
             charset_path,
             "-o",
             str(out),
-            "--max-width",
-            "64",
-            "--probe-widths",
-            widths,
-            "--golden-widths",
-            "8,32,64",
-            "--license",
-            "MIT OR Apache-2.0",
+            *TINY_CONVERT_OPTIONS,
         ]
     )
     assert code == 0
@@ -561,3 +591,457 @@ def test_cli(
     bad.write_bytes(bytes(broken))
     assert main(["verify", str(bad)]) == 2
     assert "error: section checksum mismatch" in capsys.readouterr().err
+
+
+def _garbage(directory: Path) -> Path:
+    """ONNX として読めないファイルを書く。
+
+    0 から 255 のバイトを 4 回繰り返した 1024 バイト。
+
+    Args:
+        directory: 書く場所。
+
+    Returns:
+        ファイル。
+
+    """
+    path = directory / "garbage.bin"
+    path.write_bytes(bytes(range(256)) * 4)
+    return path
+
+
+def _broken_tensor(directory: Path) -> Path:
+    """壊れたテンソルのある ONNX を書く。
+
+    initializer の 1 つの中身を、形より 4 バイト短くする。ONNX Runtime は受け付けない。
+
+    Args:
+        directory: 書く場所。
+
+    Returns:
+        ONNX のファイル。
+
+    """
+    model = tiny.build()
+    tensor = next(t for t in model.graph.initializer if t.raw_data)
+    tensor.raw_data = tensor.raw_data[:-4]
+    path = directory / "broken.onnx"
+    onnx.save(model, str(path))
+    return path
+
+
+def _non_utf8_operator(directory: Path) -> Path:
+    """演算の名前 (op_type) に UTF-8 でないバイトがある ONNX を書く。
+
+    ONNX Runtime はモデルを受け付けず、そのバイトを含む文を返す。文は str に
+    できないので、ONNX Runtime の例外の代わりに UnicodeDecodeError が上がる。
+
+    Args:
+        directory: 書く場所。
+
+    Returns:
+        ONNX のファイル。
+
+    """
+    data = tiny.build().SerializeToString()
+    # NodeProto.op_type (フィールド 4、長さ 4) の Relu
+    relu = b"\x22\x04Relu"
+    assert relu in data
+    path = directory / "operator.onnx"
+    path.write_bytes(data.replace(relu, b"\x22\x04R\xfflu", 1))
+    return path
+
+
+def _empty(directory: Path) -> Path:
+    """空のファイルを書く。
+
+    Args:
+        directory: 書く場所。
+
+    Returns:
+        ファイル。
+
+    """
+    path = directory / "empty.mwk"
+    path.write_bytes(b"")
+    return path
+
+
+def _fixed_length(directory: Path) -> Path:
+    """幅 8 (T = 4) でしか動かない ONNX を書く。
+
+    `seq` を固定の形 `[1, 4, 12]` に Reshape する。ONNX Runtime はセッションを作れるが、
+    幅 16 から先の実行に失敗する。
+
+    Args:
+        directory: 書く場所。
+
+    Returns:
+        ONNX のファイル。
+
+    """
+    return _through(
+        directory,
+        "fixed.onnx",
+        lambda extra: extra.node("Reshape", [extra.seq, extra.ints(1, 4, 12)]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        pytest.param(
+            ["convert", "{tmp}/no.onnx", "--charset", "{charset}", "-o", "{out}"],
+            r"cannot read no\.onnx: No such file or directory",
+            id="convert-missing-model",
+        ),
+        pytest.param(
+            ["convert", "{folder}", "--charset", "{charset}", "-o", "{out}"],
+            "cannot read folder: Is a directory",
+            id="convert-model-directory",
+        ),
+        pytest.param(
+            ["convert", "{garbage}", "--charset", "{charset}", "-o", "{out}"],
+            r"garbage\.bin is not an ONNX model: .+",
+            id="convert-not-onnx",
+        ),
+        pytest.param(
+            ["convert", "{onnx}", "--charset", "{tmp}/no.txt", "-o", "{out}"],
+            r"cannot read no\.txt: No such file or directory",
+            id="convert-missing-charset",
+        ),
+        pytest.param(
+            ["convert", "{onnx}", "--charset", "{folder}", "-o", "{out}"],
+            "cannot read folder: Is a directory",
+            id="convert-charset-directory",
+        ),
+        pytest.param(
+            ["convert", "{sliced}", "--charset", "{charset}", "-o", "{out}"],
+            r"ONNX Runtime rejected sliced\.onnx: .*Slice.*",
+            id="convert-rejected-by-onnx-runtime",
+        ),
+        pytest.param(
+            ["convert", "{fixed}", "--charset", "{charset}", "-o", "{out}"],
+            r"ONNX Runtime failed to run fixed\.onnx at width 16: .*Reshape.*",
+            id="convert-fails-in-onnx-runtime",
+        ),
+        # 変換器が定数を配列にする前に、ONNX Runtime が壊れたテンソルを報告する
+        pytest.param(
+            ["convert", "{broken}", "--charset", "{charset}", "-o", "{out}"],
+            r"ONNX Runtime rejected broken\.onnx: .*tensor.*",
+            id="convert-broken-tensor",
+        ),
+        pytest.param(
+            ["convert", "{operator}", "--charset", "{charset}", "-o", "{out}"],
+            r"ONNX Runtime rejected operator\.onnx: 'utf-8' codec can't decode .+",
+            id="convert-non-utf8-operator",
+        ),
+        pytest.param(
+            ["convert", "{onnx}", "--charset", "{charset}", "-o", "{folder}"],
+            "cannot write folder: Is a directory",
+            id="convert-output-directory",
+        ),
+        pytest.param(
+            ["convert", "{onnx}", "--charset", "{charset}", "-o", "{charset}/a.mwk"],
+            r"cannot create the directory of a\.mwk: File exists",
+            id="convert-output-under-a-file",
+        ),
+        pytest.param(
+            ["verify", "{tmp}/no.mwk"],
+            r"cannot read no\.mwk: No such file or directory",
+            id="verify-missing",
+        ),
+        pytest.param(
+            ["verify", "{folder}"],
+            "cannot read folder: Is a directory",
+            id="verify-directory",
+        ),
+        pytest.param(
+            ["verify", "{mwk}", "--onnx", "{tmp}/no.onnx"],
+            r"cannot read no\.onnx: No such file or directory",
+            id="verify-missing-model",
+        ),
+        pytest.param(
+            ["verify", "{mwk}", "--onnx", "{garbage}"],
+            r"garbage\.bin is not an ONNX model: .+",
+            id="verify-not-onnx",
+        ),
+        pytest.param(
+            ["verify", "{mwk}", "--onnx", "{sliced}"],
+            r"ONNX Runtime rejected sliced\.onnx: .*Slice.*",
+            id="verify-rejected-by-onnx-runtime",
+        ),
+        pytest.param(
+            ["verify", "{mwk}", "--charset", "{tmp}/no.txt"],
+            r"cannot read no\.txt: No such file or directory",
+            id="verify-missing-charset",
+        ),
+        pytest.param(
+            ["inspect", "{tmp}/no.mwk"],
+            r"cannot read no\.mwk: No such file or directory",
+            id="inspect-missing",
+        ),
+        pytest.param(
+            ["inspect", "{folder}", "--json"],
+            "cannot read folder: Is a directory",
+            id="inspect-directory",
+        ),
+        # 読めるが中身が正しくないファイルは、前と同じ文で報告する
+        pytest.param(
+            ["verify", "{garbage}"],
+            r"not a \.mwk model: the magic bytes do not match",
+            id="verify-not-mwk",
+        ),
+        pytest.param(
+            ["inspect", "{empty}"], r"truncated \.mwk model", id="inspect-empty"
+        ),
+    ],
+)
+def test_cli_reports_unusable_files(
+    args: list[str],
+    message: str,
+    tiny_files: tuple[Path, Path],
+    tiny_f16: tuple[Result, Path],
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """使えない入力と書けない出力は、`error: ...` の 1 行と終了コード 2 で報告する。
+
+    読めないファイル、ONNX として読めないファイル、ONNX Runtime が拒むモデル
+    (セッションを作るときと実行するとき)、書けない出力先のどれも、トレースバックに
+    しない。ディレクトリを開くと Windows は PermissionError、Linux は
+    IsADirectoryError になるが、どちらも同じ文にする。ONNX Runtime が自分で書く記録も
+    混ぜないことを、標準エラーをファイル記述子で捕まえて確かめる。
+
+    Args:
+        args: 引数 (`{名前}` を下のファイルに置き換える)。
+        message: 標準エラーの行の `error: ` より後 (正規表現)。
+        tiny_files: ONNX と文字表。
+        tiny_f16: f16 の変換の結果とファイル。
+        tmp_path: 一時ディレクトリ。
+        capfd: 標準出力と標準エラーをファイル記述子で捕まえる。
+
+    """
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    files = {
+        "tmp": lambda: tmp_path,
+        "onnx": lambda: tiny_files[0],
+        "charset": lambda: tiny_files[1],
+        "mwk": lambda: tiny_f16[1],
+        "out": lambda: tmp_path / "out.mwk",
+        "folder": lambda: folder,
+        "garbage": lambda: _garbage(tmp_path),
+        # 軸が 3 つの値を、範囲の外の軸 3 で切り出す
+        "sliced": lambda: _sliced(
+            tmp_path, lambda extra: (extra.ints(3), extra.ints(1))
+        ),
+        "fixed": lambda: _fixed_length(tmp_path),
+        "broken": lambda: _broken_tensor(tmp_path),
+        "operator": lambda: _non_utf8_operator(tmp_path),
+        "empty": lambda: _empty(tmp_path),
+    }
+
+    def resolve(arg: str) -> str:
+        for name, make in files.items():
+            if f"{{{name}}}" in arg:
+                arg = arg.replace(f"{{{name}}}", str(make()))
+        return arg
+
+    argv = [resolve(arg) for arg in args]
+    if args[0] == "convert":
+        argv += TINY_CONVERT_OPTIONS
+    assert main(argv) == 2
+    err = capfd.readouterr().err
+    assert err.count("\n") == 1, err
+    assert re.fullmatch(f"error: {message}\n", err), err
+
+
+def test_external_data_is_read_with_the_model(
+    tiny_f16: tuple[Result, Path], tiny_files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """重みを外部データに置いた ONNX も同じ重みに変換し、外部データが無ければ止まる。
+
+    Args:
+        tiny_f16: f16 の変換の結果とファイル。
+        tiny_files: ONNX と文字表。
+        tmp_path: 一時ディレクトリ。
+
+    """
+    path = tmp_path / "external.onnx"
+    onnx.save_model(
+        tiny.build(),
+        str(path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="external.data",
+        size_threshold=0,
+    )
+    result = convert(path, tiny_files[1], tiny.options(), log=_quiet)
+    tensors = [t.array.tobytes() for t in result.graph.tensors]
+    assert tensors == [t.array.tobytes() for t in tiny_f16[0].graph.tensors]
+
+    (tmp_path / "external.data").unlink()
+    with pytest.raises(
+        ConversionError, match=r"^cannot read the external data of external\.onnx: "
+    ):
+        convert(path, tiny_files[1], tiny.options(), log=_quiet)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+@pytest.mark.parametrize("command", ["convert", "verify", "inspect"])
+def test_cli_does_not_hide_converter_bugs(
+    command: str,
+    error: type[Exception],
+    tiny_files: tuple[Path, Path],
+    tiny_f16: tuple[Result, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """変換器の中の誤り (バグ) は、`error: ...` に読み替えずに外へ出す。
+
+    ファイルの検査 (`schema.read_model`) を、例外を出す関数に差し替えて試す。
+    convert は書く前の読み直しで、verify と inspect はファイルの検査で呼ぶ。
+    OSError も、ファイルを読み書きする所の外で出たものは読み替えない。
+
+    Args:
+        command: サブコマンド。
+        error: 差し替えた関数が出す例外の型。
+        tiny_files: ONNX と文字表。
+        tiny_f16: f16 の変換の結果とファイル。
+        tmp_path: 一時ディレクトリ。
+        monkeypatch: 関数を差し替える。
+
+    """
+
+    def broken(*_: Any) -> None:
+        raise error("a bug in the converter")
+
+    monkeypatch.setattr(schema, "read_model", broken)
+    onnx_path, charset_path = (str(p) for p in tiny_files)
+    args = {
+        "convert": [
+            "convert",
+            onnx_path,
+            "--charset",
+            charset_path,
+            "-o",
+            str(tmp_path / "out.mwk"),
+            *TINY_CONVERT_OPTIONS,
+        ],
+        "verify": ["verify", str(tiny_f16[1])],
+        "inspect": ["inspect", str(tiny_f16[1])],
+    }[command]
+    with pytest.raises(error, match="a bug in the converter") as raised:
+        main(args)
+    assert type(raised.value) is error
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        pytest.param(
+            "convert-missing-model",
+            FileAccessError,
+            r"cannot read no\.onnx: No such file or directory",
+            id="convert-missing-model",
+        ),
+        pytest.param(
+            "convert-not-onnx",
+            ConversionError,
+            r"garbage\.bin is not an ONNX model: .+",
+            id="convert-not-onnx",
+        ),
+        pytest.param(
+            "convert-missing-charset",
+            FileAccessError,
+            r"cannot read no\.txt: No such file or directory",
+            id="convert-missing-charset",
+        ),
+        pytest.param(
+            "convert-rejected-by-onnx-runtime",
+            OnnxRuntimeError,
+            r"ONNX Runtime rejected sliced\.onnx: .+",
+            id="convert-rejected-by-onnx-runtime",
+        ),
+        pytest.param(
+            "convert-fails-in-onnx-runtime",
+            OnnxRuntimeError,
+            r"ONNX Runtime failed to run fixed\.onnx at width 16: .+",
+            id="convert-fails-in-onnx-runtime",
+        ),
+        pytest.param(
+            "verify-missing",
+            FileAccessError,
+            r"cannot read no\.mwk: No such file or directory",
+            id="verify-missing",
+        ),
+        pytest.param(
+            "verify-not-onnx",
+            ConversionError,
+            r"garbage\.bin is not an ONNX model: .+",
+            id="verify-not-onnx",
+        ),
+        pytest.param(
+            "verify-charset-directory",
+            FileAccessError,
+            "cannot read folder: Is a directory",
+            id="verify-charset-directory",
+        ),
+    ],
+)
+def test_library_raises_what_the_cli_reports(
+    call: str,
+    error: type[InputError],
+    message: str,
+    tiny_files: tuple[Path, Path],
+    tiny_f16: tuple[Result, Path],
+    tmp_path: Path,
+) -> None:
+    """`convert` と `verify` を直接呼んでも、コマンドラインと同じ誤りになる。
+
+    型と文は、コマンドラインが `error: ...` で報告するものと同じ。どの型も
+    `InputError` の派生。
+
+    Args:
+        call: 呼び方。
+        error: 例外の型。
+        message: 例外の文 (正規表現)。
+        tiny_files: ONNX と文字表。
+        tiny_f16: f16 の変換の結果とファイル。
+        tmp_path: 一時ディレクトリ。
+
+    """
+    onnx_path, charset_path = tiny_files
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    options = tiny.options()
+    calls = {
+        "convert-missing-model": lambda: convert(
+            tmp_path / "no.onnx", charset_path, options, log=_quiet
+        ),
+        "convert-not-onnx": lambda: convert(
+            _garbage(tmp_path), charset_path, options, log=_quiet
+        ),
+        "convert-missing-charset": lambda: convert(
+            onnx_path, tmp_path / "no.txt", options, log=_quiet
+        ),
+        "convert-rejected-by-onnx-runtime": lambda: convert(
+            _sliced(tmp_path, lambda extra: (extra.ints(3), extra.ints(1))),
+            charset_path,
+            options,
+            log=_quiet,
+        ),
+        "convert-fails-in-onnx-runtime": lambda: convert(
+            _fixed_length(tmp_path), charset_path, options, log=_quiet
+        ),
+        "verify-missing": lambda: verify(tmp_path / "no.mwk", log=_quiet),
+        "verify-not-onnx": lambda: verify(tiny_f16[1], _garbage(tmp_path), log=_quiet),
+        "verify-charset-directory": lambda: verify(
+            tiny_f16[1], charset_path=folder, log=_quiet
+        ),
+    }
+    with pytest.raises(error) as raised:
+        calls[call]()
+    assert isinstance(raised.value, InputError)
+    assert re.fullmatch(message, str(raised.value)), raised.value

@@ -21,15 +21,19 @@ from typing import Any
 
 import numpy as np
 import onnx
+from google.protobuf.message import DecodeError
 from onnx import helper, numpy_helper
+from onnx.checker import ValidationError
+from onnx.external_data_helper import load_external_data_for_model
 
 from miwake_model_convert import golden, ortexec
+from miwake_model_convert.errors import InputError, first_line, read_file
 from miwake_model_convert.graph import Dim, Graph, Node, Symbol, Tensor, Value, fit_dim
 
 Probes = dict[int, dict[str, np.ndarray]]
 
 
-class ConversionError(RuntimeError):
+class ConversionError(InputError, RuntimeError):
     """変換を続けられない。壊れたモデルを黙って書き出すより、ここで止める。"""
 
 
@@ -144,20 +148,59 @@ def _constant_value(node: onnx.NodeProto) -> np.ndarray:
     raise ConversionError(f"Constant {label(node)} has an unsupported value attribute")
 
 
-def load(path: Path) -> tuple[onnx.ModelProto, OnnxGraph]:
-    """ONNX を読み、Constant ノードと initializer を定数の表にまとめる。
+def read_onnx(path: Path) -> onnx.ModelProto:
+    """ONNX のファイルを読む。
+
+    拡張子によらず、ONNX の正式な形 (protobuf) として読む。外部データがあれば、
+    ファイルと同じディレクトリから読む。ファイルを読めなければ `FileAccessError`
+    になる。外部データはモデルの一部なので、読めなければ ONNX として読めないのと
+    同じに扱う。
 
     Args:
         path: ONNX のファイル。
 
     Returns:
-        (ONNX のモデル, 書き換え用のグラフ)。
+        ONNX のモデル。
+
+    Raises:
+        ConversionError: ONNX のモデルとして読めないか、外部データを読めない。
+
+    """
+    data = read_file(path)
+    try:
+        model = onnx.load_model_from_string(data)
+    except DecodeError as e:
+        raise ConversionError(
+            f"{path.name} is not an ONNX model: {first_line(e)}"
+        ) from None
+    try:
+        load_external_data_for_model(model, str(path.parent))
+    except (OSError, ValueError, ValidationError) as e:
+        # 場所が無い・ディレクトリの外 (ValidationError)、範囲が合わない (ValueError)、
+        # 開けない (OSError)
+        raise ConversionError(
+            f"cannot read the external data of {path.name}: {first_line(e)}"
+        ) from None
+    return model
+
+
+def load(model: onnx.ModelProto) -> OnnxGraph:
+    """ONNX のモデルから書き換え用のグラフを作る。
+
+    Constant ノードと initializer は定数の表にまとめる。定数の中身はここで初めて配列に
+    するので、壊れたテンソルや属性は、先に ONNX Runtime のセッションを作って
+    (`ortexec.session`) 報告しておく。
+
+    Args:
+        model: ONNX のモデル (書き換えない)。
+
+    Returns:
+        書き換え用のグラフ。
 
     Raises:
         ConversionError: 入力か出力が 1 つでない、ほかの domain の演算がある、など。
 
     """
-    model = onnx.load(str(path))
     # 融合はノードを書き換えるので、元のモデルは触らずに写しを書き換える
     work = onnx.ModelProto()
     work.CopyFrom(model)
@@ -197,19 +240,22 @@ def load(path: Path) -> tuple[onnx.ModelProto, OnnxGraph]:
         height=dims[2].dim_value,
     )
     graph.reindex()
-    return model, graph
+    return graph
 
 
 def probe(
-    model: onnx.ModelProto, graph: OnnxGraph, widths: list[int], seed: int
+    model: onnx.ModelProto, graph: OnnxGraph, widths: list[int], seed: int, name: str
 ) -> Probes:
     """すべての中間値を出力にした ONNX を幅ごとに実行し、値を集める。
+
+    ONNX Runtime がモデルを受け付けないか、実行に失敗すれば `OnnxRuntimeError` になる。
 
     Args:
         model: ONNX のモデル。
         graph: 書き換え用のグラフ (Constant を除いたノード)。
         widths: 実行する幅。
         seed: 入力の乱数の種。
+        name: 誤りの文でモデルを指す名前 (ファイルの名前)。
 
     Returns:
         幅 -> {値の名前: 値}。
@@ -223,13 +269,13 @@ def probe(
             if out and out not in names:
                 exposed.graph.output.append(onnx.ValueInfoProto(name=out))
                 names.add(out)
-    sess = ortexec.session(exposed)
+    sess = ortexec.session(exposed, name)
     outputs = [o.name for o in sess.get_outputs()]
     result: Probes = {}
     for w in widths:
         x = golden.lcg_input(seed, [1, graph.channels, graph.height, w])
-        values = sess.run(None, {sess.get_inputs()[0].name: x})
-        result[w] = dict(zip(outputs, (np.asarray(v) for v in values), strict=True))
+        values = ortexec.run_all(sess, x, f"{name} at width {w}")
+        result[w] = dict(zip(outputs, values, strict=True))
         result[w][graph.input_name] = x
     return result
 
