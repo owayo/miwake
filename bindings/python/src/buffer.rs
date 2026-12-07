@@ -15,17 +15,25 @@
 //! sample_type から並びを決める (`raw_source`)。要素は `uint8` / `uint16` / `float32` (このマシンの
 //! バイト順)。そのまま使える並びは画素とチャネルが詰まって並ぶもの (行の間隔は自由) で、負の間隔や
 //! 転置した配列は、コピーして受け取る。
+//!
+//! バッファの取得では、buffer protocol を持たない型の値だけを型の誤りにする。PyO3 は、取れた
+//! バッファに形か間隔が無いと (0 次元のバッファなど) 自分で BufferError にするので、そのときは
+//! 取り直して確かめ ([`with_shapeless`])、画像なら要素の型と次元の数の誤りにし、バイト列なら
+//! コピーして受け取る。エクスポートした側が投げた誤り (解放した memoryview の ValueError など) は
+//! そのまま返す。
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char};
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 
 use miwake::{Image, ImageBuf, Layout, PixelFormat, SampleType};
 use pyo3::buffer::PyUntypedBuffer;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBytes, PyMemoryView};
 
-use crate::convert::basic::{type_checked, type_name};
+use crate::convert::basic::{type_error, type_name};
 use crate::errors;
 use crate::image::PyImage;
 
@@ -63,32 +71,101 @@ pub(crate) enum Bytes {
 }
 
 impl Bytes {
+    /// バイト列 (符号化済みの画像、ICC プロファイル) を借りる。C の順に連続なバッファなら、次元の
+    /// 数によらず (0 次元も) メモリの順のバイト列として読む。buffer protocol を持たない型の値は
+    /// 型の誤りにし、エクスポートした側が投げた誤りはそのまま返す。
     pub(crate) fn borrow(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Bytes> {
-        let buf = type_checked(PyUntypedBuffer::get(v), v, name, "a bytes-like object")?;
+        if !has_buffer_protocol(v) {
+            return Err(type_error(name, "a bytes-like object", v));
+        }
+        let buf = match PyUntypedBuffer::get(v) {
+            Ok(buf) => buf,
+            // PyO3 が断る形のバッファ (0 次元など) は、取り直してコピーする
+            Err(e) => {
+                return with_shapeless(v, |view| copy_view(v, name, view))
+                    .unwrap_or(Err(e))
+                    .map(Bytes::Owned);
+            }
+        };
         if !buf.is_c_contiguous() {
-            return Err(errors::invalid(
-                v.py(),
-                format!("{name} must be a contiguous buffer"),
-            ));
+            return Err(not_contiguous(v.py(), name));
         }
         if immutable(v) {
             return Ok(Bytes::Shared(buf));
         }
-        let mut bytes = vec![0; buf.len_bytes()];
-        if !bytes.is_empty() {
-            with_critical_section(&copy_owner(v)?, || {
-                // SAFETY: the export pins a C-contiguous range of exactly this length.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        buf.buf_ptr().cast::<u8>(),
-                        bytes.as_mut_ptr(),
-                        bytes.len(),
-                    );
-                }
-            });
-        }
+        // SAFETY: C の順に連続なバッファは先頭から len_bytes バイトで、取ったままのあいだ動かない
+        let bytes = unsafe { copy_bytes(v, buf.buf_ptr().cast::<u8>(), buf.len_bytes()) }?;
         Ok(Bytes::Owned(bytes))
     }
+}
+
+/// バイト列の引数が連続でないときの誤り。
+fn not_contiguous(py: Python<'_>, name: &str) -> PyErr {
+    errors::invalid(py, format!("{name} must be a contiguous buffer"))
+}
+
+/// [`with_shapeless`] で取り直したバッファ (PyO3 が断る形のもの) の中身のコピー。C の順に連続で
+/// なければ誤り。
+fn copy_view(v: &Bound<'_, PyAny>, name: &str, view: &ffi::Py_buffer) -> PyResult<Vec<u8>> {
+    // SAFETY: `view` は取ったままの Py_buffer
+    if unsafe { ffi::PyBuffer_IsContiguous(view, b'C' as c_char) } == 0 {
+        return Err(not_contiguous(v.py(), name));
+    }
+    let len = usize::try_from(view.len).unwrap_or(0);
+    // SAFETY: C の順に連続なバッファは buf から len バイトで、手放すまで動かない
+    unsafe { copy_bytes(v, view.buf.cast::<u8>(), len) }
+}
+
+/// 書き換えられる入力の中身 (`ptr` から `len` バイト) をコピーする。free-threaded の Python では、
+/// コピーの間はエクスポートした側を止める ([`copy_owner`])。
+///
+/// # Safety
+///
+/// `ptr` から `len` バイトは、取ったままのバッファの中にあって、コピーの間は確保されたまま。
+unsafe fn copy_bytes(v: &Bound<'_, PyAny>, ptr: *const u8, len: usize) -> PyResult<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    if len > 0 {
+        with_critical_section(&copy_owner(v)?, || {
+            // SAFETY: 呼ぶ側が約束する範囲
+            unsafe { std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), len) }
+        });
+    }
+    Ok(bytes)
+}
+
+/// buffer protocol を持つ型の値か。値は見ず、バッファも取らない。
+fn has_buffer_protocol(v: &Bound<'_, PyAny>) -> bool {
+    // SAFETY: `v` は生きているオブジェクト。型がバッファを渡せるか (bf_getbuffer) を見るだけ
+    unsafe { ffi::PyObject_CheckBuffer(v.as_ptr()) != 0 }
+}
+
+/// PyO3 と同じ要求 (PyBUF_FULL_RO) でバッファを取り直し、PyO3 が断る形 (形か間隔が無い。0 次元の
+/// バッファなど) なら `read` に見せてその結果を返す。どちらでも、すぐに手放す。
+///
+/// [`PyUntypedBuffer::get`] は、取れたバッファに形か間隔が無いと、自分で BufferError
+/// (`shape is null`、`strides is null`) にする。それが断った理由かを確かめるため、断られたとき
+/// だけ呼ぶ。取り直せない (エクスポートした側が投げた) か、形も間隔もある (断った理由がほかに
+/// ある) なら `None` で、呼ぶ側は最初の誤りを返す。
+fn with_shapeless<T>(v: &Bound<'_, PyAny>, read: impl FnOnce(&ffi::Py_buffer) -> T) -> Option<T> {
+    /// 取ったバッファを、動かさずに 1 度だけ手放す (`read` が戻らなかったときも)。
+    struct Release<'a>(&'a mut ffi::Py_buffer);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            // SAFETY: PyObject_GetBuffer で取ったままの Py_buffer で、GIL を持っている
+            unsafe { ffi::PyBuffer_Release(self.0) }
+        }
+    }
+    let mut view = MaybeUninit::<ffi::Py_buffer>::uninit();
+    // SAFETY: `v` は生きているオブジェクトで、`view` は Py_buffer を書く領域
+    if unsafe { ffi::PyObject_GetBuffer(v.as_ptr(), view.as_mut_ptr(), ffi::PyBUF_FULL_RO) } != 0 {
+        // 呼ぶ側は PyO3 が返した最初の誤りを返すので、取り直しの誤りは捨てる
+        drop(PyErr::take(v.py()));
+        return None;
+    }
+    // SAFETY: 取れたので PyObject_GetBuffer が書いた。Py_buffer は自分の中を指すことがある
+    // (shape が len を指すなど) ので、この場所から動かさない
+    let view = Release(unsafe { view.assume_init_mut() });
+    (view.0.shape.is_null() || view.0.strides.is_null()).then(|| read(&*view.0))
 }
 
 impl Deref for Bytes {
@@ -324,40 +401,90 @@ fn sample_type_mismatch(py: Python<'_>, given: SampleType, actual: SampleType, o
     )
 }
 
-/// バッファを取り、suboffsets と要素の型を確かめて、次元の数で並びの読み方を分ける。
-fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source> {
-    let py = data.py();
-    // バッファを渡せない型だけを型の誤りにする (解放した memoryview などは、その誤りのまま)
-    let buf = type_checked(
-        PyUntypedBuffer::get(data),
-        data,
-        name,
-        "a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...)",
-    )?;
-    if buf.suboffsets().is_some() {
+/// 要素の型を確かめる (suboffsets のある間接参照のバッファと、読めない要素の型は誤り)。取れた
+/// バッファにも、PyO3 が断ったバッファにも使う。
+fn element_type(
+    py: Python<'_>,
+    suboffsets: bool,
+    format: &CStr,
+    item_size: usize,
+) -> PyResult<SampleType> {
+    if suboffsets {
         return Err(errors::unsupported(
             py,
             "buffers with suboffsets (indirect arrays) are not supported",
         ));
     }
-    let element = element(buf.format(), buf.item_size()).ok_or_else(|| {
+    element(format, item_size).ok_or_else(|| {
         errors::unsupported(
             py,
             format!(
-                "unsupported element format {:?} of {} bytes (expected uint8 'B', uint16 'H' or \
-                 float32 'f' in the native byte order)",
-                buf.format().to_string_lossy(),
-                buf.item_size()
+                "unsupported element format {:?} of {item_size} bytes (expected uint8 'B', uint16 \
+                 'H' or float32 'f' in the native byte order)",
+                format.to_string_lossy()
             ),
         )
-    })?;
+    })
+}
+
+/// 次元の数の誤り (画像のバッファは 1〜3 次元)。
+fn dimensions_error(py: Python<'_>, n: usize) -> PyErr {
+    errors::invalid(
+        py,
+        format!("a buffer must have 1, 2 or 3 dimensions (got {n})"),
+    )
+}
+
+/// 画像のバッファを取る。buffer protocol を持たない型の値だけを型の誤りにする。PyO3 が断る形の
+/// バッファ (0 次元など) は、取れたバッファと同じ順 (要素の型、次元の数) に確かめた誤りにする。
+/// エクスポートした側が投げた誤り (解放した memoryview の ValueError など) はそのまま返す。
+fn image_buffer(data: &Bound<'_, PyAny>, name: &str) -> PyResult<PyUntypedBuffer> {
+    let py = data.py();
+    if !has_buffer_protocol(data) {
+        return Err(type_error(
+            name,
+            "a buffer (bytes, bytearray, memoryview, numpy.ndarray, ...)",
+            data,
+        ));
+    }
+    PyUntypedBuffer::get(data).map_err(|first| {
+        with_shapeless(data, |view| {
+            let format = if view.format.is_null() {
+                c"B"
+            } else {
+                // SAFETY: format は、手放すまで有効な NUL 終端の文字列
+                unsafe { CStr::from_ptr(view.format) }
+            };
+            let item_size = usize::try_from(view.itemsize).unwrap_or(0);
+            if let Err(e) = element_type(py, !view.suboffsets.is_null(), format, item_size) {
+                return e;
+            }
+            match usize::try_from(view.ndim).unwrap_or(0) {
+                // 1〜3 次元なのに形か間隔を渡さない (buffer protocol に従わない) エクスポートした側
+                1..=3 => {
+                    errors::unsupported(py, "buffers without a shape or strides are not supported")
+                }
+                n => dimensions_error(py, n),
+            }
+        })
+        .unwrap_or(first)
+    })
+}
+
+/// バッファを取り、要素の型を確かめて、次元の数で並びの読み方を分ける。
+fn inspect(data: &Bound<'_, PyAny>, name: &str, spec: &Spec) -> PyResult<Source> {
+    let py = data.py();
+    let buf = image_buffer(data, name)?;
+    let element = element_type(
+        py,
+        buf.suboffsets().is_some(),
+        buf.format(),
+        buf.item_size(),
+    )?;
     match buf.dimensions() {
         1 => raw_source(py, buf, element, spec),
         2 | 3 => array_source(py, buf, element, spec),
-        n => Err(errors::invalid(
-            py,
-            format!("a buffer must have 1, 2 or 3 dimensions (got {n})"),
-        )),
+        n => Err(dimensions_error(py, n)),
     }
 }
 

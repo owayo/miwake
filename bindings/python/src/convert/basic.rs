@@ -93,8 +93,8 @@ pub(crate) fn type_error(name: &str, expected: &str, v: &Bound<'_, PyAny>) -> Py
 }
 
 /// 値の取り出しの結果。取り出しが型を受けなかった誤り (TypeError) だけを
-/// `{name} must be {expected}, not {型}` の TypeError にし、ほかの誤り (`__index__` や
-/// `__fspath__` が投げた例外、解放したバッファなど) はそのまま返す。
+/// `{name} must be {expected}, not {型}` の TypeError にし、ほかの誤り (`__index__`、
+/// `__fspath__`、`__iter__` が投げた例外など) はそのまま返す。
 ///
 /// 取り出しが成功したかどうかで型を決めると、型の合った値の誤りまで TypeError になる。型の
 /// 誤りは、取り出しが投げた TypeError で見分ける。

@@ -193,6 +193,10 @@ Mutable inputs are copied before image processing, matching and decoding.
 - Arrays with negative strides, transposed arrays and other non-packed arrays are copied.
 - A 1-D buffer of raw pixels needs `layout`, `width` and `height`, and takes `stride` (bytes
   from one row to the next) and `sample_type`.
+- Buffers of other numbers of dimensions (0, or 4 and more) raise `InvalidArgumentError`; values
+  without the buffer protocol raise `TypeError`.
+- `decode` and `icc_profile` read the bytes of any C-contiguous buffer in memory order, whatever
+  its number of dimensions (0 included).
 
 ## Pillow
 
