@@ -327,9 +327,10 @@ impl PyHistogram {
     fn py_new(
         py: Python<'_>,
         bins: &Bound<'_, PyAny>,
-        counts: Vec<Vec<u64>>,
+        counts: &Bound<'_, PyAny>,
     ) -> PyResult<PyHistogram> {
         let bins = basic::usize(bins, "bins")?;
+        let counts = basic::u64_lists(counts, "counts")?;
         if counts.iter().any(|c| c.len() != bins) {
             return Err(errors::invalid(
                 py,

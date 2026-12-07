@@ -8,7 +8,7 @@ use miwake::{
     Image, ImageBuf, Layout, MaskMode, MatchOptions, Metric, PixelFormat, SampleType, Threshold,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyString};
+use pyo3::types::PyString;
 
 use crate::image::PyImage;
 use crate::{buffer, convert, errors, run};
@@ -24,22 +24,21 @@ const METHODS: [Metric; 6] = [
 ];
 
 /// `method`: OpenCV の定数 (0〜5) か、指標の名前 (`"zncc"`、`"TM_CCOEFF_NORMED"` など)。
+/// 範囲の外の整数は、どんな大きさでも InvalidArgumentError。
 fn method(v: &Bound<'_, PyAny>) -> PyResult<Metric> {
     let py = v.py();
     if let Ok(s) = v.cast::<PyString>() {
         return Metric::parse(s.to_str()?).map_err(|e| errors::to_py(py, e));
     }
-    if v.is_instance_of::<PyBool>() {
-        return Err(convert::type_error("method", "an int or a str", v));
-    }
-    let i = convert::usize(v, "method")
-        .map_err(|_| convert::type_error("method", "an int or a str", v))?;
-    METHODS.get(i).copied().ok_or_else(|| {
-        errors::invalid(
-            py,
-            format!("method must be one of the TM_* constants, 0 to 5 (got {i})"),
-        )
-    })
+    let n = convert::int(v, "method", "an int or a str")?;
+    n.get::<usize>()?
+        .and_then(|i| METHODS.get(i).copied())
+        .ok_or_else(|| {
+            errors::invalid(
+                py,
+                format!("method must be one of the TM_* constants, 0 to 5 (got {n})"),
+            )
+        })
 }
 
 /// 照合する画像を借りる。1 チャネルか 3 チャネルだけ。
