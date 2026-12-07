@@ -146,6 +146,38 @@ fn the_shared_metadata_json_cases_load_as_listed() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// JSON の数は、最も近い `f64` として読んでから `f32` に丸める。
+///
+/// serde_json は、`float_roundtrip` の feature が無いと、17 桁以上の数を 1 つ隣の `f64` として読む
+/// ことがある。`f32` の丸めの境目のすぐ隣の数では、`f32` の値が変わる。この feature はワークスペースの
+/// 依存の指定で有効にしているので、このクレートだけをビルドしたとき (`cargo test -p miwake-nn`) も、
+/// ほかのクレートと一緒にビルドしたときと同じ値になる。変換器 (Python の `float`) も同じ値に読む。
+#[test]
+fn numbers_next_to_an_f32_midpoint_are_read_from_the_nearest_f64() {
+    // (JSON の数、最も近い f64 を f32 に丸めた値のビット列)。どれも、隣り合う 2 つの f32 の中点の
+    // すぐ隣の f64 を 10 進で書いたもの。feature が無いと、中点そのものとして読まれて、丸めの向きが変わる
+    let cases = [
+        ("3.3585707424208518e-3", 0x3b5c_1b77u32),
+        ("0.0033585707424208518", 0x3b5c_1b77),
+        ("1.9152106833644213e-3", 0x3afb_07cf),
+        ("2.48997530434280677294e-3", 0x3b23_2edb),
+    ];
+    let mut wrong = Vec::new();
+    for (text, bits) in cases {
+        let scale = format!("\"scale\":{text}");
+        let file = replace_once(b"\"scale\":0.007843137718737125", scale.as_bytes());
+        let model = Model::from_bytes(file).unwrap();
+        let read = model.meta().recognition().unwrap().input.normalize.scale;
+        if read.to_bits() != bits {
+            wrong.push(format!(
+                "{text}: read as {:#010x}, not {bits:#010x}",
+                read.to_bits()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_missing_section_is_named() {
     for (key, message) in [

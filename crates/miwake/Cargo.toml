@@ -28,8 +28,9 @@ miwake-ops.workspace = true
 miwake-codec = { workspace = true, optional = true }
 miwake-match = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-# 保存したレシピの値を変えないよう、浮動小数点数はビット単位で往復させる
-serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
+# 保存したレシピの値を変えないよう、浮動小数点数はビット単位で往復させる (serde_json の
+# float_roundtrip。ワークスペースの依存の指定で有効にしている)
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 # 試験で PNG のチャンク (eXIf) を足すときの CRC
