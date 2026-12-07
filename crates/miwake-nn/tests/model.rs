@@ -138,6 +138,25 @@ fn a_broken_graph_is_named() {
 }
 
 #[test]
+fn a_rank_above_8_is_named() {
+    use ErrorKind::Decode;
+    assert_first_errors(&[
+        (
+            "a value",
+            |m| m["values"][1]["shape"] = json!([1, 1, 1, 1, 1, 1, 8, 8, 8]),
+            Decode,
+            "invalid metadata: meta.values[1].shape: rank is above 8",
+        ),
+        (
+            "a tensor",
+            |m| m["tensors"][14]["shape"] = json!([1, 1, 1, 1, 1, 1, 1, 1, 1]),
+            Decode,
+            "invalid metadata: meta.tensors[14].shape: rank is above 8",
+        ),
+    ]);
+}
+
+#[test]
 fn the_converted_model_loads_with_its_metadata() {
     let model = Model::from_bytes(TINY).unwrap();
     let meta = model.meta();
