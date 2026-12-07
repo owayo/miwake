@@ -859,6 +859,16 @@ mod tests {
         };
         assert_eq!(peak(build(false)), None);
         assert_eq!(peak(build(true)), Some(full + 4096));
+
+        // 上限をちょうど 1 つ超える形 (4 × 20145 × 13325 + 13325 = 2^30 + 1)。変換器の試験も
+        // 同じ形で同じ値を確かめる
+        let build = |compact| {
+            let tensors = constants(&[&[13_325]], compact);
+            let add = Op::Binary(Binary::Add);
+            around(&[20_145, 13_325], add, &[v(0), t(0)], tensors)
+        };
+        assert_eq!(peak(build(false)), None);
+        assert_eq!(peak(build(true)), Some(full + 1));
     }
 
     #[test]
