@@ -8,9 +8,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
 import pytest
-from onnx import helper
+from onnx import helper, numpy_helper
 
 import tiny
 from miwake_model_convert import mwk
@@ -280,6 +281,185 @@ def test_the_output_must_be_a_softmax(
 
     model = _variant(tmp_path, to_sigmoid)
     with pytest.raises(ConversionError, match="must end with a softmax"):
+        convert(model, tiny_files[1], tiny.options(), log=_quiet)
+
+
+class _Extra:
+    """試験用のモデルに足すノードと定数。"""
+
+    def __init__(self, model: onnx.ModelProto) -> None:
+        self.graph = model.graph
+        self.nodes: list[onnx.NodeProto] = []
+        self.count = 0
+        shape = next(n for n in model.graph.node if n.op_type == "Shape")
+        #: `Shape` の出力 (`[N, T, 12]`。N は 1、T は幅の半分) と、その入力
+        self.shape, self.seq = shape.output[0], shape.input[0]
+
+    def _name(self) -> str:
+        self.count += 1
+        return f"extra{self.count}"
+
+    def ints(self, *values: int) -> str:
+        """整数の定数を足す。
+
+        Args:
+            *values: 値。
+
+        Returns:
+            定数の名前。
+
+        """
+        name = self._name()
+        array = np.asarray(values, dtype=np.int64)
+        self.graph.initializer.append(numpy_helper.from_array(array, name))
+        return name
+
+    def node(self, op: str, inputs: list[str], **attrs: Any) -> str:
+        """ノードを足す。
+
+        Args:
+            op: 演算。
+            inputs: 入力の名前。
+            **attrs: 属性。
+
+        Returns:
+            出力の名前 (ノードの名前も同じ)。
+
+        """
+        out = self._name()
+        self.nodes.append(helper.make_node(op, inputs, [out], name=out, **attrs))
+        return out
+
+    def dim(self, index: int) -> str:
+        """`Shape` の出力の 1 要素を、長さ 1 の配列で取り出す。
+
+        Args:
+            index: 要素の番号。
+
+        Returns:
+            取り出した値の名前。
+
+        """
+        bounds = [self.ints(index), self.ints(index + 1), self.ints(0)]
+        return self.node("Slice", [self.shape, *bounds])
+
+    def one_from_the_data(self) -> str:
+        """データから計算した、長さ 1 の配列 `[1]` を作る (形からは決まらない)。
+
+        Returns:
+            値の名前。
+
+        """
+        top = self.node("ReduceMax", [self.seq], keepdims=0)
+        floor = self.node(
+            "Constant", [], value=numpy_helper.from_array(np.float32(-1e30))
+        )
+        above = self.node("Greater", [top, floor])
+        one = self.node("Cast", [above], to=onnx.TensorProto.INT64)
+        return self.node("Unsqueeze", [one], axes=[0])
+
+
+def _sliced(directory: Path, inputs: Any) -> Path:
+    """`seq` を最後の Add が読む前に Slice に通した ONNX を書く。
+
+    Slice のノードの名前は `probe`。端は `[0, 2**40)` で、axes と steps は
+    `inputs` が決める。
+
+    Args:
+        directory: 書く場所。
+        inputs: `_Extra` を受けて、Slice の axes と steps の入力の名前を返す関数。
+
+    Returns:
+        ONNX のファイル。
+
+    """
+    model = tiny.build()
+    extra = _Extra(model)
+    axes, steps = inputs(extra)
+    bounds = [extra.ints(0), extra.ints(2**40)]
+    probe = helper.make_node(
+        "Slice", [extra.seq, *bounds, axes, steps], ["sliced"], name="probe"
+    )
+    nodes = list(model.graph.node)
+    add = [n for n in nodes if n.op_type == "Add" and extra.seq in n.input][-1]
+    add.input[list(add.input).index(extra.seq)] = "sliced"
+    at = nodes.index(add)
+    nodes[at:at] = [*extra.nodes, probe]
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    onnx.checker.check_model(model)
+    path = directory / "sliced.onnx"
+    onnx.save(model, str(path))
+    return path
+
+
+def test_slice_axes_and_steps_can_come_from_the_shape(
+    tiny_files: tuple[Path, Path], tiny_f16: tuple[Result, Path], tmp_path: Path
+) -> None:
+    """Slice の axes と steps は、形から決まって幅で変わらない値なら読む。
+
+    Args:
+        tiny_files: ONNX と文字表。
+        tiny_f16: 元のモデルの変換の結果。
+        tmp_path: 一時ディレクトリ。
+
+    """
+    # N は 1 なので、axes は [1] (軸 1 の全範囲)、steps は [1]。モデルの出力は変わらない
+    model = _sliced(tmp_path, lambda extra: (extra.dim(0), extra.dim(0)))
+    result = convert(model, tiny_files[1], tiny.options(), log=_quiet)
+    meta = mwk.unpack(result.data).meta
+    [probe] = [n for n in meta["nodes"] if n["name"] == "probe"]
+    assert probe["op"] == "slice"
+    half_width = {"sym": 0, "mul": 1, "add": 0, "div": 2}
+    assert probe["params"] == {"axis": 1, "start": 0, "end": half_width, "step": 1}
+    assert meta["golden"] == mwk.unpack(tiny_f16[0].data).meta["golden"]
+
+
+@pytest.mark.parametrize(
+    ("inputs", "message"),
+    [
+        # T (幅の半分) を 16 で割った値は、幅によって 0・1・2 になる (どれも正しい軸)
+        pytest.param(
+            lambda extra: (
+                extra.node("Div", [extra.dim(1), extra.ints(16)]),
+                extra.ints(1),
+            ),
+            "probe: the slice axes depend on W",
+            id="axes-vary-with-the-width",
+        ),
+        pytest.param(
+            lambda extra: (extra.ints(1), extra.dim(1)),
+            "probe: the slice steps depend on W",
+            id="steps-vary-with-the-width",
+        ),
+        pytest.param(
+            lambda extra: (extra.one_from_the_data(), extra.ints(1)),
+            "probe: the slice axes depend on the data",
+            id="axes-from-the-data",
+        ),
+        pytest.param(
+            lambda extra: (extra.ints(1), extra.one_from_the_data()),
+            "probe: the slice steps depend on the data",
+            id="steps-from-the-data",
+        ),
+    ],
+)
+def test_slice_axes_and_steps_must_not_change_with_the_input(
+    tiny_files: tuple[Path, Path], tmp_path: Path, inputs: Any, message: str
+) -> None:
+    """Slice の axes と steps が幅やデータで変わるなら、対応しない形として止まる。
+
+    どのモデルも ONNX としては正しく、ONNX Runtime ではすべての幅で動く。
+
+    Args:
+        tiny_files: ONNX と文字表。
+        tmp_path: 一時ディレクトリ。
+        inputs: Slice の axes と steps の入力を作る関数。
+        message: エラーの文。
+
+    """
+    model = _sliced(tmp_path, inputs)
+    with pytest.raises(ConversionError, match=message):
         convert(model, tiny_files[1], tiny.options(), log=_quiet)
 
 

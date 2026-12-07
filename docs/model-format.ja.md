@@ -362,7 +362,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 | `Softmax` | `softmax` | opset 13 より前は最後の軸だけ |
 | `Reshape`、`Squeeze`、`Unsqueeze` | `reshape` | 目標の形がデータによらないこと |
 | `Transpose`、`Concat` | `transpose`、`concat` | |
-| `Slice` | `slice` | opset 10 以降、軸 1 つ、正の step、端は定数か形から決まる値 |
+| `Slice` | `slice` | opset 10 以降、軸 1 つ、正の step、端は定数か形から決まる値。軸と step は、定数か、形から決まってどの幅でも同じ値 |
 | `Add`、`Mul`、`Sigmoid` | `add`、`mul`、`sigmoid` | |
 | `BatchNormalization`、`Relu` | 畳み込みに取り込む | `Conv` の直後だけ |
 
