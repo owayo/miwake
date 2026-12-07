@@ -152,7 +152,9 @@ for line in page.lines:
 ```
 
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
-keeps those characters and the CTC blank. It skips automatic spacing and dictionary corrections.
+keeps those characters and the CTC blank. It skips automatic spacing, the small-kana correction
+and dictionary corrections. Character widths are still normalized (narrow Latin letters, digits
+and punctuation, full-width katakana).
 
 ## Pipelines
 
