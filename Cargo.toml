@@ -29,20 +29,20 @@ default-members = [
 ]
 
 [workspace.package]
-version = "26.12.103"
+version = "26.12.104"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/owayo/miwake"
 
 [workspace.dependencies]
-miwake-core = { path = "crates/miwake-core", version = "26.12.103" }
-miwake-ops = { path = "crates/miwake-ops", version = "26.12.103" }
-miwake-codec = { path = "crates/miwake-codec", version = "26.12.103" }
-miwake-match = { path = "crates/miwake-match", version = "26.12.103" }
-miwake-nn = { path = "crates/miwake-nn", version = "26.12.103" }
-miwake-ocr = { path = "crates/miwake-ocr", version = "26.12.103" }
-miwake = { path = "crates/miwake", version = "26.12.103" }
+miwake-core = { path = "crates/miwake-core", version = "26.12.104" }
+miwake-ops = { path = "crates/miwake-ops", version = "26.12.104" }
+miwake-codec = { path = "crates/miwake-codec", version = "26.12.104" }
+miwake-match = { path = "crates/miwake-match", version = "26.12.104" }
+miwake-nn = { path = "crates/miwake-nn", version = "26.12.104" }
+miwake-ocr = { path = "crates/miwake-ocr", version = "26.12.104" }
+miwake = { path = "crates/miwake", version = "26.12.104" }
 
 bytemuck = "1.25.2"
 clap = { version = "4.6.10", features = ["derive"] }
