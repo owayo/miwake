@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -25,6 +27,15 @@ FORMAT_MINOR = 0
 
 #: dtype の名前と numpy の型 (little-endian)。
 DTYPES = {"f16": np.dtype("<f2"), "f32": np.dtype("<f4")}
+
+#: メタデータの JSON の入れ子 (配列とオブジェクト) の深さの上限。この段の数の入れ子は
+#: 読み手 (serde_json の既定) が拒む。
+_MAX_JSON_DEPTH = 128
+#: 読み手が JSON の整数を整数のまま読む範囲 (i64 の最小から u64 の最大まで)。
+_I64_MIN = -(1 << 63)
+_U64_MAX = (1 << 64) - 1
+#: 対にならないサロゲート (Python の json は文字列に残す。読み手は拒む)。
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class FormatError(ValueError):
@@ -94,9 +105,33 @@ _FIELDS = {
 
 
 def _json(value: Any) -> bytes:
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
+    """メタデータの値を JSON の UTF-8 のバイト列にする。
+
+    読み手が読めない JSON (NaN・無限大、対にならないサロゲート、f64 に入らない数、
+    深すぎる入れ子) は書かない。書いたものを読み手と同じ規則で読み直して確かめる。
+
+    Args:
+        value: メタデータの値。
+
+    Returns:
+        JSON のバイト列。
+
+    Raises:
+        FormatError: 読み手が読めない JSON になる。
+
+    """
+    try:
+        data = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (ValueError, RecursionError) as e:
+        # NaN・無限大 (JSON にない) と、UTF-8 にできないサロゲート
+        raise FormatError(f"the metadata cannot be written as JSON: {e}") from None
+    try:
+        _decode_json(data)
+    except FormatError as e:
+        raise FormatError(f"the metadata would not be readable: {e}") from None
+    return data
 
 
 def pack(meta: dict[str, Any], payload: bytes) -> bytes:
@@ -121,6 +156,23 @@ def pack(meta: dict[str, Any], payload: bytes) -> bytes:
     if "tensors" not in meta:
         raise FormatError("missing tensor directory")
     sections.append((_WEIGHTS, payload))
+    return pack_sections(sections)
+
+
+def pack_sections(sections: list[tuple[int, bytes]]) -> bytes:
+    """セクションを並びの順に 64 バイト境界で詰め、ヘッダとセクション表を付ける。
+
+    ヘッダ、セクション表と各セクションの CRC を計算する。セクションの中身は確かめない
+    (`pack` が正準の中身を作る。試験は、保存されたバイト列を書き換えて組み直すのに
+    使う)。
+
+    Args:
+        sections: セクションの種類と中身。重みのセクションは最後に置く。
+
+    Returns:
+        ファイルのバイト列。
+
+    """
     directory = bytearray()
     offset = HEADER_LEN + _SECTION.size * len(sections)
     chunks = []
@@ -263,6 +315,97 @@ def _no_constants(name: str) -> Any:
     raise FormatError(f"{name} is not valid JSON")
 
 
+def _number_out_of_range(text: str) -> str:
+    """F64 に入らない数の誤りの文を作る (長い数は先頭だけを文に入れる)。
+
+    Args:
+        text: JSON の数。
+
+    Returns:
+        誤りの文。
+
+    """
+    shown = text if len(text) <= 32 else f"{text[:24]}... ({len(text)} characters)"
+    return f"invalid metadata: number out of range: {shown}"
+
+
+def _json_float(text: str) -> float:
+    """JSON の小数か指数のある数を、読み手と同じく f64 として読む。
+
+    Args:
+        text: JSON の数。
+
+    Returns:
+        最も近い f64 (小さすぎる数は 0)。
+
+    Raises:
+        FormatError: f64 に入らない (無限大になる)。
+
+    """
+    value = float(text)
+    if math.isinf(value):
+        raise FormatError(_number_out_of_range(text))
+    return value
+
+
+def _json_int(text: str) -> int | float:
+    """JSON の整数を、読み手 (serde_json) と同じく 64 bit の整数か f64 として読む。
+
+    u64 か i64 に入る整数は整数のまま、`-0` と、入らない整数は f64 にする (整数の
+    欄では、メタデータの検査が拒む)。
+
+    Args:
+        text: JSON の整数。
+
+    Returns:
+        整数か f64。
+
+    """
+    if text == "-0":
+        return -0.0
+    # 20 文字を超える整数は 64 bit に入らない (int にすると桁の上限にもかかりうる)
+    if len(text) <= 20:
+        value = int(text)
+        if _I64_MIN <= value <= _U64_MAX:
+            return value
+    return _json_float(text)
+
+
+def _check_json_values(value: Any) -> None:
+    """読み手が JSON として読めない値を拒む。
+
+    入れ子 (配列とオブジェクト) は `_MAX_JSON_DEPTH` 段未満で、文字列 (キーを含む) に
+    対にならないサロゲートを含まないこと。どちらも読み手の serde_json の既定の規則。
+
+    Args:
+        value: 読んだ JSON の値。
+
+    Raises:
+        FormatError: 入れ子が深すぎるか、対にならないサロゲートがある。
+
+    """
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, str):
+            strings = [item]
+        elif isinstance(item, list | dict):
+            if depth >= _MAX_JSON_DEPTH:
+                raise FormatError("invalid metadata: recursion limit exceeded")
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+            strings = list(item) if isinstance(item, dict) else []
+        else:
+            continue
+        for s in strings:
+            found = _SURROGATE.search(s)
+            if found:
+                raise FormatError(
+                    f"invalid metadata: lone surrogate \\u{ord(found.group()):04x} "
+                    "in a string"
+                )
+
+
 def unpack(data: bytes) -> Container:
     """ファイルを検証し、meta と payload を取り出す。
 
@@ -289,14 +432,37 @@ def unpack(data: bytes) -> Container:
 
 
 def _decode_json(meta_bytes: bytes) -> Any:
+    """メタデータの JSON を、読み手 (serde_json の既定) と同じ規則で読む。
+
+    UTF-8 で、重複したキー、NaN・Infinity、f64 に入らない数、対にならないサロゲート、
+    `_MAX_JSON_DEPTH` 段以上の入れ子を拒む。数は、u64 か i64 に入る整数は整数、ほかは
+    f64 として読む (`-0` も f64)。
+
+    Args:
+        meta_bytes: JSON のバイト列。
+
+    Returns:
+        読んだ値。
+
+    Raises:
+        FormatError: 読み手が JSON として読めない。
+
+    """
     try:
-        return json.loads(
+        value = json.loads(
             meta_bytes.decode("utf-8"),
             object_pairs_hook=_no_duplicates,
             parse_constant=_no_constants,
+            parse_int=_json_int,
+            parse_float=_json_float,
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise FormatError(f"invalid metadata: {e}") from None
+    except RecursionError:
+        # Python の json が読めないほど深い入れ子 (読み手の上限よりずっと深い)
+        raise FormatError("invalid metadata: recursion limit exceeded") from None
+    _check_json_values(value)
+    return value
 
 
 # ---- テンソル

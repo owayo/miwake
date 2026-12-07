@@ -44,6 +44,8 @@ GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other 
 
 The metadata is a JSON object. These rules apply everywhere:
 
+- Each JSON section is UTF-8 without a byte order mark and follows RFC 8259 strictly (no comments, trailing commas or unescaped control characters), nested at most 127 levels deep.
+- A number is read as an integer when it is an integer from -2^63 to 2^64 - 1, and as an `f64` otherwise. `-0` is the `f64` -0.0, so it is not an integer. A number beyond the `f64` range and a `\u` escape of an unpaired surrogate make the file invalid, even under a key that is ignored.
 - Duplicate keys are rejected at every depth. Keys are compared after unescaping.
 - Every key in this document is required unless it is marked optional. There are no default values.
 - Unknown keys are ignored at the top level and anywhere inside `provenance`, which only carries information. Anywhere else, an unknown key is `UnsupportedFormat`, so that an old reader does not skip something that changes the meaning. Unknown names (kinds, data types, operations, activations, color conversions, resize rules, output values) are `UnsupportedFormat` too.
@@ -333,7 +335,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` writes the file. `verify` and `inspect` first check the file with the same rules as the Rust reader: the container, the keys, types and values of the [metadata](#metadata), and the graph at every accepted width. A file that breaks a rule stops with an error that names the item, such as `invalid metadata: meta: the key "golden" is required`. Then `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary. `inspect --json` prints the metadata as stored, without these checks, so that metadata with missing or invalid items can still be examined; only the container (header, sections, checksums and JSON) has to be valid. The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
+`convert` writes the file. `verify` and `inspect` first check the file with the same rules as the Rust reader: the container, the keys, types and values of the [metadata](#metadata), and the graph at every accepted width. A file that breaks a rule stops with an error that names the item, such as `invalid metadata: meta: the key "golden" is required`. Then `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary. `inspect --json` prints the metadata as stored, without these checks, so that metadata with missing or invalid items can still be examined. Only the container has to be valid: the header, the sections and their checksums, and JSON that the reader can parse (see [Metadata](#metadata)). Numbers are shown as the reader reads them, so `-0` appears as `-0.0`. The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
 
 The options of `convert`:
 
@@ -388,7 +390,7 @@ mise exec -- uv run pytest
 
 The Rust tests read `crates/miwake-nn/tests/data/tiny.mwk`, which the converter tests make from a small ONNX model built in `tests/tiny.py`. After changing the converter or the format, update it with `MIWAKE_UPDATE_FIXTURE=1 mise exec -- uv run pytest tests/test_fixture.py`.
 
-The Rust tests and the converter tests both read `crates/miwake-nn/tests/data/metadata-cases.json`. Each row is a change to the metadata of `tiny.mwk` (JSON Patch `add`, `remove` and `replace`) and whether the file is accepted, so both readers accept the same files. When a rule changes, add rows there.
+The Rust tests and the converter tests both read `crates/miwake-nn/tests/data/metadata-cases.json`. Each row is a change to the metadata of `tiny.mwk` (JSON Patch `add`, `remove` and `replace`) and whether the file is accepted, so both readers accept the same files. When a rule changes, add rows there. `metadata-json-cases.json` next to it does the same for the JSON text as stored, for what a change of values cannot express (number syntax, escapes, invalid UTF-8): each row replaces a string that occurs exactly once in the stored JSON sections.
 
 To check a converted model with the Rust reader:
 

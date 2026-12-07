@@ -31,6 +31,8 @@
 
 メタデータは JSON のオブジェクト。どこでも次の規則に従う。
 
+- JSON の各セクションは BOM のない UTF-8 で、RFC 8259 のとおりに書く (コメント、末尾のカンマ、エスケープしない制御文字は書けない)。入れ子は 127 段まで。
+- 数は、-2^63 〜 2^64 - 1 の整数なら整数として、それ以外は `f64` として読む。`-0` は `f64` の -0.0 なので、整数ではない。`f64` の範囲を出る数と、対にならないサロゲートの `\u` エスケープは、無視するキーの中にあってもファイルの誤りになる。
 - 重複したキーは、どの階層でも拒む。キーはエスケープを解いてから比べる。
 - この文書のキーは、省略可と書いたもの以外すべて必須。既定値はない。
 - 知らないキーは、最上位と `provenance` の中 (情報だけの節) では無視する。それ以外の場所では `UnsupportedFormat` にして、意味を変えるキーを古い読み手が読み飛ばさないようにする。知らない名前 (種類、型、演算、活性化、色の変換、縮尺の規則、出力の値) も `UnsupportedFormat`。
@@ -320,7 +322,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナ (ヘッダー、セクション、CRC、JSON) が正しければ調べられる。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
+`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナが正しければ調べられる。コンテナが正しいとは、ヘッダー、セクションと CRC が正しく、読み手が読める JSON であること ([メタデータ](#メタデータ) を参照)。数は読み手と同じ値で表示する (`-0` は `-0.0`)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
 
 `convert` のオプション:
 
@@ -375,7 +377,7 @@ mise exec -- uv run pytest
 
 Rust の試験は `crates/miwake-nn/tests/data/tiny.mwk` を読む。これは、`tests/tiny.py` で組み立てた小さな ONNX のモデルから、変換器の試験が作る。変換器や形式を変えたら、`MIWAKE_UPDATE_FIXTURE=1 mise exec -- uv run pytest tests/test_fixture.py` で作り直す。
 
-Rust の試験と変換器の試験は、どちらも `crates/miwake-nn/tests/data/metadata-cases.json` を読む。各行は `tiny.mwk` のメタデータに当てる変更 (JSON Patch の `add`・`remove`・`replace`) と、そのファイルを受け付けるかどうか。これで 2 つの読み手が同じファイルを受け付けることを確かめる。規則を変えたら、ここに行を足す。
+Rust の試験と変換器の試験は、どちらも `crates/miwake-nn/tests/data/metadata-cases.json` を読む。各行は `tiny.mwk` のメタデータに当てる変更 (JSON Patch の `add`・`remove`・`replace`) と、そのファイルを受け付けるかどうか。これで 2 つの読み手が同じファイルを受け付けることを確かめる。規則を変えたら、ここに行を足す。隣の `metadata-json-cases.json` は、値の変更では表せないもの (数の書き方、エスケープ、UTF-8 として読めないバイト列) を、保存されている JSON の文字列で同じように確かめる。各行は、保存されている JSON のセクションでちょうど 1 か所に当たる文字列の置き換え。
 
 変換したモデルを Rust の読み手で確かめる:
 
