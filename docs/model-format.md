@@ -45,7 +45,7 @@ GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other 
 The metadata is a JSON object. These rules apply everywhere:
 
 - Each JSON section is UTF-8 without a byte order mark and follows RFC 8259 strictly (no comments, trailing commas or unescaped control characters), nested at most 127 levels deep.
-- A number is read as an integer when it is an integer from -2^63 to 2^64 - 1, and as an `f64` otherwise. `-0` is the `f64` -0.0, so it is not an integer. A number beyond the `f64` range and a `\u` escape of an unpaired surrogate make the file invalid, even under a key that is ignored.
+- A number is read as an integer when it is an integer from -2^63 to 2^64 - 1, and otherwise as the `f64` nearest to the decimal that is written (an `f32` item is that `f64` rounded to the nearest `f32`). `-0` is the `f64` -0.0, so it is not an integer. A number beyond the `f64` range and a `\u` escape of an unpaired surrogate make the file invalid, even under a key that is ignored.
 - Duplicate keys are rejected at every depth. Keys are compared after unescaping.
 - Every key in this document is required unless it is marked optional. There are no default values.
 - Unknown keys are ignored at the top level and anywhere inside `provenance`, which only carries information. Anywhere else, an unknown key is `UnsupportedFormat`, so that an old reader does not skip something that changes the meaning. Unknown names (kinds, data types, operations, activations, color conversions, resize rules, output values) are `UnsupportedFormat` too.
