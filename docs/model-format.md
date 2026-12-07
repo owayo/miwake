@@ -333,7 +333,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` writes the file, `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary (`--json` prints the whole metadata). The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
+`convert` writes the file. `verify` and `inspect` first check the file with the same rules as the Rust reader: the container, the keys, types and values of the [metadata](#metadata), and the graph at every accepted width. A file that breaks a rule stops with an error that names the item, such as `invalid metadata: meta: the key "golden" is required`. Then `verify` checks the golden records with ONNX Runtime (and, with `--onnx` and `--charset`, that the file comes from those files and that the original model gives the same argmax), and `inspect` prints a summary. `inspect --json` prints the metadata as stored, without these checks, so that metadata with missing or invalid items can still be examined; only the container (header, sections, checksums and JSON) has to be valid. The exit status is 0 on success, 1 when a verification fails, and 2 on an error.
 
 The options of `convert`:
 
@@ -362,7 +362,7 @@ The options of `convert`:
 7. Maps the remaining operators (table below) and fits the shape of every value to dimensions.
 8. Checks the graph at every accepted width with the same rules as the reader, requires a softmax over the last axis that gives `[1, T, K]`, and builds the class table, which must have `K` entries.
 9. Records the golden outputs: for each golden width, ONNX Runtime runs an ONNX graph rebuilt from the converted graph and its stored weights (opset 17, `CPUExecutionProvider`, graph optimizations disabled, one thread). The original ONNX model runs on the same input, and every frame must keep its argmax.
-10. Writes the file, reads it back, and checks that the tensors are unchanged.
+10. Writes the file, reads it back with the same checks as `verify`, and checks that the tensors are unchanged.
 
 The converter stops with an error rather than guess. The same model, charset and options give the same file, byte for byte; the file has no time stamps or local paths.
 
@@ -387,6 +387,8 @@ mise exec -- uv run pytest
 ```
 
 The Rust tests read `crates/miwake-nn/tests/data/tiny.mwk`, which the converter tests make from a small ONNX model built in `tests/tiny.py`. After changing the converter or the format, update it with `MIWAKE_UPDATE_FIXTURE=1 mise exec -- uv run pytest tests/test_fixture.py`.
+
+The Rust tests and the converter tests both read `crates/miwake-nn/tests/data/metadata-cases.json`. Each row is a change to the metadata of `tiny.mwk` (JSON Patch `add`, `remove` and `replace`) and whether the file is accepted, so both readers accept the same files. When a rule changes, add rows there.
 
 To check a converted model with the Rust reader:
 

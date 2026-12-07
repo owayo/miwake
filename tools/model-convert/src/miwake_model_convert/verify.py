@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 
-from miwake_model_convert import golden, mwk, ortexec
+from miwake_model_convert import golden, mwk, ortexec, schema
 from miwake_model_convert.charset import read_charset
 from miwake_model_convert.golden import Tolerance
 
@@ -22,7 +22,8 @@ def verify(
 ) -> bool:
     """ファイルを検証する。
 
-    - 物理形式と、すべての幅でのグラフの形
+    - 物理形式と meta、すべての幅でのグラフの形 (Rust の読み手と同じ規則。
+      `schema.read_model`)
     - golden: 記録した種と幅の入力で、ファイルのグラフと重みを ONNX Runtime で実行し、
       記録と照らす (Rust の `Model::verify_golden` と同じ規則)
     - `onnx_path` があれば、元の ONNX とハッシュが一致し、argmax が変わらないこと
@@ -38,11 +39,9 @@ def verify(
         すべて一致すれば True。
 
     """
-    container = mwk.unpack(path.read_bytes())
-    meta = container.meta
-    graph = mwk.read_graph(container)
-    graph.validate()
-    log(f"{path.name}: format {container.major}.{container.minor}, kind {meta['kind']}")
+    model = schema.read_model(mwk.unpack(path.read_bytes()))
+    meta, graph = model.meta, model.graph
+    log(f"{path.name}: format {model.major}.{model.minor}, kind {meta['kind']}")
     tol = Tolerance(**meta["golden"]["tolerance"])
     provenance = meta["provenance"]
     ok = True

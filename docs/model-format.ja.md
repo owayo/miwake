@@ -320,7 +320,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` はファイルを書く。`verify` は golden を ONNX Runtime で照らす (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)。`inspect` は概要を表示する (`--json` でメタデータ全体)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
+`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナ (ヘッダー、セクション、CRC、JSON) が正しければ調べられる。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。
 
 `convert` のオプション:
 
@@ -349,7 +349,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 7. 残った演算を置き換え (下の表)、すべての値の形を次元に当てはめる。
 8. 受け付けるすべての幅で、読み手と同じ規則でグラフを確かめる。最後の軸の softmax で `[1, T, K]` を出すことを求め、`K` 個のクラスの表を作る。
 9. golden を記録する。golden の幅ごとに、変換したグラフと保存した重みから組み立て直した ONNX のグラフを ONNX Runtime で動かす (opset 17、`CPUExecutionProvider`、グラフの最適化なし、1 スレッド)。同じ入力で元の ONNX のモデルも動かし、どのフレームも argmax が変わらないことを確かめる。
-10. ファイルを書き、読み直して、テンソルが変わらないことを確かめる。
+10. ファイルを書き、`verify` と同じ検査を通して読み直し、テンソルが変わらないことを確かめる。
 
 変換器は、推測で通さずにエラーで止まる。同じモデル、文字表、オプションからは、バイト単位で同じファイルができる。ファイルには時刻もローカルのパスも入らない。
 
@@ -374,6 +374,8 @@ mise exec -- uv run pytest
 ```
 
 Rust の試験は `crates/miwake-nn/tests/data/tiny.mwk` を読む。これは、`tests/tiny.py` で組み立てた小さな ONNX のモデルから、変換器の試験が作る。変換器や形式を変えたら、`MIWAKE_UPDATE_FIXTURE=1 mise exec -- uv run pytest tests/test_fixture.py` で作り直す。
+
+Rust の試験と変換器の試験は、どちらも `crates/miwake-nn/tests/data/metadata-cases.json` を読む。各行は `tiny.mwk` のメタデータに当てる変更 (JSON Patch の `add`・`remove`・`replace`) と、そのファイルを受け付けるかどうか。これで 2 つの読み手が同じファイルを受け付けることを確かめる。規則を変えたら、ここに行を足す。
 
 変換したモデルを Rust の読み手で確かめる:
 
