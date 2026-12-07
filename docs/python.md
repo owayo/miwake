@@ -133,7 +133,9 @@ For a Pillow image, import `color_run_length` from `miwake.pil` and call
 | `mw.Matcher(templates, metric="auto", tolerance=0.0)` | Several templates searched together (`find`, `find_all`) |
 
 A `Match` has `x`, `y`, `width`, `height`, `score`, `rect`, `center`, `template` (the name of
-the template, or its index when it has no name) and `index`. `Matcher.find` and
+the template, or its index when it has no name) and `index`. To make a `Match` yourself, give
+`template` as a name or a number; a number is the index too, so an `index` given with it must be
+the same (`InvalidArgumentError` otherwise). `Matcher.find` and
 `Matcher.find_all` also take a NumPy array (or any buffer) as the input image; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
 
 Use `hit.center_pixel` for integer click coordinates. It gives
