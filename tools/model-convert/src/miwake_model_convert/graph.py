@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,35 @@ PACK_WIDTH = 16
 
 class GraphError(ValueError):
     """グラフが規則に合わない。"""
+
+
+def quote(text: str) -> str:
+    """名前を二重引用符で囲む (Rust の `{:?}` と同じ表し方)。
+
+    Args:
+        text: 名前。
+
+    Returns:
+        JSON の文字列の表し方。
+
+    """
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _is_index(n: object, count: int) -> bool:
+    """`n` が長さ `count` の表の番号かどうかを返す。
+
+    負の番号 (Python では末尾からの参照) と真偽値は、番号として扱わない。
+
+    Args:
+        n: 番号。
+        count: 表の長さ。
+
+    Returns:
+        `0 <= n < count` の整数なら True。
+
+    """
+    return isinstance(n, int) and not isinstance(n, bool) and 0 <= n < count
 
 
 @dataclass(frozen=True)
@@ -324,7 +354,7 @@ class Graph:
             live = math.prod(declared[self.input])
             peak = live
             for i, node in enumerate(self.nodes):
-                label = f"node {i} ({node.op} {node.name!r})"
+                label = _node_label(i, node)
                 try:
                     shape, scratch = infer(self, node, declared, symbols)
                 except GraphError as e:
@@ -350,55 +380,115 @@ class Graph:
                 )
 
     def _check_references(self) -> None:
-        written = [False] * len(self.values)
-        read = [False] * len(self.values)
-        tensor_read = [False] * len(self.tensors)
+        """参照先、単一代入、生成の順、使われない値とテンソルを確かめる。
+
+        番号は、添字に使う前に範囲を確かめる (負の番号を末尾からの参照として
+        読まない)。順と文は Rust の読み手 (graph.rs の check_references) と同じ。
+
+        Raises:
+            GraphError: 規則に合わない。
+
+        """
+        nvalues = len(self.values)
+        ntensors = len(self.tensors)
+        if not _is_index(self.input, nvalues):
+            raise GraphError(f"graph input refers to unknown value {self.input}")
+        if not _is_index(self.output, nvalues):
+            raise GraphError(f"graph output refers to unknown value {self.output}")
+        written = [False] * nvalues
+        read = [False] * nvalues
+        tensor_read = [False] * ntensors
         written[self.input] = True
         for i, node in enumerate(self.nodes):
-            rule = _RULES[node.op]
-            lo, hi = rule.arity
-            if not lo <= len(node.inputs) <= hi:
-                raise GraphError(f"node {i} ({node.op}) has {len(node.inputs)} inputs")
+            at = _node_label(i, node)
+            try:
+                rule = _rule_for(node)
+            except GraphError as e:
+                raise GraphError(f"{at}: {e}") from None
             for slot, (kind, idx) in enumerate(node.inputs):
                 if kind == "value":
+                    if not _is_index(idx, nvalues):
+                        raise GraphError(
+                            f"{at}: input {slot} refers to unknown value {idx}"
+                        )
                     if not written[idx]:
                         raise GraphError(
-                            f"node {i} reads value {idx} before it is produced"
+                            f"{at}: input {slot} reads value {idx} before it is "
+                            "produced (nodes must be in topological order)"
                         )
                     read[idx] = True
-                else:
+                elif kind == "tensor":
+                    if not _is_index(idx, ntensors):
+                        raise GraphError(
+                            f"{at}: input {slot} refers to unknown tensor {idx}"
+                        )
                     tensor_read[idx] = True
-                    continue
-                if slot in rule.constant_slots:
+                else:
                     raise GraphError(
-                        f"node {i}: input {slot} of {node.op} must be a tensor"
+                        f"{at}: input {slot} is neither a value nor a tensor"
                     )
+            for slot in rule.constant_slots:
+                if slot < len(node.inputs) and node.inputs[slot][0] == "value":
+                    raise GraphError(
+                        f"{at}: input {slot} of {node.op} must be a tensor"
+                    )
+            if not _is_index(node.output, nvalues):
+                raise GraphError(f"{at}: output refers to unknown value {node.output}")
             if written[node.output]:
-                raise GraphError(f"node {i} writes value {node.output} twice")
+                raise GraphError(
+                    f"{at}: value {node.output} is written twice "
+                    "(values are single-assignment)"
+                )
             written[node.output] = True
         if self.output == self.input:
-            raise GraphError("the graph output is the graph input")
-        for v in range(len(self.values)):
+            raise GraphError("graph output is the graph input")
+        for v in range(nvalues):
             if not written[v]:
                 raise GraphError(f"value {v} is never produced")
             if not read[v] and v != self.output:
-                raise GraphError(f"value {v} ({self.values[v].name!r}) is never used")
+                raise GraphError(f"value {v} is never used")
         if not all(tensor_read):
             raise GraphError(f"tensor {tensor_read.index(False)} is never used")
 
     def _check_symbols(self) -> None:
-        combos = check_symbols(self.symbols)
-        # 入力の次元は定数か記号そのもの (実行時に入力の形から記号の値を決めるため)
+        """記号と、それを決めるグラフの入力の次元を確かめる。
+
+        順と文は Rust の読み手 (graph.rs の check_shapes) と同じ。入力の次元は定数か
+        記号そのもので (実行時に入力の形から記号の値を決めるため)、どの記号も入力に
+        現れる。記号の値の組の数と、形の推論の量には上限がある。
+
+        Raises:
+            GraphError: 規則に合わない。
+
+        """
+        nsymbols = len(self.symbols)
+        for v, value in enumerate(self.values):
+            for d in value.dims:
+                if not d.is_const() and not _is_index(d.sym, nsymbols):
+                    raise GraphError(
+                        f"value {v} ({value.name}) refers to unknown symbol {d.sym}"
+                    )
         bound = set()
         for d in self.values[self.input].dims:
             if not d.is_const():
                 if (d.mul, d.add, d.div) != (1, 0, 1):
-                    raise GraphError("graph input dimensions must be plain symbols")
+                    raise GraphError(
+                        "graph input dimensions must be constants or plain symbols"
+                    )
                 bound.add(d.sym)
-        if bound != set(range(len(self.symbols))):
-            raise GraphError("every symbol must appear in the graph input")
-        if combos * (len(self.nodes) + len(self.values)) > MAX_SHAPE_CHECKS:
-            raise GraphError("checking the shapes would take too many steps")
+        for s, symbol in enumerate(self.symbols):
+            if s not in bound:
+                raise GraphError(
+                    f"symbol {s} ({symbol.name}) does not appear in the graph input"
+                )
+        combos = check_symbols(self.symbols)
+        items = len(self.nodes) + len(self.values)
+        if combos * items > MAX_SHAPE_CHECKS:
+            raise GraphError(
+                f"checking the shapes needs {combos * items} steps ({combos} input "
+                f"sizes x {items} nodes and values); at most {MAX_SHAPE_CHECKS} "
+                "are supported"
+            )
 
     def _last_uses(self) -> list[int]:
         last = [0] * len(self.values)
@@ -748,6 +838,9 @@ class _OpRule:
     constant_slots: tuple[int, ...] = ()
 
 
+#: 入力の数に上限のない演算 (concat) の最大。
+_MANY = 1 << 30
+
 #: 演算の名前と規則。
 _RULES: dict[str, _OpRule] = {
     "conv2d": _OpRule((2, 3), _infer_conv2d, constant_slots=(1, 2)),
@@ -758,7 +851,7 @@ _RULES: dict[str, _OpRule] = {
     "softmax": _OpRule((1, 1), _infer_softmax),
     "reshape": _OpRule((1, 1), _infer_reshape),
     "transpose": _OpRule((1, 1), _infer_transpose),
-    "concat": _OpRule((1, 1 << 30), _infer_concat),
+    "concat": _OpRule((1, _MANY), _infer_concat),
     "slice": _OpRule((1, 1), _infer_slice),
     "add": _OpRule((2, 2), _infer_binary),
     "mul": _OpRule((2, 2), _infer_binary),
@@ -769,10 +862,57 @@ _RULES: dict[str, _OpRule] = {
 OPS: dict[str, tuple[int, int]] = {op: rule.arity for op, rule in _RULES.items()}
 
 
+def _node_label(i: int, node: Node) -> str:
+    """エラーの文でノードを名指しする形 (Rust の読み手と同じ)。
+
+    Args:
+        i: ノードの番号。
+        node: ノード。
+
+    Returns:
+        `node 0 (conv2d "Conv.2")` (名前が空なら `node 0 (conv2d)`)。
+
+    """
+    if node.name:
+        return f"node {i} ({node.op} {quote(str(node.name))})"
+    return f"node {i} ({node.op})"
+
+
+def _rule_for(node: Node) -> _OpRule:
+    """ノードの演算の規則を引き、入力の数を確かめる。
+
+    Args:
+        node: ノード。
+
+    Returns:
+        演算の規則。
+
+    Raises:
+        GraphError: 知らない演算 (名前が文字列でないときも) か、入力の数が合わない。
+
+    """
+    rule = _RULES.get(node.op) if isinstance(node.op, str) else None
+    if rule is None:
+        raise GraphError(f"unknown operator {quote(str(node.op))}")
+    lo, hi = rule.arity
+    if not lo <= len(node.inputs) <= hi:
+        if lo == hi:
+            takes = str(lo)
+        elif hi >= _MANY:
+            takes = f"at least {lo}"
+        else:
+            takes = f"{lo} to {hi}"
+        raise GraphError(f"{node.op} takes {takes} inputs, not {len(node.inputs)}")
+    return rule
+
+
 def infer(
     g: Graph, node: Node, values: list[list[int]], symbols: list[int]
 ) -> tuple[list[int], int]:
     """演算の規則で、出力の形と作業領域の要素数を求める。
+
+    知らない演算か、入力の数か形が演算の規則に合わなければ GraphError になる。
+    入力の番号は確かめてあること (`Graph.validate` は先に参照を確かめる)。
 
     Args:
         g: グラフ。
@@ -783,14 +923,8 @@ def infer(
     Returns:
         出力の形と、作業領域の要素数。
 
-    Raises:
-        GraphError: 入力の形が演算の規則に合わない。
-
     """
-    # 最初の入力の形は、演算の規則を引く前に求める (知らない演算でも入力の誤りが先)
+    # 演算と入力の数を確かめてから、最初の入力の形を求める
+    rule = _rule_for(node)
     x = g.input_shape(node.inputs[0], values)
-    # 名前が文字列でない (表を引けない) ときも、知らない演算として報告する
-    rule = _RULES.get(node.op) if isinstance(node.op, str) else None
-    if rule is None:
-        raise GraphError(f"unknown operator {node.op!r}")
     return rule.infer(g, node, x, values, symbols)

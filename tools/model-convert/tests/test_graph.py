@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -15,6 +17,7 @@ from miwake_model_convert.graph import (
     Value,
     broadcast,
     fit_dim,
+    infer,
     packed_len,
 )
 
@@ -135,7 +138,7 @@ def test_validate_checks_the_input_and_symbols() -> None:
         g.validate()
     g = _graph(out)
     g.symbols.append(Symbol("H", 1, 4, 1))
-    with pytest.raises(GraphError, match="every symbol"):
+    with pytest.raises(GraphError, match=r"symbol 1 \(H\) does not appear"):
         g.validate()
     g = _graph(out)
     g.symbols[0] = Symbol("W", 1, 5000, 1)
@@ -153,3 +156,112 @@ def test_validate_checks_references() -> None:
     g.nodes[0].inputs[0] = ("value", 1)
     with pytest.raises(GraphError, match="before it is produced"):
         g.validate()
+
+
+def _set_input(value: int | bool) -> Callable[[Graph], None]:
+    def edit(g: Graph) -> None:
+        g.input = value
+
+    return edit
+
+
+def _set_output(value: int | bool) -> Callable[[Graph], None]:
+    def edit(g: Graph) -> None:
+        g.output = value
+
+    return edit
+
+
+def _set_ref(slot: int, kind: str, value: int | bool) -> Callable[[Graph], None]:
+    def edit(g: Graph) -> None:
+        g.nodes[0].inputs[slot] = (kind, value)
+
+    return edit
+
+
+def _set_node_output(value: int | bool) -> Callable[[Graph], None]:
+    def edit(g: Graph) -> None:
+        g.nodes[0].output = value
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_set_input(2), "graph input refers to unknown value 2"),
+        (_set_input(-1), "graph input refers to unknown value -1"),
+        (_set_output(2), "graph output refers to unknown value 2"),
+        (_set_output(-1), "graph output refers to unknown value -1"),
+        (
+            _set_ref(0, "value", 2),
+            'node 0 (conv2d "conv"): input 0 refers to unknown value 2',
+        ),
+        (
+            _set_ref(0, "value", -2),
+            'node 0 (conv2d "conv"): input 0 refers to unknown value -2',
+        ),
+        (
+            _set_ref(0, "value", True),
+            'node 0 (conv2d "conv"): input 0 refers to unknown value True',
+        ),
+        (
+            _set_ref(1, "tensor", 1),
+            'node 0 (conv2d "conv"): input 1 refers to unknown tensor 1',
+        ),
+        (
+            _set_ref(1, "tensor", -1),
+            'node 0 (conv2d "conv"): input 1 refers to unknown tensor -1',
+        ),
+        (
+            _set_ref(1, "weight", 0),
+            'node 0 (conv2d "conv"): input 1 is neither a value nor a tensor',
+        ),
+        (
+            _set_node_output(2),
+            'node 0 (conv2d "conv"): output refers to unknown value 2',
+        ),
+        (
+            _set_node_output(-1),
+            'node 0 (conv2d "conv"): output refers to unknown value -1',
+        ),
+    ],
+)
+def test_validate_checks_numbers_before_using_them(
+    edit: Callable[[Graph], None], message: str
+) -> None:
+    """変換の途中で作ったグラフでも、範囲の外の番号 (負の番号を含む) は添字に使わない。
+
+    `IndexError` や末尾からの参照ではなく、GraphError で名指しする。
+
+    Args:
+        edit: グラフを書き換える関数。
+        message: エラーの文。
+
+    """
+    g = _graph([Dim(const=1), Dim(const=3), Dim(const=4), Dim.symbol(0)])
+    edit(g)
+    with pytest.raises(GraphError) as e:
+        g.validate()
+    assert str(e.value) == message
+
+
+def test_validate_checks_the_operator_before_its_inputs() -> None:
+    """知らない演算と入力の数の違いは、入力を読む前に GraphError で止まる。"""
+    g = _graph([Dim(const=1), Dim(const=3), Dim(const=4), Dim.symbol(0)])
+    g.nodes[0].op = "bogus"
+    with pytest.raises(GraphError) as e:
+        g.validate()
+    assert str(e.value) == 'node 0 (bogus "conv"): unknown operator "bogus"'
+    g = _graph([Dim(const=1), Dim(const=3), Dim(const=4), Dim.symbol(0)])
+    g.nodes[0].inputs.clear()
+    with pytest.raises(GraphError) as e:
+        g.validate()
+    assert str(e.value) == 'node 0 (conv2d "conv"): conv2d takes 2 to 3 inputs, not 0'
+    # 推論を直接呼んでも、先頭の入力を読む前に演算と入力の数を確かめる
+    shapes = g.shapes([8])
+    with pytest.raises(GraphError, match="conv2d takes 2 to 3 inputs, not 0"):
+        infer(g, g.nodes[0], shapes, [8])
+    g.nodes[0].op = "bogus"
+    with pytest.raises(GraphError, match='unknown operator "bogus"'):
+        infer(g, g.nodes[0], shapes, [8])

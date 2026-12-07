@@ -7,16 +7,18 @@
 意味を変えるキーを古い読み手が黙って読み飛ばさないように。意味のある値には既定値を
 置かず、すべて必須にする。誤りは Rust の読み手と同じ順に見つけ、同じ文で場所
 (`meta.golden.records[0].width` など) を名指しする。JSON の型も Rust と同じく厳しく
-見る (真偽値は数ではなく、`3.0` は整数ではない)。
+見る (真偽値は数ではなく、`3.0` は整数ではなく、番号は 0 以上)。
 
-グラフの節 (symbols・values・tensors・nodes・inputs・outputs) は、キーがあって配列で
-あることを確かめてから `mwk.read_graph` で読み、`Graph.validate` で確かめる。
+グラフの節は symbols・values・tensors・nodes・inputs・outputs の順に、節ごとに
+キーの有無、配列か、中身の順で読み、グラフを組み立てる。参照の範囲・生成の順・形・
+メモリの量は、組み立てたグラフの `Graph.validate` が確かめる。
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,31 +26,39 @@ import numpy as np
 
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.graph import (
+    MAX_RANK,
     MAX_SYMBOL_VALUE,
     MAX_VALUE_ELEMENTS,
     Dim,
     Graph,
     GraphError,
+    Node,
+    Symbol,
+    Tensor,
+    Value,
+    quote,
 )
-from miwake_model_convert.mwk import Container, FormatError, read_graph
+from miwake_model_convert.mwk import ALIGN, DTYPES, Container, FormatError, align_up
 
 #: 文字認識 (CTC) のモデルの種類。
 OCR_RECOGNITION_CTC = "ocr.recognition.ctc"
 #: この読み手が知っているモデルの種類。
 KINDS = (OCR_RECOGNITION_CTC,)
 
-#: グラフの節 (最上位の配列)。
-_GRAPH_FIELDS = ("symbols", "values", "tensors", "nodes", "inputs", "outputs")
 #: 色の変換。
 _COLOR_CONVERSIONS = ("gray_bt601_q8",)
 #: 縮尺の規則。
 _RESIZE_RULES = ("bilinear_asymmetric",)
 #: 出力の値の意味。
 _OUTPUT_VALUES = ("probabilities", "logits", "log_probabilities")
+#: 畳み込みの活性化。
+_ACTIVATIONS = ("none", "relu")
 #: 窓・ストライド・埋め草と、文字認識の入力のチャネル数と高さの上限。
 _MAX_WINDOW = 1 << 16
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
 #: SHA-256 (小文字の 16 進 64 桁)。
 _SHA256 = re.compile("[0-9a-f]{64}")
 
@@ -68,9 +78,10 @@ class Model:
 def read_model(container: Container) -> Model:
     """検証済みの区間の meta を読み手と同じ規則で検査し、グラフを作る。
 
-    検査の順は Rust の読み手と同じ。必須の機能、種類、グラフの節、golden の有無、
-    provenance、グラフ (参照・順序・形・メモリの量)、recognition、golden の順に見る。
-    グラフの誤りは `Graph.validate` の `GraphError` になる。
+    検査の順は Rust の読み手と同じ。必須の機能、種類、グラフの節 (symbols・values・
+    tensors・nodes・inputs・outputs)、golden の有無、provenance、グラフ (参照・順序・
+    形・メモリの量)、recognition、golden の順に見る。グラフの参照・順序・形の誤りは
+    `Graph.validate` の `GraphError` になる。
 
     Args:
         container: 検証済みの区間 (`mwk.unpack` の結果)。
@@ -89,44 +100,50 @@ def read_model(container: Container) -> Model:
         first = features[0].value
         name = first if isinstance(first, str) else "?"
         raise FormatError(
-            f"the model requires the feature {_quote(name)}, which this reader "
+            f"the model requires the feature {quote(name)}, which this reader "
             "does not support; use a newer miwake"
         )
     kind = root.req("kind").string()
     if kind not in KINDS:
-        raise FormatError(f"unknown model kind {_quote(kind)}")
-    for key in _GRAPH_FIELDS:
-        root.req(key).array()
-    graph = read_graph(container)
+        raise FormatError(f"unknown model kind {quote(kind)}")
+    symbols = [_parse_symbol(f) for f in root.req("symbols").array()]
+    values = [_parse_value(f, len(symbols)) for f in root.req("values").array()]
+    tensors = _parse_tensors(root.req("tensors"), container.payload)
+    nodes = [_parse_node(f, len(symbols)) for f in root.req("nodes").array()]
+    graph_input = _single_id(root.req("inputs"))
+    graph_output = _single_id(root.req("outputs"))
     recognition = root.opt("recognition")
     golden = root.req("golden")
     _check_provenance(root.req("provenance"))
+    graph = Graph(symbols, values, tensors, nodes, graph_input, graph_output)
     graph.validate()
     if kind == OCR_RECOGNITION_CTC:
         if recognition is None:
             raise FormatError(
-                "invalid metadata: meta.recognition is required for kind "
-                f"{_quote(kind)}"
+                f"invalid metadata: meta.recognition is required for kind {quote(kind)}"
             )
         _check_recognition(recognition, graph)
     _check_golden(golden, graph)
     return Model(container.major, container.minor, container.meta, graph)
 
 
-# ---- JSON の取り出し
+def read_tensors(entries: Any, payload: bytes) -> list[Tensor]:
+    """Meta の `tensors` と payload からテンソルを読む (読み手と同じ規則)。
 
-
-def _quote(text: str) -> str:
-    """名前を二重引用符で囲む (Rust の `{:?}` と同じ表し方)。
+    テンソルは ID の順に 64 バイト境界で隙間なく並び (正準形)、値はすべて有限。
 
     Args:
-        text: 名前。
+        entries: meta の `tensors` の値。
+        payload: payload。
 
     Returns:
-        JSON の文字列の表し方。
+        テンソル (保存した型の配列)。
 
     """
-    return json.dumps(text, ensure_ascii=False)
+    return _parse_tensors(_Field("meta.tensors", entries), payload)
+
+
+# ---- JSON の取り出し
 
 
 def _invalid(path: str, what: str) -> str:
@@ -237,6 +254,25 @@ class _Field:
         """
         return self.uint(_U32_MAX)
 
+    def i64(self) -> int:
+        """64 bit の符号つき整数として読む。
+
+        Returns:
+            整数。
+
+        Raises:
+            FormatError: 64 bit に収まる整数でない (真偽値と `3.0` も整数ではない)。
+
+        """
+        v = self.value
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, int)
+            or not _I64_MIN <= v <= _I64_MAX
+        ):
+            raise FormatError(_invalid(self.path, "expected an integer"))
+        return v
+
     def f32(self) -> float:
         """有限の `f32` として読む。JSON の数を最も近い `f32` に丸める。
 
@@ -276,7 +312,7 @@ class _Field:
         """
         name = self.string()
         if name not in names:
-            raise FormatError(f"{self.path}: unknown {what} {_quote(name)}")
+            raise FormatError(f"{self.path}: unknown {what} {quote(name)}")
         return name
 
 
@@ -321,7 +357,7 @@ class _Obj:
         """
         field = self.opt(key)
         if field is None:
-            raise FormatError(_invalid(self.path, f"the key {_quote(key)} is required"))
+            raise FormatError(_invalid(self.path, f"the key {quote(key)} is required"))
         return field
 
     def finish(self) -> None:
@@ -367,6 +403,416 @@ def _dims(dims: list[Dim]) -> str:
 
     """
     return json.dumps([d.to_json() for d in dims])
+
+
+def _ints(field: _Field, count: int, least: int) -> list[int]:
+    """窓・ストライド・埋め草の `count` 個の整数 (それぞれ `least` 以上) を読む。
+
+    Args:
+        field: 整数の配列。
+        count: 個数。
+        least: 下限。
+
+    Returns:
+        整数。
+
+    Raises:
+        FormatError: 個数が違うか、整数が範囲の外。
+
+    """
+    items = field.array()
+    if len(items) != count:
+        raise FormatError(_invalid(field.path, f"expected {count} integers"))
+    out = []
+    for item in items:
+        v = item.uint(_MAX_WINDOW)
+        if v < least:
+            raise FormatError(_invalid(item.path, f"must be at least {least}"))
+        out.append(v)
+    return out
+
+
+def _single_id(field: _Field) -> int:
+    """グラフの入力か出力 (値の番号ちょうど 1 つの配列) を読む。
+
+    Args:
+        field: `meta.inputs` か `meta.outputs`。
+
+    Returns:
+        値の番号 (範囲は `Graph.validate` が確かめる)。
+
+    Raises:
+        FormatError: 配列の要素が 1 つでない。
+
+    """
+    items = field.array()
+    if len(items) != 1:
+        raise FormatError(
+            _invalid(field.path, f"exactly one entry is required, not {len(items)}")
+        )
+    return items[0].index()
+
+
+# ---- 記号・値・テンソル
+
+
+def _parse_symbol(field: _Field) -> Symbol:
+    """記号を読む。名前は空でなく、`1 <= min <= max`、`multiple_of >= 1`。
+
+    Args:
+        field: `meta.symbols[i]`。
+
+    Returns:
+        記号。
+
+    Raises:
+        FormatError: 範囲が規則に合わないか、受ける値がない。
+
+    """
+    o = field.obj(strict=True)
+    name = o.req("name").string()
+    low = o.req("min").uint(MAX_SYMBOL_VALUE)
+    high = o.req("max").uint(MAX_SYMBOL_VALUE)
+    multiple_of = o.req("multiple_of").uint(MAX_SYMBOL_VALUE)
+    o.finish()
+    if not name or low == 0 or high < low or multiple_of == 0:
+        raise FormatError(
+            _invalid(field.path, "needs a name, 1 <= min <= max and multiple_of >= 1")
+        )
+    # min 以上で最小の倍数が max を超えるなら、受ける値がない
+    if -(-low // multiple_of) * multiple_of > high:
+        raise FormatError(_invalid(field.path, "no value satisfies the constraints"))
+    return Symbol(name, low, high, multiple_of)
+
+
+def _parse_dim(field: _Field, nsymbols: int) -> Dim:
+    """次元を読む。0 以上の整数か、`{"sym", "mul", "add", "div"}` (すべて必須)。
+
+    Args:
+        field: 次元 (値の形の要素か、slice の端)。
+        nsymbols: 記号の数。
+
+    Returns:
+        次元。
+
+    Raises:
+        FormatError: 知らない記号を指すか、`mul >= 0`、`div >= 1` でない。
+
+    """
+    if not isinstance(field.value, dict):
+        return Dim(const=field.uint(MAX_VALUE_ELEMENTS))
+    o = field.obj(strict=True)
+    symbol = o.req("sym").index()
+    mul = o.req("mul").i64()
+    add = o.req("add").i64()
+    div = o.req("div").i64()
+    o.finish()
+    if symbol >= nsymbols:
+        raise FormatError(_invalid(field.path, f"refers to unknown symbol {symbol}"))
+    if mul < 0 or div < 1:
+        raise FormatError(_invalid(field.path, "needs mul >= 0 and div >= 1"))
+    return Dim(sym=symbol, mul=mul, add=add, div=div)
+
+
+def _parse_value(field: _Field, nsymbols: int) -> Value:
+    """値の宣言 (名前と形) を読む。
+
+    Args:
+        field: `meta.values[i]`。
+        nsymbols: 記号の数。
+
+    Returns:
+        値の宣言。
+
+    """
+    o = field.obj(strict=True)
+    name = o.req("name").string()
+    shape = o.req("shape")
+    o.finish()
+    return Value(name, [_parse_dim(d, nsymbols) for d in shape.array()])
+
+
+def _parse_tensors(field: _Field, payload: bytes) -> list[Tensor]:
+    """テンソルを番号の順に読み、payload が最後のテンソルで終わることを確かめる。
+
+    Args:
+        field: `meta.tensors`。
+        payload: payload。
+
+    Returns:
+        テンソル。
+
+    Raises:
+        FormatError: テンソルの後ろに payload が残る。
+
+    """
+    end = 0
+    tensors = []
+    for item in field.array():
+        tensor, end = _parse_tensor(item, payload, end)
+        tensors.append(tensor)
+    if end != len(payload):
+        raise FormatError(
+            f"invalid metadata: the tensors end at byte {end} of the payload "
+            f"but it has {len(payload)} bytes"
+        )
+    return tensors
+
+
+def _parse_tensor(item: _Field, payload: bytes, end: int) -> tuple[Tensor, int]:
+    """テンソルを 1 つ読む。
+
+    型、形、長さ、位置 (前のテンソルの終わり `end` の後の 64 バイト境界)、payload の
+    終わり、埋め草、値の有限性の順に確かめる (Rust の読み手と同じ)。
+
+    Args:
+        item: `meta.tensors[i]`。
+        payload: payload。
+        end: 前のテンソルの終わり (payload の中の位置)。
+
+    Returns:
+        テンソル (保存した型の配列) と、その終わり。
+
+    Raises:
+        FormatError: 要素の数があふれるか、長さ・位置・埋め草・値が規則に合わないか、
+            NumPy の配列で表せない形。
+
+    """
+    o = item.obj(strict=True)
+    name = o.req("name").string()
+    dtype_field = o.req("dtype")
+    shape_field = o.req("shape")
+    offset = o.req("offset").u64()
+    length = o.req("length").u64()
+    o.finish()
+
+    dtype = DTYPES[dtype_field.choice("tensor dtype", tuple(DTYPES))]
+    shape = []
+    count = 1
+    for d in shape_field.array():
+        n = d.u64()
+        count *= n
+        if count > _U64_MAX:
+            raise FormatError(_invalid(shape_field.path, "the element count overflows"))
+        shape.append(n)
+    expected = count * dtype.itemsize
+    if expected > _U64_MAX:
+        raise FormatError(_invalid(item.path, "the byte length overflows"))
+    if length != expected:
+        raise FormatError(
+            _invalid(
+                item.path, f"length is {length} bytes but the shape needs {expected}"
+            )
+        )
+    start = align_up(end)
+    if offset != start:
+        raise FormatError(
+            _invalid(
+                item.path,
+                f"offset must be {start} (tensors are packed in order at "
+                f"{ALIGN}-byte boundaries)",
+            )
+        )
+    stop = offset + length
+    if stop > len(payload):
+        raise FormatError(
+            _invalid(item.path, "the tensor runs past the end of the payload")
+        )
+    if any(payload[end:offset]):
+        raise FormatError(_invalid(item.path, "padding before the tensor is not zero"))
+    flat = np.frombuffer(payload, dtype=dtype, count=count, offset=offset)
+    if not np.isfinite(flat).all():
+        raise FormatError(_invalid(item.path, "contains a non-finite value"))
+    try:
+        array = flat.reshape(shape).copy()
+    except ValueError, OverflowError:
+        # 要素のない次元が大きすぎるなど、NumPy の配列で表せない形
+        raise FormatError(_invalid(shape_field.path, "too large")) from None
+    return Tensor(name, array), stop
+
+
+# ---- ノード
+
+
+def _parse_ref(field: _Field) -> tuple[str, int]:
+    """ノードの入力 `{"value": 番号}` か `{"tensor": 番号}` を読む。
+
+    Args:
+        field: `meta.nodes[i].inputs[j]`。
+
+    Returns:
+        `("value", 番号)` か `("tensor", 番号)` (範囲は `Graph.validate` が確かめる)。
+
+    Raises:
+        FormatError: value と tensor のちょうど一方でない。
+
+    """
+    o = field.obj(strict=True)
+    value = o.opt("value")
+    tensor = o.opt("tensor")
+    o.finish()
+    if value is not None and tensor is None:
+        return ("value", value.index())
+    if tensor is not None and value is None:
+        return ("tensor", tensor.index())
+    raise FormatError(
+        _invalid(field.path, 'expected exactly one of "value" and "tensor"')
+    )
+
+
+def _parse_node(field: _Field, nsymbols: int) -> Node:
+    """ノードを読む。演算の名前と、演算ごとの引数 (キー・型・範囲) を確かめる。
+
+    Args:
+        field: `meta.nodes[i]`。
+        nsymbols: 記号の数 (slice の端の次元が指せる記号)。
+
+    Returns:
+        ノード (引数は検査済みの meta の値)。
+
+    Raises:
+        FormatError: 知らない演算 (新しい読み手が要る形式)。
+
+    """
+    o = field.obj(strict=True)
+    name = o.req("name").string()
+    op_field = o.req("op")
+    inputs = [_parse_ref(r) for r in o.req("inputs").array()]
+    output = o.req("output").index()
+    params_field = o.req("params")
+    o.finish()
+    params = params_field.obj(strict=True)
+    op = op_field.string()
+    parse_params = _PARAMS.get(op)
+    if parse_params is None:
+        raise FormatError(f"{op_field.path}: unknown operator {quote(op)}")
+    parse_params(params, nsymbols)
+    params.finish()
+    return Node(name, op, inputs, output, params_field.value)
+
+
+def _no_params(p: _Obj, nsymbols: int) -> None:
+    """引数のない演算 (`params` のキーは `_Obj.finish` がすべて拒む)。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    """
+
+
+def _parse_axis(p: _Obj, nsymbols: int) -> None:
+    """軸 (`axis`) だけを引数にとる演算 (softmax と concat)。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    """
+    p.req("axis").uint(MAX_RANK)
+
+
+def _parse_conv2d(p: _Obj, nsymbols: int) -> None:
+    """畳み込みの引数 (stride・pad・groups・activation) を読む。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    Raises:
+        FormatError: groups が 0。
+
+    """
+    _ints(p.req("stride"), 2, 1)
+    _ints(p.req("pad"), 4, 0)
+    groups = p.req("groups").uint(MAX_VALUE_ELEMENTS)
+    p.req("activation").choice("activation", _ACTIVATIONS)
+    if groups == 0:
+        raise FormatError(_invalid(p.path, "groups must be at least 1"))
+
+
+def _parse_pool2d(p: _Obj, nsymbols: int) -> None:
+    """プーリングの引数 (kernel・stride・pad) を読む。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    """
+    _ints(p.req("kernel"), 2, 1)
+    _ints(p.req("stride"), 2, 1)
+    _ints(p.req("pad"), 4, 0)
+
+
+def _parse_layer_norm(p: _Obj, nsymbols: int) -> None:
+    """層の正規化の引数 (axis・epsilon) を読む。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    Raises:
+        FormatError: epsilon が正でない (`f32` に丸めた値で)。
+
+    """
+    p.req("axis").uint(MAX_RANK)
+    epsilon = p.req("epsilon")
+    if epsilon.f32() <= 0:
+        raise FormatError(_invalid(epsilon.path, "must be positive"))
+
+
+def _parse_transpose(p: _Obj, nsymbols: int) -> None:
+    """軸の並べ替え (`perm`) を読む。`0..len(perm)` の並べ替えで、8 個以下。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    Raises:
+        FormatError: 並べ替えになっていない。
+
+    """
+    field = p.req("perm")
+    perm = [v.uint(MAX_RANK) for v in field.array()]
+    if len(perm) > MAX_RANK or sorted(perm) != list(range(len(perm))):
+        raise FormatError(_invalid(field.path, "is not a permutation"))
+
+
+def _parse_slice(p: _Obj, nsymbols: int) -> None:
+    """切り出しの引数 (axis・start・end・step) を読む。端は次元 (記号の式でもよい)。
+
+    Args:
+        p: `params`。
+        nsymbols: 記号の数。
+
+    Raises:
+        FormatError: step が 0。
+
+    """
+    p.req("axis").uint(MAX_RANK)
+    _parse_dim(p.req("start"), nsymbols)
+    _parse_dim(p.req("end"), nsymbols)
+    step = p.req("step")
+    if step.uint(MAX_VALUE_ELEMENTS) == 0:
+        raise FormatError(_invalid(step.path, "must be at least 1"))
+
+
+#: 演算の名前と、その引数を読む関数 (演算の一覧は graph.py の規則と同じ)。
+_PARAMS: dict[str, Callable[[_Obj, int], None]] = {
+    "conv2d": _parse_conv2d,
+    "max_pool2d": _parse_pool2d,
+    "avg_pool2d": _parse_pool2d,
+    "matmul": _no_params,
+    "layer_norm": _parse_layer_norm,
+    "softmax": _parse_axis,
+    "reshape": _no_params,
+    "transpose": _parse_transpose,
+    "concat": _parse_axis,
+    "slice": _parse_slice,
+    "add": _no_params,
+    "mul": _no_params,
+    "sigmoid": _no_params,
+}
 
 
 # ---- 文字認識・golden・出自

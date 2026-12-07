@@ -1,8 +1,8 @@
-"""`.mwk` の物理形式と meta の読み書き。
+"""`.mwk` の物理形式の読み書きと、グラフを meta と payload に書く処理。
 
-物理形式は、64 バイトのヘッダ、セクション表、個別の JSON と 64 バイト境界の重み。読み手は、
-Rust の読み手 (crates/miwake-nn/src/format.rs と schema.rs) と同じ配置の規則を
-確かめる。
+物理形式は、64 バイトのヘッダ、セクション表、個別の JSON と 64 バイト境界の
+重み。`unpack` は Rust の読み手 (crates/miwake-nn/src/format.rs) と同じ配置の
+規則を確かめる。meta を読んでグラフにするのは `schema.read_model`。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from miwake_model_convert.graph import Dim, Graph, Node, Symbol, Tensor, Value
+from miwake_model_convert.graph import Graph, Tensor
 
 MAGIC = b"MWK\0"
 HEADER_LEN = 64
@@ -343,42 +343,6 @@ def pack_tensors(tensors: list[Tensor]) -> tuple[list[dict[str, Any]], bytes]:
     return entries, b"".join(chunks)
 
 
-def unpack_tensors(entries: list[dict[str, Any]], payload: bytes) -> list[Tensor]:
-    """Meta の項目と payload からテンソルを取り出す (正準配置を確かめる)。
-
-    Args:
-        entries: meta の `tensors` の項目。
-        payload: payload。
-
-    Returns:
-        テンソル。
-
-    Raises:
-        FormatError: 型が分からないか、正準配置でない。
-
-    """
-    out = []
-    end = 0
-    for e in entries:
-        dtype = DTYPES.get(e["dtype"])
-        if dtype is None:
-            raise FormatError(f"unknown tensor dtype {e['dtype']!r}")
-        count = int(np.prod(e["shape"], dtype=np.int64)) if e["shape"] else 1
-        if e["length"] != count * dtype.itemsize or e["offset"] != align_up(end):
-            raise FormatError(f"tensor {e['name']!r} is not packed canonically")
-        if any(payload[end : e["offset"]]):
-            raise FormatError(f"padding before tensor {e['name']!r} is not zero")
-        blob = payload[e["offset"] : e["offset"] + e["length"]]
-        if len(blob) != e["length"]:
-            raise FormatError(f"tensor {e['name']!r} runs past the payload")
-        array = np.frombuffer(blob, dtype=dtype).reshape(e["shape"]).copy()
-        out.append(Tensor(e["name"], array))
-        end = e["offset"] + e["length"]
-    if end != len(payload):
-        raise FormatError("the payload has bytes after the last tensor")
-    return out
-
-
 # ---- グラフと meta
 
 
@@ -421,58 +385,3 @@ def graph_meta(graph: Graph) -> tuple[dict[str, Any], bytes]:
         "outputs": [graph.output],
     }
     return meta, payload
-
-
-def _ref(v: dict[str, int]) -> tuple[str, int]:
-    if set(v) == {"value"}:
-        return ("value", v["value"])
-    if set(v) == {"tensor"}:
-        return ("tensor", v["tensor"])
-    raise FormatError(f"invalid input reference {v!r}")
-
-
-def read_graph(container: Container) -> Graph:
-    """Meta のグラフの項目と payload からグラフを作る。
-
-    Meta の検査 (必須の機能、種類、各節の規則) とグラフの検証は
-    `schema.read_model` が行い、その途中でここを呼ぶ。ファイルを読むときは
-    `schema.read_model` を使う。
-
-    Args:
-        container: 検証済みの区間。
-
-    Returns:
-        グラフ (検証の前)。
-
-    Raises:
-        FormatError: グラフの項目が足りないか、型が合わない。
-
-    """
-    meta = container.meta
-    try:
-        graph = Graph(
-            symbols=[
-                Symbol(s["name"], s["min"], s["max"], s["multiple_of"])
-                for s in meta["symbols"]
-            ],
-            values=[
-                Value(v["name"], [Dim.from_json(d) for d in v["shape"]])
-                for v in meta["values"]
-            ],
-            tensors=unpack_tensors(meta["tensors"], container.payload),
-            nodes=[
-                Node(
-                    n["name"],
-                    n["op"],
-                    [_ref(r) for r in n["inputs"]],
-                    n["output"],
-                    n["params"],
-                )
-                for n in meta["nodes"]
-            ],
-            input=meta["inputs"][0],
-            output=meta["outputs"][0],
-        )
-    except (KeyError, IndexError, TypeError) as e:
-        raise FormatError(f"invalid metadata: {e!r}") from None
-    return graph
