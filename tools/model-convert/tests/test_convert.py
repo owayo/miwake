@@ -15,11 +15,12 @@ import pytest
 from onnx import helper, numpy_helper
 
 import tiny
-from miwake_model_convert import mwk, schema
+from miwake_model_convert import mwk, ortexec, schema
 from miwake_model_convert.cli import main
 from miwake_model_convert.convert import Result, convert
 from miwake_model_convert.errors import FileAccessError, InputError, OnnxRuntimeError
-from miwake_model_convert.onnx_import import ConversionError
+from miwake_model_convert.graph import Symbol
+from miwake_model_convert.onnx_import import ConversionError, import_onnx, load, probe
 from miwake_model_convert.verify import verify
 
 #: 試験用のモデルに含まれる演算 (変換後)。
@@ -263,6 +264,103 @@ def test_unsupported_operators_are_rejected(
     model = _variant(tmp_path, to_tanh)
     with pytest.raises(ConversionError, match="operator Tanh is not supported"):
         convert(model, tiny_files[1], tiny.options(), log=_quiet)
+
+
+def _v6_block(mode: str) -> onnx.ModelProto:
+    """小さな画像に畳み込み・GELU・SE を順に掛ける opset 11 の試料。"""
+    constants = {
+        "weight": np.arange(6, dtype=np.float32).reshape(2, 3, 1, 1) / 8,
+        "bias": np.array([0.25, -0.25], dtype=np.float32).reshape(1, 2, 1, 1),
+        "sqrt2": np.float32(1.4 if mode == "wrong-divisor" else np.sqrt(2)),
+        "one": np.float32(2 if mode == "wrong-offset" else 1),
+        "half": np.float32(0.25 if mode == "wrong-scale" else 0.5),
+    }
+    nodes = []
+
+    def add(op: str, inputs: list[str], output: str, **attrs: Any) -> None:
+        nodes.append(helper.make_node(op, inputs, [output], **attrs))
+
+    add("Identity", ["x"], "alias")
+    add("Identity", ["alias"], "image")
+    add("Conv", ["image", "weight"], "conv")
+    add("Add", ["bias", "conv"], "biased")
+    add("Div", ["biased", "sqrt2"], "d")
+    add("Erf", ["d"], "erf")
+    add("Add", ["one", "erf"], "offset")
+    add("Mul", ["offset", "d" if mode == "wrong-input" else "biased"], "m")
+    add("Mul", ["half", "m"], "g")
+    if mode == "global-average-pool":
+        add("GlobalAveragePool", ["g"], "mean")
+    else:
+        add(
+            "ReduceMean",
+            ["g"],
+            "mean",
+            axes=[1, 2] if mode == "wrong-axes" else [2, 3],
+            keepdims=1,
+        )
+    add("HardSigmoid", ["mean"], "gate", alpha=1 / 6, beta=0.5)
+    add("Mul", ["g", "gate"], "gated")
+    if mode == "shared-intermediate":
+        add("Add", ["gated", "offset"], "y")
+    elif mode == "shared-conv":
+        add("Add", ["gated", "conv"], "y")
+    else:
+        add("Identity", ["gated"], "y")
+
+    def image(name: str, c: int) -> onnx.ValueInfoProto:
+        return helper.make_tensor_value_info(
+            name, onnx.TensorProto.FLOAT, [1, c, 4, "W"]
+        )
+
+    graph = helper.make_graph(
+        nodes,
+        "v6",
+        [image("x", 3)],
+        [image("y", 2)],
+        [numpy_helper.from_array(np.asarray(v), k) for k, v in constants.items()],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    model.ir_version = 8
+    return model
+
+
+@pytest.mark.parametrize("mode", ["spatial-mean", "global-average-pool", "shared-conv"])
+def test_import_v6_block_matches_onnx(mode: str) -> None:
+    model = _v6_block(mode)
+    source = load(model)
+    probes = probe(model, source, [8, 16], 1, "v6")
+    imported = import_onnx(source, probes, "f32", Symbol("W", 8, 16, 8))
+    assert imported.identities == (2 if mode == "shared-conv" else 3)
+    assert imported.biases == (0 if mode == "shared-conv" else 1)
+    assert imported.gelus == 1
+    imported.graph.validate()
+    for width, values in probes.items():
+        session = ortexec.session(ortexec.to_onnx(imported.graph, [width]), "converted")
+        got = ortexec.run(session, values["x"], "v6")
+        np.testing.assert_allclose(got, values["y"], rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "wrong-divisor",
+        "wrong-offset",
+        "wrong-scale",
+        "wrong-input",
+        "shared-intermediate",
+        "wrong-axes",
+    ],
+)
+def test_import_rejects_different_v6_expressions(mode: str) -> None:
+    model = _v6_block(mode)
+    source = load(model)
+    probes = probe(model, source, [8, 16], 1, "v6")
+    with pytest.raises(
+        ConversionError,
+        match="operator (Erf|Div) is not supported|ReduceMean must keep spatial axes",
+    ):
+        import_onnx(source, probes, "f32", Symbol("W", 8, 16, 8))
 
 
 def test_the_output_must_be_a_softmax(

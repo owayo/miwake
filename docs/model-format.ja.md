@@ -361,7 +361,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 6. 最後の軸についての `ReduceMean`、`Sub`、`Pow` (2)、`ReduceMean`、`Add` (epsilon)、`Sqrt`、`Div`、`Mul` (係数)、`Add` (バイアス) で書いた LayerNorm を `layer_norm` にまとめる。
 7. 残った演算を置き換え (下の表)、すべての値の形を次元に当てはめる。
 8. 受け付けるすべての幅で、読み手と同じ規則でグラフを確かめる。最後の軸の softmax で `[1, T, K]` を出すことを求め、`K` 個のクラスの表を作る。
-9. golden を記録する。golden の幅ごとに、変換したグラフと保存した重みから組み立て直した ONNX のグラフを ONNX Runtime で動かす (opset 17、`CPUExecutionProvider`、グラフの最適化なし、1 スレッド)。同じ入力で元の ONNX のモデルも動かし、どのフレームも argmax が変わらないことを確かめる。
+9. golden を記録する。golden の幅ごとに、変換したグラフと保存した重みから組み立て直した ONNX のグラフを ONNX Runtime で動かす (opset 20、`CPUExecutionProvider`、グラフの最適化なし、1 スレッド)。同じ入力で元の ONNX のモデルも動かし、どのフレームも argmax が変わらないことを確かめる。
 10. ファイルを書き、`verify` と同じ検査を通して読み直し、テンソルが変わらないことを確かめる。
 
 変換器は、推測で通さずにエラーで止まる。同じモデル、文字表、オプションからは、バイト単位で同じファイルができる。ファイルには時刻もローカルのパスも入らない。
@@ -378,6 +378,24 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 | `Slice` | `slice` | opset 10 以降、軸 1 つ、正の step、端は定数か形から決まる値。軸と step は、定数か、形から決まってどの幅でも同じ値 |
 | `Add`、`Mul`、`Sigmoid` | `add`、`mul`、`sigmoid` | |
 | `BatchNormalization`、`Relu` | 畳み込みに取り込む | `Conv` の直後だけ |
+| `Identity` | 入力を引き継ぐ | 連なる場合とグラフの出力にも対応 |
+| `Conv` の直後の `Add` | 畳み込みのバイアス | バイアスのない畳み込みで、結果の読み手が一つ、定数の形が `[1, C_out, 1, 1]` |
+| `Gelu` または erf 演算の並び | `gelu` | √2 で割り、erf、1 の加算、元の入力との積、0.5 倍を順に行う。途中の値の読み手はそれぞれ一つ |
+| `HardSigmoid` | `hard_sigmoid` | 有限の alpha と beta |
+| `GlobalAveragePool` または `ReduceMean` | `global_avg_pool2d` | NCHW の空間2軸の平均で次元を保持 |
+
+### PP-OCRv6 の認識モデル
+
+公式の small と medium は、ONNX と同じリビジョンの `inference.yml` から PyYAML で文字表を取り出す。順序を保って UTF-8 で保存し、`--charset` に渡す。CTC の blank と最後の空白は変換器が追加する。
+
+```python
+from pathlib import Path
+import yaml
+
+settings = yaml.safe_load(Path("inference.yml").read_text(encoding="utf-8"))
+chars = settings["PostProcess"]["character_dict"]
+Path("charset.txt").write_text("".join(f"{c}\n" for c in chars), encoding="utf-8", newline="\n")
+```
 
 ### 試験
 

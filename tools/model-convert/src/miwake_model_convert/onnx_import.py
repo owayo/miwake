@@ -3,11 +3,11 @@
 形は記号で推論しない。いくつかの幅で ONNX Runtime を実際に動かし、すべての中間値を
 測ってから、次の順に書き換える。
 
-1. 入力がすべて定数のノードを、測った値の定数に畳む (どの幅でも同じ値のときだけ)
+1. Identity の参照を元の入力につなぎ、入力がすべて定数のノードを、測った値の定数に畳む (どの幅でも同じ値のときだけ)
 2. `Shape` から派生する形の計算を、幅の一次式 `floor((W * mul + add) / div)` に畳む
-3. 畳み込みの直後の BatchNormalization を重みに、ReLU を畳み込みに取り込む
+3. 畳み込みの直後のチャネル別加算をバイアスに、BatchNormalization を重みに、ReLU を活性化に取り込む
 4. 分解された LayerNorm (ReduceMean, Sub, Pow, ReduceMean, Add, Sqrt, Div, Mul, Add)
-   を 1 つの演算にまとめる
+   と erf 形式の GELU を、それぞれ 1 つの演算にまとめる
 5. 残った演算を `.mwk` の演算に置き換え、値の形を測った形に当てはめる
 
 当てはまらない形や、扱えない演算・属性があれば変換を止める。推測で通すより止まる方がよい。
@@ -105,6 +105,17 @@ class OnnxGraph:
 
         """
         return self.consumers.get(name, [])
+
+    def only_user(self, value: str, op_type: str) -> onnx.NodeProto | None:
+        """途中の値が指定した演算だけに渡る場合に、そのノードを返す。"""
+        users = self.users(value)
+        if (
+            value != self.output_name
+            and len(users) == 1
+            and users[0].op_type == op_type
+        ):
+            return users[0]
+        return None
 
     def redirect(self, old: str, new: str) -> None:
         """値 `old` を読む箇所を `new` に付け替える。
@@ -370,6 +381,48 @@ def shape_values(graph: OnnxGraph, probes: Probes) -> dict[str, list[Dim]]:
 # ---- 融合
 
 
+def remove_identities(graph: OnnxGraph) -> int:
+    """Identity の鎖をたどり、各入力名とグラフ出力を元の値に戻す。"""
+    aliases = {}
+    remaining = []
+    for node in graph.nodes:
+        for slot, name in enumerate(node.input):
+            if name in aliases:
+                node.input[slot] = aliases[name]
+        if node.op_type == "Identity":
+            aliases[node.output[0]] = node.input[0]
+        else:
+            remaining.append(node)
+    graph.output_name = aliases.get(graph.output_name, graph.output_name)
+    graph.nodes = remaining
+    graph.reindex()
+    return len(aliases)
+
+
+def fuse_conv_bias(graph: OnnxGraph) -> int:
+    """バイアスの無い畳み込みに、直後のチャネル別の加算を取り込む。"""
+    removed = []
+    for conv in graph.nodes:
+        if conv.op_type != "Conv" or (len(conv.input) > 2 and conv.input[2]):
+            continue
+        add = graph.only_user(conv.output[0], "Add")
+        weight = graph.consts.get(conv.input[1])
+        if add is None or weight is None or weight.ndim != 4:
+            continue
+        bias = _other_constant(graph, add, conv.output[0])
+        if bias is None or bias.shape != (1, weight.shape[0], 1, 1):
+            continue
+        # 取り除く出力名を定数に再利用する。他の重み (共有される場合もある) は書き換えない。
+        name = add.output[0]
+        graph.redirect(name, conv.output[0])
+        graph.consts[name] = bias.reshape(-1)
+        del conv.input[2:]
+        conv.input.append(name)
+        removed.append(add)
+    graph.remove(removed)
+    return len(removed)
+
+
 def fuse_batchnorm(graph: OnnxGraph) -> int:
     """畳み込みの直後の BatchNormalization を、畳み込みの重みとバイアスに畳む。
 
@@ -464,7 +517,7 @@ def _reduce_axes(node: onnx.NodeProto, graph: OnnxGraph) -> list[int] | None:
     return attr(node, "axes")
 
 
-def _scalar_const(
+def _other_constant(
     graph: OnnxGraph, node: onnx.NodeProto, known: str
 ) -> np.ndarray | None:
     """2 入力のノードの、`known` でない方の入力が定数ならその値を返す。
@@ -482,6 +535,51 @@ def _scalar_const(
     if len(node.input) != 2 or len(others) != 1:
         return None
     return graph.consts.get(others[0])
+
+
+def fuse_gelu(graph: OnnxGraph, probes: Probes) -> int:
+    """定数と途中の値の用途が一致する erf 形式の GELU を一つにする。"""
+
+    def scalar(array: np.ndarray | None, expected: float, rank: int) -> bool:
+        return (
+            array is not None
+            and array.size == 1
+            and array.ndim <= rank
+            and array.dtype.kind == "f"
+            and array.item() == array.dtype.type(expected)
+        )
+
+    removed = []
+    sample = probes[min(probes)]
+    for div in graph.nodes:
+        if div.op_type != "Div" or len(div.input) != 2:
+            continue
+        x = div.input[0]
+        if x not in sample or not scalar(
+            graph.consts.get(div.input[1]), np.sqrt(2), sample[x].ndim
+        ):
+            continue
+        rank = sample[x].ndim
+        erf = graph.only_user(div.output[0], "Erf")
+        if erf is None:
+            continue
+        add = graph.only_user(erf.output[0], "Add")
+        if add is None or not scalar(
+            _other_constant(graph, add, erf.output[0]), 1, rank
+        ):
+            continue
+        mul = graph.only_user(add.output[0], "Mul")
+        if mul is None or sorted(mul.input) != sorted([x, add.output[0]]):
+            continue
+        half = graph.only_user(mul.output[0], "Mul")
+        if half is None or not scalar(
+            _other_constant(graph, half, mul.output[0]), 0.5, rank
+        ):
+            continue
+        div.CopyFrom(helper.make_node("Gelu", [x], [half.output[0]], name=label(div)))
+        removed.extend([erf, add, mul, half])
+    graph.remove(removed)
+    return len(removed) // 4
 
 
 def fuse_layernorm(graph: OnnxGraph, probes: Probes) -> int:
@@ -502,12 +600,6 @@ def fuse_layernorm(graph: OnnxGraph, probes: Probes) -> int:
     removed: list[onnx.NodeProto] = []
     fused = 0
 
-    def only(name: str, op_type: str) -> onnx.NodeProto | None:
-        users = graph.users(name)
-        if len(users) == 1 and users[0].op_type == op_type:
-            return users[0]
-        return None
-
     for mean1 in list(graph.nodes):
         if mean1.op_type != "ReduceMean":
             continue
@@ -515,7 +607,7 @@ def fuse_layernorm(graph: OnnxGraph, probes: Probes) -> int:
         axes = _reduce_axes(mean1, graph)
         if axes is None or len(axes) != 1 or axes[0] not in (-1, sample[x].ndim - 1):
             continue
-        sub = only(mean1.output[0], "Sub")
+        sub = graph.only_user(mean1.output[0], "Sub")
         if sub is None or list(sub.input) != [x, mean1.output[0]]:
             continue
         users = graph.users(sub.output[0])
@@ -523,34 +615,38 @@ def fuse_layernorm(graph: OnnxGraph, probes: Probes) -> int:
         div = next((u for u in users if u.op_type == "Div"), None)
         if len(users) != 2 or pow_node is None or div is None:
             continue
-        exponent = _scalar_const(graph, pow_node, sub.output[0])
+        exponent = _other_constant(graph, pow_node, sub.output[0])
         if exponent is None or pow_node.input[0] != sub.output[0]:
             continue
         if not np.all(exponent == 2):
             continue
-        mean2 = only(pow_node.output[0], "ReduceMean")
+        mean2 = graph.only_user(pow_node.output[0], "ReduceMean")
         if mean2 is None or _reduce_axes(mean2, graph) != _reduce_axes(mean1, graph):
             continue
         if attr(mean1, "keepdims", 1) != 1 or attr(mean2, "keepdims", 1) != 1:
             continue
-        add_eps = only(mean2.output[0], "Add")
+        add_eps = graph.only_user(mean2.output[0], "Add")
         eps = (
-            None if add_eps is None else _scalar_const(graph, add_eps, mean2.output[0])
+            None
+            if add_eps is None
+            else _other_constant(graph, add_eps, mean2.output[0])
         )
         if eps is None or eps.size != 1:
             continue
-        sqrt = only(add_eps.output[0], "Sqrt")
-        if sqrt is None or only(sqrt.output[0], "Div") is not div:
+        sqrt = graph.only_user(add_eps.output[0], "Sqrt")
+        if sqrt is None or graph.only_user(sqrt.output[0], "Div") is not div:
             continue
         if list(div.input) != [sub.output[0], sqrt.output[0]]:
             continue
-        mul = only(div.output[0], "Mul")
-        gamma = None if mul is None else _scalar_const(graph, mul, div.output[0])
+        mul = graph.only_user(div.output[0], "Mul")
+        gamma = None if mul is None else _other_constant(graph, mul, div.output[0])
         if gamma is None:
             continue
-        add_beta = only(mul.output[0], "Add")
+        add_beta = graph.only_user(mul.output[0], "Add")
         beta = (
-            None if add_beta is None else _scalar_const(graph, add_beta, mul.output[0])
+            None
+            if add_beta is None
+            else _other_constant(graph, add_beta, mul.output[0])
         )
         if beta is None:
             continue
@@ -691,6 +787,10 @@ DATA_INPUTS: dict[str, list[int] | None] = {
     "Add": None,
     "Mul": None,
     "Sigmoid": [0],
+    "HardSigmoid": [0],
+    "Gelu": [0],
+    "GlobalAveragePool": [0],
+    "ReduceMean": [0],
 }
 
 
@@ -743,6 +843,9 @@ class Imported:
     batchnorms: int = 0
     relus: int = 0
     layernorms: int = 0
+    identities: int = 0
+    biases: int = 0
+    gelus: int = 0
 
 
 class _Builder:
@@ -931,6 +1034,34 @@ class _Builder:
             ):
                 raise ConversionError(f"{name}: count_include_pad=1 is not supported")
             mwk_op = "max_pool2d" if op == "MaxPool" else "avg_pool2d"
+        elif op in ("ReduceMean", "GlobalAveragePool"):
+            if self.rank(node.input[0]) != 4:
+                raise ConversionError(f"{name}: global pooling needs a rank-4 input")
+            if op == "ReduceMean":
+                axes = _reduce_axes(node, graph)
+                if (
+                    not axes
+                    or sorted(a + 4 if a < 0 else a for a in axes) != [2, 3]
+                    or attr(node, "keepdims", 1) != 1
+                ):
+                    raise ConversionError(
+                        f"{name}: ReduceMean must keep spatial axes [2, 3]"
+                    )
+            mwk_op = "global_avg_pool2d"
+        elif op == "HardSigmoid":
+            params = {
+                "alpha": float(attr(node, "alpha", 0.2)),
+                "beta": float(attr(node, "beta", 0.5)),
+            }
+            if not all(np.isfinite(v) for v in params.values()):
+                raise ConversionError(
+                    f"{name}: HardSigmoid needs finite alpha and beta"
+                )
+            mwk_op = "hard_sigmoid"
+        elif op == "Gelu":
+            if attr(node, "approximate", "none") != "none":
+                raise ConversionError(f"{name}: only the erf form of Gelu is supported")
+            mwk_op = "gelu"
         elif op == "MatMul":
             mwk_op = "matmul"
         elif op == "LayerNormalization":
@@ -1115,10 +1246,23 @@ def import_onnx(
         変換したグラフと書き換えの記録。
 
     """
+    identities = remove_identities(graph)
     folded = fold_constants(graph, probes)
     shapes = shape_values(graph, probes)
+    biases = fuse_conv_bias(graph)
     batchnorms = fuse_batchnorm(graph)
     relus = fuse_relu(graph)
     layernorms = fuse_layernorm(graph, probes)
+    gelus = fuse_gelu(graph, probes)
     out = build(graph, probes, shapes, relus, dtype, width)
-    return Imported(out, folded, len(shapes), batchnorms, len(relus), layernorms)
+    return Imported(
+        out,
+        folded,
+        len(shapes),
+        batchnorms,
+        len(relus),
+        layernorms,
+        identities,
+        biases,
+        gelus,
+    )
