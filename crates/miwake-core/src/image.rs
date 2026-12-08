@@ -330,10 +330,10 @@ impl Image {
             && (0..self.height).all(|y| self.row(y) == other.row(y))
     }
 
-    /// アルファの乗算の有無の印だけを差し替える (画素は変えない)。
+    /// アルファの乗算の有無の印だけを差し替える。アルファの無い画像では常に false。
     pub fn with_premultiplied(&self, premultiplied: bool) -> Image {
         let mut img = self.clone();
-        img.format.premultiplied = premultiplied;
+        img.format = img.format.with_premultiplied(premultiplied);
         img
     }
 
@@ -356,7 +356,7 @@ impl Image {
             )));
         }
         let mut img = self.clone();
-        img.format.layout = layout;
+        img.format = img.format.with_layout(layout);
         Ok(img)
     }
 
@@ -411,6 +411,7 @@ impl Image {
         stride: usize,
         buffer: Box<dyn ForeignBuffer>,
     ) -> Result<Image> {
+        let format = format.with_premultiplied(format.premultiplied);
         let bytes = buffer.bytes();
         check_layout_in(
             bytes.len(),
@@ -487,6 +488,7 @@ impl ImageBuf {
 
     /// 画素数の上限を確かめずに確保する。バイト数が上限を超えればエラー。
     fn alloc(width: u32, height: u32, format: PixelFormat) -> Result<ImageBuf> {
+        let format = format.with_premultiplied(format.premultiplied);
         let len = packed_len(width, height, &format)?;
         let stride = row_bytes_of(width, &format)?;
         Ok(ImageBuf {
@@ -702,10 +704,16 @@ mod tests {
                 &self.0
             }
         }
-        let fmt = PixelFormat::new(SampleType::U8, Layout::Gray);
+        let fmt = PixelFormat {
+            premultiplied: true,
+            ..PixelFormat::new(SampleType::U8, Layout::Gray)
+        };
+        assert!(!fmt.with_layout(Layout::GrayA).premultiplied);
+        assert!(!ImageBuf::new(3, 2, fmt).unwrap().format().premultiplied);
         let img = Image::from_foreign(3, 2, fmt, 1, 4, Box::new(V(vec![9, 1, 2, 3, 0, 4, 5, 6])))
             .unwrap();
         assert_eq!(img.row(1), &[4, 5, 6]);
+        assert!(!img.format().premultiplied);
         assert!(Image::from_foreign(3, 2, fmt, 2, 4, Box::new(V(vec![0; 8]))).is_err());
         assert!(Image::from_foreign(3, 2, fmt, 0, 2, Box::new(V(vec![0; 8]))).is_err());
     }
