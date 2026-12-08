@@ -175,21 +175,24 @@ impl Match {
 }
 
 /// 探索の報告。経路、段階ごとの位置の数、所要時間。
+///
+/// [`Matcher`] では、位置と候補の数を全テンプレートで合計する。`path`・`block`・`simd`
+/// は登録順で最後のテンプレートを探索したときの値。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MatchReport {
     /// 実際に通った経路 (`Reference`、`Direct`、`Pruned` のどれか)。
     pub path: Path,
     /// 枝刈りのブロックの一辺。
     pub block: Option<u32>,
-    /// 厳密な評価のカーネルの SIMD の水準。
+    /// 探索時に選んだカーネルの SIMD の水準。参照実装や u16 の評価などは、このカーネルを使わない。
     pub simd: &'static str,
     /// 探索した位置の数。
     pub positions: u64,
-    /// 上界を計算した位置の数。
+    /// 上界を計算した位置の数。同じ位置の上界を再計算しても 1 回と数える。
     pub bounded: u64,
-    /// 厳密に評価せずに捨てた位置の数。
+    /// スコアを確定せずに捨てた位置の数。差の計算を途中で打ち切った位置を含む。
     pub pruned: u64,
-    /// 厳密に評価した位置の数。
+    /// スコアを確定した位置の数。`evaluated + pruned == positions`。
     pub evaluated: u64,
     /// 探索が返した候補の数。数え方は入口で違う。
     ///

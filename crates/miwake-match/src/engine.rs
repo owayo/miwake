@@ -106,6 +106,8 @@ struct Tile {
     ys: usize,
     tw: usize,
     th: usize,
+    /// 3 段目で再処理するとき、2 段目に渡した最後の候補 (上界、y、x)。
+    last_top: Option<(f64, u32, u32)>,
 }
 
 /// `Map` の出力のうち、1 枚のタイルが書く部分。
@@ -160,7 +162,13 @@ fn make_tiles(nx: usize, ny: usize, threads: usize) -> Vec<Tile> {
         let mut xs = 0;
         while xs < nx {
             let tw = TILE_W.min(nx - xs);
-            tiles.push(Tile { xs, ys, tw, th });
+            tiles.push(Tile {
+                xs,
+                ys,
+                tw,
+                th,
+                last_top: None,
+            });
             xs += tw;
         }
         ys += th;
@@ -289,17 +297,19 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
                         k == b && (t.tile.ys > y || (t.tile.ys == y && t.tile.xs > x))
                     }))
         })
-        .map(|t| t.tile)
+        .map(|t| Tile {
+            last_top: t.top.iter().max_by(|a, b| surv_order(a, b)).map(Surv::rank),
+            ..t.tile
+        })
         .collect();
     let job3 = Job { lead, ..*job };
     for t in run_tiles(&job3, bar, &again, false, None)? {
-        counts.bounded += t.counts.bounded;
         counts.evaluated += t.counts.evaluated;
         for c in t.cands {
             offer_best(&mut best, c);
         }
     }
-    counts.pruned = counts.positions.saturating_sub(counts.evaluated);
+    counts.pruned = counts.positions - counts.evaluated;
     Ok((best, counts))
 }
 
@@ -366,12 +376,21 @@ fn process(
     }
 }
 
-/// 上界の大きい順。同じなら位置の順 (y → x)。
+impl Surv {
+    fn rank(&self) -> (f64, u32, u32) {
+        (self.key, self.y, self.x)
+    }
+
+    /// 上界の大きい順。同じなら位置の順 (y → x)。
+    fn cmp_rank(&self, (key, y, x): (f64, u32, u32)) -> std::cmp::Ordering {
+        key.total_cmp(&self.key)
+            .then(self.y.cmp(&y))
+            .then(self.x.cmp(&x))
+    }
+}
+
 fn surv_order(a: &Surv, b: &Surv) -> std::cmp::Ordering {
-    b.key
-        .total_cmp(&a.key)
-        .then(a.y.cmp(&b.y))
-        .then(a.x.cmp(&b.x))
+    a.cmp_rank(b.rank())
 }
 
 /// 上界の大きい候補を `k` 件だけ残し、外したものの上界の最大を `rest` に入れる。
@@ -717,7 +736,7 @@ fn tile_int<S: Elem>(
     // 1 段目 (`collect`) は、2 段目までの最良 (`lead`) がまだ無いときにだけ呼ぶ
     debug_assert!(!collect || job.lead.is_none());
     let prep = job.prep;
-    let Tile { xs, ys, tw, th } = t;
+    let Tile { xs, ys, tw, th, .. } = t;
     let c = prep.c();
     let corr = job.metric.is_correlation();
     let need_sums = corr && job.route != Route::Reference;
@@ -815,9 +834,11 @@ fn tile_int<S: Elem>(
                         counts.pruned += 1;
                         continue;
                     };
-                    counts.evaluated += 1;
                     match eval_int::<S>(job, x, y, &s, q, limit) {
-                        Some(score) => sink.put(x, y, score),
+                        Some(score) => {
+                            counts.evaluated += 1;
+                            sink.put(x, y, score);
+                        }
                         None => counts.pruned += 1,
                     }
                 }
@@ -905,7 +926,11 @@ fn tile_int<S: Elem>(
             job.check()?;
             scr.surv.sort_unstable_by(surv_order);
             job.check()?;
-            for v in &scr.surv {
+            // 2 段目で評価した候補と、その時点ですでに勝てなかった候補を飛ばす。
+            let start = t.last_top.map_or(0, |last| {
+                scr.surv.partition_point(|v| !v.cmp_rank(last).is_gt())
+            });
+            for v in &scr.surv[start..] {
                 if v.key < bar.load() {
                     break;
                 }
@@ -924,7 +949,7 @@ fn tile_int<S: Elem>(
 
 fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<TileOut> {
     let prep = job.prep;
-    let Tile { xs, ys, tw, th } = t;
+    let Tile { xs, ys, tw, th, .. } = t;
     let mut sink = Sink::new(job, bar, t, part);
     for yy in 0..th {
         job.check()?;

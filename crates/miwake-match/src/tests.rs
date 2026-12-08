@@ -1767,3 +1767,46 @@ fn pruning_skips_positions() {
     assert_eq!(rep.path, Path::Pruned);
     assert!(rep.evaluated < rep.positions, "{rep:?}");
 }
+
+#[test]
+fn report_counts_each_position_once() {
+    let mut rng = Rng(18);
+    let img = make_u8(&mut rng, 80, 64, Layout::Gray, Kind::Noise);
+    let t = make_u8(&mut rng, 16, 16, Layout::Gray, Kind::Noise);
+    for (metric, path) in [
+        (Metric::Sad, Path::Direct),
+        (Metric::Pixel, Path::Direct),
+        (Metric::Zncc, Path::Pruned),
+    ] {
+        let opts = MatchOptions {
+            metric,
+            path,
+            threshold: Threshold::Off,
+            ..MatchOptions::default()
+        };
+        let (best, rep) = find_with_report(&img, &t, &opts).unwrap();
+        let reference = find(
+            &img,
+            &t,
+            &MatchOptions {
+                path: Path::Reference,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(best, reference);
+        assert_eq!(rep.positions, 65 * 49);
+        assert_eq!(
+            rep.bounded,
+            if path == Path::Pruned {
+                rep.positions
+            } else {
+                0
+            }
+        );
+        assert_eq!(rep.evaluated + rep.pruned, rep.positions, "{rep:?}");
+        if path == Path::Direct {
+            assert!(rep.pruned > 0, "{rep:?}");
+        }
+    }
+}
