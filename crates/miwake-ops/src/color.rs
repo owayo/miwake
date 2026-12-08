@@ -181,8 +181,7 @@ pub fn to_layout(img: &Image, layout: Layout) -> Result<Image> {
         return Ok(img.clone());
     }
     let plan = layout_plan(from, layout);
-    let mut format = img.format().with_layout(layout);
-    format.premultiplied = format.premultiplied && from.has_alpha() && layout.has_alpha();
+    let format = img.format().with_layout(layout);
     let mut buf = ImageBuf::new_like_format(img, format)?;
     match img.sample_type() {
         SampleType::U8 => convert_layout::<u8>(img, &mut buf, &plan),
@@ -654,6 +653,45 @@ mod tests {
     }
 
     #[test]
+    fn premultiplied_metadata_requires_an_alpha_channel() {
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Bgr] {
+            let img = Image::from_fn_u8(3, 2, layout, |x, y, c| (x + y + c as u32) as u8).unwrap();
+            let marked = img.with_premultiplied(true);
+            assert_eq!(img.to_packed_vec(), marked.to_packed_vec());
+            assert!(!marked.format().premultiplied);
+            assert!(
+                !gray(&marked, GrayWeights::default())
+                    .unwrap()
+                    .format()
+                    .premultiplied
+            );
+            assert!(
+                !to_layout(&marked, Layout::Gray)
+                    .unwrap()
+                    .format()
+                    .premultiplied
+            );
+            assert!(!to_layout(&marked, layout).unwrap().format().premultiplied);
+        }
+        let rgba = Image::from_fn_u8(2, 1, Layout::Rgba, |_, _, _| 60)
+            .unwrap()
+            .with_premultiplied(true);
+        assert!(
+            gray(&rgba, GrayWeights::default())
+                .unwrap()
+                .format()
+                .premultiplied
+        );
+        assert!(rgba.relabel(Layout::Bgra).unwrap().format().premultiplied);
+        assert!(
+            !to_layout(&rgba, Layout::Rgb)
+                .unwrap()
+                .format()
+                .premultiplied
+        );
+    }
+
+    #[test]
     fn layout_conversions() {
         let img =
             Image::from_fn_u8(2, 1, Layout::Rgb, |x, _, c| (x * 10 + c as u32 + 1) as u8).unwrap();
@@ -897,13 +935,13 @@ mod tests {
         testutil::assert_digests(
             &got,
             &[
-                ("gray", 0x008BA7234E487FF3),
-                ("to_layout", 0x914ED294F3CBCF2E),
-                ("premultiply", 0xAE58F659E40486BD),
-                ("unpremultiply", 0xB9B9C0908E62DFB0),
-                ("depth", 0xD81685405A3E0F92),
-                ("channel", 0xB973A14CABD24CBA),
-                ("split_merge", 0xA992B88647A54B11),
+                ("gray", 0x002F5EB438A2A5E1),
+                ("to_layout", 0x714E108FB72EC7C3),
+                ("premultiply", 0x5E36ED8C0110AEB6),
+                ("unpremultiply", 0x5689CE84344F4598),
+                ("depth", 0xF84F21FA6A762F4F),
+                ("channel", 0x40C939C7894CAA9C),
+                ("split_merge", 0xB0D3F175B973DBB6),
             ],
         );
     }

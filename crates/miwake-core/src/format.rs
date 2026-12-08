@@ -211,9 +211,18 @@ impl PixelFormat {
         self.layout.channels()
     }
 
-    /// 並びだけを差し替えた形式。
+    /// アルファのある並びに限って、乗算済みの印を付ける。
+    pub const fn with_premultiplied(self, value: bool) -> PixelFormat {
+        PixelFormat {
+            premultiplied: value && self.layout.has_alpha(),
+            ..self
+        }
+    }
+
+    /// 乗算済みの印を、元と先の両方にアルファがあるときだけ引き継ぐ。
     pub const fn with_layout(self, layout: Layout) -> PixelFormat {
         PixelFormat { layout, ..self }
+            .with_premultiplied(self.premultiplied && self.layout.has_alpha())
     }
 
     /// サンプルの型だけを差し替えた形式。

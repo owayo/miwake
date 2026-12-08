@@ -1432,6 +1432,15 @@ def test_pickle_keeps_everything(fixture: str, request: pytest.FixtureRequest) -
     assert pickle.loads(pickle.dumps(f32)).same_pixels(f32)
 
 
+def test_premultiplied_metadata_requires_alpha(rgb: mw.Image) -> None:
+    marked = rgb.with_premultiplied(True)
+    assert not marked.premultiplied
+    assert not pickle.loads(pickle.dumps(marked)).premultiplied
+    restored = _miwake._image_from_state(2, 1, "gray", "u8", "srgb", True, None, b"ab")
+    assert not restored.premultiplied
+    assert restored.to_bytes() == b"ab"
+
+
 def test_pickled_state_is_checked_in_order(rgb: mw.Image) -> None:
     """The state of a pickled image is checked from the layout to the ICC profile.
 
