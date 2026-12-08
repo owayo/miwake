@@ -29,7 +29,7 @@ pub struct Options {
     ///
     /// [`Charset::Jis`] または `allowed_chars` で文字を制限したときはビーム探索を使わない。
     pub beam_threshold: f32,
-    /// 行の上 (縦書きでは右) の小さな文字をルビとして本文から分けるか。既定は偽。
+    /// 本文の上（縦書きでは右）のルビの矩形を返すか。親が一意な独立ルビは常に本文から外す。
     pub ruby_separation: bool,
     /// 中断の合図、期限、並列。
     ///

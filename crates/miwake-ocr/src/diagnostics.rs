@@ -121,7 +121,7 @@ pub struct LayoutInfo {
     pub method: LineMethod,
     /// 検出した行。
     pub detected: Vec<Rect>,
-    /// ルビを分けたときの、検出した行ごとの本文とルビ。分けないときは `None`。
+    /// ルビを記録したときの、親となる本文の行ごとの矩形とそのルビ。分けないときは `None`。
     pub ruby: Option<Vec<RubySplit>>,
     /// ルビを分けた後の行 (本文の矩形)。
     pub after_ruby: Vec<Rect>,
@@ -145,7 +145,7 @@ pub struct LayoutInfo {
 pub struct RubySplit {
     /// 本文の矩形 (ルビが本文に当たらないときは行の矩形のまま)。
     pub body: Rect,
-    /// ルビの矩形 (連結成分の番号の順)。
+    /// 親に対応する独立したルビの行、または本文の枠内で分離できたルビの矩形。
     pub ruby: Vec<Rect>,
 }
 

@@ -486,7 +486,7 @@ A file that cannot be read is reported on standard error and the other files are
 
 `miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-Read a file or standard input (`-`). The model directory contains `miwake-ocr-ja.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.
+Read a file or standard input (`-`). The model directory contains `miwake-ocr-ja.mwk`. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.
 
 ## Errors
 
