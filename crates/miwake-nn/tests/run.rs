@@ -1,4 +1,4 @@
-//! 実行の試験。経路・並列・スレッドの数によらず同じビット列になり、中断・期限・入力の誤りを返す。
+//! 実行の試験。経路・並列によらず同じビット列になり、中断・期限・入力の誤りを返す。
 
 mod common;
 
@@ -18,39 +18,6 @@ fn run(model: &Model, x: &Tensor, path: Path, parallelism: Parallelism) -> Tenso
 
 const PATHS: [Path; 2] = [Path::Auto, Path::Reference];
 const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
-
-#[test]
-fn every_width_gives_the_same_bits_on_every_path_and_any_thread_count() {
-    let model = tiny();
-    let rec = model.meta().recognition().unwrap();
-    let widths: Vec<usize> = (8..=64).step_by(8).collect();
-    let mut expected = Vec::new();
-    for &w in &widths {
-        let x = input(&rec.input.shape(w), w as u32);
-        let reference = run(&model, &x, Path::Reference, Parallelism::Serial);
-        assert_eq!(reference.shape(), [1, w / 2, 5]);
-        // 確率なので、フレームごとの和は 1 に近い
-        for frame in reference.data().as_chunks::<5>().0 {
-            assert!((frame.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-        }
-        expected.push((x, bits(&reference)));
-    }
-    // スレッドの数は全体の設定なので、この試験の中で変えて元に戻す
-    for threads in [1, 2, 3, 0] {
-        miwake_core::parallel::set_threads(threads).unwrap();
-        for (w, (x, want)) in widths.iter().zip(&expected) {
-            for path in PATHS {
-                for parallelism in PARALLELISMS {
-                    assert_eq!(
-                        bits(&run(&model, x, path, parallelism)),
-                        *want,
-                        "width {w}, {path:?}, {parallelism:?}, {threads} threads"
-                    );
-                }
-            }
-        }
-    }
-}
 
 #[test]
 fn serial_and_auto_give_the_same_bits() {

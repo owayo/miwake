@@ -1,5 +1,19 @@
 //! 単体試験が共有する部品 (入力の値とビット列の比較)。
 
+use super::Kernel;
+
+/// 設定によらず、この CPU で比較できる高速カーネルをすべて返す。
+pub(crate) fn fast_kernels() -> impl Iterator<Item = Kernel> {
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    if !avx2 {
+        eprintln!("skipping the AVX2 kernel: this CPU does not support it");
+    }
+    std::iter::once(Kernel::Fast { avx2: false }).chain(avx2.then_some(Kernel::Fast { avx2: true }))
+}
+
 /// `[-1, 1)` の決まった値 (線形合同法)。
 pub(crate) fn lcg(seed: u32, n: usize) -> Vec<f32> {
     let mut s = seed;

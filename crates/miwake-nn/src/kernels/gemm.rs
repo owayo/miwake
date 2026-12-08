@@ -642,7 +642,7 @@ pub(crate) fn packed_len(k: u64, n: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testutil::{lcg, same_bits};
+    use crate::kernels::testutil::{fast_kernels, lcg, same_bits};
 
     fn run(g: &Gemm<'_>, kernel: Kernel, parallelism: Parallelism) -> Vec<f32> {
         let execution = Execution {
@@ -652,14 +652,6 @@ mod tests {
         let mut c = vec![f32::NAN; g.m * g.n];
         gemm(g, &mut c, &execution, kernel, parallelism).unwrap();
         c
-    }
-
-    fn kernels() -> Vec<Kernel> {
-        let mut v = vec![Kernel::Fast { avx2: false }];
-        if Kernel::fast() == (Kernel::Fast { avx2: true }) {
-            v.push(Kernel::Fast { avx2: true });
-        }
-        v
     }
 
     #[test]
@@ -693,7 +685,7 @@ mod tests {
                     relu,
                 };
                 let want = run(&g, Kernel::Reference, Parallelism::Auto);
-                for kernel in kernels() {
+                for kernel in fast_kernels() {
                     for parallelism in [Parallelism::Auto, Parallelism::Serial] {
                         let got = run(&g, kernel, parallelism);
                         assert!(
@@ -722,7 +714,7 @@ mod tests {
             bias: Some(&bias),
             relu: false,
         };
-        for kernel in kernels().into_iter().chain([Kernel::Reference]) {
+        for kernel in fast_kernels().chain([Kernel::Reference]) {
             let c = run(&g, kernel, Parallelism::Auto);
             assert!(c.iter().all(|v| v.to_bits() == 0), "{kernel:?}: {c:?}");
         }
@@ -743,7 +735,7 @@ mod tests {
                 bias: None,
                 relu: false,
             };
-            for kernel in kernels().into_iter().chain([Kernel::Reference]) {
+            for kernel in fast_kernels().chain([Kernel::Reference]) {
                 assert_eq!(
                     run(&g, kernel, Parallelism::Auto),
                     vec![0.0; 16],
@@ -765,7 +757,7 @@ mod tests {
             bias: Some(&bias),
             relu: true,
         };
-        for kernel in kernels().into_iter().chain([Kernel::Reference]) {
+        for kernel in fast_kernels().chain([Kernel::Reference]) {
             assert_eq!(
                 run(&g, kernel, Parallelism::Auto),
                 vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
@@ -800,7 +792,7 @@ mod tests {
                 out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             let want = bits(Kernel::Reference, Parallelism::Auto);
-            for kernel in kernels() {
+            for kernel in fast_kernels() {
                 for parallelism in [Parallelism::Auto, Parallelism::Serial] {
                     assert_eq!(
                         bits(kernel, parallelism),
@@ -834,7 +826,7 @@ mod tests {
             a: Matrix::Half(&halves),
             ..dense
         };
-        for kernel in kernels() {
+        for kernel in fast_kernels() {
             let got = run(&compact, kernel, Parallelism::Auto);
             assert!(same_bits(&want, &got), "{kernel:?}");
         }

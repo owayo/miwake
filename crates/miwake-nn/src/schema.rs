@@ -1125,7 +1125,7 @@ mod tests {
     use crate::exec;
     use crate::golden;
     use crate::kernels::Kernel;
-    use crate::kernels::testutil::same_bits;
+    use crate::kernels::testutil::{fast_kernels, same_bits};
     use crate::testutil::{TINY, container, halves};
 
     /// 小さなモデルに、1 次元の定数 `[count]` (型 `dtype`、中身 `bytes`) を足したファイル。定数の先頭の
@@ -1218,11 +1218,7 @@ mod tests {
         // 2 つのモデルは同じ値 (先頭の要素) を足すので、出力のビット列も同じ
         let shape = models[0].meta.recognition().unwrap().input.shape(16);
         let x = golden::input(7, &shape);
-        for kernel in [
-            Kernel::Reference,
-            Kernel::Fast { avx2: false },
-            Kernel::fast(),
-        ] {
+        for kernel in std::iter::once(Kernel::Reference).chain(fast_kernels()) {
             let [a, b] = [&models[0], &models[1]]
                 .map(|m| exec::run(&m.graph, &x, &Execution::default(), kernel, None).unwrap());
             assert_eq!(a.shape(), b.shape());
