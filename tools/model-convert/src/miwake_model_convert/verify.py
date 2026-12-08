@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -58,12 +57,12 @@ def verify(
     # 元の ONNX のセッションと、誤りの文でそれを指す名前
     original = None
     if onnx_path is not None:
-        digest = hashlib.sha256(read_file(onnx_path)).hexdigest()
+        source, digest = read_onnx(onnx_path)
         if digest != provenance["model"]["sha256"]:
             log(f"  NG: {onnx_path.name} is not the model this file was converted from")
             ok = False
         original = (
-            ortexec.session(read_onnx(onnx_path), onnx_path.name),
+            ortexec.session(source, onnx_path.name),
             onnx_path.name,
         )
     if charset_path is not None:

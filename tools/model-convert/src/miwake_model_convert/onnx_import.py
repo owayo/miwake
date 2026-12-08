@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,16 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from miwake_model_convert import golden, ortexec
 from miwake_model_convert.errors import InputError, first_line, read_file
-from miwake_model_convert.graph import Dim, Graph, Node, Symbol, Tensor, Value, fit_dim
+from miwake_model_convert.graph import (
+    MAX_VALUE_ELEMENTS,
+    Dim,
+    Graph,
+    Node,
+    Symbol,
+    Tensor,
+    Value,
+    fit_dim,
+)
 
 Probes = dict[int, dict[str, np.ndarray]]
 
@@ -147,11 +157,33 @@ class OnnxGraph:
 # ---- 読み込みと実測
 
 
+def _tensor_array(tensor: onnx.TensorProto) -> np.ndarray:
+    try:
+        return numpy_helper.to_array(tensor)
+    except (ValueError, TypeError) as e:
+        raise ConversionError(
+            f"invalid ONNX tensor {tensor.name!r}: {first_line(e)}"
+        ) from None
+
+
+def _check_names(model: onnx.ModelProto, filename: str) -> None:
+    graph = model.graph
+    for fields in (graph.input, graph.output, graph.initializer):
+        if any(not isinstance(field.name, str) for field in fields):
+            raise ConversionError(f"{filename}: a tensor name is not valid UTF-8")
+    for index, node in enumerate(graph.node):
+        names = (node.name, *node.input, *node.output)
+        if any(not isinstance(name, str) for name in names):
+            raise ConversionError(
+                f"{filename}: a name in node {index} is not valid UTF-8"
+            )
+
+
 def _constant_value(node: onnx.NodeProto) -> np.ndarray:
     for a in node.attribute:
         v = helper.get_attribute_value(a)
         if a.name == "value":
-            return numpy_helper.to_array(v)
+            return _tensor_array(v)
         if a.name in ("value_float", "value_floats"):
             return np.asarray(v, dtype=np.float32)
         if a.name in ("value_int", "value_ints"):
@@ -159,7 +191,7 @@ def _constant_value(node: onnx.NodeProto) -> np.ndarray:
     raise ConversionError(f"Constant {label(node)} has an unsupported value attribute")
 
 
-def read_onnx(path: Path) -> onnx.ModelProto:
+def read_onnx(path: Path) -> tuple[onnx.ModelProto, str]:
     """ONNX のファイルを読む。
 
     拡張子によらず、ONNX の正式な形 (protobuf) として読む。外部データがあれば、
@@ -171,7 +203,7 @@ def read_onnx(path: Path) -> onnx.ModelProto:
         path: ONNX のファイル。
 
     Returns:
-        ONNX のモデル。
+        ONNX のモデルと、読み込んだファイルの SHA-256。
 
     Raises:
         ConversionError: ONNX のモデルとして読めないか、外部データを読めない。
@@ -184,6 +216,7 @@ def read_onnx(path: Path) -> onnx.ModelProto:
         raise ConversionError(
             f"{path.name} is not an ONNX model: {first_line(e)}"
         ) from None
+    _check_names(model, path.name)
     try:
         load_external_data_for_model(model, str(path.parent))
     except (OSError, ValueError, ValidationError) as e:
@@ -192,7 +225,7 @@ def read_onnx(path: Path) -> onnx.ModelProto:
         raise ConversionError(
             f"cannot read the external data of {path.name}: {first_line(e)}"
         ) from None
-    return model
+    return model, hashlib.sha256(data).hexdigest()
 
 
 def load(model: onnx.ModelProto) -> OnnxGraph:
@@ -221,7 +254,7 @@ def load(model: onnx.ModelProto) -> OnnxGraph:
     )
     if opset is None:
         raise ConversionError("the model does not import the default ONNX domain")
-    consts = {init.name: numpy_helper.to_array(init) for init in g.initializer}
+    consts = {init.name: _tensor_array(init) for init in g.initializer}
     nodes = []
     for node in g.node:
         if node.domain not in ("", "ai.onnx"):
@@ -272,6 +305,13 @@ def probe(
         幅 -> {値の名前: 値}。
 
     """
+    for width in widths:
+        elements = graph.channels * graph.height * width
+        if elements > MAX_VALUE_ELEMENTS:
+            raise ConversionError(
+                f"{name}: probe input at width {width} needs {elements} elements "
+                f"(limit {MAX_VALUE_ELEMENTS})"
+            )
     exposed = onnx.ModelProto()
     exposed.CopyFrom(model)
     names = {o.name for o in exposed.graph.output}
