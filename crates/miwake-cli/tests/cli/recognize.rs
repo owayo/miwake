@@ -25,6 +25,39 @@ fn blank_page_through_stdin_and_default_model() {
 }
 
 #[test]
+fn model_directory_prefers_the_installed_selection_and_reads_legacy_directories() {
+    let (dir, _) = with_input("recognize_selection");
+    let run = || {
+        dir.run(&[
+            "recognize",
+            "in.png",
+            "--model-dir",
+            ".",
+            "--format",
+            "json",
+        ])
+    };
+    let tiny = include_bytes!("../../../miwake-nn/tests/data/tiny.mwk");
+    std::fs::write(dir.path("miwake-ocr-ja.mwk"), tiny).unwrap();
+    run().success();
+    std::fs::write(
+        dir.path("miwake-ocr-ja-current.mwk"),
+        b"invalid selected model",
+    )
+    .unwrap();
+    let error = run().error_json();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("miwake-ocr-ja-current.mwk")
+    );
+    std::fs::write(dir.path("miwake-ocr-ja-current.mwk"), tiny).unwrap();
+    std::fs::write(dir.path("miwake-ocr-ja.mwk"), b"invalid legacy model").unwrap();
+    run().success();
+}
+
+#[test]
 fn missing_explicit_model_is_an_error() {
     let (dir, _) = with_input("recognize_missing");
     let run = dir.run(&[

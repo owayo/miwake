@@ -109,12 +109,46 @@ pub(crate) fn binary_assign(
 }
 
 /// GELU の負側では 1 + erf の桁落ちを避ける。最後に一度 f32 に丸める。
-fn gelu(x: f32) -> f32 {
+fn gelu_tail(x: f32) -> f32 {
     if x == f32::NEG_INFINITY {
         return -0.0;
     }
     let x = f64::from(x);
     (0.5 * x * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)) as f32
+}
+
+// Φ のテイラー係数を 1/32 刻みで用意する。各入力は最寄りの中心から 1/64 以内。
+const GELU_SCALE: f64 = 32.0;
+const GELU_RADIUS: usize = 6 * 32;
+type GeluTable = [[f64; 6]; 2 * GELU_RADIUS + 1];
+static GELU_TABLE: std::sync::LazyLock<GeluTable> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let c = (i as f64 - GELU_RADIUS as f64) / GELU_SCALE;
+        let c2 = c * c;
+        let phi = libm::exp(-0.5 * c2) / libm::sqrt(2.0 * std::f64::consts::PI);
+        [
+            0.5 * libm::erfc(-c * std::f64::consts::FRAC_1_SQRT_2),
+            phi,
+            -0.5 * c * phi,
+            (c2 - 1.0) * phi / 6.0,
+            c * (3.0 - c2) * phi / 24.0,
+            (c2 * (c2 - 6.0) + 3.0) * phi / 120.0,
+        ]
+    })
+});
+
+#[inline]
+fn gelu(x: f32, table: &GeluTable) -> f32 {
+    if !(-6.0..=6.0).contains(&x) {
+        // 正側は Φ が 1 に十分近く、f32 への丸めで x に戻る。
+        return if x > 6.0 { x } else { gelu_tail(x) };
+    }
+    let x = f64::from(x);
+    let index = (x * GELU_SCALE + (GELU_RADIUS as f64 + 0.5)) as usize;
+    let dx = x - (index as f64 - GELU_RADIUS as f64) / GELU_SCALE;
+    let [a, b, c, d, e, f] = table[index];
+    let cdf = a + dx * (b + dx * (c + dx * (d + dx * (e + dx * f))));
+    (x * cdf) as f32
 }
 
 pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
@@ -127,7 +161,10 @@ pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
             Unary::Sigmoid => chunk
                 .iter_mut()
                 .for_each(|v| *v = 1.0 / (1.0 + (-*v).exp())),
-            Unary::Gelu => chunk.iter_mut().for_each(|v| *v = gelu(*v)),
+            Unary::Gelu => {
+                let table = &*GELU_TABLE;
+                chunk.iter_mut().for_each(|v| *v = gelu(*v, table));
+            }
             Unary::HardSigmoid { alpha, beta } => {
                 for v in chunk {
                     *v = (alpha * *v + beta).clamp(0.0, 1.0);
@@ -140,6 +177,19 @@ pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gelu_interpolation_is_within_one_f32_ulp_of_erfc() {
+        for i in -200_000..=200_000 {
+            let x = i as f32 / 16_384.0;
+            let got = gelu(x, &GELU_TABLE);
+            let expected = gelu_tail(x);
+            assert!(
+                got.to_bits().abs_diff(expected.to_bits()) <= 1,
+                "{x} {got} {expected}"
+            );
+        }
+    }
 
     fn naive(
         op: Binary,

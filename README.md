@@ -50,7 +50,7 @@ On Windows, the default OCR model directory is `%LOCALAPPDATA%\miwake\models` (u
 miwake recognize page.png --format json
 ```
 
-The release contains one MWK v2 model. Update the CLI or Python wheel and install the v2 model from the same release. [Model format](docs/model-format.md)
+The current release uses PP-OCRv5. The installer follows the model selected for each release. On a release that includes PP-OCRv6 small, use `MIWAKE_OCR_MODEL=v6` or `MIWAKE_OCR_MODEL=v5` to select a model explicitly. The installer writes `miwake-ocr-ja-current.mwk`, which updated engines load first. Older engines continue to use their original model file. On 602 annotated lines from 23 screens, v6 small had a 2.06% character error rate with the supplied line rectangles, before normalizing Japanese middle dots. [Model format](docs/model-format.md)
 
 To use another directory, set `MIWAKE_MODEL_DIR` or pass `--model-dir` for a single command.
 
@@ -209,7 +209,7 @@ change could look faster or slower ([#28](https://github.com/owayo/miwake/issues
 depend on miwake do not inherit the flag: copy the table into their own Cargo configuration to
 build the same way.
 
-The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream weights and dictionary, restores the validated fine-tuned classifier from a pinned private delta, and checks the SHA-256 of the reconstructed weights. It builds a single MWK v2 model and verifies inference with ONNX Runtime and Rust. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
+The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream hashes and rebuilds the selected recognition model. The v5 recipe restores the fine-tuned classifier. The v6 recipe uses the official ONNX and the character list from its matching settings, then checks the complete evaluated MWK file by SHA-256. The workflow checks both recognition models with Rust. A release using the v5 recipe ships v5 alone. Selecting the v6 recipe also publishes v6 small and marks it as the default. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
 
 ## License
 

@@ -168,9 +168,11 @@ jobs:
       - name: Read pinned classifier revision
         id: classifier
         run: |
-          revision=$(jq -er '.adapter.revision | select(test("^[0-9a-f]{40}$"))' model-inputs/release/source.json)
+          revision=$(jq -r 'if .adapter then .adapter.revision else "" end' model-inputs/release/source.json)
+          [[ -z "$revision" || "$revision" =~ ^[a-f0-9]{40}$ ]]
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
+        if: steps.classifier.outputs.revision != ''
         with:
           repository: ${{ secrets.MODEL_ADAPTER_REPOSITORY }}
           ref: ${{ steps.classifier.outputs.revision }}
@@ -179,15 +181,45 @@ jobs:
           persist-credentials: false
           sparse-checkout: /classifier.zst
           sparse-checkout-cone-mode: false
-      - name: Restore and verify the fine-tuned recognition model
+      - name: Build the recognition models and check the selected default
         env:
           MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
+          ADAPTER_REVISION: ${{ steps.classifier.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          uv run --locked --project tools/model-convert python .github/scripts/build_model.py model-inputs/release "$MIWAKE_MODEL_DIR/miwake-ocr-ja.mwk" model-adapter/classifier.zst
-          cargo test --release --locked -p miwake-nn --test real_model -- --ignored
+          set -euo pipefail
+          mkdir -p "$MIWAKE_MODEL_DIR"
+          legacy=miwake-ocr-ja.mwk
+          small=miwake-ocr-ja-v6.mwk
+          build=(uv run --locked --group release --project tools/model-convert python .github/scripts/build_model.py)
+          if [[ -n "$ADAPTER_REVISION" ]]; then
+            "${build[@]}" model-inputs/release "$MIWAKE_MODEL_DIR/$legacy" model-adapter/classifier.zst
+            "${build[@]}" .github/model-inputs/pp-ocrv6-small.json "$MIWAKE_MODEL_DIR/$small"
+            preferred=$legacy
+          else
+            "${build[@]}" model-inputs/release "$MIWAKE_MODEL_DIR/$small"
+            gh release download v26.12.104 --pattern "$legacy" --dir "$MIWAKE_MODEL_DIR"
+            echo "7409f7770908af2f14b2f689717c874e64176869fd9aadd8639f5876ec77384a  $MIWAKE_MODEL_DIR/$legacy" | sha256sum --check --strict
+            preferred=$small
+          fi
+          printf '%s\n' "$preferred" > "$MIWAKE_MODEL_DIR/OCR-DEFAULT.txt"
+          for model in "$legacy" "$small"; do
+            MIWAKE_TEST_MODEL_FILE="$model" cargo test --release --locked -p miwake-nn --test real_model -- --ignored
+          done
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/model/miwake-ocr-ja.mwk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: steps.classifier.outputs.revision == ''
+        with:
+          path: ${{ runner.temp }}/model/miwake-ocr-ja-v6.mwk
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/model/OCR-DEFAULT.txt
           archive: false
           if-no-files-found: error
 
@@ -216,7 +248,12 @@ jobs:
           done
           unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
           wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
-          [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && $(find . -maxdepth 1 -type f | wc -l) == 13 ]]
+          case "$(cat OCR-DEFAULT.txt)" in
+            miwake-ocr-ja.mwk) expected=14; [[ ! -e miwake-ocr-ja-v6.mwk ]] ;;
+            miwake-ocr-ja-v6.mwk) expected=15; [[ -s miwake-ocr-ja-v6.mwk ]] ;;
+            *) exit 1 ;;
+          esac
+          [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && $(find . -maxdepth 1 -type f | wc -l) == "$expected" ]]
           for wheel in "${wheels[@]}"; do unzip -tq "$wheel"; done
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
