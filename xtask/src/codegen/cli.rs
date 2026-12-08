@@ -18,6 +18,7 @@
 mod options;
 mod reference;
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::{Lang, bound_number, op_named};
@@ -142,19 +143,15 @@ impl Cli {
             "convert",
             options
                 .iter()
-                .flat_map(|o| [o.spec.name.to_string(), o.long.clone()])
-                .chain(
-                    output
-                        .iter()
-                        .flat_map(|s| [s.param.name.to_string(), s.long.clone()]),
-                ),
+                .map(|o| (o.spec.name, o.long.as_str()))
+                .chain(output.iter().map(|s| (s.param.name, s.long.as_str()))),
             &CONVERT_RESERVED,
         )?;
         unique(
             "find",
             find_settings
                 .iter()
-                .flat_map(|s| [s.param.name.to_string(), s.long.clone()]),
+                .map(|s| (s.param.name, s.long.as_str())),
             &FIND_RESERVED,
         )?;
         // 設定から作る引数は、設定と名前を確かめた後で見る (誤りが重なっていれば、設定と名前の
@@ -180,26 +177,23 @@ fn lookup(ops: &[&'static OpSpec], name: &str) -> Result<&'static OpSpec, String
 }
 
 /// 名前が重ならないことを確かめる。
-fn unique(
+fn unique<'a>(
     command: &str,
-    names: impl Iterator<Item = String>,
+    options: impl Iterator<Item = (&'a str, &'a str)>,
     reserved: &[&str],
 ) -> Result<(), String> {
-    let mut seen: Vec<String> = Vec::new();
-    for name in names {
-        if reserved.contains(&name.as_str()) {
-            return Err(format!(
-                "{command}: the option name `{name}` is used by the command itself"
-            ));
+    let mut seen = HashSet::new();
+    for (id, long) in options {
+        for name in std::iter::once(id).chain((id != long).then_some(long)) {
+            if reserved.contains(&name) {
+                return Err(format!(
+                    "{command}: the option name `{name}` is used by the command itself"
+                ));
+            }
+            if !seen.insert(name) {
+                return Err(format!("{command}: two options are named `{name}`"));
+            }
         }
-        // id とオプションの名前が同じもの (`crop`) は 1 度だけ数える
-        if seen.last() == Some(&name) {
-            continue;
-        }
-        if seen.contains(&name) {
-            return Err(format!("{command}: two options are named `{name}`"));
-        }
-        seen.push(name);
     }
     Ok(())
 }
@@ -654,6 +648,26 @@ mod tests {
     use super::*;
     use crate::ops::{IMAGE_RESULT, param, single};
     use crate::spec::{Build, Call, Category, Doc, Facade, Receiver, doc};
+
+    #[test]
+    fn option_names_may_only_repeat_within_one_option() {
+        let valid = [("gray", "gray"), ("flip_vertical", "flip-vertical")];
+        assert!(unique("convert", valid.into_iter(), &[]).is_ok());
+        for names in [
+            vec![("gray", "gray"), ("gray", "gray")],
+            vec![("a", "gray"), ("gray", "b")],
+            vec![("gray", "a"), ("b", "gray")],
+            vec![("a", "gray"), ("b", "b"), ("c", "gray")],
+        ] {
+            assert_eq!(
+                unique("convert", names.into_iter(), &[]).unwrap_err(),
+                "convert: two options are named `gray`"
+            );
+        }
+        for option in [("gray", "other"), ("other", "gray")] {
+            assert!(unique("convert", [option].into_iter(), &["gray"]).is_err());
+        }
+    }
 
     #[test]
     fn first_sentences() {
