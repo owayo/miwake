@@ -149,7 +149,7 @@ fn call_facade(op: &OpSpec) -> String {
 }
 
 /// facade の `ImageExt`。
-pub fn image_ext(ops: &[&OpSpec]) -> String {
+pub fn image_ext(ops: &[&OpSpec], aliases: &[(&str, &str)]) -> String {
     let mut decls = String::new();
     let mut impls = String::new();
     for op in ops.iter().filter(|o| o.facade == Facade::Ext) {
@@ -202,18 +202,20 @@ pub fn image_ext(ops: &[&OpSpec]) -> String {
             writeln!(decls, "{cfg}{sig} -> {ret};\n").unwrap();
             writeln!(impls, "{cfg}{sig} -> {ret} {{\n{}\n}}\n", call_facade(op)).unwrap();
         }
-        for &(old, current) in crate::ops::IMAGE_ALIASES {
+        for &(old, current) in aliases {
             if op.name != current {
                 continue;
             }
-            for (suffix, args) in [("", &required), ("_with", &all)] {
+            let forms =
+                std::iter::once(("", &required)).chain(op.has_with().then_some(("_with", &all)));
+            for (suffix, args) in forms {
                 let parameters = params_decl(args);
                 let names = args
                     .iter()
                     .map(|a| ident(a.name))
                     .collect::<Vec<_>>()
                     .join(", ");
-                writeln!(decls, "#[doc(hidden)]\n#[deprecated(note = \"use {current}{suffix}\")]\nfn {old}{suffix}(&self{parameters}) -> {ret} {{ self.{current}{suffix}({names}) }}\n").unwrap();
+                writeln!(decls, "{cfg}#[doc(hidden)]\n#[deprecated(note = \"use {current}{suffix}\")]\nfn {old}{suffix}(&self{parameters}) -> {ret} {{ self.{current}{suffix}({names}) }}\n").unwrap();
             }
         }
     }
@@ -906,4 +908,24 @@ fn default_check(op: &OpSpec, arg: &Arg, default: &str) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_follow_the_available_methods() {
+        let generated = image_ext(
+            &crate::ops::all(),
+            &[("flip_v", "flip_vertical"), ("search", "find")],
+        );
+        assert!(generated.contains("fn flip_v(&self)"));
+        assert!(!generated.contains("flip_v_with"));
+        for suffix in ["", "_with"] {
+            assert!(generated.contains(&format!(
+                "#[cfg(feature = \"match\")]\n#[doc(hidden)]\n#[deprecated(note = \"use find{suffix}\")]\nfn search{suffix}("
+            )));
+        }
+    }
 }
