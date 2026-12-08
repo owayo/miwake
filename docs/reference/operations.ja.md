@@ -43,7 +43,7 @@
 | Pipeline | 不可 |
 | feature | `codec` |
 
-Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`OpenOptions`) で渡す。
+Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`&OpenOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -62,7 +62,7 @@ Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`OpenO
 | Pipeline | 不可 |
 | feature | `codec` |
 
-Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`OpenOptions`) で渡す。
+Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`&OpenOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -81,7 +81,7 @@ Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`OpenO
 | Pipeline | 不可 |
 | feature | `codec` |
 
-Rust では `quality`、`compression` をまとめて `options` (`EncodeOptions`) で渡す。
+Rust では `quality`、`compression` をまとめて `options` (`&EncodeOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -100,7 +100,7 @@ Rust では `quality`、`compression` をまとめて `options` (`EncodeOptions`
 | Pipeline | 不可 |
 | feature | `codec` |
 
-Rust では `quality`、`compression` をまとめて `options` (`EncodeOptions`) で渡す。
+Rust では `quality`、`compression` をまとめて `options` (`&EncodeOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -231,7 +231,7 @@ Rust では `x`、`y`、`width`、`height` をまとめて `rect` (`Rect`) で�
 | Rust | `img.resize(options: &ResizeOptions) -> Result<Image>` |
 | Pipeline | 可 |
 
-Rust では `width`、`height`、`fit`、`filter`、`linear` をまとめて `options` (`ResizeOptions`) で渡す。
+Rust では `width`、`height`、`fit`、`filter`、`linear` をまとめて `options` (`&ResizeOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -451,7 +451,7 @@ Rust では `x`、`y` をまとめて `start` (`(i32, i32)`) で渡す。
 | Rust | `img.levels(levels: &Levels) -> Result<Image>`<br>`img.levels_with(levels: &Levels, channels: Channels) -> Result<Image>` |
 | Pipeline | 可 |
 
-Rust では `black`、`white`、`gamma`、`out_black`、`out_white` をまとめて `levels` (`Levels`) で渡す。
+Rust では `black`、`white`、`gamma`、`out_black`、`out_white` をまとめて `levels` (`&Levels`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -702,7 +702,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 | Pipeline | 不可 |
 | feature | `match` |
 
-Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`deadline` をまとめて `options` (`MatchOptions`) で渡す。
+Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`deadline` をまとめて `options` (`&MatchOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -724,7 +724,7 @@ Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`deadline` �
 | Pipeline | 不可 |
 | feature | `match` |
 
-Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`max_overlap`、`limit`、`deadline` をまとめて `options` (`MatchOptions`) で渡す。
+Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`max_overlap`、`limit`、`deadline` をまとめて `options` (`&MatchOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|
@@ -748,7 +748,7 @@ Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`max_overlap
 | Pipeline | 不可 |
 | feature | `match` |
 
-Rust では `metric`、`tolerance`、`roi`、`mask`、`deadline` をまとめて `options` (`MatchOptions`) で渡す。
+Rust では `metric`、`tolerance`、`roi`、`mask`、`deadline` をまとめて `options` (`&MatchOptions`) で渡す。
 
 | 引数 | 型 | 既定 | 説明 |
 |---|---|---|---|

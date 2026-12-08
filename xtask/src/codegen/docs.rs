@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Lang, MARK, bound_number, lit_json, ret_ty, signature_args};
+use super::{Lang, MARK, bound_number, lit_json, ret_ty, signature_args, signature_ty};
 use crate::spec::{
     Arg, Bound, Category, EnumSpec, Facade, OpSpec, Param, Presence, Range, Receiver, Ty,
     short_type,
@@ -230,12 +230,7 @@ fn operation(out: &mut String, op: &OpSpec, lang: Lang) {
     // Rust でまとめる引数
     for a in op.args.iter().filter(|a| a.params.len() > 1) {
         let names: Vec<String> = a.params.iter().map(|p| format!("`{}`", p.name)).collect();
-        let ty = short_type(match a.ty {
-            crate::spec::RustTy::Copy(t)
-            | crate::spec::RustTy::CopyRef(t)
-            | crate::spec::RustTy::Ref(t) => t,
-            _ => "",
-        });
+        let ty = signature_ty(a.ty);
         writeln!(
             out,
             "{}\n",
@@ -415,6 +410,55 @@ fn range_label(r: Range, lang: Lang) -> String {
                 s.push('い');
             }
             s
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::param;
+    use crate::spec::{Build, RustTy, doc};
+
+    const fn grouped(ty: RustTy) -> Arg {
+        const PARAMS: &[Param] = &[
+            param("a", Ty::I32, Presence::Required, doc("A", "A")),
+            param("b", Ty::I32, Presence::Required, doc("B", "B")),
+        ];
+        Arg {
+            name: "group",
+            ty,
+            optional: false,
+            default: None,
+            build: Build::Expr("group(a, b)"),
+            params: PARAMS,
+        }
+    }
+
+    #[test]
+    fn grouped_arguments_use_the_signature_type_in_both_languages() {
+        const CASES: &[(&[Arg], &str)] = &[
+            (&[grouped(RustTy::Copy("f64"))], "f64"),
+            (&[grouped(RustTy::CopyRef("miwake_core::Rect"))], "&Rect"),
+            (&[grouped(RustTy::Ref("miwake_core::Image"))], "&Image"),
+            (&[grouped(RustTy::Slice("miwake_core::Image"))], "&[Image]"),
+            (&[grouped(RustTy::OptSlice("f64"))], "Option<&[f64]>"),
+            (&[grouped(RustTy::Path)], "impl AsRef<Path>"),
+        ];
+        let ops = crate::ops::all();
+        let crop = super::super::op_named(&ops, "crop").unwrap();
+        for &(args, expected) in CASES {
+            let op = OpSpec {
+                args,
+                pipeline: false,
+                ..*crop
+            };
+            for lang in [Lang::En, Lang::Ja] {
+                let mut output = String::new();
+                operation(&mut output, &op, lang);
+                assert!(output.contains(&format!("group: {expected}")));
+                assert!(output.contains(&format!("`group` (`{expected}`)")));
+            }
         }
     }
 }

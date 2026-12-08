@@ -43,7 +43,7 @@ Read an image file. The format is decided by the contents, not the file name.
 | Pipeline | no |
 | feature | `codec` |
 
-In Rust, `gray`, `orient`, `limit_pixels` are given together as `options` (`OpenOptions`).
+In Rust, `gray`, `orient`, `limit_pixels` are given together as `options` (`&OpenOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -62,7 +62,7 @@ Read an image from the bytes of a file. The format is decided by the contents.
 | Pipeline | no |
 | feature | `codec` |
 
-In Rust, `gray`, `orient`, `limit_pixels` are given together as `options` (`OpenOptions`).
+In Rust, `gray`, `orient`, `limit_pixels` are given together as `options` (`&OpenOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -81,7 +81,7 @@ Write the image to a file, embedding its ICC profile.
 | Pipeline | no |
 | feature | `codec` |
 
-In Rust, `quality`, `compression` are given together as `options` (`EncodeOptions`).
+In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -100,7 +100,7 @@ Encode the image into the bytes of a file of the given format, embedding its ICC
 | Pipeline | no |
 | feature | `codec` |
 
-In Rust, `quality`, `compression` are given together as `options` (`EncodeOptions`).
+In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -231,7 +231,7 @@ Scale up or down. With only `width` or only `height`, the other side keeps the a
 | Rust | `img.resize(options: &ResizeOptions) -> Result<Image>` |
 | Pipeline | yes |
 
-In Rust, `width`, `height`, `fit`, `filter`, `linear` are given together as `options` (`ResizeOptions`).
+In Rust, `width`, `height`, `fit`, `filter`, `linear` are given together as `options` (`&ResizeOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -451,7 +451,7 @@ Levels (ImageMagick's -level with an output range). With t = clamp((v - black) /
 | Rust | `img.levels(levels: &Levels) -> Result<Image>`<br>`img.levels_with(levels: &Levels, channels: Channels) -> Result<Image>` |
 | Pipeline | yes |
 
-In Rust, `black`, `white`, `gamma`, `out_black`, `out_white` are given together as `levels` (`Levels`).
+In Rust, `black`, `white`, `gamma`, `out_black`, `out_white` are given together as `levels` (`&Levels`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -702,7 +702,7 @@ Find the best match of a template. Returns nothing when no position reaches the 
 | Pipeline | no |
 | feature | `match` |
 
-In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `deadline` are given together as `options` (`MatchOptions`).
+In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `deadline` are given together as `options` (`&MatchOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -724,7 +724,7 @@ Find every match that reaches the threshold, remove overlaps with non-maximum su
 | Pipeline | no |
 | feature | `match` |
 
-In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `max_overlap`, `limit`, `deadline` are given together as `options` (`MatchOptions`).
+In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `max_overlap`, `limit`, `deadline` are given together as `options` (`&MatchOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -748,7 +748,7 @@ Score of every position as a (W - w + 1) × (H - h + 1) gray f32 image (of the `
 | Pipeline | no |
 | feature | `match` |
 
-In Rust, `metric`, `tolerance`, `roi`, `mask`, `deadline` are given together as `options` (`MatchOptions`).
+In Rust, `metric`, `tolerance`, `roi`, `mask`, `deadline` are given together as `options` (`&MatchOptions`).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
