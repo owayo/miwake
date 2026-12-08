@@ -8,7 +8,7 @@ use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
 use crate::plane::Plane;
-use crate::profile::{column_counts, has_multiple_text_rows, runs, upper_median};
+use crate::profile::{column_counts, extent, has_multiple_text_rows, runs, upper_median};
 use crate::result::Direction;
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
@@ -219,6 +219,38 @@ fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
         && glyph_gap * 2 <= height
 }
 
+/// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか。
+/// 画が離れた字もあるので、すべての帯が 1 字分の高さになる必要はない。
+fn has_single_glyph_column(rows: &[f64], columns: &[f64]) -> bool {
+    let minimum = column_ink_minimum(rows.len()) as f64;
+    let min_width = minimum_column_width(columns.len(), rows.len());
+    let mut bands =
+        runs(0..columns.len(), 0, |x| columns[x] >= minimum).filter(|band| band.len() >= min_width);
+    let Some(column) = bands.next() else {
+        return false;
+    };
+    if bands.next().is_some() {
+        return false;
+    }
+    let Some(ink) = extent(0..rows.len(), |y| rows[y] > 0.0) else {
+        return false;
+    };
+    let width = column.len();
+    if ink.len() < 3 * width {
+        return false;
+    }
+    let mut glyphs = 0;
+    let mut covered = 0;
+    for band in runs(ink.clone(), 0, |y| rows[y] > 0.0) {
+        let height = band.len();
+        if 3 * height >= 2 * width && 2 * height <= 3 * width {
+            glyphs += 1;
+            covered += height;
+        }
+    }
+    glyphs >= 3 && covered * 2 >= ink.len()
+}
+
 /// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
 fn detect_orientation(binary: &Plane) -> OrientationInfo {
     let (h, w) = (binary.height, binary.width);
@@ -244,7 +276,8 @@ fn detect_orientation(binary: &Plane) -> OrientationInfo {
         Orientation::Mixed
     };
     let looks_vertical = looks_vertical(w as u32, h as u32);
-    let used = if (detected == Orientation::Vertical && looks_vertical)
+    let used = if (looks_vertical
+        && (detected == Orientation::Vertical || has_single_glyph_column(&rows, &columns)))
         || has_spaced_columns(&rows, &columns)
     {
         Orientation::Vertical
@@ -273,6 +306,10 @@ fn row_ink_minimum(width: usize) -> usize {
 /// 列を前景のある列と数える画素の数の下限。ページの高さの 1% (1 以上) を `f64` で計算する。
 fn column_ink_minimum(height: usize) -> usize {
     (height as f64 * 0.01).max(1.0) as usize
+}
+
+fn minimum_column_width(width: usize, height: usize) -> usize {
+    (width.min(height) / 50).max(2)
 }
 
 /// 画素が少ない帯を独立した行に加えるとき、横に文字が並ぶ幅があるかを見る。
@@ -397,7 +434,7 @@ fn columns(binary: &Plane) -> Vec<Rect> {
         return Vec::new();
     }
     let minimum = column_ink_minimum(h);
-    let min_width = (w.min(h) / 50).max(2);
+    let min_width = minimum_column_width(w, h);
     let counts = column_counts(binary, |v| v == 0);
     let mut rects: Vec<Rect> = runs(0..w, 0, |x| counts[x] >= minimum)
         .filter(|xs| xs.len() >= min_width)
@@ -599,6 +636,23 @@ mod tests {
                 columns
             );
             assert_ne!(detect_orientation(&horizontal).used, Orientation::Vertical);
+        }
+    }
+
+    #[test]
+    fn square_glyphs_in_a_single_column_can_outweigh_the_projections() {
+        let page = binary(20, 156, |x, y| {
+            (2..18).contains(&x) && (8..148).contains(&y) && (y - 8) % 20 < 15
+        });
+        let lines = detect_lines(&page, false).unwrap();
+        assert_ne!(lines.orientation.detected, Orientation::Vertical);
+        assert_eq!(lines.orientation.used, Orientation::Vertical);
+        assert_eq!(spans(&lines.layout.lines), [(2, 0, 16, 156)]);
+
+        // 同じ幅の帯でも、薄い横書きの行や、間が大きく空いたラベルはまとめない。
+        for (height, pitch) in [(4, 20), (15, 44)] {
+            let p = binary(20, 200, |x, y| (2..18).contains(&x) && y % pitch < height);
+            assert_ne!(detect_orientation(&p).used, Orientation::Vertical);
         }
     }
 
