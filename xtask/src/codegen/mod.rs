@@ -264,16 +264,15 @@ pub fn bound_number(v: f64) -> String {
     }
 }
 
+/// 操作のリファレンスに載せる facade の引数の型。
+fn signature_ty(ty: RustTy) -> String {
+    short_type(&facade_ty(ty))
+}
+
 /// facade のメソッドの、読みやすい形の引数の列 (リファレンス用。型の道は落とす)。
 pub fn signature_args(args: &[&Arg]) -> String {
     args.iter()
-        .map(|a| {
-            let ty = match a.ty {
-                RustTy::Path => "impl AsRef<Path>".to_string(),
-                ty => short_type(&facade_ty(ty)),
-            };
-            format!("{}: {ty}", a.name)
-        })
+        .map(|a| format!("{}: {}", a.name, signature_ty(a.ty)))
         .collect::<Vec<_>>()
         .join(", ")
 }
