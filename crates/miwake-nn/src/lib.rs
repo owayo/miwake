@@ -79,9 +79,9 @@ pub use exec::NodeTiming;
 pub use format::{FORMAT_MAJOR, FORMAT_MINOR};
 pub use golden::GoldenReport;
 pub use meta::{
-    ClassTable, ColorConversion, ConverterInfo, Dim, GoldenRecord, GoldenSpec, InputSpec,
-    ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
-    SourceFile, Symbol, Tolerance, ValueSpec,
+    ClassTable, ColorConversion, ConverterInfo, DetectionSpec, Dim, GoldenMap, GoldenRecord,
+    GoldenSpec, InputSpec, ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance,
+    RecognitionSpec, Resize, SourceFile, Symbol, Tolerance, ValueSpec,
 };
 pub use model::{Model, Path, RunOptions};
 pub use tensor::Tensor;

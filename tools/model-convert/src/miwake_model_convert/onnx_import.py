@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,8 @@ from miwake_model_convert.graph import (
     fit_dim,
 )
 
-Probes = dict[int, dict[str, np.ndarray]]
+ProbeSize = int | tuple[int, int]
+Probes = dict[ProbeSize, dict[str, np.ndarray]]
 
 
 class ConversionError(InputError, RuntimeError):
@@ -228,7 +230,7 @@ def read_onnx(path: Path) -> tuple[onnx.ModelProto, str]:
     return model, hashlib.sha256(data).hexdigest()
 
 
-def load(model: onnx.ModelProto) -> OnnxGraph:
+def load(model: onnx.ModelProto, *, detection: bool = False) -> OnnxGraph:
     """ONNX のモデルから書き換え用のグラフを作る。
 
     Constant ノードと initializer は定数の表にまとめる。定数の中身はここで初めて配列に
@@ -270,9 +272,17 @@ def load(model: onnx.ModelProto) -> OnnxGraph:
             f"(found {len(inputs)} inputs and {len(g.output)} outputs)"
         )
     dims = inputs[0].type.tensor_type.shape.dim
-    if len(dims) != 4 or not dims[1].dim_value or not dims[2].dim_value:
+    if (
+        len(dims) != 4
+        or not dims[1].dim_value
+        or (not detection and not dims[2].dim_value)
+    ):
         raise ConversionError(
             "the input must be [N, C, H, W] with fixed C and H (an NCHW image)"
+        )
+    if detection and (dims[1].dim_value != 3 or dims[2].dim_value or dims[3].dim_value):
+        raise ConversionError(
+            "detection needs a [1, 3, H, W] input with dynamic H and W"
         )
     graph = OnnxGraph(
         nodes=nodes,
@@ -288,7 +298,11 @@ def load(model: onnx.ModelProto) -> OnnxGraph:
 
 
 def probe(
-    model: onnx.ModelProto, graph: OnnxGraph, widths: list[int], seed: int, name: str
+    model: onnx.ModelProto,
+    graph: OnnxGraph,
+    widths: list[ProbeSize],
+    seed: int,
+    name: str,
 ) -> Probes:
     """すべての中間値を出力にした ONNX を幅ごとに実行し、値を集める。
 
@@ -306,7 +320,8 @@ def probe(
 
     """
     for width in widths:
-        elements = graph.channels * graph.height * width
+        h, w = width if isinstance(width, tuple) else (graph.height, width)
+        elements = graph.channels * h * w
         if elements > MAX_VALUE_ELEMENTS:
             raise ConversionError(
                 f"{name}: probe input at width {width} needs {elements} elements "
@@ -324,7 +339,8 @@ def probe(
     outputs = [o.name for o in sess.get_outputs()]
     result: Probes = {}
     for w in widths:
-        x = golden.lcg_input(seed, [1, graph.channels, graph.height, w])
+        h, cols = w if isinstance(w, tuple) else (graph.height, w)
+        x = golden.lcg_input(seed, [1, graph.channels, h, cols])
         values = ortexec.run_all(sess, x, f"{name} at width {w}")
         result[w] = dict(zip(outputs, values, strict=True))
         result[w][graph.input_name] = x
@@ -409,7 +425,9 @@ def shape_values(graph: OnnxGraph, probes: Probes) -> dict[str, list[Dim]]:
             continue
         dims = []
         for k in range(sample.size):
-            fitted = fit_dim({w: int(np.ravel(probes[w][out])[k]) for w in widths})
+            fitted = _fit_probe_dim(
+                {w: int(np.ravel(probes[w][out])[k]) for w in widths}
+            )
             if fitted is None:
                 break
             dims.append(fitted)
@@ -739,7 +757,11 @@ def _same_pad(
 
 
 def _window_params(
-    node: onnx.NodeProto, kernel: list[int], src: list[Dim], width: Symbol
+    node: onnx.NodeProto,
+    kernel: list[int],
+    src: list[Dim],
+    width: Symbol,
+    height: Symbol | None = None,
 ) -> dict[str, list[int]]:
     """畳み込みとプーリングのストライドと埋め草 `[上, 左, 下, 右]` を決める。
 
@@ -767,25 +789,30 @@ def _window_params(
         raise ConversionError(f"{name}: only 2-D windows are supported")
     if min(stride) < 1 or min(kernel) < 1:
         raise ConversionError(f"{name}: strides and the kernel must be positive")
+    sizes = (
+        product(height.values(), width.values())
+        if height
+        else ((w,) for w in width.values())
+    )
     auto = attr(node, "auto_pad", "NOTSET")
     if auto in ("NOTSET", "VALID"):
         pad = [0] * 4 if auto == "VALID" else list(attr(node, "pads", [0] * 4))
         if len(pad) != 4 or min(pad) < 0:
             raise ConversionError(f"{name}: pads must be 4 non-negative values")
-        for w in width.values() if attr(node, "ceil_mode", 0) else []:
+        for dims in sizes if attr(node, "ceil_mode", 0) else ():
             for axis in (0, 1):
-                span = src[2 + axis].eval([w]) + pad[axis] + pad[axis + 2]
+                span = src[2 + axis].eval(dims) + pad[axis] + pad[axis + 2]
                 if (span - kernel[axis]) % stride[axis]:
                     raise ConversionError(
-                        f"{name}: ceil_mode=1 changes the output size at width {w}"
+                        f"{name}: ceil_mode=1 changes the output size at {dims}"
                     )
         return {"stride": stride, "pad": [int(p) for p in pad]}
     if auto not in ("SAME_UPPER", "SAME_LOWER"):
         raise ConversionError(f"{name}: auto_pad={auto!r} is not supported")
     resolved = set()
-    for w in width.values():
+    for dims in sizes:
         h, x = (
-            _same_pad(src[2 + a].eval([w]), kernel[a], stride[a], auto == "SAME_LOWER")
+            _same_pad(src[2 + a].eval(dims), kernel[a], stride[a], auto == "SAME_LOWER")
             for a in (0, 1)
         )
         if h is None or x is None:
@@ -796,12 +823,24 @@ def _window_params(
     return {"stride": stride, "pad": list(resolved.pop())}
 
 
+def _fit_probe_dim(observed: dict[ProbeSize, int]) -> Dim | None:
+    if isinstance(next(iter(observed)), int):
+        return fit_dim(observed)
+    for sym in (0, 1):
+        points = {size[sym]: value for size, value in observed.items()}
+        if all(points[size[sym]] == value for size, value in observed.items()):
+            fitted = fit_dim(points, sym)
+            if fitted is not None:
+                return fitted
+    return None
+
+
 def _dims_of(name: str, probes: Probes) -> list[Dim]:
     widths = sorted(probes)
     rank = probes[widths[0]][name].ndim
     dims = []
     for axis in range(rank):
-        fitted = fit_dim({w: int(probes[w][name].shape[axis]) for w in widths})
+        fitted = _fit_probe_dim({w: int(probes[w][name].shape[axis]) for w in widths})
         if fitted is None:
             raise ConversionError(
                 f"the shape of {name!r} is not a linear function of W"
@@ -813,6 +852,9 @@ def _dims_of(name: str, probes: Probes) -> list[Dim]:
 #: ONNX の演算ごとに、データとして読む入力の位置 (None はすべて)。
 DATA_INPUTS: dict[str, list[int] | None] = {
     "Conv": [0],
+    "ConvTranspose": [0],
+    "Resize": [0],
+    "Relu": [0],
     "MaxPool": [0],
     "AveragePool": [0],
     "MatMul": None,
@@ -903,6 +945,7 @@ class _Builder:
         relus: set[str],
         dtype: str,
         width: Symbol,
+        height: Symbol | None = None,
     ) -> None:
         """グラフの入力の値だけがある状態から始める。
 
@@ -922,14 +965,15 @@ class _Builder:
         self.dtype = dtype
         self.storage = np.float16 if dtype == "f16" else np.float32
         self.width = width
+        self.height = height
         self.values: list[Value] = [
             Value(
                 graph.input_name,
                 [
                     Dim(const=1),
                     Dim(const=graph.channels),
-                    Dim(const=graph.height),
-                    Dim.symbol(0),
+                    Dim(const=graph.height) if graph.height else Dim.symbol(0),
+                    Dim.symbol(0 if graph.height else 1),
                 ],
             )
         ]
@@ -1053,11 +1097,38 @@ class _Builder:
                     raise ConversionError(f"{name}: the bias must be a constant")
                 inputs.append(self.ref(node.input[2]))
             params = {
-                **_window_params(node, kernel, self.src_dims(node), self.width),
+                **_window_params(
+                    node, kernel, self.src_dims(node), self.width, self.height
+                ),
                 "groups": int(attr(node, "group", 1)),
                 "activation": "relu" if node.output[0] in self.relus else "none",
             }
             mwk_op = "conv2d"
+        elif op == "ConvTranspose":
+            self.add_transpose_conv(node, inputs)
+            return
+        elif op == "Resize":
+            scales = graph.consts.get(node.input[2]) if len(node.input) >= 3 else None
+            if (
+                attr(node, "mode", "nearest") != "nearest"
+                or attr(node, "coordinate_transformation_mode", "half_pixel")
+                != "asymmetric"
+                or attr(node, "nearest_mode", "round_prefer_floor") != "floor"
+                or any(node.input[3:])
+                or scales is None
+                or scales.shape != (4,)
+                or not np.all(np.isfinite(scales))
+                or not np.all(scales[:2] == 1)
+                or not np.all((scales[2:] >= 1) & (scales[2:] <= 65536))
+                or not np.all(scales[2:] == np.floor(scales[2:]))
+            ):
+                raise ConversionError(
+                    f"{name}: Resize needs integer nearest asymmetric/floor NCHW scales"
+                )
+            params = {"scale": [int(x) for x in scales[2:]]}
+            mwk_op = "resize_nearest2d"
+        elif op == "Relu":
+            mwk_op = "relu"
         elif op in ("MaxPool", "AveragePool"):
             # storage_order は 2 つ目の出力 (位置) にしか効かないので見ない
             if list(attr(node, "dilations", [1, 1])) != [1, 1]:
@@ -1065,7 +1136,9 @@ class _Builder:
             kernel = [int(k) for k in attr(node, "kernel_shape", [])]
             params = {
                 "kernel": kernel,
-                **_window_params(node, kernel, self.src_dims(node), self.width),
+                **_window_params(
+                    node, kernel, self.src_dims(node), self.width, self.height
+                ),
             }
             if (
                 op == "AveragePool"
@@ -1159,6 +1232,67 @@ class _Builder:
         self.values.append(Value(out, _dims_of(out, self.probes)))
         self.nodes.append(Node(name, mwk_op, inputs, self.value_id[out], params))
 
+    def add_transpose_conv(
+        self, node: onnx.NodeProto, inputs: list[tuple[str, int]]
+    ) -> None:
+        """重ならない 2×2 の転置畳み込みを、1×1 の畳み込みと並べ替えにする。"""
+        weight = self.graph.consts.get(node.input[1])
+        if (
+            weight is None
+            or weight.ndim != 4
+            or weight.shape[2:] != (2, 2)
+            or len(node.input) != 2
+            or list(attr(node, "strides", [1, 1])) != [2, 2]
+            or list(attr(node, "kernel_shape", [2, 2])) != [2, 2]
+            or any(attr(node, "pads", [0] * 4))
+            or any(attr(node, "output_padding", [0, 0]))
+            or attr(node, "output_shape") is not None
+            or attr(node, "group", 1) != 1
+            or list(attr(node, "dilations", [1, 1])) != [1, 1]
+            or attr(node, "auto_pad", "NOTSET") not in ("NOTSET", "VALID")
+        ):
+            raise ConversionError(
+                f"{label(node)}: expected a non-overlapping 2x2 stride-2 ConvTranspose"
+            )
+        cin, cout = weight.shape[:2]
+        weights = (
+            weight.transpose(1, 2, 3, 0)
+            .reshape(4 * cout, cin, 1, 1)
+            .astype(self.storage)
+        )
+        if not np.all(np.isfinite(weights)):
+            raise ConversionError(
+                f"{label(node)}: transposed weights do not fit {self.dtype}"
+            )
+        inputs.append(("tensor", len(self.tensors)))
+        self.tensors.append(Tensor(node.input[1], weights))
+        n, _, h, w = self.src_dims(node)
+        c, two = Dim(const=cout), Dim(const=2)
+        name = label(node)
+        out = node.output[0]
+
+        def emit(
+            op: str, dims: list[Dim], params: dict, *, final: bool = False
+        ) -> None:
+            key = out if final else f"{out}/{op}"
+            idx = len(self.values)
+            self.values.append(Value(key, dims))
+            self.nodes.append(
+                Node(name if final else key, op, list(inputs), idx, params)
+            )
+            inputs[:] = [("value", idx)]
+            if final:
+                self.value_id[out] = idx
+
+        emit(
+            "conv2d",
+            [n, Dim(const=4 * cout), h, w],
+            {"stride": [1, 1], "pad": [0, 0, 0, 0], "groups": 1, "activation": "none"},
+        )
+        emit("reshape", [n, c, two, two, h, w], {})
+        emit("transpose", [n, c, h, two, w, two], {"perm": [0, 1, 4, 2, 5, 3]})
+        emit("reshape", _dims_of(out, self.probes), {}, final=True)
+
     def slice_params(self, node: onnx.NodeProto) -> dict[str, Any]:
         """Slice を 1 つの軸の `[start, end)` と step にする。
 
@@ -1213,11 +1347,14 @@ class _Builder:
         begin, stop = {}, {}
         for w in sorted(self.probes):
             n = self.probes[w][node.input[0]].shape[axis]
-            s, e = starts[0].eval([w]), ends[0].eval([w])
+            s, e = (
+                starts[0].eval(list(w) if isinstance(w, tuple) else [w]),
+                ends[0].eval(list(w) if isinstance(w, tuple) else [w]),
+            )
             s = min(max(s + n if s < 0 else s, 0), n)
             e = min(max(e + n if e < 0 else e, 0), n)
             begin[w], stop[w] = s, max(e, s)
-        start_dim, end_dim = fit_dim(begin), fit_dim(stop)
+        start_dim, end_dim = _fit_probe_dim(begin), _fit_probe_dim(stop)
         if start_dim is None or end_dim is None:
             raise ConversionError(f"{name}: the slice bounds are not linear in W")
         return {
@@ -1235,6 +1372,7 @@ def build(
     relus: set[str],
     dtype: str,
     width: Symbol,
+    height: Symbol | None = None,
 ) -> Graph:
     """書き換えたグラフを `.mwk` のグラフにする。
 
@@ -1254,7 +1392,7 @@ def build(
 
     """
     live = _live_nodes(graph, shapes)
-    builder = _Builder(graph, probes, shapes, relus, dtype, width)
+    builder = _Builder(graph, probes, shapes, relus, dtype, width, height)
     for node in live:
         builder.add(node)
     # 番号 0 はグラフの入力 (入力をそのまま出力にするグラフも通さない)
@@ -1262,7 +1400,7 @@ def build(
     if output == 0:
         raise ConversionError("the graph output is not produced by an operator")
     return Graph(
-        symbols=[width],
+        symbols=[height, width] if height is not None else [width],
         values=builder.values,
         tensors=builder.tensors,
         nodes=builder.nodes,
@@ -1272,7 +1410,11 @@ def build(
 
 
 def import_onnx(
-    graph: OnnxGraph, probes: Probes, dtype: str, width: Symbol
+    graph: OnnxGraph,
+    probes: Probes,
+    dtype: str,
+    width: Symbol,
+    height: Symbol | None = None,
 ) -> Imported:
     """ONNX のグラフを書き換えて `.mwk` のグラフにする。
 
@@ -1294,7 +1436,7 @@ def import_onnx(
     relus = fuse_relu(graph)
     layernorms = fuse_layernorm(graph, probes)
     gelus = fuse_gelu(graph, probes)
-    out = build(graph, probes, shapes, relus, dtype, width)
+    out = build(graph, probes, shapes, relus, dtype, width, height)
     return Imported(
         out,
         folded,

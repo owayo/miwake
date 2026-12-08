@@ -12,9 +12,9 @@ use crate::format::{self, ALIGN, Container};
 use crate::graph::{Constant, Graph, MAX_RANK, MAX_VALUE_ELEMENTS, Node, Ref, Weights};
 use crate::kernels::widen;
 use crate::meta::{
-    ClassTable, ColorConversion, ConverterInfo, Dim, GoldenRecord, GoldenSpec, InputSpec,
-    ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
-    SourceFile, Symbol, Tolerance, ValueSpec,
+    ClassTable, ColorConversion, ConverterInfo, DetectionSpec, Dim, GoldenMap, GoldenRecord,
+    GoldenSpec, InputSpec, ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance,
+    RecognitionSpec, Resize, SourceFile, Symbol, Tolerance, ValueSpec,
 };
 use crate::op::{Activation, Binary, Conv2d, Op, Pool2d, PoolKind, Unary};
 
@@ -23,7 +23,13 @@ const MAX_WINDOW: u64 = 1 << 16;
 /// 記号の値の上限。
 const MAX_SYMBOL_VALUE: u64 = 1 << 20;
 
-const OP_FEATURES: &[&str] = &["gelu", "hard_sigmoid", "global_avg_pool2d"];
+const OP_FEATURES: &[&str] = &[
+    "gelu",
+    "hard_sigmoid",
+    "global_avg_pool2d",
+    "relu",
+    "resize_nearest2d",
+];
 
 pub(crate) struct Parsed {
     pub graph: Graph,
@@ -38,7 +44,7 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
     let mut features = HashSet::new();
     for f in root.req("required_features")?.array()? {
         let name = f.str().unwrap_or("?");
-        if OP_FEATURES.contains(&name) {
+        if OP_FEATURES.contains(&name) || name == "ocr.detection.db" {
             features.insert(name);
             continue;
         }
@@ -73,6 +79,7 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
     let input = single_id(root.req("inputs")?)?;
     let output = single_id(root.req("outputs")?)?;
     let recognition_field = root.opt("recognition");
+    let detection_field = root.opt("detection");
     let golden_field = root.req("golden")?;
     let provenance = parse_provenance(root.req("provenance")?)?;
     root.finish()?;
@@ -93,6 +100,13 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
     graph.validate()?;
 
     let recognition = match (kind, recognition_field) {
+        (ModelKind::OcrDetectionDb, None) => None,
+        (ModelKind::OcrDetectionDb, Some(f)) => {
+            return Err(invalid(
+                &f.path,
+                "unexpected recognition metadata in a detection model",
+            ));
+        }
         (ModelKind::OcrRecognitionCtc, Some(f)) => Some(parse_recognition(f, &graph)?),
         (ModelKind::OcrRecognitionCtc, None) => {
             return Err(Error::decode(format!(
@@ -101,7 +115,19 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
             )));
         }
     };
-    let golden = parse_golden(golden_field, &graph)?;
+    let detection = match (kind, detection_field) {
+        (ModelKind::OcrDetectionDb, Some(f)) if features.contains("ocr.detection.db") => {
+            Some(parse_detection(f, &graph)?)
+        }
+        (ModelKind::OcrDetectionDb, _) => {
+            return Err(invalid(
+                "meta.detection",
+                "DB detection needs its required feature and preprocessing metadata",
+            ));
+        }
+        (ModelKind::OcrRecognitionCtc, _) => None,
+    };
+    let golden = parse_golden(golden_field, &graph, kind)?;
 
     let meta = ModelMeta {
         version: (container.major, container.minor),
@@ -110,6 +136,7 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
         input: graph.values[graph.input].clone(),
         output: graph.values[graph.output].clone(),
         recognition,
+        detection,
         provenance,
         golden,
         nodes: node_count,
@@ -562,6 +589,10 @@ fn parse_node(field: Owned<'_>, nsymbols: usize, features: &HashSet<&str>) -> Re
         "add" => Op::Binary(Binary::Add),
         "mul" => Op::Binary(Binary::Mul),
         "sigmoid" => Op::Unary(Unary::Sigmoid),
+        "resize_nearest2d" => Op::ResizeNearest2d {
+            scale: pair(&p.req("scale")?, 1)?,
+        },
+        "relu" => Op::Unary(Unary::Relu),
         "gelu" => Op::Unary(Unary::Gelu),
         "hard_sigmoid" => Op::Unary(Unary::HardSigmoid {
             alpha: p.req("alpha")?.f32()?,
@@ -773,14 +804,120 @@ fn parse_class_table(field: &Owned<'_>, blank: usize, graph: &Graph) -> Result<C
     Ok(ClassTable { labels, blank })
 }
 
-fn parse_golden(field: Owned<'_>, graph: &Graph) -> Result<GoldenSpec> {
+fn parse_detection(field: Owned<'_>, graph: &Graph) -> Result<DetectionSpec> {
+    let mut spec = field.obj(true)?;
+    for (key, expected) in [
+        ("color", "bgr"),
+        ("normalize", "imagenet_255"),
+        ("resize", "bilinear_half_pixel_round32"),
+        ("output", "probability_map"),
+    ] {
+        let item = spec.req(key)?;
+        if item.str()? != expected {
+            return Err(invalid(&item.path, format!("expected {expected:?}")));
+        }
+    }
+    spec.finish()?;
+    let [height, width] = graph.symbols.as_slice() else {
+        return Err(invalid(
+            &field.path,
+            "detection needs height and width symbols",
+        ));
+    };
+    if height.multiple_of != 32 || width.multiple_of != 32 {
+        return Err(invalid(
+            &field.path,
+            "detection dimensions must be multiples of 32",
+        ));
+    }
+    for (id, channels) in [(graph.input, 3), (graph.output, 1)] {
+        let dims = &graph.values[id].dims;
+        if !matches!(dims.as_slice(), [Dim::Const(1),Dim::Const(c),h,w]
+            if *c == channels && h.as_symbol()==Some(0) && w.as_symbol()==Some(1))
+        {
+            return Err(invalid(
+                &field.path,
+                "detection needs [1,3,H,W] input and [1,1,H,W] output",
+            ));
+        }
+    }
+    Ok(DetectionSpec {
+        height: height.clone(),
+        width: width.clone(),
+    })
+}
+
+fn parse_golden_map(item: Owned<'_>, graph: &Graph) -> Result<GoldenMap> {
+    let mut r = item.obj(true)?;
+    let seed = r.req("seed")?.usize_max(u32::MAX as u64)? as u32;
+    let dims = r.req("symbols")?.array()?;
+    let [h, w] = dims.as_slice() else {
+        return Err(invalid(&item.path, "expected [H,W]"));
+    };
+    let size = [
+        h.usize_max(MAX_SYMBOL_VALUE)?,
+        w.usize_max(MAX_SYMBOL_VALUE)?,
+    ];
+    if !size.iter().zip(&graph.symbols).all(|(&n, s)| s.accepts(n)) {
+        return Err(invalid(&item.path, "unsupported detection dimensions"));
+    }
+    let shape = r
+        .req("output_shape")?
+        .array()?
+        .iter()
+        .map(|n| n.usize_max(MAX_VALUE_ELEMENTS))
+        .collect::<Result<Vec<_>>>()?;
+    let pixels = r.req("probabilities")?.array()?;
+    r.finish()?;
+    if shape != [1, 1, size[0], size[1]] || size[0].checked_mul(size[1]) != Some(pixels.len()) {
+        return Err(invalid(
+            &item.path,
+            "detection map shape or length mismatch",
+        ));
+    }
+    let probabilities = pixels
+        .iter()
+        .map(|p| {
+            let v = p.f32()?;
+            if !(0.0..=1.0).contains(&v) {
+                return Err(invalid(&p.path, "expected a probability"));
+            }
+            Ok(v)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(GoldenMap {
+        seed,
+        size,
+        probabilities,
+    })
+}
+
+fn parse_golden(field: Owned<'_>, graph: &Graph, kind: ModelKind) -> Result<GoldenSpec> {
     let mut o = field.obj(true)?;
     let tol_field = o.req("tolerance")?;
     let records_field = o.req("records")?;
     o.finish()?;
     let tolerance = parse_tolerance(&tol_field)?;
 
-    // golden の入力は記号 1 つ (幅) で決まる
+    if kind == ModelKind::OcrDetectionDb {
+        let maps = records_field
+            .array()?
+            .into_iter()
+            .map(|r| parse_golden_map(r, graph))
+            .collect::<Result<Vec<_>>>()?;
+        if maps.is_empty() {
+            return Err(invalid(
+                &records_field.path,
+                "at least one record is required",
+            ));
+        }
+        return Ok(GoldenSpec {
+            tolerance,
+            maps,
+            records: Vec::new(),
+        });
+    }
+    // 文字認識の golden の入力は記号 1 つ (幅) で決まる
     let width_symbol = match graph.values[graph.input].dims.as_slice() {
         [.., w] => w.as_symbol(),
         _ => None,
@@ -804,7 +941,11 @@ fn parse_golden(field: Owned<'_>, graph: &Graph) -> Result<GoldenSpec> {
         .iter()
         .map(|item| parse_golden_record(item, graph, width_symbol, &tolerance))
         .collect::<Result<Vec<_>>>()?;
-    Ok(GoldenSpec { tolerance, records })
+    Ok(GoldenSpec {
+        tolerance,
+        records,
+        maps: Vec::new(),
+    })
 }
 
 /// golden の許容誤差。`abs >= 0`、`0 <= rel < 1`。

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from miwake_model_convert import mwk, schema
 from miwake_model_convert.convert import Options, convert
+from miwake_model_convert.detection import convert_detection
 from miwake_model_convert.errors import InputError, read_file, write_file
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.verify import verify
@@ -53,6 +54,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--license", required=True, help="SPDX license identifier")
 
+    det = sub.add_parser("convert-detection", help="convert a DB line detection model")
+    det.add_argument("model", type=Path)
+    det.add_argument("-o", "--output", type=Path, required=True)
+    det.add_argument("--license", required=True)
+    det.add_argument("--dtype", choices=sorted(mwk.DTYPES), default="f32")
+    det.add_argument("--upstream-repo")
+    det.add_argument("--upstream-revision")
+
     v = sub.add_parser("verify", help="check the golden records with ONNX Runtime")
     v.add_argument("file", type=Path)
     v.add_argument("--onnx", type=Path, help="also compare with the original ONNX")
@@ -93,8 +102,12 @@ def _inspect(path: Path, as_json: bool) -> None:
         print(f"output    {rec['output']}")
         print(f"classes   {len(classes)}: {classes[:8]} ... {classes[-3:]}")
     gold = meta["golden"]
-    widths = [r["width"] for r in gold["records"]]
-    print(f"golden    widths {widths}, tolerance {gold['tolerance']}")
+    if meta["kind"] == schema.OCR_DETECTION_DB:
+        sizes = [r["symbols"] for r in gold["records"]]
+        print(f"golden    [H,W] {sizes}, tolerance {gold['tolerance']}")
+    else:
+        widths = [r["width"] for r in gold["records"]]
+        print(f"golden    widths {widths}, tolerance {gold['tolerance']}")
     print(f"provenance {json.dumps(meta['provenance'], ensure_ascii=False)}")
 
 
@@ -138,6 +151,17 @@ def main(argv: list[str] | None = None) -> int:
             result = convert(args.model, args.charset, options)
             for note in result.notes:
                 print(f"note: {note}")
+            write_file(args.output, result.data)
+            print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
+            return 0
+        if args.command == "convert-detection":
+            result = convert_detection(
+                args.model,
+                dtype=args.dtype,
+                license=args.license,
+                repository=args.upstream_repo,
+                revision=args.upstream_revision,
+            )
             write_file(args.output, result.data)
             print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0

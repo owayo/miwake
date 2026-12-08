@@ -158,6 +158,7 @@ pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
         x,
         TASK,
         |_, chunk| match op {
+            Unary::Relu => chunk.iter_mut().for_each(|v| *v = v.max(0.0)),
             Unary::Sigmoid => chunk
                 .iter_mut()
                 .for_each(|v| *v = 1.0 / (1.0 + (-*v).exp())),

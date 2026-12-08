@@ -38,7 +38,7 @@ GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other 
 
 - **major** changes when old readers cannot read the files correctly. A reader reads only its own major version (2 for this crate).
 - **minor** changes when something is added that old readers can ignore. A reader reads every minor version of its major version. Additions in a minor version only appear where unknown keys are ignored: the top level of the metadata and `provenance`.
-- **`required_features`** lists the features a reader must implement to use the file. A reader rejects a file that lists a feature it does not implement (`UnsupportedFormat`), before checking anything else in the metadata. A model that uses `gelu`, `hard_sigmoid` or `global_avg_pool2d` must list the corresponding operator names. A model using only baseline operators can declare `[]`.
+- **`required_features`** lists the features a reader must implement to use the file. A reader rejects a file that lists a feature it does not implement (`UnsupportedFormat`), before checking anything else in the metadata. Models with `gelu`, `hard_sigmoid`, `global_avg_pool2d`, `relu` or `resize_nearest2d` list the corresponding operator names. A detector also lists `ocr.detection.db`. A model using only baseline operators can declare `[]`.
 
 ## Metadata
 
@@ -58,7 +58,7 @@ The keys at the top level:
 | Key | Type | Meaning |
 |---|---|---|
 | `required_features` | array of strings | Names of required operator extensions |
-| `kind` | string | The kind of model; `"ocr.recognition.ctc"` is the only kind |
+| `kind` | string | `"ocr.recognition.ctc"` for a text line or `"ocr.detection.db"` for a page |
 | `symbols` | array | Sizes known only when the model runs, such as the input width |
 | `values` | array | The values (activations) of the graph |
 | `tensors` | array | The constant tensors stored in the payload |
@@ -66,6 +66,7 @@ The keys at the top level:
 | `inputs` | array of one value ID | The input of the graph |
 | `outputs` | array of one value ID | The output of the graph |
 | `recognition` | object | How to prepare the input and read the output; required for `ocr.recognition.ctc` |
+| `detection` | object | BGR preprocessing and probability map contract for `ocr.detection.db` |
 | `golden` | object | Records for a self-test |
 | `provenance` | object | Where the model comes from |
 
@@ -260,6 +261,22 @@ The converter builds `classes` once from a PaddleOCR charset file (one class per
 
 For example, `a\r\nあ\n\nxy\n` gives `[null, "a", "あ", " ", "xy", " "]`. The converter prints a note that lists the lines with more than one character; in the base model, they are 10 flag emoji.
 
+## DB text detection
+
+The required feature `ocr.detection.db` selects a page detector with input `[1,3,H,W]` and output `[1,1,H,W]`. Its two independent symbols are height first and width second. Both use multiples of 32. The converter accepts heights from 32 through 1,088 and widths from 32 through 1,920, and checks the graph at every supported size.
+
+`detection` specifies `color="bgr"`, `normalize="imagenet_255"`, `resize="bilinear_half_pixel_round32"` and `output="probability_map"`. Choose a uniform scale that fits the model and round each scaled dimension to the nearest allowed multiple of 32 (ties to even). Sample bilinearly at half-pixel centers with edge replication. For each BGR channel in order, compute `(pixel / 255 - mean) / std` with means `[0.485,0.456,0.406]` and standard deviations `[0.229,0.224,0.225]`. Each output cell gives the text probability at the corresponding input pixel. Map rectangle edges back to the source using its actual width and height divided by the respective model dimensions.
+
+The `resize_nearest2d` operator takes positive integer scales `[sy,sx]`. Output pixel `(y,x)` copies input pixel `(y / sy,x / sx)` using integer division. The `relu` operator applies `max(x,0)`. Both operators require their names in `required_features`. The converter lowers an unpadded 2×2 stride-2 transposed convolution to a 1×1 convolution followed by reshape, transpose and reshape.
+
+Each detection golden record contains a `seed`, `symbols: [H,W]`, `output_shape: [1,1,H,W]` and a row-major `probabilities` array. The converter records two non-square maps with transposed dimensions and checks every pixel against the source ONNX using the recorded absolute and relative tolerances.
+
+```sh
+miwake-model-convert convert-detection inference.onnx --license Apache-2.0 -o detector.mwk
+miwake-model-convert verify detector.mwk --onnx inference.onnx
+cargo run --release -p miwake-nn --example model_check -- detector.mwk --threads 4 --bench 1280x736,1920x1088
+```
+
 ## Golden records
 
 The converter runs the converted model with ONNX Runtime on a few inputs and stores, for each frame, the two classes with the largest values. A reader checks its own results against them with `Model::verify_golden`.
@@ -274,7 +291,7 @@ The converter runs the converted model with ONNX Runtime on a few inputs and sto
 }
 ```
 
-- Golden records need a model whose only symbol is the input width, the last dimension of the input. There is at least one record.
+- Recognition records use one symbol, the input width. Detection records use the height and width as described above. Each model contains at least one record.
 - The tolerance band of a recorded value `v` is `abs + rel * |v|`, in `f32`, with `abs >= 0` and `0 <= rel < 1`.
 - A record has a 32-bit seed, a width the model accepts, the output shape at that width (`[1, T, K]`), and one entry for each frame, `[[c1, v1], [c2, v2]]`. `c1` is the class with the largest value (the lowest ID on ties), and `c2` is the class with the largest value among the others. `c1` is not `c2`, and `v1 - v2` is larger than `band(v1) + band(v2)`, so no tolerated error can swap the two.
 - The input of a record comes from a linear congruential generator. Starting from `state = seed`, for each element in row-major (NCHW) order, `state = (state * 1664525 + 1013904223) mod 2^32`, and the element is `(state >> 8) / 2^24 * 2 - 1`, a value in `[-1, 1)` that `f32` represents exactly. For the seed 12345, the first four elements are -0.95919466 (`0xbf758dc8`), -0.9669044 (`0xbf77870c`), 0.08631158 (`0x3db0c420`) and 0.26980805 (`0x3e8a2448`).
