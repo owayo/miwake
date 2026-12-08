@@ -1810,3 +1810,119 @@ fn report_counts_each_position_once() {
         }
     }
 }
+
+#[test]
+fn reported_simd_tracks_exact_calls_including_early_exits() {
+    let mut rng = Rng(63);
+    let img = make_u8(&mut rng, 36, 33, Layout::Gray, Kind::Noise);
+    let t = make_u8(&mut rng, 16, 16, Layout::Gray, Kind::Noise);
+    let report = |i: &Image, t: &Image, metric, path, threshold| {
+        let r = find_all_with_report(
+            i,
+            t,
+            &MatchOptions {
+                metric,
+                path,
+                threshold,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .1;
+        assert_eq!(r.evaluated + r.pruned, r.positions);
+        assert!(r.bounded <= r.positions);
+        r
+    };
+    let scalar = Some(SimdLevel::Scalar);
+    let selected = Some(Kernels::select().level);
+    assert_eq!(
+        report(&img, &t, Metric::Zncc, Path::Reference, Threshold::Off).simd,
+        scalar
+    );
+    assert_eq!(
+        report(&img, &t, Metric::Zncc, Path::Direct, Threshold::Off).simd,
+        selected
+    );
+    assert_eq!(
+        report(
+            &to_u16(&img, &mut rng),
+            &to_u16(&t, &mut rng),
+            Metric::Zncc,
+            Path::Direct,
+            Threshold::Off
+        )
+        .simd,
+        scalar
+    );
+    assert_eq!(
+        report(
+            &to_f32(&img),
+            &to_f32(&t),
+            Metric::Zncc,
+            Path::Direct,
+            Threshold::Off
+        )
+        .simd,
+        scalar
+    );
+    let small = img.crop(Rect::new(0, 0, 2, 2)).unwrap();
+    assert_eq!(
+        report(&img, &small, Metric::Pixel, Path::Direct, Threshold::Off).simd,
+        scalar
+    );
+    let early = report(&img, &t, Metric::Sad, Path::Direct, Threshold::Value(0.0));
+    assert_eq!(early.evaluated, 0);
+    assert_eq!(early.simd, selected);
+    let bounded = report(&img, &t, Metric::Zncc, Path::Pruned, Threshold::Value(1.0));
+    assert_eq!(bounded.bounded, bounded.positions);
+    assert_eq!(bounded.evaluated, 0);
+    assert_eq!(bounded.simd, None);
+}
+
+#[test]
+fn matcher_reports_each_template_in_registration_order() {
+    let mut rng = Rng(6363);
+    let img = make_u8(&mut rng, 64, 64, Layout::Gray, Kind::Noise);
+    let small = img.crop(Rect::new(4, 6, 3, 3)).unwrap();
+    let large = img.crop(Rect::new(9, 12, 40, 40)).unwrap();
+    let opts = MatchOptions {
+        metric: Metric::Zncc,
+        threshold: Threshold::Value(0.95),
+        limit: Some(1),
+        ..Default::default()
+    };
+    for (templates, paths) in [
+        ([small.clone(), large.clone()], [Path::Direct, Path::Pruned]),
+        ([large.clone(), small.clone()], [Path::Pruned, Path::Direct]),
+    ] {
+        let matcher = Matcher::new(templates).unwrap();
+        let (best, a) = matcher.find_with_report(&img, &opts).unwrap();
+        let (all, b) = matcher.find_all_with_report(&img, &opts).unwrap();
+        assert_eq!(matcher.find(&img, &opts).unwrap(), best);
+        assert_eq!(matcher.find_all(&img, &opts).unwrap(), all);
+        for r in [a, b] {
+            assert_eq!(r.per_template.len(), 2);
+            for (t, path) in r.per_template.iter().zip(paths) {
+                assert_eq!(t.path, path);
+                assert_eq!(t.block.is_some(), path == Path::Pruned);
+                assert!(t.simd.is_some());
+            }
+            let [x, y] = r.per_template.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(
+                (r.positions, r.pruned, r.bounded, r.evaluated, r.candidates),
+                (
+                    x.positions + y.positions,
+                    x.pruned + y.pruned,
+                    x.bounded + y.bounded,
+                    x.evaluated + y.evaluated,
+                    x.candidates + y.candidates
+                )
+            );
+            assert_eq!(r.evaluated + r.pruned, r.positions);
+            assert!(r.bounded <= r.positions);
+            assert!(r.elapsed >= x.elapsed + y.elapsed);
+        }
+    }
+}

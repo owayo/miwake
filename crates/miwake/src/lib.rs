@@ -82,7 +82,7 @@ pub use miwake_codec::{EncodeOptions, FileFormat, ImageInfo, probe, probe_file};
 
 #[cfg(feature = "match")]
 pub use miwake_match::{
-    MaskMode, Match, MatchOptions, MatchReport, Matcher, Metric, Template, Threshold,
+    MaskMode, Match, MatchOptions, MatchReport, Matcher, MatcherReport, Metric, Template, Threshold,
 };
 
 /// 実装のクレート。facade のメソッドに無い関数 (`lut_u8` など) を使うときに。

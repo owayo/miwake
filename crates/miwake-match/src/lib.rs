@@ -40,6 +40,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use miwake_core::simd::SimdLevel;
 use miwake_core::{Cancel, Error, Image, Rect, Result};
 
 use crate::bound::BlockPlan;
@@ -176,16 +177,16 @@ impl Match {
 
 /// 探索の報告。経路、段階ごとの位置の数、所要時間。
 ///
-/// [`Matcher`] では、位置と候補の数を全テンプレートで合計する。`path`・`block`・`simd`
-/// は登録順で最後のテンプレートを探索したときの値。
+/// [`Matcher`] では [`MatcherReport::per_template`] に登録順で記録する。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MatchReport {
     /// 実際に通った経路 (`Reference`、`Direct`、`Pruned` のどれか)。
     pub path: Path,
     /// 枝刈りのブロックの一辺。
     pub block: Option<u32>,
-    /// 探索時に選んだカーネルの SIMD の水準。参照実装や u16 の評価などは、このカーネルを使わない。
-    pub simd: &'static str,
+    /// 厳密な評価に使った実装の水準。差の計算を途中で打ち切った呼び出しを含む。
+    /// 上界で全位置を捨てるなど、厳密な評価を呼ばなかったときは None。
+    pub simd: Option<SimdLevel>,
     /// 探索した位置の数。
     pub positions: u64,
     /// 上界を計算した位置の数。同じ位置の上界を再計算しても 1 回と数える。
@@ -204,19 +205,34 @@ pub struct MatchReport {
     pub elapsed: Duration,
 }
 
-impl MatchReport {
-    /// 1 枚のテンプレートの報告 `other` を取り込む。位置と候補の数は足す。`path`・`block`・`simd` は
-    /// `other` の値に置き換える (複数のテンプレートを順に取り込むと、最後のテンプレートの値が残る)。
-    /// `elapsed` には触れない (入口が全体の所要時間を入れる)。
-    fn absorb(&mut self, other: &MatchReport) {
-        self.path = other.path;
-        self.block = other.block;
-        self.simd = other.simd;
+/// 複数テンプレートでの探索の報告。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MatcherReport {
+    /// 登録順の各テンプレートの経路、厳密な評価の実装、位置の数、所要時間。
+    pub per_template: Vec<MatchReport>,
+    /// 全テンプレートで探索した位置の数。
+    pub positions: u64,
+    /// 上界を計算した位置の合計。
+    pub bounded: u64,
+    /// スコアの確定前に捨てた位置の合計。
+    pub pruned: u64,
+    /// スコアを確定した位置の合計。
+    pub evaluated: u64,
+    /// 各テンプレートの候補数の合計。全体の選択、NMS と limit を適用する前の数。
+    pub candidates: u64,
+    /// 全体の選択または NMS を含む所要時間。
+    pub elapsed: Duration,
+}
+
+impl MatcherReport {
+    fn push(&mut self, mut other: MatchReport, started: Instant) {
+        other.elapsed = started.elapsed();
         self.positions += other.positions;
         self.bounded += other.bounded;
         self.pruned += other.pruned;
         self.evaluated += other.evaluated;
         self.candidates += other.candidates;
+        self.per_template.push(other);
     }
 }
 
@@ -283,19 +299,30 @@ impl Matcher {
     /// 全テンプレートの中の最良の 1 件。スコアが同じなら、位置が上のもの、次に左のもの。位置も同じなら、
     /// テンプレートの番号が小さい方。`opts.mask` は使わない。
     pub fn find(&self, image: &Image, opts: &MatchOptions) -> Result<Option<Match>> {
-        Ok(self.find_with_report(image, opts)?.0)
+        Ok(self.best(image, opts, false)?.0)
     }
 
+    /// 全体の最良の1件と、各テンプレートの探索の報告。
     pub fn find_with_report(
         &self,
         image: &Image,
         opts: &MatchOptions,
-    ) -> Result<(Option<Match>, MatchReport)> {
+    ) -> Result<(Option<Match>, MatcherReport)> {
+        self.best(image, opts, true)
+    }
+
+    fn best(
+        &self,
+        image: &Image,
+        opts: &MatchOptions,
+        record: bool,
+    ) -> Result<(Option<Match>, MatcherReport)> {
         let start = Instant::now();
         let stop = stop_of(opts, start);
         let mut best: Option<(Cand, (u32, u32))> = None;
-        let mut report = MatchReport::default();
+        let mut report = MatcherReport::default();
         for (i, t) in self.templates.iter().enumerate() {
+            let started = record.then(Instant::now);
             let (out, rep) = search(
                 image,
                 &t.image,
@@ -306,7 +333,9 @@ impl Matcher {
                 stop,
                 Some(&self.prepared[i]),
             )?;
-            report.absorb(&rep);
+            if let Some(started) = started {
+                report.push(rep, started);
+            }
             for c in out.cands {
                 if best.is_none_or(|(b, _)| select::better(&c, &b)) {
                     best = Some((c, (t.image.width(), t.image.height())));
@@ -320,24 +349,35 @@ impl Matcher {
 
     /// 全テンプレートの、しきい値を満たす全件。`opts.mask` は使わない。
     pub fn find_all(&self, image: &Image, opts: &MatchOptions) -> Result<Vec<Match>> {
-        Ok(self.find_all_with_report(image, opts)?.0)
+        Ok(self.all(image, opts, false)?.0)
     }
 
+    /// 全体の NMS を適用した結果と、各テンプレートの探索の報告。
     pub fn find_all_with_report(
         &self,
         image: &Image,
         opts: &MatchOptions,
-    ) -> Result<(Vec<Match>, MatchReport)> {
+    ) -> Result<(Vec<Match>, MatcherReport)> {
+        self.all(image, opts, true)
+    }
+
+    fn all(
+        &self,
+        image: &Image,
+        opts: &MatchOptions,
+        record: bool,
+    ) -> Result<(Vec<Match>, MatcherReport)> {
         let start = Instant::now();
         let stop = stop_of(opts, start);
         let mut cands = Vec::new();
-        let mut report = MatchReport::default();
+        let mut report = MatcherReport::default();
         let dims: Vec<(u32, u32)> = self
             .templates
             .iter()
             .map(|t| (t.image.width(), t.image.height()))
             .collect();
         for (i, t) in self.templates.iter().enumerate() {
+            let started = record.then(Instant::now);
             let (out, rep) = search(
                 image,
                 &t.image,
@@ -348,7 +388,9 @@ impl Matcher {
                 stop,
                 Some(&self.prepared[i]),
             )?;
-            report.absorb(&rep);
+            if let Some(started) = started {
+                report.push(rep, started);
+            }
             cands.extend(out.cands);
         }
         let kept = nms(cands, &dims, opts.max_overlap, opts.limit, stop)?;
@@ -552,7 +594,7 @@ fn search(
             Route::Pruned => Path::Pruned,
         },
         block: plan.as_ref().map(|p| p.mb as u32),
-        simd: kernels.level.name(),
+        simd: out.counts.simd,
         positions: out.counts.positions,
         bounded: out.counts.bounded,
         pruned: out.counts.pruned,

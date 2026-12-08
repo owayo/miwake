@@ -86,7 +86,7 @@ fn main() {
             let dt = t0.elapsed();
             let m = m.unwrap();
             println!(
-                "find     {:>9} {:>8.2} ms  at=({},{}) score={:.4}  evaluated={} / {}  block={:?}",
+                "find     {:>9} {:>8.2} ms  at=({},{}) score={:.4}  evaluated={} / {}  block={:?}  simd={}",
                 rep.path.name(),
                 dt.as_secs_f64() * 1e3,
                 m.x,
@@ -94,7 +94,8 @@ fn main() {
                 m.score,
                 rep.evaluated,
                 rep.positions,
-                rep.block
+                rep.block,
+                rep.simd.map_or("none", |level| level.name())
             );
             let opts = MatchOptions {
                 threshold: Threshold::Value(0.9),
@@ -104,12 +105,13 @@ fn main() {
             let (ms, rep) = find_all_with_report(&img, &t, &opts).unwrap();
             let dt = t0.elapsed();
             println!(
-                "find_all {:>9} {:>8.2} ms  hits={}  evaluated={} / {}",
+                "find_all {:>9} {:>8.2} ms  hits={}  evaluated={} / {}  simd={}",
                 rep.path.name(),
                 dt.as_secs_f64() * 1e3,
                 ms.len(),
                 rep.evaluated,
-                rep.positions
+                rep.positions,
+                rep.simd.map_or("none", |level| level.name())
             );
         }
     }

@@ -4,6 +4,7 @@
 //! 枝刈りで捨てるのは、上界のキーが暫定の最良 (またはしきい値) を下回る位置だけ。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
+use miwake_core::simd::SimdLevel;
 use miwake_core::{Image, ImageBuf, Layout, PixelFormat, Result, SampleType, parallel};
 use rayon::prelude::*;
 
@@ -81,6 +82,7 @@ pub(crate) struct Counts {
     pub bounded: u64,
     pub pruned: u64,
     pub evaluated: u64,
+    pub simd: Option<SimdLevel>,
 }
 
 impl Counts {
@@ -89,6 +91,7 @@ impl Counts {
         self.bounded += o.bounded;
         self.pruned += o.pruned;
         self.evaluated += o.evaluated;
+        self.simd = self.simd.max(o.simd);
     }
 }
 
@@ -268,7 +271,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
         job.check()?;
         let (x, y) = (v.x as usize, v.y as usize);
         counts.evaluated += 1;
-        if let Some(score) = eval_int::<u8>(job, x, y, &v.s, v.q, u64::MAX) {
+        if let Some(score) = eval_int::<u8>(job, x, y, &v.s, v.q, u64::MAX, &mut counts.simd) {
             let key = key_of(job.metric, score);
             if job.thr_key.is_none_or(|t| key >= t) {
                 let c = Cand {
@@ -305,6 +308,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
     let job3 = Job { lead, ..*job };
     for t in run_tiles(&job3, bar, &again, false, None)? {
         counts.evaluated += t.counts.evaluated;
+        counts.simd = counts.simd.max(t.counts.simd);
         for c in t.cands {
             offer_best(&mut best, c);
         }
@@ -488,6 +492,7 @@ impl<'a, 'm> Sink<'a, 'm> {
 
 /// 整数のサンプルに対する、窓全体のカーネルの呼び分け。`x0` は窓の左上の要素の位置。
 trait Elem: IntSample {
+    fn window_level(job: &Job) -> SimdLevel;
     fn template(prep: &Prepared) -> &[Self];
     /// 積和 `Σ I·T`。
     fn dot_win(job: &Job, x0: usize, y: usize) -> u64;
@@ -515,6 +520,9 @@ fn win_u8<'a>(job: &'a Job<'_>, x0: usize, y: usize) -> Win<'a> {
 }
 
 impl Elem for u8 {
+    fn window_level(job: &Job) -> SimdLevel {
+        job.kernels.level
+    }
     fn template(prep: &Prepared) -> &[Self] {
         &prep.t8
     }
@@ -533,6 +541,9 @@ impl Elem for u8 {
 }
 
 impl Elem for u16 {
+    fn window_level(_: &Job) -> SimdLevel {
+        SimdLevel::Scalar
+    }
     fn template(prep: &Prepared) -> &[Self] {
         &prep.t16
     }
@@ -649,9 +660,16 @@ fn eval_int<S: Elem>(
     s: &[u64; MAX_C],
     q: u64,
     difference_limit: u64,
+    used: &mut Option<SimdLevel>,
 ) -> Option<f64> {
     let prep = job.prep;
     let x0 = x * prep.cpp;
+    // 差による打ち切りでも、この窓の実装を使ったことを記録する。
+    *used = Some(if job.metric == Metric::Pixel {
+        SimdLevel::Scalar
+    } else {
+        S::window_level(job)
+    });
     match job.metric {
         Metric::Sad | Metric::SadNormed => {
             S::sad_win(job, x0, y, difference_limit).map(|sad| sad_score(job.metric, sad, &prep.ts))
@@ -775,6 +793,7 @@ fn tile_int<S: Elem>(
         let y = ys + yy;
         job.check()?;
         if dense_pixels {
+            counts.simd = Some(SimdLevel::Scalar);
             let mut errors = [0; TILE_W];
             let errors = &mut errors[..tw];
             if prep.cpp == 1 {
@@ -792,6 +811,7 @@ fn tile_int<S: Elem>(
             scr.sums.row::<S>(job.img, prep, y);
         }
         if let Some(tile) = &mut edges {
+            counts.simd = Some(S::window_level(job));
             let first = S::dot_win(job, xs * prep.cpp, y) as u32;
             let next = S::dot_win(job, (xs + 1) * prep.cpp, y) as u32;
             for (xx, &p) in tile.dots(yy, tw, first, next).iter().enumerate() {
@@ -807,6 +827,7 @@ fn tile_int<S: Elem>(
         }
         match job.route {
             Route::Reference => {
+                counts.simd = Some(SimdLevel::Scalar);
                 for xx in 0..tw {
                     let x = xs + xx;
                     counts.evaluated += 1;
@@ -834,7 +855,7 @@ fn tile_int<S: Elem>(
                         counts.pruned += 1;
                         continue;
                     };
-                    match eval_int::<S>(job, x, y, &s, q, limit) {
+                    match eval_int::<S>(job, x, y, &s, q, limit, &mut counts.simd) {
                         Some(score) => {
                             counts.evaluated += 1;
                             sink.put(x, y, score);
@@ -905,7 +926,9 @@ fn tile_int<S: Elem>(
                         });
                     } else {
                         counts.evaluated += 1;
-                        if let Some(score) = eval_int::<S>(job, x, y, &s, q, u64::MAX) {
+                        if let Some(score) =
+                            eval_int::<S>(job, x, y, &s, q, u64::MAX, &mut counts.simd)
+                        {
                             sink.put(x, y, score);
                         }
                     }
@@ -937,7 +960,8 @@ fn tile_int<S: Elem>(
                 job.check()?;
                 let (x, y) = (v.x as usize, v.y as usize);
                 counts.evaluated += 1;
-                if let Some(score) = eval_int::<S>(job, x, y, &v.s, v.q, u64::MAX) {
+                if let Some(score) = eval_int::<S>(job, x, y, &v.s, v.q, u64::MAX, &mut counts.simd)
+                {
                     sink.put(x, y, score);
                 }
             }
@@ -964,6 +988,7 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
     let counts = Counts {
         positions: n,
         evaluated: n,
+        simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
     Ok(sink.finish(t, counts))
