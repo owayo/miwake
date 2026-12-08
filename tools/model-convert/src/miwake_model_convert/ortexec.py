@@ -21,8 +21,8 @@ from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
 from miwake_model_convert.errors import OnnxRuntimeError, first_line
 from miwake_model_convert.graph import Dim, Graph
 
-#: 組み立てる ONNX の opset (LayerNormalization に 17 が要る)。
-OPSET = 17
+#: 組み立てる ONNX の opset (Gelu に 20 が要る)。
+OPSET = 20
 
 #: ONNX Runtime がモデルか入力を受け付けないときの例外。失敗の状態ごとに型があり、
 #: 共通の基底は Exception しかない (onnxruntime 1.32.0)。ここに無い状態
@@ -154,6 +154,20 @@ def to_onnx(graph: Graph, symbols: list[int]) -> onnx.ModelProto:
             for name, v in zip(names, (start, end, p["axis"], p["step"]), strict=True):
                 inits.append(_const(name, [v]))
             nodes.append(helper.make_node("Slice", [ins[0], *names], [out]))
+        elif op == "gelu":
+            nodes.append(helper.make_node("Gelu", ins, [out], approximate="none"))
+        elif op == "hard_sigmoid":
+            nodes.append(
+                helper.make_node(
+                    "HardSigmoid",
+                    ins,
+                    [out],
+                    alpha=float(p["alpha"]),
+                    beta=float(p["beta"]),
+                )
+            )
+        elif op == "global_avg_pool2d":
+            nodes.append(helper.make_node("GlobalAveragePool", ins, [out]))
         elif op in ("add", "mul", "sigmoid"):
             onnx_op = {"add": "Add", "mul": "Mul", "sigmoid": "Sigmoid"}[op]
             nodes.append(helper.make_node(onnx_op, ins, [out]))

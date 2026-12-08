@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from miwake_model_convert import ortexec
 from miwake_model_convert.graph import (
     MAX_LIVE_ELEMENTS,
     MAX_VALUE_ELEMENTS,
@@ -71,6 +73,35 @@ def test_symbol_values() -> None:
     assert not s.accepts(12)
     assert not s.accepts(32)
     assert Symbol("W", 9, 15, 8).values() == []
+
+
+def test_activation_and_global_pool_match_onnx_with_variable_right_padding() -> None:
+    """同じ 2 列の右に埋め草を加え、平均の分母に含むことを ORT と照らす。"""
+    shape = [Dim(const=1), Dim(const=2), Dim(const=2), Dim.symbol(0)]
+    pooled = [Dim(const=k) for k in (1, 2, 1, 1)]
+    g = Graph(
+        [Symbol("W", 2, 16, 2)],
+        [Value("x", shape), Value("g", shape), Value("h", shape), Value("y", pooled)],
+        [],
+        [
+            Node("g", "gelu", [("value", 0)], 1),
+            Node("h", "hard_sigmoid", [("value", 1)], 2, {"alpha": 0.2, "beta": 0.5}),
+            Node("avg", "global_avg_pool2d", [("value", 2)], 3),
+        ],
+        0,
+        3,
+    )
+    g.validate()
+    for w in (2, 8, 16):
+        x = np.full((1, 2, 2, w), -1, dtype=np.float32)
+        x[..., :2] = np.array([[[[-8, 0], [-2, 1]], [[8, -5], [1, 2]]]])
+        activations = np.vectorize(lambda v: 0.5 * v * math.erfc(-v / math.sqrt(2)))(x)
+        expected = np.clip(0.2 * activations + 0.5, 0, 1).mean(
+            axis=(2, 3), keepdims=True
+        )
+        sess = ortexec.session(ortexec.to_onnx(g, [w]), "activation and pooling")
+        got = ortexec.run(sess, x, "padded input")
+        np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-4)
 
 
 def test_packed_len_rounds_columns_up_to_whole_strips() -> None:

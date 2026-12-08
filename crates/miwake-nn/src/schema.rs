@@ -16,12 +16,14 @@ use crate::meta::{
     ModelKind, ModelMeta, Normalize, OutputSpec, OutputValues, Provenance, RecognitionSpec, Resize,
     SourceFile, Symbol, Tolerance, ValueSpec,
 };
-use crate::op::{Activation, Binary, Conv2d, Op, Pool2d, PoolKind};
+use crate::op::{Activation, Binary, Conv2d, Op, Pool2d, PoolKind, Unary};
 
 /// 窓・ストライド・埋め草の上限 (あふれの心配をなくすため)。
 const MAX_WINDOW: u64 = 1 << 16;
 /// 記号の値の上限。
 const MAX_SYMBOL_VALUE: u64 = 1 << 20;
+
+const OP_FEATURES: &[&str] = &["gelu", "hard_sigmoid", "global_avg_pool2d"];
 
 pub(crate) struct Parsed {
     pub graph: Graph,
@@ -33,9 +35,13 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
     let mut root = Obj::new("meta", &container.meta, false)?;
 
     // 必須の機能を最初に見る。新しい機能を使うモデルは、ほかの検査より先にその旨を報告する
-    let features = root.req("required_features")?.array()?;
-    if let Some(f) = features.first() {
+    let mut features = HashSet::new();
+    for f in root.req("required_features")?.array()? {
         let name = f.str().unwrap_or("?");
+        if OP_FEATURES.contains(&name) {
+            features.insert(name);
+            continue;
+        }
         return Err(Error::unsupported(format!(
             "the model requires the feature {name:?}, which this reader does not support; \
              use a newer miwake"
@@ -62,7 +68,7 @@ pub(crate) fn parse(container: &Container<'_>) -> Result<Parsed> {
         .req("nodes")?
         .array()?
         .into_iter()
-        .map(|n| parse_node(n, symbols.len()))
+        .map(|n| parse_node(n, symbols.len(), &features))
         .collect::<Result<Vec<_>>>()?;
     let input = single_id(root.req("inputs")?)?;
     let output = single_id(root.req("outputs")?)?;
@@ -495,7 +501,7 @@ fn parse_ref(field: &Owned<'_>) -> Result<Ref> {
     }
 }
 
-fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
+fn parse_node(field: Owned<'_>, nsymbols: usize, features: &HashSet<&str>) -> Result<Node> {
     let mut o = field.obj(true)?;
     let name = o.req("name")?.str()?.to_string();
     let op_field = o.req("op")?;
@@ -510,7 +516,14 @@ fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
     o.finish()?;
 
     let mut p = params.obj(true)?;
-    let op = match op_field.str()? {
+    let op_name = op_field.str()?;
+    if OP_FEATURES.contains(&op_name) && !features.contains(op_name) {
+        return Err(invalid(
+            &op_field.path,
+            format!("{op_name} must be declared in required_features"),
+        ));
+    }
+    let op = match op_name {
         "conv2d" => Op::Conv2d(parse_conv2d(&mut p)?),
         name @ ("max_pool2d" | "avg_pool2d") => {
             let kind = if name == "max_pool2d" {
@@ -548,7 +561,13 @@ fn parse_node(field: Owned<'_>, nsymbols: usize) -> Result<Node> {
         "slice" => parse_slice(&mut p, nsymbols)?,
         "add" => Op::Binary(Binary::Add),
         "mul" => Op::Binary(Binary::Mul),
-        "sigmoid" => Op::Sigmoid,
+        "sigmoid" => Op::Unary(Unary::Sigmoid),
+        "gelu" => Op::Unary(Unary::Gelu),
+        "hard_sigmoid" => Op::Unary(Unary::HardSigmoid {
+            alpha: p.req("alpha")?.f32()?,
+            beta: p.req("beta")?.f32()?,
+        }),
+        "global_avg_pool2d" => Op::GlobalAvgPool2d,
         other => return Err(op_field.unknown("operator", other)),
     };
     p.finish()?;

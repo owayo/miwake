@@ -61,9 +61,48 @@ pub(crate) fn pool2d(
     parallel::try_for_each_chunk_mut(kernel.parallelism(execution), out, size, task)
 }
 
+/// 入力に含まれる埋め草も含め、各面を行優先で足す。並列にするのは面の間だけ。
+pub(crate) fn global_avg_pool2d(
+    x: &[f32],
+    out: &mut [f32],
+    execution: &Execution,
+    kernel: Kernel,
+) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let size = x.len() / out.len();
+    parallel::try_for_each_chunk_mut(kernel.parallelism(execution), out, 1, |i, dst| {
+        execution.check()?;
+        let plane = &x[i * size..(i + 1) * size];
+        dst[0] = plane.iter().fold(0.0, |sum, &v| sum + v) / size as f32;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_mean_includes_every_right_padding_pixel() {
+        for width in [2, 8, 16] {
+            let mut x = vec![-1.0; 4 * width];
+            for (row, pixels) in
+                x.chunks_exact_mut(width)
+                    .zip([[2.0, 0.0], [1.0, 3.0], [8.0, 2.0], [4.0, 2.0]])
+            {
+                row[..2].copy_from_slice(&pixels);
+            }
+            let mut out = [0.0; 2];
+            global_avg_pool2d(&x, &mut out, &Execution::default(), Kernel::Reference).unwrap();
+            let padding = (2 * (width - 2)) as f32;
+            assert_eq!(
+                out,
+                [6.0, 16.0].map(|sum| (sum - padding) / (2 * width) as f32)
+            );
+        }
+    }
 
     fn run(kind: PoolKind, x: &[f32], xs: [usize; 4], p: &Pool2d, os: [usize; 4]) -> Vec<f32> {
         let mut out = vec![f32::NAN; os.iter().product()];

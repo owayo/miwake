@@ -3,7 +3,7 @@
 use miwake_core::{Parallelism, parallel};
 
 use super::{for_rows, row_offset};
-use crate::op::Binary;
+use crate::op::{Binary, Unary};
 
 impl Binary {
     /// `a + b` か `a × b`。どちらも可換なので、左右を入れ替えても結果のビット列は同じ。
@@ -108,14 +108,33 @@ pub(crate) fn binary_assign(
     });
 }
 
-/// シグモイド `1 / (1 + exp(-x))` (`f32::exp`)。
-pub(crate) fn sigmoid(x: &mut [f32], parallelism: Parallelism) {
+/// GELU の負側では 1 + erf の桁落ちを避ける。最後に一度 f32 に丸める。
+fn gelu(x: f32) -> f32 {
+    if x == f32::NEG_INFINITY {
+        return -0.0;
+    }
+    let x = f64::from(x);
+    (0.5 * x * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)) as f32
+}
+
+pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
     const TASK: usize = 1 << 14;
-    parallel::for_each_chunk_mut(parallelism.when(x.len() > TASK), x, TASK, |_, chunk| {
-        for v in chunk {
-            *v = 1.0 / (1.0 + (-*v).exp());
-        }
-    });
+    parallel::for_each_chunk_mut(
+        parallelism.when(x.len() > TASK),
+        x,
+        TASK,
+        |_, chunk| match op {
+            Unary::Sigmoid => chunk
+                .iter_mut()
+                .for_each(|v| *v = 1.0 / (1.0 + (-*v).exp())),
+            Unary::Gelu => chunk.iter_mut().for_each(|v| *v = gelu(*v)),
+            Unary::HardSigmoid { alpha, beta } => {
+                for v in chunk {
+                    *v = (alpha * *v + beta).clamp(0.0, 1.0);
+                }
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -199,7 +218,7 @@ mod tests {
                 &shape,
                 parallelism,
             );
-            sigmoid(&mut out, parallelism);
+            unary(Unary::Sigmoid, &mut out, parallelism);
             out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         };
         assert_eq!(run(Parallelism::Auto), run(Parallelism::Serial));

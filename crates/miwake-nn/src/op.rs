@@ -44,6 +44,14 @@ pub(crate) enum Binary {
     Mul,
 }
 
+/// 形を変えない単項演算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Unary {
+    Sigmoid,
+    Gelu,
+    HardSigmoid { alpha: f32, beta: f32 },
+}
+
 /// 演算。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
@@ -71,7 +79,8 @@ pub(crate) enum Op {
         step: usize,
     },
     Binary(Binary),
-    Sigmoid,
+    Unary(Unary),
+    GlobalAvgPool2d,
 }
 
 impl Op {
@@ -90,7 +99,10 @@ impl Op {
             Op::Slice { .. } => "slice",
             Op::Binary(Binary::Add) => "add",
             Op::Binary(Binary::Mul) => "mul",
-            Op::Sigmoid => "sigmoid",
+            Op::Unary(Unary::Sigmoid) => "sigmoid",
+            Op::Unary(Unary::Gelu) => "gelu",
+            Op::Unary(Unary::HardSigmoid { .. }) => "hard_sigmoid",
+            Op::GlobalAvgPool2d => "global_avg_pool2d",
         }
     }
 
@@ -106,7 +118,8 @@ impl Op {
             | Op::Reshape
             | Op::Transpose { .. }
             | Op::Slice { .. }
-            | Op::Sigmoid => (1, 1),
+            | Op::Unary(_)
+            | Op::GlobalAvgPool2d => (1, 1),
         }
     }
 
@@ -122,7 +135,8 @@ impl Op {
             | Op::Concat { .. }
             | Op::Slice { .. }
             | Op::Binary(_)
-            | Op::Sigmoid => &[],
+            | Op::Unary(_)
+            | Op::GlobalAvgPool2d => &[],
         }
     }
 }

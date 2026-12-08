@@ -22,7 +22,13 @@ from miwake_model_convert import (
 from miwake_model_convert.charset import read_charset
 from miwake_model_convert.errors import read_file
 from miwake_model_convert.golden import Tolerance
-from miwake_model_convert.graph import Graph, GraphError, Symbol, check_symbols
+from miwake_model_convert.graph import (
+    OP_FEATURES,
+    Graph,
+    GraphError,
+    Symbol,
+    check_symbols,
+)
 from miwake_model_convert.onnx_import import (
     ConversionError,
     import_onnx,
@@ -259,7 +265,7 @@ def convert(
 
     graph_part, payload = mwk.graph_meta(graph)
     meta: dict[str, Any] = {
-        "required_features": [],
+        "required_features": sorted(OP_FEATURES.intersection(n.op for n in graph.nodes)),
         "kind": "ocr.recognition.ctc",
         **graph_part,
         "recognition": {

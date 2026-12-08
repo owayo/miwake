@@ -443,6 +443,13 @@ impl Graph {
                 infer_conv2d(p, x, shape(1), bias)
             }
             Op::Pool2d(_, p) => infer_pool2d(p, x),
+            Op::GlobalAvgPool2d => {
+                let [n, c, h, w] = rank4(x, "input")?;
+                if h == 0 || w == 0 {
+                    return Err("global_avg_pool2d needs a nonempty spatial plane".into());
+                }
+                plain(vec![n, c, 1, 1])
+            }
             Op::MatMul => infer_matmul(x, shape(1)),
             Op::LayerNorm { axis, .. } => infer_layer_norm(x, *axis, shape(1), shape(2)),
             Op::Softmax { axis } => {
@@ -473,7 +480,7 @@ impl Graph {
                 step,
             } => infer_slice(x, *axis, start, end, *step, symbols),
             Op::Binary(_) => plain(broadcast(x, shape(1))?),
-            Op::Sigmoid => plain(x.to_vec()),
+            Op::Unary(_) => plain(x.to_vec()),
         }
     }
 }
@@ -757,8 +764,8 @@ mod tests {
             &[x, x, x, x, x, x],
             tensors,
             vec![
-                node(Op::Sigmoid, &[v(0)], 1),
-                node(Op::Sigmoid, &[v(0)], 2),
+                node(Op::Unary(crate::op::Unary::Sigmoid), &[v(0)], 1),
+                node(Op::Unary(crate::op::Unary::Sigmoid), &[v(0)], 2),
                 node(op, inputs, 3),
                 node(Op::Binary(Binary::Add), &[v(1), v(2)], 4),
                 node(Op::Binary(Binary::Add), &[v(4), v(3)], 5),
@@ -1079,7 +1086,11 @@ mod tests {
                 max,
                 multiple_of: 1,
             };
-            let nodes = vec![node(Op::Sigmoid, &[Ref::Value(0)], 1)];
+            let nodes = vec![node(
+                Op::Unary(crate::op::Unary::Sigmoid),
+                &[Ref::Value(0)],
+                1,
+            )];
             let mut g = graph(&[&[1, 1], &[1, 1]], Vec::new(), nodes);
             g.symbols = vec![symbol("A", 2), symbol("B", 3)];
             g.values[0].dims = vec![sym(0), sym(1)];
