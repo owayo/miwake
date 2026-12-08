@@ -744,7 +744,7 @@ _OUTPUT_DIMS = '[1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]'
         ),
         # ノード (Rust の a_node_reports_its_first_error と同じ)
         pytest.param(
-            [_add("/nodes/0/zz", 1), _replace("/nodes/0/op", "gelu")],
+            [_add("/nodes/0/zz", 1), _replace("/nodes/0/op", "unknown_activation")],
             _unknown_key("meta.nodes[0].zz"),
             id="an-unknown-key-before-the-operator",
         ),
@@ -758,13 +758,13 @@ _OUTPUT_DIMS = '[1, {"sym": 0, "mul": 1, "add": 0, "div": 2}, 5]'
             id="the-inputs-before-the-output",
         ),
         pytest.param(
-            [_replace("/nodes/0/params", "x"), _replace("/nodes/0/op", "gelu")],
+            [_replace("/nodes/0/params", "x"), _replace("/nodes/0/op", "unknown_activation")],
             "invalid metadata: meta.nodes[0].params: expected an object",
             id="the-parameters-object-before-the-operator",
         ),
         pytest.param(
-            [_add("/nodes/1/zz", 1), _replace("/nodes/0/op", "gelu")],
-            'meta.nodes[0].op: unknown operator "gelu"',
+            [_add("/nodes/1/zz", 1), _replace("/nodes/0/op", "unknown_activation")],
+            'meta.nodes[0].op: unknown operator "unknown_activation"',
             id="nodes-in-order",
         ),
         pytest.param(

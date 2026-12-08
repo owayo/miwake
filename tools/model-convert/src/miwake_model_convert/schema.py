@@ -29,6 +29,7 @@ from miwake_model_convert.graph import (
     MAX_RANK,
     MAX_SYMBOL_VALUE,
     MAX_VALUE_ELEMENTS,
+    OP_FEATURES,
     Dim,
     Graph,
     GraphError,
@@ -95,10 +96,12 @@ def read_model(container: Container) -> Model:
     """
     root = _Obj("meta", container.meta, strict=False)
     # 必須の機能を最初に見る。新しい機能を使うモデルは、ほかの検査より先に報告する
-    features = root.req("required_features").array()
-    if features:
-        first = features[0].value
-        name = first if isinstance(first, str) else "?"
+    features: set[str] = set()
+    for field in root.req("required_features").array():
+        name = field.value if isinstance(field.value, str) else "?"
+        if name in OP_FEATURES:
+            features.add(name)
+            continue
         raise FormatError(
             f"the model requires the feature {quote(name)}, which this reader "
             "does not support; use a newer miwake"
@@ -109,7 +112,7 @@ def read_model(container: Container) -> Model:
     symbols = [_parse_symbol(f) for f in root.req("symbols").array()]
     values = [_parse_value(f, len(symbols)) for f in root.req("values").array()]
     tensors = _parse_tensors(root.req("tensors"), container.payload)
-    nodes = [_parse_node(f, len(symbols)) for f in root.req("nodes").array()]
+    nodes = [_parse_node(f, len(symbols), features) for f in root.req("nodes").array()]
     graph_input = _single_id(root.req("inputs"))
     graph_output = _single_id(root.req("outputs"))
     recognition = root.opt("recognition")
@@ -670,12 +673,13 @@ def _parse_ref(field: _Field) -> tuple[str, int]:
     )
 
 
-def _parse_node(field: _Field, nsymbols: int) -> Node:
+def _parse_node(field: _Field, nsymbols: int, features: set[str]) -> Node:
     """ノードを読む。演算の名前と、演算ごとの引数 (キー・型・範囲) を確かめる。
 
     Args:
         field: `meta.nodes[i]`。
         nsymbols: 記号の数 (slice の端の次元が指せる記号)。
+        features: モデルが宣言した必須の機能。
 
     Returns:
         ノード (引数は検査済みの meta の値)。
@@ -693,6 +697,10 @@ def _parse_node(field: _Field, nsymbols: int) -> Node:
     o.finish()
     params = params_field.obj(strict=True)
     op = op_field.string()
+    if op in OP_FEATURES and op not in features:
+        raise FormatError(
+            _invalid(op_field.path, f"{op} must be declared in required_features")
+        )
     parse_params = _PARAMS.get(op)
     if parse_params is None:
         raise FormatError(f"{op_field.path}: unknown operator {quote(op)}")
@@ -739,6 +747,12 @@ def _parse_conv2d(p: _Obj, nsymbols: int) -> None:
     p.req("activation").choice("activation", _ACTIVATIONS)
     if groups == 0:
         raise FormatError(_invalid(p.path, "groups must be at least 1"))
+
+
+def _parse_hard_sigmoid(p: _Obj, nsymbols: int) -> None:
+    """線形変換の傾きと切片を有限の f32 として読む。"""
+    p.req("alpha").f32()
+    p.req("beta").f32()
 
 
 def _parse_pool2d(p: _Obj, nsymbols: int) -> None:
@@ -822,6 +836,9 @@ _PARAMS: dict[str, Callable[[_Obj, int], None]] = {
     "add": _no_params,
     "mul": _no_params,
     "sigmoid": _no_params,
+    "gelu": _no_params,
+    "hard_sigmoid": _parse_hard_sigmoid,
+    "global_avg_pool2d": _no_params,
 }
 
 

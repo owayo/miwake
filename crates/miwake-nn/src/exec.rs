@@ -146,15 +146,21 @@ impl<'a> Step<'a> {
         match &self.node.op {
             // 入力の領域をそのまま使える演算
             Op::Reshape => self.take_or_copy(0, regs, expanded),
-            Op::Sigmoid => {
+            Op::Unary(op) => {
                 let mut buf = self.take_or_copy(0, regs, expanded)?;
-                elementwise::sigmoid(&mut buf, self.parallelism());
+                elementwise::unary(*op, &mut buf, self.parallelism());
                 Ok(buf)
             }
             Op::Binary(op) => self.binary(*op, regs, expanded),
             // 出力を確保する演算
             Op::Conv2d(p) => self.conv2d(p, regs, expanded),
             Op::MatMul => self.matmul(packed, regs, expanded),
+            Op::GlobalAvgPool2d => {
+                let mut out = self.output();
+                let x = self.data(regs, expanded, 0)?;
+                pool::global_avg_pool2d(x, &mut out, self.execution, self.kernel)?;
+                Ok(out)
+            }
             Op::Pool2d(kind, p) => {
                 let mut out = self.output();
                 let (x, xs) = self.arg(regs, expanded, 0)?;
@@ -473,7 +479,7 @@ mod tests {
     use super::*;
     use crate::graph::Constant;
     use crate::kernels::testutil::{lcg, same_bits};
-    use crate::op::{Activation, Binary, Conv2d, Pool2d, PoolKind};
+    use crate::op::{Activation, Binary, Conv2d, Pool2d, PoolKind, Unary};
     use crate::testutil::{constant, graph, halves, node};
 
     const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
@@ -825,6 +831,87 @@ mod tests {
     }
 
     #[test]
+    fn feature_operators_preserve_bits_across_kernels_and_thread_counts() {
+        let samples = [
+            -0.0,
+            0.0,
+            -12.0,
+            -8.0,
+            -5.0,
+            -1.0,
+            1.0,
+            8.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let shape = [2, samples.len(), 2, 1024];
+        let size = shape[2] * shape[3];
+        let x = Tensor::from_parts(
+            shape.to_vec(),
+            (0..shape.iter().product::<usize>())
+                .map(|i| samples[(i / size) % samples.len()])
+                .collect(),
+        );
+        let pooled = [shape[0], shape[1], 1, 1];
+        for (op, out_shape) in [
+            (Op::Unary(Unary::Gelu), &shape),
+            (
+                Op::Unary(Unary::HardSigmoid {
+                    alpha: 0.25,
+                    beta: 0.5,
+                }),
+                &shape,
+            ),
+            (Op::GlobalAvgPool2d, &pooled),
+        ] {
+            let g = validated(graph(
+                &[&shape, out_shape],
+                vec![],
+                vec![node(op.clone(), &[Ref::Value(0)], 1)],
+            ));
+            let want = execute(&g, &x, Kernel::Reference, Parallelism::Serial);
+            let step = if out_shape == &pooled { 1 } else { size };
+            let first: Vec<_> = want
+                .data()
+                .iter()
+                .step_by(step)
+                .take(samples.len())
+                .copied()
+                .collect();
+            assert!(first.last().unwrap().is_nan());
+            match op {
+                Op::Unary(Unary::Gelu) => {
+                    // erfc を倍精度で求めた参照値を最も近い f32 に丸めたビット列。
+                    let bits = [
+                        0x80000000, 0, 0x8add6065, 0xa7b34e96, 0xb5c05e5d, 0xbe227686, 0x3f57625f,
+                        0x41000000, 0x80000000, 0x7f800000,
+                    ];
+                    for (&v, b) in first.iter().zip(bits) {
+                        assert_eq!(v.to_bits(), b);
+                    }
+                }
+                Op::Unary(Unary::HardSigmoid { .. }) => assert_eq!(
+                    &first[..10],
+                    &[0.5, 0.5, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 0.0, 1.0]
+                ),
+                Op::GlobalAvgPool2d => assert_eq!(&first[..10], &samples[..10]),
+                _ => unreachable!(),
+            }
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                for kernel in kernels() {
+                    let got = pool.install(|| execute(&g, &x, kernel, Parallelism::Auto));
+                    assert!(same(&got, &want), "{op:?} {kernel:?} {threads}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_other_operator_reads_compact_constants() {
         let values = halves(61, 4096);
         let t = Ref::Tensor(0);
@@ -835,7 +922,17 @@ mod tests {
         };
         // (定数 [1, 1, 64, 64] を読む演算, その入力, 出力の形)
         let cases: Vec<(Op, Vec<Ref>, &[usize])> = vec![
-            (Op::Sigmoid, vec![t], &[1, 1, 64, 64]),
+            (Op::Unary(Unary::Sigmoid), vec![t], &[1, 1, 64, 64]),
+            (Op::Unary(Unary::Gelu), vec![t], &[1, 1, 64, 64]),
+            (
+                Op::Unary(Unary::HardSigmoid {
+                    alpha: 0.2,
+                    beta: 0.5,
+                }),
+                vec![t],
+                &[1, 1, 64, 64],
+            ),
+            (Op::GlobalAvgPool2d, vec![t], &[1, 1, 1, 1]),
             (Op::Reshape, vec![t], &[2, 32, 64]),
             (
                 Op::Transpose {

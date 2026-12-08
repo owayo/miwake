@@ -502,7 +502,7 @@ fn unknown_names_are_unsupported_formats() {
             m["kind"] = json!("unknown");
         }),
         ("kind", |m| m["kind"] = json!("ocr.detection")),
-        ("op", |m| m["nodes"][0]["op"] = json!("gelu")),
+        ("op", |m| m["nodes"][0]["op"] = json!("unknown_activation")),
         ("dtype", |m| m["tensors"][0]["dtype"] = json!("bf16")),
         ("activation", |m| {
             let conv = m["nodes"]
@@ -725,7 +725,7 @@ fn a_node_reports_its_first_error() {
             "an unknown key before the operator",
             |m| {
                 m["nodes"][0]["zz"] = json!(1);
-                m["nodes"][0]["op"] = json!("gelu");
+                m["nodes"][0]["op"] = json!("unknown_activation");
             },
             UnsupportedFormat,
             "unknown metadata key meta.nodes[0].zz (the model may need a newer reader)",
@@ -743,7 +743,7 @@ fn a_node_reports_its_first_error() {
             "the parameters object before the operator",
             |m| {
                 m["nodes"][0]["params"] = json!("x");
-                m["nodes"][0]["op"] = json!("gelu");
+                m["nodes"][0]["op"] = json!("unknown_activation");
             },
             Decode,
             "invalid metadata: meta.nodes[0].params: expected an object",
@@ -752,10 +752,10 @@ fn a_node_reports_its_first_error() {
             "nodes in order",
             |m| {
                 m["nodes"][1]["zz"] = json!(1);
-                m["nodes"][0]["op"] = json!("gelu");
+                m["nodes"][0]["op"] = json!("unknown_activation");
             },
             UnsupportedFormat,
-            "meta.nodes[0].op: unknown operator \"gelu\"",
+            "meta.nodes[0].op: unknown operator \"unknown_activation\"",
         ),
         (
             "the stride before the padding",

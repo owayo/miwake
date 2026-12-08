@@ -16,6 +16,9 @@ import numpy as np
 
 from miwake_model_convert.errors import InputError
 
+#: metadata に同じ名前の機能宣言が必要な演算。
+OP_FEATURES = frozenset({"gelu", "hard_sigmoid", "global_avg_pool2d"})
+
 #: 値とテンソルの軸の数の上限。
 MAX_RANK = 8
 #: 1 つの値 (と作業領域) の要素数の上限。
@@ -776,6 +779,18 @@ def _infer_conv2d(
     return [n, m, oh, ow], scratch
 
 
+def _infer_global_avg_pool2d(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    """各 (n, c) の面全体を一つの値にする。"""
+    if len(x) != 4:
+        raise GraphError(f"input must have rank 4, not {x}")
+    n, c, h, w = x
+    if h == 0 or w == 0:
+        raise GraphError("global_avg_pool2d needs a nonempty spatial plane")
+    return [n, c, 1, 1], 0
+
+
 def _infer_pool2d(
     g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
 ) -> tuple[list[int], int]:
@@ -965,7 +980,7 @@ def _infer_binary(
 def _infer_same(
     g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
 ) -> tuple[list[int], int]:
-    """形を変えない要素ごとの演算 (sigmoid)。
+    """形を変えない要素ごとの演算。
 
     Returns:
         出力の形と、作業領域の要素数 (0)。
@@ -1009,6 +1024,9 @@ _RULES: dict[str, _OpRule] = {
     "add": _OpRule((2, 2), _infer_binary),
     "mul": _OpRule((2, 2), _infer_binary),
     "sigmoid": _OpRule((1, 1), _infer_same),
+    "gelu": _OpRule((1, 1), _infer_same),
+    "hard_sigmoid": _OpRule((1, 1), _infer_same),
+    "global_avg_pool2d": _OpRule((1, 1), _infer_global_avg_pool2d),
 }
 
 #: 演算の名前と入力の数 (最小, 最大)。

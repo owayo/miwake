@@ -611,6 +611,7 @@ version = "26.12.104"
 dependencies = [
  "crc32fast",
  "half",
+ "libm",
  "miwake-core",
  "rayon",
  "serde",

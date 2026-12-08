@@ -38,7 +38,7 @@ GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other 
 
 - **major** changes when old readers cannot read the files correctly. A reader reads only its own major version (2 for this crate).
 - **minor** changes when something is added that old readers can ignore. A reader reads every minor version of its major version. Additions in a minor version only appear where unknown keys are ignored: the top level of the metadata and `provenance`.
-- **`required_features`** lists the features a reader must implement to use the file. A reader rejects a file that lists a feature it does not implement (`UnsupportedFormat`), before checking anything else in the metadata. Version 2.0 defines no features, so the list is empty.
+- **`required_features`** lists the features a reader must implement to use the file. A reader rejects a file that lists a feature it does not implement (`UnsupportedFormat`), before checking anything else in the metadata. A model that uses `gelu`, `hard_sigmoid` or `global_avg_pool2d` must list the corresponding operator names. A model using only baseline operators can declare `[]`.
 
 ## Metadata
 
@@ -57,7 +57,7 @@ The keys at the top level:
 
 | Key | Type | Meaning |
 |---|---|---|
-| `required_features` | array of strings | Features the reader must implement; `[]` in version 2.0 |
+| `required_features` | array of strings | Names of required operator extensions |
 | `kind` | string | The kind of model; `"ocr.recognition.ctc"` is the only kind |
 | `symbols` | array | Sizes known only when the model runs, such as the input width |
 | `values` | array | The values (activations) of the graph |
@@ -139,6 +139,9 @@ Computation is in `f32`. A product and a sum are rounded separately (no fused mu
 | `slice` | x | `axis`, `start`, `end`, `step` |
 | `add`, `mul` | a, b | none |
 | `sigmoid` | x | none |
+| `gelu` | x | none |
+| `hard_sigmoid` | x | `alpha`, `beta` (finite f32) |
+| `global_avg_pool2d` | x | none |
 
 For the windows of `conv2d` and the pooling operations, `kernel` and `stride` are `[vertical, horizontal]` and at least 1, and `pad` is `[top, left, bottom, right]`. The output size along an axis is `(size + pad_before + pad_after - kernel) / stride + 1`, rounded down; the padded size must be at least the kernel.
 
@@ -151,6 +154,10 @@ Each output starts from the bias (0 without one) and adds `x[n][c][oy * sh + ky 
 ### `max_pool2d`, `avg_pool2d`
 
 x is `[N, C, H, W]`, and each `pad` is smaller than the kernel along its axis. The output is `[N, C, oh, ow]`. Positions in the padding are not part of the window. The maximum starts from negative infinity, visits the window in the order of `(ky, kx)`, and replaces the maximum only with a larger value. The average is the sum in the same order divided by the number of positions inside the input.
+
+### `global_avg_pool2d`
+
+For each plane of an `[N, C, H, W]` input, accumulate its values from +0 in row-major order in f32, then divide by `H * W` in f32. Both spatial dimensions must be positive. The output shape is `[N, C, 1, 1]`. Right-padding pixels in the input count towards the mean.
 
 ### `matmul`
 
@@ -176,6 +183,10 @@ These only move values, so the bits do not change.
 ### `add`, `mul`, `sigmoid`
 
 `add` and `mul` are `a + b` and `a * b` for each element, with NumPy broadcasting: the shapes are aligned at the last axis, and a dimension of 1 or a missing dimension is repeated. `sigmoid` is `1 / (1 + exp(-x))`.
+
+### `gelu`, `hard_sigmoid`
+
+Both preserve the input shape. GELU computes `x Φ(x)`, where Φ is the standard normal CDF. The Rust kernels evaluate `0.5 * x * erfc(-x / √2)` in f64 with the same libm implementation and round to f32. This preserves small negative results and signed zero. Negative infinity maps to −0. HardSigmoid computes `clamp(alpha * x + beta, 0, 1)` with a separate f32 rounding after the product and sum. Both propagate NaN. Worker count and kernel selection preserve the result bits on a given platform. NaN payloads can vary across platforms.
 
 ## Limits
 
