@@ -36,6 +36,10 @@ pub(crate) fn fold(c: char) -> char {
     }
 }
 
+fn is_japanese_letter(c: char) -> bool {
+    matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '㐀'..='鿿')
+}
+
 pub(crate) fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().map(fold).peekable();
@@ -46,6 +50,11 @@ pub(crate) fn normalize(text: &str) -> String {
         {
             out.push(voiced);
             chars.next();
+        } else if c == '·'
+            && (out.chars().next_back().is_some_and(is_japanese_letter)
+                || chars.peek().copied().is_some_and(is_japanese_letter))
+        {
+            out.push('･');
         } else {
             out.push(c);
         }
@@ -61,5 +70,9 @@ mod tests {
         let text = normalize("Ａｚ９，０００　￥５００！「ｶﾞｯﾂ･ﾎﾟｰｽﾞ」、ｳﾞ。①㌔﨑");
         assert_eq!(text, "Az9,000 ¥500!｢ガッツ･ポーズ｣､ヴ｡①㌔﨑");
         assert_eq!(normalize(&text), text);
+        assert_eq!(
+            normalize("ゲーム·音楽 値·A l·l 2·3"),
+            "ゲーム･音楽 値･A l·l 2·3"
+        );
     }
 }

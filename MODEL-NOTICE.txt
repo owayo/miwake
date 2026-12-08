@@ -1,4 +1,4 @@
-Recognition model (miwake-ocr-ja.mwk)
+PP-OCRv5 recognition model (miwake-ocr-ja.mwk)
 
 This model is derived from the PP-OCRv5 recognition weights and character
 dictionary distributed by monkt/paddleocr-onnx. miwake fine-tuned the CTC
@@ -8,5 +8,17 @@ revision, base input hashes, the fine-tuned model hash, preprocessing metadata
 and verification records.
 
 Source: https://huggingface.co/monkt/paddleocr-onnx
+Upstream: https://github.com/PaddlePaddle/PaddleOCR
+License: Apache License, Version 2.0 (LICENSE-APACHE-2.0).
+
+PP-OCRv6 small recognition model (miwake-ocr-ja-v6.mwk)
+
+PaddlePaddle publishes the PP-OCRv6 small recognition graph, weights and
+character dictionary under the Apache License, Version 2.0. Releases that
+include this model convert the ONNX graph to MWK v2 with float16 weights. The class table
+comes from PostProcess.character_dict in inference.yml at the same revision.
+
+Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
+Revision: b8f84f0b80c529de40b4fbb3544b84fa7233a513
 Upstream: https://github.com/PaddlePaddle/PaddleOCR
 License: Apache License, Version 2.0 (LICENSE-APACHE-2.0).

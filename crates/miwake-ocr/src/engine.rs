@@ -61,8 +61,12 @@ impl Engine {
             .map_err(|e| e.with_context(path.display().to_string()))
     }
 
-    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定のモデル
-    /// ([`DEFAULT_MODEL_FILE`]、`miwake-ocr-ja.mwk`) を読む。
+    /// 指定したディレクトリから、インストーラで選択したモデルか従来の認識モデルを読む。
+    pub fn open_dir(directory: impl AsRef<Path>) -> Result<Engine> {
+        Engine::open(crate::model_path::installed_model(directory.as_ref())?)
+    }
+
+    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定のモデルを読む。
     pub fn load_default() -> Result<Engine> {
         let path = crate::model_path::default_model_path()?;
         Engine::open(path).map_err(|e| {

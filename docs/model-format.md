@@ -32,7 +32,7 @@ Each directory entry contains kind and flags (32 bits each), absolute offset, st
 | 5 | PROVENANCE, the JSON `provenance` value |
 | 6 | WEIGHTS, the final section, containing raw tensor data |
 
-GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other fields are required. Each JSON section uses the schema below. The four fields assigned to separate sections cannot appear in GRAPH. The 64 MiB metadata limit applies across all non-weight sections combined. The 4 GiB weight limit and tensor alignment apply to WEIGHTS. It ends exactly at EOF. Tensor offsets are relative to WEIGHTS. Releases contain one model named `miwake-ocr-ja.mwk`. Upgrade the engine before installing a v2 model. [Storage and measurements (Japanese)](model-format-design.ja.md)
+GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other fields are required. Each JSON section uses the schema below. The four fields assigned to separate sections cannot appear in GRAPH. The 64 MiB metadata limit applies across all non-weight sections combined. The 4 GiB weight limit and tensor alignment apply to WEIGHTS. It ends exactly at EOF. Tensor offsets are relative to WEIGHTS. The PP-OCRv5 recognition asset is `miwake-ocr-ja.mwk` and the PP-OCRv6 small asset is `miwake-ocr-ja-v6.mwk`. The release records the selected default in `OCR-DEFAULT.txt`. Upgrade the engine before installing a v2 model. [Storage and measurements (Japanese)](model-format-design.ja.md)
 
 ## Versions
 
@@ -186,7 +186,7 @@ These only move values, so the bits do not change.
 
 ### `gelu`, `hard_sigmoid`
 
-Both preserve the input shape. GELU computes `x Φ(x)`, where Φ is the standard normal CDF. The Rust kernels evaluate `0.5 * x * erfc(-x / √2)` in f64 with the same libm implementation and round to f32. This preserves small negative results and signed zero. Negative infinity maps to −0. HardSigmoid computes `clamp(alpha * x + beta, 0, 1)` with a separate f32 rounding after the product and sum. Both propagate NaN. Worker count and kernel selection preserve the result bits on a given platform. NaN payloads can vary across platforms.
+Both preserve the input shape. GELU computes `x Φ(x)`, where Φ is the standard normal CDF. The Rust kernels compute Φ in f64. Between −6 and 6 they use a fifth-degree Taylor expansion around the nearest multiple of 1/32, with coefficients from libm. Below −6 they evaluate `0.5 * x * erfc(-x / √2)` directly. Above 6 the result rounds to the input f32. This preserves small negative results and signed zero. Negative infinity maps to −0. HardSigmoid computes `clamp(alpha * x + beta, 0, 1)` with a separate f32 rounding after the product and sum. Both propagate NaN. Worker count and kernel selection preserve the result bits on a given platform. NaN payloads can vary across platforms.
 
 ## Limits
 
@@ -268,7 +268,7 @@ The converter runs the converted model with ONNX Runtime on a few inputs and sto
 "golden": {
   "tolerance": {"abs": 0.0001, "rel": 0.001},
   "records": [
-    {"seed": 12345, "width": 8, "output_shape": [1, 1, 18385],
+    {"seed": 12345, "width": 8, "output_shape": [1, 1, 18710],
      "top2": [[[0, 0.5945010781288147], [76, 0.005537169519811869]]]}
   ]
 }

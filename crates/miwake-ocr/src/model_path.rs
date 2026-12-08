@@ -1,13 +1,22 @@
 //! 認識モデルの配置。環境変数が指定された場合、その場所だけを使う。
 
 use miwake_core::{Error, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// 既定の認識モデルのファイル名。
+/// 従来のインストーラが配置する認識モデルのファイル名。
 ///
 /// [`Engine::load_default`](crate::Engine::load_default) は、`MIWAKE_MODEL_DIR` のディレクトリ、または
-/// OS のユーザーデータディレクトリの下の `miwake/models` から、この名前のファイルを読む。
+/// OS のユーザーデータディレクトリの下の `miwake/models` で、選択済みのモデルがなければこの名前を使う。
 pub const DEFAULT_MODEL_FILE: &str = "miwake-ocr-ja.mwk";
+
+pub(crate) fn installed_model(dir: &Path) -> Result<PathBuf> {
+    let selected = dir.join("miwake-ocr-ja-current.mwk");
+    Ok(if selected.try_exists()? {
+        selected
+    } else {
+        dir.join(DEFAULT_MODEL_FILE)
+    })
+}
 
 /// 既定の認識モデルの場所。
 pub(crate) fn default_model_path() -> Result<PathBuf> {
@@ -15,7 +24,7 @@ pub(crate) fn default_model_path() -> Result<PathBuf> {
         if dir.is_empty() {
             return Err(Error::invalid("MIWAKE_MODEL_DIR is empty"));
         }
-        return Ok(PathBuf::from(dir).join(DEFAULT_MODEL_FILE));
+        return installed_model(Path::new(&dir));
     }
     let data = user_data_dir().ok_or_else(|| {
         std::io::Error::new(
@@ -25,7 +34,7 @@ pub(crate) fn default_model_path() -> Result<PathBuf> {
             ),
         )
     })?;
-    Ok(data.join("miwake").join("models").join(DEFAULT_MODEL_FILE))
+    installed_model(&data.join("miwake").join("models"))
 }
 
 #[cfg(windows)]

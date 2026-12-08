@@ -28,7 +28,7 @@ pub(crate) fn command() -> Command {
                 .value_name("DIR")
                 .value_parser(value_parser!(PathBuf))
                 .help(format!(
-                    "Directory containing {DEFAULT_MODEL_FILE} (default: MIWAKE_MODEL_DIR or the user data directory)"
+                    "Directory containing the selected OCR model or {DEFAULT_MODEL_FILE} (default: MIWAKE_MODEL_DIR or the user data directory)"
                 )),
         )
         .arg(
@@ -101,7 +101,7 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     }
     let image = input::image(args.get_one::<PathBuf>("image").expect("required"))?;
     let engine = match args.get_one::<PathBuf>("model-dir") {
-        Some(dir) => Engine::open(dir.join(DEFAULT_MODEL_FILE))?,
+        Some(dir) => Engine::open_dir(dir)?,
         None => Engine::load_default()?,
     };
     let page = engine.recognize(&image, &opts)?;

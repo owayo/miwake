@@ -46,7 +46,7 @@ Python では、同じリリースの環境に合う `.whl` をダウンロー�
 
 Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`（通常は `C:\Users\<ユーザー名>\AppData\Local\miwake\models`）です。ディレクトリがなければ作成し、同じリリースの `miwake-ocr-ja.mwk` をその中に保存してください。`miwake recognize` が自動で読み込みます。[日本語 OCR モデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
-配布モデルは MWK v2 の1ファイルです。CLI または Python wheel を更新し、同じリリースの v2 モデルを配置してください。[モデル形式](docs/model-format.ja.md)
+現在のリリースでは PP-OCRv5 を配布しています。インストーラはリリースごとの既定モデルを取得します。PP-OCRv6 small を同梱した版では、環境変数 `MIWAKE_OCR_MODEL=v6` または `MIWAKE_OCR_MODEL=v5` で使うモデルを選べます。更新済みのエンジンはインストーラが配置した `miwake-ocr-ja-current.mwk` を優先します。旧エンジンは従来のファイルを使います。23画面の正解矩形602行で測った v6 small の文字誤り率は、日本語の中黒をそろえる前で 2.06% でした。[モデル形式](docs/model-format.ja.md)
 
 別のディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定するか、実行時に `--model-dir` で指定します。
 
@@ -121,7 +121,7 @@ cargo test --locked
 
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 
-**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、上流の固定リビジョンから認識用の重みを取得します。上流の重みと文字表を照合し、固定した非公開の差分から追加学習済みの重みを復元します。復元後の SHA-256 を検証し、MWK v2 の1ファイルに変換して ONNX Runtime と Rust で推論結果を照合します。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
+**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。v5 は追加学習した分類層を復元し、v6 は公式 ONNX と同じ版の設定から文字表を取り出して、評価済みの MWK 全体と SHA-256 が一致することを確かめます。両モデルの推論を Rust で照合します。v5 の材料を指定したリリースは v5 のみを配布し、v6 の材料を指定すると v6 small も配布して既定にします。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
 
 ## ライセンス
 

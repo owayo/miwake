@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
+import yaml
+
 from miwake_model_convert import mwk
 from miwake_model_convert.cli import main as converter
 
@@ -37,16 +39,14 @@ def restore_classifier(upstream: Path, patch: Path, adapter: dict) -> None:
     upstream.write_bytes(data)
 
 
-def build(source: Path, output: Path, work: Path, patch: Path) -> None:
-    """Download the pinned weights into temporary storage and verify the converted MWK."""
-    recipe = json.loads((source / "source.json").read_text(encoding="utf-8"))
-    provider, _, repository = recipe["repository"].partition(":")
-    revision = recipe["revision"]
-    if provider != "huggingface" or not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("expected a Hugging Face repository pinned to a commit")
-    model_path = quote(recipe["model"]["path"])
-    url = f"https://huggingface.co/{quote(repository)}/resolve/{revision}/{model_path}"
-    weights = work / "rec.onnx"
+def check_digest(path: Path, expected: str) -> None:
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(f"{path.name} does not match its pinned SHA-256")
+
+
+def download(base: str, entry: dict, destination: Path) -> None:
+    url = base + quote(entry["path"])
     subprocess.run(
         [
             "curl",
@@ -65,22 +65,46 @@ def build(source: Path, output: Path, work: Path, patch: Path) -> None:
             "--max-time",
             "300",
             "--output",
-            str(weights),
+            str(destination),
             url,
         ],
         check=True,
     )
-    charset = source / "dict.txt"
-    for key, path in (("model", weights), ("charset", charset)):
-        with path.open("rb") as stream:
-            if (
-                hashlib.file_digest(stream, "sha256").hexdigest()
-                != recipe[key]["sha256"]
-            ):
-                raise ValueError(f"{key} does not match its pinned SHA-256")
+    check_digest(destination, entry["sha256"])
+
+
+def build(source: Path, output: Path, work: Path, patch: Path | None = None) -> None:
+    """Download the pinned weights into temporary storage and verify the converted MWK."""
+    profile = source / "source.json" if source.is_dir() else source
+    recipe = json.loads(profile.read_text(encoding="utf-8"))
+    provider, _, repository = recipe["repository"].partition(":")
+    revision = recipe["revision"]
+    if provider != "huggingface" or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("expected a Hugging Face repository pinned to a commit")
+    base = f"https://huggingface.co/{quote(repository)}/resolve/{revision}/"
+    weights = work / "rec.onnx"
+    download(base, recipe["model"], weights)
     output.parent.mkdir(parents=True, exist_ok=True)
-    adapter = recipe["adapter"]
-    restore_classifier(weights, patch, adapter)
+    adapter = recipe.get("adapter")
+    if adapter is not None:
+        if patch is None:
+            raise ValueError("the classifier patch is required by this recipe")
+        charset = profile.parent / "dict.txt"
+        check_digest(charset, recipe["charset"]["sha256"])
+        restore_classifier(weights, patch, adapter)
+    else:
+        settings = work / "inference.yml"
+        download(base, recipe["settings"], settings)
+        labels = yaml.safe_load(settings.read_text(encoding="utf-8"))["PostProcess"][
+            "character_dict"
+        ]
+        charset = work / "dict.txt"
+        charset.write_text(
+            "".join(f"{c}\n" for c in labels), encoding="utf-8", newline="\n"
+        )
+        check_digest(charset, recipe["charset"]["sha256"])
+        if source.is_dir():
+            check_digest(source / "dict.txt", recipe["charset"]["sha256"])
     if converter(
         [
             "convert",
@@ -95,19 +119,37 @@ def build(source: Path, output: Path, work: Path, patch: Path) -> None:
     ):
         raise SystemExit("model conversion failed")
     model = mwk.unpack(output.read_bytes())
+    expected_weights = (
+        adapter["payload_sha256"] if adapter else recipe["payload_sha256"]
+    )
     if (
         model.major != 2
-        or hashlib.sha256(model.payload).hexdigest() != adapter["payload_sha256"]
+        or hashlib.sha256(model.payload).hexdigest() != expected_weights
     ):
         raise ValueError("release model differs from the evaluated MWK v2 weights")
-    model.meta["provenance"]["fine_tuning"] = {
-        "method": "PP-OCRv5 CTC classifier fine-tuning",
-        "base_repository": recipe["repository"],
-        "base_revision": revision,
-        "base_model": recipe["model"],
-        "base_charset": recipe["charset"],
-    }
+    provenance = model.meta["provenance"]
+    if adapter:
+        provenance["fine_tuning"] = {
+            "method": "PP-OCRv5 CTC classifier fine-tuning",
+            "base_repository": recipe["repository"],
+            "base_revision": revision,
+            "base_model": recipe["model"],
+            "base_charset": recipe["charset"],
+        }
+    else:
+        provenance.update(
+            repository=recipe["repository"],
+            revision=revision,
+            model=recipe["model"],
+            charset=recipe["charset"],
+            character_dict_source=recipe["settings"],
+        )
+        # The release carries the evaluated reference samples even on CPUs where ORT's
+        # last bits differ. verify below runs those samples against both graphs.
+        model.meta["golden"] = recipe["golden"]
     output.write_bytes(mwk.pack(model.meta, model.payload))
+    if not adapter:
+        check_digest(output, recipe["mwk_sha256"])
     if converter(
         ["verify", str(output), "--onnx", str(weights), "--charset", str(charset)]
     ):
@@ -116,4 +158,9 @@ def build(source: Path, output: Path, work: Path, patch: Path) -> None:
 
 if __name__ == "__main__":
     with TemporaryDirectory() as work:
-        build(Path(sys.argv[1]), Path(sys.argv[2]), Path(work), Path(sys.argv[3]))
+        build(
+            Path(sys.argv[1]),
+            Path(sys.argv[2]),
+            Path(work),
+            Path(sys.argv[3]) if len(sys.argv) == 4 else None,
+        )
