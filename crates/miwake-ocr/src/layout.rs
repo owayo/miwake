@@ -171,6 +171,7 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
             tiny_mark_frame,
             after_tiny_mark,
             trimmed,
+            panel_refinement: None,
             lines,
         },
         candidates,
@@ -687,6 +688,7 @@ mod tests {
             });
             let lines = detect_lines(&page, false).unwrap();
             assert_eq!(lines.orientation.used, Orientation::Vertical);
+            assert!(lines.layout.panel_refinement.is_none());
             assert_eq!(lines.candidates.len(), columns);
             for (i, line) in lines.candidates.iter().enumerate() {
                 assert_eq!(line.direction, Direction::Vertical);

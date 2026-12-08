@@ -194,7 +194,9 @@ impl Engine {
     /// 前処理とレイアウトの記録と、行ごとのモデルの入力を返す (診断と学習のため)。
     ///
     /// 入力は [`Engine::recognize`] が同じ画像と設定で作るものと同じ。行の認識は
-    /// [`Engine::trace_line`] で行う。
+    /// [`Engine::trace_line`] で行う。色面から取り出したラベルの元の帯は、
+    /// `layout.panel_refinement.origins` の親番号で `before` を参照する。
+    /// `layout.trimmed` は色面の分割前の、`after_tiny_mark` の各要素に対応する。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
         options.validate()?;
         let execution = &options.execution;
@@ -705,6 +707,17 @@ mod tests {
         assert_eq!(prep.layout.after_tiny_mark, bands);
         // 切り詰めの記録は、面に分ける前の 2 行のもの
         assert_eq!(prep.layout.trimmed, [true, true]);
+        let panels = prep.layout.panel_refinement.as_ref().unwrap();
+        assert_eq!(panels.method, LineMethod::Projection);
+        assert_eq!(panels.before, [Rect::new(19, 16, 362, 84), lines[2]]);
+        use crate::diagnostics::LineOrigin::{Kept, PanelLabel};
+        assert_eq!(panels.origins, [PanelLabel(0), PanelLabel(0), Kept(1)]);
+        for (i, rect) in panels.before.iter().enumerate() {
+            assert_eq!(
+                prep.layout.trimmed[i],
+                *rect != prep.layout.after_tiny_mark[i]
+            );
+        }
         assert_eq!(prep.layout.lines, lines);
         // ラベルは入力面から、残った行はページのグレーから入力を作る。値は (内容の幅, 入力の幅,
         // 元のグレー・太らせたもの・細らせたものの入力のビット列)
@@ -1125,6 +1138,7 @@ mod tests {
                 assert_eq!(result.lines.len(), 2);
                 let prep = engine.prepare(&image, &options).unwrap();
                 assert_eq!(prep.layout.method, LineMethod::Projection);
+                assert!(prep.layout.panel_refinement.is_none());
                 // 行と列の射影の鋭さが近いページ。横書きとして読む
                 assert_eq!(prep.orientation.used, Orientation::Mixed);
                 assert!(prep.inverted_gray.is_none());
@@ -1231,7 +1245,9 @@ mod tests {
             let result = engine.recognize(&blank, &options).unwrap();
             assert!(result.lines.is_empty());
             assert_eq!(result.full_text(), "");
-            assert!(engine.prepare(&blank, &options).unwrap().lines.is_empty());
+            let prep = engine.prepare(&blank, &options).unwrap();
+            assert!(prep.lines.is_empty());
+            assert!(prep.layout.panel_refinement.is_none());
         }
     }
 
