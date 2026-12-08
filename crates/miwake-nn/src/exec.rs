@@ -490,19 +490,15 @@ mod tests {
 
     use super::*;
     use crate::graph::Constant;
-    use crate::kernels::testutil::{lcg, same_bits};
+    use crate::kernels::testutil::{fast_kernels, lcg, same_bits};
     use crate::op::{Activation, Binary, Conv2d, Pool2d, PoolKind, Unary};
     use crate::testutil::{constant, graph, halves, node};
 
     const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
 
     /// 基準の経路、可搬の速い経路、(CPU が対応していれば) AVX2 の速い経路。
-    fn kernels() -> Vec<Kernel> {
-        let mut v = vec![Kernel::Reference, Kernel::Fast { avx2: false }];
-        if Kernel::fast() == (Kernel::Fast { avx2: true }) {
-            v.push(Kernel::Fast { avx2: true });
-        }
-        v
+    fn kernels() -> impl Iterator<Item = Kernel> {
+        std::iter::once(Kernel::Reference).chain(fast_kernels())
     }
 
     /// 形 `shape` の、`[-1, 1)` の決まった値の入力。
@@ -644,11 +640,13 @@ mod tests {
             }
 
             // 詰めた後でも、基準の経路は元の並びの重みを読む
-            let compact = validated(build(true));
-            for kernel in [Kernel::fast(), Kernel::Reference, Kernel::fast()] {
-                let got = execute(&compact, &x, kernel, Parallelism::Serial);
-                assert!(same(&got, &want), "{shapes:?} {kernel:?}");
-                assert!(same_bits(&shared(&compact).unwrap(), &packed));
+            for fast in fast_kernels() {
+                let compact = validated(build(true));
+                for kernel in [fast, Kernel::Reference, fast] {
+                    let got = execute(&compact, &x, kernel, Parallelism::Serial);
+                    assert!(same(&got, &want), "{shapes:?} {kernel:?}");
+                    assert!(same_bits(&shared(&compact).unwrap(), &packed));
+                }
             }
         }
     }

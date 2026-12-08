@@ -243,7 +243,7 @@ mod tests {
     use miwake_core::Parallelism;
 
     use super::*;
-    use crate::kernels::testutil::{lcg, same_bits};
+    use crate::kernels::testutil::{fast_kernels, lcg, same_bits};
 
     fn out_dim(size: usize, a: usize, b: usize, k: usize, s: usize) -> usize {
         (size + a + b - k) / s + 1
@@ -339,7 +339,7 @@ mod tests {
                 for (got, exact) in naive(&args).iter().zip(&want) {
                     assert!((got - *exact as f64).abs() < 1e-4, "case {i}");
                 }
-                for kernel in [Kernel::Fast { avx2: false }, Kernel::fast()] {
+                for kernel in fast_kernels() {
                     for parallelism in [Parallelism::Auto, Parallelism::Serial] {
                         assert!(
                             same_bits(&run(&args, kernel, parallelism), &want),
