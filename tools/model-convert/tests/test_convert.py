@@ -664,7 +664,40 @@ def test_cli_closed_output_pipe(
             timeout=30,
             check=False,
         )
-    assert (result.returncode, result.stderr) == (0, b"")
+    assert result.returncode == 0, result.stderr
+    # 推論ランタイムが起動時に出す機器検出のログと、CLI の書き込みエラーを区別する。
+    for line in result.stderr.splitlines():
+        assert b"[W:onnxruntime:" in line and b"GetPciBusId]" in line, line
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_cli_reports_weight_overflow(
+    tiny_files: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """f16 を超える有限の定数を、型の範囲のエラー 1 行で知らせる。"""
+    source, charset = tiny_files
+    model = onnx.load(source)
+    bias_name = model.graph.node[-2].input[1]
+    bias = next(t for t in model.graph.initializer if t.name == bias_name)
+    values = numpy_helper.to_array(bias).copy()
+    values.flat[1] = 1.0e6
+    bias.CopyFrom(numpy_helper.from_array(values, bias_name))
+    altered = tmp_path / "large-bias.onnx"
+    onnx.save(model, altered)
+    args = [
+        "convert",
+        str(altered),
+        "--charset",
+        str(charset),
+        "-o",
+        str(tmp_path / "out.mwk"),
+        *TINY_CONVERT_OPTIONS,
+    ]
+    assert main(args) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        f"error: constant {bias_name!r} does not fit in f16; use --dtype f32"
+    ]
+    assert main([*args, "--dtype", "f32"]) == 0
 
 
 def test_cli(

@@ -1005,7 +1005,8 @@ class _Builder:
                 array = self.graph.consts[name]
                 if array.dtype.kind != "f":
                     raise ConversionError(f"constant {name!r} is not a float tensor")
-                stored = array.astype(self.storage)
+                with np.errstate(over="ignore"):
+                    stored = array.astype(self.storage)
                 if not np.all(np.isfinite(stored)):
                     raise ConversionError(
                         f"constant {name!r} does not fit in {self.dtype}; "
@@ -1255,11 +1256,9 @@ class _Builder:
                 f"{label(node)}: expected a non-overlapping 2x2 stride-2 ConvTranspose"
             )
         cin, cout = weight.shape[:2]
-        weights = (
-            weight.transpose(1, 2, 3, 0)
-            .reshape(4 * cout, cin, 1, 1)
-            .astype(self.storage)
-        )
+        arranged = weight.transpose(1, 2, 3, 0).reshape(4 * cout, cin, 1, 1)
+        with np.errstate(over="ignore"):
+            weights = arranged.astype(self.storage)
         if not np.all(np.isfinite(weights)):
             raise ConversionError(
                 f"{label(node)}: transposed weights do not fit {self.dtype}"

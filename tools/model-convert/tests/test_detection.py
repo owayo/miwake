@@ -69,6 +69,19 @@ def test_detection_round_trip(tmp_path):
         schema.read_model(blob)
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_transposed_weights_must_fit_storage(tmp_path):
+    model = db_model()
+    weight = model.graph.initializer[0]
+    values = numpy_helper.to_array(weight).copy()
+    values.flat[0] = 1.0e6
+    weight.CopyFrom(numpy_helper.from_array(values, weight.name))
+    source = tmp_path / "db.onnx"
+    onnx.save(model, source)
+    with pytest.raises(ConversionError, match="transposed weights do not fit f16"):
+        convert_detection(source, dtype="f16", license="MIT")
+
+
 def test_bilinear_resize_is_not_converted_to_nearest(tmp_path):
     source = tmp_path / "linear.onnx"
     onnx.save(db_model("linear"), source)
