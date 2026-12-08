@@ -48,6 +48,8 @@ Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`
 
 現在のリリースでは PP-OCRv5 を配布しています。インストーラはリリースごとの既定モデルを取得します。PP-OCRv6 small を同梱した版では、環境変数 `MIWAKE_OCR_MODEL=v6` または `MIWAKE_OCR_MODEL=v5` で使うモデルを選べます。更新済みのエンジンはインストーラが配置した `miwake-ocr-ja-current.mwk` を優先します。旧エンジンは従来のファイルを使います。23画面の正解矩形602行で測った v6 small の文字誤り率は、日本語の中黒をそろえる前で 2.06% でした。[モデル形式](docs/model-format.ja.md)
 
+画面の行を学習済みモデルで検出するには、`miwake recognize page.png --detector` を実行します。インストーラは、リリースに付属する検出モデル `miwake-det-db-small.mwk` のハッシュを照合して配置します。ファイルを指定するには `--detector=FILE` または Python の `OcrEngine(detector=path)` を使います。既定の検出は射影と連結成分を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。
+
 別のディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定するか、実行時に `--model-dir` で指定します。
 
 Windows は [install_ocr_model.bat](install_ocr_model.bat)、macOS はリポジトリ直下で `sh install_ocr_model.sh` を実行すると、最新リリースのモデルをダウンロードして SHA-256 を照合します。macOS の既定の配置先は `~/Library/Application Support/miwake/models` です。どちらも `MIWAKE_MODEL_DIR` が設定されていれば、そのディレクトリを使います。[macOS 用スクリプト](install_ocr_model.sh)

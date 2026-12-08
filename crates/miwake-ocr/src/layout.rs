@@ -3,7 +3,7 @@
 //!
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
-mod ruby;
+pub(crate) mod ruby;
 
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
@@ -303,7 +303,7 @@ fn has_annotated_columns(binary: &Plane) -> bool {
 }
 
 /// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
-fn detect_orientation(binary: &Plane) -> OrientationInfo {
+pub(crate) fn detect_orientation(binary: &Plane) -> OrientationInfo {
     let (h, w) = (binary.height, binary.width);
     let rows: Vec<f64> = (0..h)
         .map(|y| binary.row(y).iter().filter(|&&v| v == 0).count() as f64)

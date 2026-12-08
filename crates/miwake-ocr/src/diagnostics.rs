@@ -29,12 +29,28 @@ pub struct Preparation {
     pub binarization: Binarization,
     /// 二値の画像 (`u8` の 1 チャネル、0 が文字、255 が背景)。
     pub binary: Image,
+    /// 学習済み行検出を使ったときの入力解像度での確率と元画像上の候補。
+    pub detection: Option<DetectionInfo>,
     /// 書字方向の判定。
     pub orientation: OrientationInfo,
     /// 行の検出の各段の矩形。
     pub layout: LayoutInfo,
     /// 認識する行 (読む順)。
     pub lines: Vec<PreparedLine>,
+}
+
+/// DB 行検出の診断。確率は行優先の [高さ, 幅]。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DetectionInfo {
+    /// 確率地図の幅。
+    pub width: usize,
+    /// 確率地図の高さ。
+    pub height: usize,
+    /// 各画素が文字の行に属する確率。
+    pub probabilities: Vec<f32>,
+    /// ルビを付ける前の候補の矩形と、その成分の外接矩形内の平均確率。
+    pub regions: Vec<(Rect, f32)>,
 }
 
 /// 暗い背景の反転の判定。
@@ -111,6 +127,8 @@ pub enum LineMethod {
     Columns,
     /// 射影が背景まで結んだ領域を、色や明るさがそろった面の中の文字列に分けた。
     ColorPanels,
+    /// 学習済みモデルが出した行の確率から矩形を取った。
+    Learned,
 }
 
 /// 色面による分割前の行を指す。番号は [`PanelRefinement::before`] の添字。
@@ -135,7 +153,7 @@ pub struct PanelRefinement {
     pub origins: Vec<LineOrigin>,
 }
 
-/// 行の検出の各段の矩形。どれも読む順。
+/// 行の検出の各段の矩形。`lines` は読み順。学習済み検出の `detected` は成分を見つけた順。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutInfo {

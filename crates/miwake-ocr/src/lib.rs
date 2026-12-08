@@ -57,6 +57,7 @@
 mod binarize;
 mod classes;
 mod decode;
+mod detector;
 pub mod diagnostics;
 mod dictionary;
 mod engine;
@@ -76,7 +77,7 @@ mod width;
 
 pub use dictionary::Dictionary;
 pub use engine::Engine;
-pub use model_path::DEFAULT_MODEL_FILE;
+pub use model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, default_model_dir};
 pub use options::{Charset, Mode, Options};
 pub use result::{Direction, OcrResult, TextLine};
 

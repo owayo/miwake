@@ -39,13 +39,20 @@ case "${MIWAKE_OCR_MODEL:-default}" in
     *) echo 'MIWAKE_OCR_MODEL must be default, v5 or v6' >&2; exit 1 ;;
 esac
 case "$name" in miwake-ocr-ja.mwk|miwake-ocr-ja-v6.mwk) ;; *) echo 'Unknown default OCR model' >&2; exit 1 ;; esac
-want=$(expected "$name")
-if [ -f "$dest" ] && [ "$(checksum "$dest")" = "$want" ]; then
-    printf 'Already installed: %s\n' "$dest"
-    exit 0
+install_model() {
+    want=$(expected "$1")
+    if [ -f "$2" ] && [ "$(checksum "$2")" = "$want" ]; then
+        printf 'Already installed: %s\n' "$2"
+        return 0
+    fi
+    curl -fsSL --retry 3 --connect-timeout 20 -o "$stage/model" "$base/$1"
+    [ "$(checksum "$stage/model")" = "$want" ] || { echo "SHA-256 mismatch for $1" >&2; return 1; }
+    [ ! -d "$2" ] || { echo 'The model path is a directory' >&2; return 1; }
+    mv -f -- "$stage/model" "$2"
+    printf 'Installed: %s\n' "$2"
+}
+install_model "$name" "$dest"
+detector=miwake-det-db-small.mwk
+if awk -v name="$detector" '$2 == name { found=1 } END { exit !found }' "$stage/SHA256SUMS"; then
+    install_model "$detector" "$dir/$detector"
 fi
-curl -fsSL --retry 3 --connect-timeout 20 -o "$stage/model" "$base/$name"
-[ "$(checksum "$stage/model")" = "$want" ] || { echo 'OCR model SHA-256 mismatch' >&2; exit 1; }
-[ ! -d "$dest" ] || { echo 'The model path is a directory' >&2; exit 1; }
-mv -f -- "$stage/model" "$dest"
-printf 'Installed: %s\n' "$dest"

@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 /// OS のユーザーデータディレクトリの下の `miwake/models` で、選択済みのモデルがなければこの名前を使う。
 pub const DEFAULT_MODEL_FILE: &str = "miwake-ocr-ja.mwk";
 
+/// 任意で使う DB 行検出モデルの配布名。
+pub const DEFAULT_DETECTOR_FILE: &str = "miwake-det-db-small.mwk";
+
 pub(crate) fn installed_model(dir: &Path) -> Result<PathBuf> {
     let selected = dir.join("miwake-ocr-ja-current.mwk");
     Ok(if selected.try_exists()? {
@@ -20,11 +23,16 @@ pub(crate) fn installed_model(dir: &Path) -> Result<PathBuf> {
 
 /// 既定の認識モデルの場所。
 pub(crate) fn default_model_path() -> Result<PathBuf> {
+    installed_model(&default_model_dir()?)
+}
+
+/// モデルをインストールするディレクトリ。
+pub fn default_model_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") {
         if dir.is_empty() {
             return Err(Error::invalid("MIWAKE_MODEL_DIR is empty"));
         }
-        return installed_model(Path::new(&dir));
+        return Ok(PathBuf::from(dir));
     }
     let data = user_data_dir().ok_or_else(|| {
         std::io::Error::new(
@@ -34,7 +42,7 @@ pub(crate) fn default_model_path() -> Result<PathBuf> {
             ),
         )
     })?;
-    installed_model(&data.join("miwake").join("models"))
+    Ok(data.join("miwake").join("models"))
 }
 
 #[cfg(windows)]

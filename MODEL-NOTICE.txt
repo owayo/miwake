@@ -22,3 +22,13 @@ Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
 Revision: b8f84f0b80c529de40b4fbb3544b84fa7233a513
 Upstream: https://github.com/PaddlePaddle/PaddleOCR
 License: Apache License, Version 2.0 (LICENSE-APACHE-2.0).
+
+PP-OCRv6 small line detection model (miwake-det-db-small.mwk)
+
+PaddlePaddle publishes the DB text detection weights under the Apache License,
+Version 2.0. miwake converts the ONNX model to MWK v2 with float32 weights.
+
+Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
+Revision: 28fe5895c24fd108c19eb3e8479f4ab385fbfc62
+Upstream: https://github.com/PaddlePaddle/PaddleOCR
+License: Apache License, Version 2.0 (LICENSE-APACHE-2.0).

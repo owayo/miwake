@@ -16,12 +16,27 @@ pub(crate) struct PyOcrEngine(Engine);
 #[pymethods]
 impl PyOcrEngine {
     #[new]
-    #[pyo3(signature = (model=None))]
-    fn new(py: Python<'_>, model: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+    #[pyo3(signature = (model=None, *, detector=None, detector_scale=1.0))]
+    fn new(
+        py: Python<'_>,
+        model: Option<&Bound<'_, PyAny>>,
+        detector: Option<&Bound<'_, PyAny>>,
+        detector_scale: f64,
+    ) -> PyResult<Self> {
         let model = model.map(|m| convert::path(m, "model")).transpose()?;
-        run::compute(py, move || match model {
-            Some(path) => Engine::open(path),
-            None => Engine::load_default(),
+        let detector = detector.map(|p| convert::path(p, "detector")).transpose()?;
+        run::compute(py, move || {
+            let engine = match model {
+                Some(path) => Engine::open(path)?,
+                None => Engine::load_default()?,
+            };
+            match detector {
+                Some(path) => engine.with_detector(path, detector_scale),
+                None if detector_scale == 1.0 => Ok(engine),
+                None => Err(miwake_core::Error::invalid(
+                    "detector_scale requires a detector",
+                )),
+            }
         })
         .map(Self)
     }

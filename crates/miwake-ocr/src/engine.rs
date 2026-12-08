@@ -50,6 +50,7 @@ pub struct Engine {
     spec: InputSpec,
     classes: Classes,
     dictionary: Option<Dictionary>,
+    detector: Option<crate::detector::Detector>,
 }
 
 impl Engine {
@@ -117,7 +118,14 @@ impl Engine {
             spec,
             classes,
             dictionary: None,
+            detector: None,
         })
+    }
+
+    /// ページに使う行検出モデルと入力倍率を指定する。
+    pub fn with_detector(mut self, path: impl AsRef<Path>, scale: f64) -> Result<Self> {
+        self.detector = Some(crate::detector::Detector::open(path.as_ref(), scale)?);
+        Ok(self)
     }
 
     /// 補正の辞書を付ける。認識した行の文字列を辞書で置き換える。
@@ -152,7 +160,7 @@ impl Engine {
         options.validate()?;
         let execution = &options.execution;
         execution.check()?;
-        let page = analyze(image, options.ruby_separation, false)?;
+        let page = analyze(image, options, self.detector.as_ref(), false)?;
         execution.check()?;
         let variants = variants(page.gray, options.mode);
         let mask = self.decode_mask(options);
@@ -201,7 +209,7 @@ impl Engine {
         options.validate()?;
         let execution = &options.execution;
         execution.check()?;
-        let page = analyze(image, options.ruby_separation, true)?;
+        let page = analyze(image, options, self.detector.as_ref(), true)?;
         execution.check()?;
         let gray = page
             .original
@@ -232,6 +240,7 @@ impl Engine {
             inverted_gray,
             binarization: page.binarization,
             binary,
+            detection: page.detection,
             orientation: page.lines.orientation,
             layout: page.lines.layout,
             lines,
@@ -426,16 +435,28 @@ struct Page {
     inversion: Inversion,
     binarization: Binarization,
     binary: Plane,
+    detection: Option<crate::diagnostics::DetectionInfo>,
     lines: Lines,
 }
 
 /// グレー化、暗い背景の反転、二値化、行の検出。
-fn analyze(image: &Image, ruby_separation: bool, record: bool) -> Result<Page> {
+fn analyze(
+    image: &Image,
+    options: &Options,
+    detector: Option<&crate::detector::Detector>,
+    record: bool,
+) -> Result<Page> {
     let mut gray = to_gray(image);
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
-    let mut lines = layout::detect_lines(&binary, ruby_separation)?;
-    crate::panels::refine(image, &mut lines)?;
+    let (mut lines, detection) =
+        if let Some(db) = detector.filter(|_| crate::detector::is_page(image)) {
+            db.detect(image, &binary, options, record)?
+        } else {
+            let mut lines = layout::detect_lines(&binary, options.ruby_separation)?;
+            crate::panels::refine(image, &mut lines)?;
+            (lines, None)
+        };
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
     lines
         .candidates
@@ -448,6 +469,7 @@ fn analyze(image: &Image, ruby_separation: bool, record: bool) -> Result<Page> {
         inversion,
         binarization,
         binary,
+        detection,
         lines,
     })
 }

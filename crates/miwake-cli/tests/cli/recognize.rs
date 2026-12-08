@@ -25,6 +25,35 @@ fn blank_page_through_stdin_and_default_model() {
 }
 
 #[test]
+fn detector_is_opt_in_and_validates_the_model_kind() {
+    let (dir, _) = with_input("recognize_detector");
+    let tiny = include_bytes!("../../../miwake-nn/tests/data/tiny.mwk");
+    std::fs::write(dir.path("miwake-ocr-ja.mwk"), tiny).unwrap();
+    std::fs::write(dir.path("miwake-det-db-small.mwk"), tiny).unwrap();
+    dir.run(&["recognize", "in.png", "--model-dir", "."])
+        .success();
+    for option in ["--detector", "--detector=miwake-det-db-small.mwk"] {
+        let err = dir
+            .run(&[
+                "recognize",
+                "in.png",
+                "--model-dir",
+                ".",
+                option,
+                "--format",
+                "json",
+            ])
+            .error_json();
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("DB text detection model")
+        );
+    }
+}
+
+#[test]
 fn model_directory_prefers_the_installed_selection_and_reads_legacy_directories() {
     let (dir, _) = with_input("recognize_selection");
     let run = || {

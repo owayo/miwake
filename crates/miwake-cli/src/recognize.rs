@@ -31,6 +31,12 @@ pub(crate) fn command() -> Command {
                     "Directory containing the selected OCR model or {DEFAULT_MODEL_FILE} (default: MIWAKE_MODEL_DIR or the user data directory)"
                 )),
         )
+        .arg(Arg::new("detector").long("detector").value_name("FILE")
+            .num_args(0..=1).require_equals(true).value_parser(value_parser!(PathBuf))
+            .help("Use the installed DB line detector, or --detector=FILE"))
+        .arg(Arg::new("detector-scale").long("detector-scale").value_name("FACTOR")
+            .value_parser(value_parser!(f64)).requires("detector")
+            .help("Scale the detector input (default 1, capped by model dimensions)"))
         .arg(
             Arg::new("format")
                 .long("format")
@@ -103,6 +109,24 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     let engine = match args.get_one::<PathBuf>("model-dir") {
         Some(dir) => Engine::open_dir(dir)?,
         None => Engine::load_default()?,
+    };
+    let engine = if args.contains_id("detector") {
+        let path = match args.get_one::<PathBuf>("detector") {
+            Some(path) => path.clone(),
+            None => match args.get_one::<PathBuf>("model-dir") {
+                Some(dir) => dir.clone(),
+                None => miwake::ocr::default_model_dir()?,
+            }
+            .join(miwake::ocr::DEFAULT_DETECTOR_FILE),
+        };
+        engine.with_detector(
+            path,
+            args.get_one::<f64>("detector-scale")
+                .copied()
+                .unwrap_or(1.0),
+        )?
+    } else {
+        engine
     };
     let page = engine.recognize(&image, &opts)?;
     if json_output {
