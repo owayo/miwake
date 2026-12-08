@@ -44,7 +44,14 @@ from miwake_model_convert.mwk import ALIGN, DTYPES, Container, FormatError, alig
 #: 文字認識 (CTC) のモデルの種類。
 OCR_RECOGNITION_CTC = "ocr.recognition.ctc"
 #: この読み手が知っているモデルの種類。
-KINDS = (OCR_RECOGNITION_CTC,)
+OCR_DETECTION_DB = "ocr.detection.db"
+KINDS = (OCR_RECOGNITION_CTC, OCR_DETECTION_DB)
+DB_SPEC = {
+    "color": "bgr",
+    "normalize": "imagenet_255",
+    "resize": "bilinear_half_pixel_round32",
+    "output": "probability_map",
+}
 
 #: 色の変換。
 _COLOR_CONVERSIONS = ("gray_bt601_q8",)
@@ -99,7 +106,7 @@ def read_model(container: Container) -> Model:
     features: set[str] = set()
     for field in root.req("required_features").array():
         name = field.value if isinstance(field.value, str) else "?"
-        if name in OP_FEATURES:
+        if name in OP_FEATURES or name == OCR_DETECTION_DB:
             features.add(name)
             continue
         raise FormatError(
@@ -126,7 +133,13 @@ def read_model(container: Container) -> Model:
                 f"invalid metadata: meta.recognition is required for kind {quote(kind)}"
             )
         _check_recognition(recognition, graph)
-    _check_golden(golden, graph)
+        _check_golden(golden, graph)
+    elif kind == OCR_DETECTION_DB:
+        if recognition is not None:
+            raise FormatError("unexpected recognition metadata in a detection model")
+        if OCR_DETECTION_DB not in features:
+            raise FormatError("detection must declare the ocr.detection.db feature")
+        _check_detection(root.req("detection"), golden, graph)
     return Model(container.major, container.minor, container.meta, graph)
 
 
@@ -821,9 +834,15 @@ def _parse_slice(p: _Obj, nsymbols: int) -> None:
         raise FormatError(_invalid(step.path, "must be at least 1"))
 
 
+def _parse_resize_nearest2d(p: _Obj, nsymbols: int) -> None:
+    _ints(p.req("scale"), 2, 1)
+
+
 #: 演算の名前と、その引数を読む関数 (演算の一覧は graph.py の規則と同じ)。
 _PARAMS: dict[str, Callable[[_Obj, int], None]] = {
     "conv2d": _parse_conv2d,
+    "relu": _no_params,
+    "resize_nearest2d": _parse_resize_nearest2d,
     "max_pool2d": _parse_pool2d,
     "avg_pool2d": _parse_pool2d,
     "matmul": _no_params,
@@ -843,6 +862,49 @@ _PARAMS: dict[str, Callable[[_Obj, int], None]] = {
 
 
 # ---- 文字認識・golden・出自
+
+
+def _check_detection(field: _Field, golden: _Field, graph: Graph) -> None:
+    spec = field.obj(strict=True)
+    for key, expected in DB_SPEC.items():
+        spec.req(key).choice(key, (expected,))
+    spec.finish()
+    if len(graph.symbols) != 2 or any(s.multiple_of != 32 for s in graph.symbols):
+        raise FormatError(
+            "detection needs independent height and width in multiples of 32"
+        )
+    spatial = [Dim.symbol(0), Dim.symbol(1)]
+    if graph.values[graph.input].dims != [
+        Dim(const=1),
+        Dim(const=3),
+        *spatial,
+    ] or graph.values[graph.output].dims != [Dim(const=1), Dim(const=1), *spatial]:
+        raise FormatError("detection needs [1,3,H,W] input and [1,1,H,W] output")
+    g = golden.obj(strict=True)
+    _check_tolerance(g.req("tolerance"))
+    entries = g.req("records").array()
+    g.finish()
+    if not entries:
+        raise FormatError("detection needs at least one golden record")
+    for entry in entries:
+        r = entry.obj(strict=True)
+        r.req("seed").uint(_U32_MAX)
+        sizes = [s.uint(MAX_VALUE_ELEMENTS) for s in r.req("symbols").array()]
+        if len(sizes) != 2 or not all(
+            sym.accepts(v) for sym, v in zip(graph.symbols, sizes)
+        ):
+            raise FormatError(_invalid(entry.path, "unsupported detection dimensions"))
+        shape = [s.uint(MAX_VALUE_ELEMENTS) for s in r.req("output_shape").array()]
+        pixels = r.req("probabilities").array()
+        r.finish()
+        if shape != [1, 1, *sizes] or len(pixels) != sizes[0] * sizes[1]:
+            raise FormatError(
+                _invalid(entry.path, "detection map shape or length mismatch")
+            )
+        if any(not 0 <= v.f32() <= 1 for v in pixels):
+            raise FormatError(
+                _invalid(entry.path, "detection probability outside [0,1]")
+            )
 
 
 def _check_recognition(field: _Field, graph: Graph) -> None:

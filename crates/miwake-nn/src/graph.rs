@@ -443,6 +443,12 @@ impl Graph {
                 infer_conv2d(p, x, shape(1), bias)
             }
             Op::Pool2d(_, p) => infer_pool2d(p, x),
+            Op::ResizeNearest2d { scale: [sy, sx] } => {
+                let [n, c, h, w] = rank4(x, "input")?;
+                let oh = h.checked_mul(*sy).ok_or("resized height overflows")?;
+                let ow = w.checked_mul(*sx).ok_or("resized width overflows")?;
+                plain(vec![n, c, oh, ow])
+            }
             Op::GlobalAvgPool2d => {
                 let [n, c, h, w] = rank4(x, "input")?;
                 if h == 0 || w == 0 {

@@ -4,6 +4,29 @@ use miwake_core::Parallelism;
 
 use super::{for_rows, row_offset, strides};
 
+/// NCHW の空間軸を整数倍に拡大する。各出力行は 1 つの入力行だけを読む。
+pub(crate) fn resize_nearest2d(
+    x: &[f32],
+    shape: [usize; 4],
+    scale: [usize; 2],
+    out: &mut [f32],
+    parallelism: Parallelism,
+) {
+    let [_, _, height, width] = shape;
+    let [sy, sx] = scale;
+    if out.is_empty() {
+        return;
+    }
+    let out_height = height * sy;
+    for_rows(out, width * sx, parallelism, |row, dst| {
+        let source_row = row / out_height * height + row % out_height / sy;
+        let start = source_row * width;
+        for (&value, band) in x[start..start + width].iter().zip(dst.chunks_exact_mut(sx)) {
+            band.fill(value);
+        }
+    });
+}
+
 /// 軸の並べ替え。出力の軸 `i` は入力の軸 `perm[i]`。
 pub(crate) fn transpose(
     x: &[f32],

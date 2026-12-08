@@ -162,6 +162,12 @@ impl Model {
             let out = self.run(&input, options)?;
             report.check(record, golden.tolerance, &out);
         }
+        for record in &golden.maps {
+            let [h, w] = record.size;
+            let input = golden::input(record.seed, &[1, 3, h, w]);
+            let out = self.run(&input, options)?;
+            report.check_map(record, golden.tolerance, &out);
+        }
         Ok(report)
     }
 

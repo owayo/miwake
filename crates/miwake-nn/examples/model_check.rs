@@ -18,7 +18,7 @@ struct Args {
     path: Path,
     threads: usize,
     parallelism: Parallelism,
-    bench: Vec<usize>,
+    bench: Vec<String>,
     iters: usize,
     profile: bool,
 }
@@ -44,8 +44,8 @@ fn parse() -> Result<Args, String> {
             "--bench" => {
                 args.bench = value()?
                     .split(',')
-                    .map(|w| w.trim().parse().map_err(|_| format!("bad width {w:?}")))
-                    .collect::<Result<_, _>>()?;
+                    .map(|size| size.trim().to_owned())
+                    .collect();
             }
             "--iters" => args.iters = value()?.parse().map_err(|_| "bad --iters")?,
             "--compare" => args.compare = Some(value()?),
@@ -57,7 +57,7 @@ fn parse() -> Result<Args, String> {
     if args.model.is_empty() {
         return Err(
             "usage: model_check MODEL.mwk [--path auto|reference] [--threads N] [--serial] \
-                    [--bench W,...] [--iters N] [--compare OTHER.mwk] [--profile]"
+                    [--bench W,... or WxH,...] [--iters N] [--compare OTHER.mwk] [--profile]"
                 .into(),
         );
     }
@@ -113,9 +113,29 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if other.is_some() && args.bench.is_empty() {
         return Err("--compare requires --bench".into());
     }
-    let rec = meta.recognition().ok_or("not a recognition model")?;
-    for &width in &args.bench {
-        let shape = rec.input.shape(width);
+    for size in &args.bench {
+        let shape = if let Some(rec) = meta.recognition() {
+            let width = size.parse()?;
+            if !rec.input.accepts_width(width) {
+                return Err(format!("unsupported width {width}").into());
+            }
+            rec.input.shape(width)
+        } else {
+            let det = meta.detection().ok_or("unknown model kind")?;
+            let (w, h) = size
+                .split_once('x')
+                .ok_or("detection --bench needs WIDTHxHEIGHT")?;
+            let (w, h) = (w.parse()?, h.parse()?);
+            if !det.width.accepts(w) || !det.height.accepts(h) {
+                return Err(format!("unsupported detection dimensions {size}").into());
+            }
+            [1, 3, h, w]
+        };
+        let dimensions = if meta.recognition().is_some() {
+            format!("width {size}")
+        } else {
+            size.clone()
+        };
         let input = Tensor::new(shape.to_vec(), vec![0.25; shape.iter().product()])?;
         let warm = model.run(&input, &options)?;
         if let Some(other) = &other {
@@ -127,7 +147,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     .zip(reference.data())
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             {
-                return Err(format!("output differs at width {width}").into());
+                return Err(format!("output differs at {dimensions}").into());
             }
         }
         drop(warm);
@@ -154,14 +174,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         if !compare_times.is_empty() {
             compare_times.sort();
             println!(
-                "comparison width {width}: median {:.2} ms (outputs bit-identical)",
+                "comparison {dimensions}: median {:.2} ms (outputs bit-identical)",
                 compare_times[compare_times.len() / 2].as_secs_f64() * 1e3
             );
         }
         times.sort();
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         println!(
-            "width {width}: median {:.2} ms, min {:.2} ms ({} runs)",
+            "{dimensions}: median {:.2} ms, min {:.2} ms ({} runs)",
             ms(times[times.len() / 2]),
             ms(times[0]),
             times.len()

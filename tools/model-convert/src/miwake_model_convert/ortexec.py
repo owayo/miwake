@@ -156,6 +156,22 @@ def to_onnx(graph: Graph, symbols: list[int]) -> onnx.ModelProto:
             nodes.append(helper.make_node("Slice", [ins[0], *names], [out]))
         elif op == "gelu":
             nodes.append(helper.make_node("Gelu", ins, [out], approximate="none"))
+        elif op == "resize_nearest2d":
+            scale_name = f"scale{i}"
+            scales = np.array([1, 1, *p["scale"]], dtype=np.float32)
+            inits.append(numpy_helper.from_array(scales, scale_name))
+            nodes.append(
+                helper.make_node(
+                    "Resize",
+                    [ins[0], "", scale_name],
+                    [out],
+                    mode="nearest",
+                    coordinate_transformation_mode="asymmetric",
+                    nearest_mode="floor",
+                )
+            )
+        elif op == "relu":
+            nodes.append(helper.make_node("Relu", ins, [out]))
         elif op == "hard_sigmoid":
             nodes.append(
                 helper.make_node(

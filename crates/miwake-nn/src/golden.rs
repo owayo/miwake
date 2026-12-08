@@ -2,7 +2,7 @@
 //!
 //! 入力は種から決まる乱数なので、ファイルには種と幅と、フレームごとの上位 2 クラスだけを記録する。
 
-use crate::meta::{GoldenRecord, Tolerance};
+use crate::meta::{GoldenMap, GoldenRecord, Tolerance};
 use crate::tensor::Tensor;
 
 /// 残す食い違いの説明の数の上限 (残りは数だけ数える)。
@@ -48,6 +48,26 @@ impl GoldenReport {
         self.mismatches += 1;
         if self.messages.len() < MAX_MESSAGES {
             self.messages.push(message);
+        }
+    }
+
+    pub(crate) fn check_map(&mut self, record: &GoldenMap, tolerance: Tolerance, out: &Tensor) {
+        let [h, w] = record.size;
+        self.records += 1;
+        if out.shape() != [1, 1, h, w] {
+            self.fail(format!("map {h}x{w}: unexpected shape {:?}", out.shape()));
+            return;
+        }
+        for (index, (&value, &expected)) in out.data().iter().zip(&record.probabilities).enumerate()
+        {
+            self.frames += 1;
+            let error = (value - expected).abs();
+            self.max_abs_error = self.max_abs_error.max(error);
+            if !error.is_finite() || error > tolerance.band(expected) {
+                self.fail(format!(
+                    "map {h}x{w} at {index}: {value} (expected {expected})"
+                ));
+            }
         }
     }
 

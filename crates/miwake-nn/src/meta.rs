@@ -6,18 +6,22 @@
 pub enum ModelKind {
     /// 行画像の文字認識 (CTC)。`"ocr.recognition.ctc"`。[`ModelMeta::recognition`] が必ずある。
     OcrRecognitionCtc,
+    /// DB 行検出。入力の各画素に文字領域の確率を返す。
+    OcrDetectionDb,
 }
 
 impl ModelKind {
     /// meta での名前。
     pub const fn name(self) -> &'static str {
         match self {
+            ModelKind::OcrDetectionDb => "ocr.detection.db",
             ModelKind::OcrRecognitionCtc => "ocr.recognition.ctc",
         }
     }
 
     pub(crate) fn parse(name: &str) -> Option<ModelKind> {
         match name {
+            "ocr.detection.db" => Some(ModelKind::OcrDetectionDb),
             "ocr.recognition.ctc" => Some(ModelKind::OcrRecognitionCtc),
             _ => None,
         }
@@ -355,12 +359,30 @@ pub struct GoldenRecord {
     pub top2: Vec<[(usize, f32); 2]>,
 }
 
+/// DB の確率マップ。入力は高さ・幅・種から再現する。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GoldenMap {
+    pub seed: u32,
+    pub size: [usize; 2],
+    pub probabilities: Vec<f32>,
+}
+
+/// DB の BGR 入力と同じ解像度の確率マップに対応する寸法。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DetectionSpec {
+    pub height: Symbol,
+    pub width: Symbol,
+}
+
 /// golden (変換時に ONNX Runtime で測った出力)。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct GoldenSpec {
     pub tolerance: Tolerance,
     pub records: Vec<GoldenRecord>,
+    pub maps: Vec<GoldenMap>,
 }
 
 /// モデルのメタデータ。
@@ -372,6 +394,7 @@ pub struct ModelMeta {
     pub(crate) input: ValueSpec,
     pub(crate) output: ValueSpec,
     pub(crate) recognition: Option<RecognitionSpec>,
+    pub(crate) detection: Option<DetectionSpec>,
     pub(crate) provenance: Provenance,
     pub(crate) golden: GoldenSpec,
     pub(crate) nodes: usize,
@@ -407,6 +430,11 @@ impl ModelMeta {
     /// 文字認識の仕様。kind が [`ModelKind::OcrRecognitionCtc`] なら必ず `Some`。
     pub fn recognition(&self) -> Option<&RecognitionSpec> {
         self.recognition.as_ref()
+    }
+
+    /// DB 行検出モデルの入力寸法。
+    pub fn detection(&self) -> Option<&DetectionSpec> {
+        self.detection.as_ref()
     }
 
     /// 出自。

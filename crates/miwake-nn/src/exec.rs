@@ -155,6 +155,18 @@ impl<'a> Step<'a> {
             // 出力を確保する演算
             Op::Conv2d(p) => self.conv2d(p, regs, expanded),
             Op::MatMul => self.matmul(packed, regs, expanded),
+            Op::ResizeNearest2d { scale } => {
+                let mut out = self.output();
+                let (x, shape) = self.arg(regs, expanded, 0)?;
+                layout::resize_nearest2d(
+                    x,
+                    rank4(shape)?,
+                    *scale,
+                    &mut out,
+                    self.kernel.parallelism(self.execution),
+                );
+                Ok(out)
+            }
             Op::GlobalAvgPool2d => {
                 let mut out = self.output();
                 let x = self.data(regs, expanded, 0)?;

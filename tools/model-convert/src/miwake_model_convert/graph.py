@@ -17,7 +17,9 @@ import numpy as np
 from miwake_model_convert.errors import InputError
 
 #: metadata に同じ名前の機能宣言が必要な演算。
-OP_FEATURES = frozenset({"gelu", "hard_sigmoid", "global_avg_pool2d"})
+OP_FEATURES = frozenset(
+    {"gelu", "hard_sigmoid", "global_avg_pool2d", "relu", "resize_nearest2d"}
+)
 
 #: 値とテンソルの軸の数の上限。
 MAX_RANK = 8
@@ -216,7 +218,7 @@ def fit_dim(observed: dict[int, int], sym: int = 0) -> Dim | None:
             base = v0 * div - w0 * mul
             for add in range(base, base + div):
                 cand = Dim(sym=sym, mul=mul, add=add, div=div)
-                if all(cand.eval([w]) == v for w, v in items):
+                if all(cand.eval([w] * (sym + 1)) == v for w, v in items):
                     return cand
     return None
 
@@ -977,6 +979,15 @@ def _infer_binary(
     return broadcast(x, g.input_shape(node.inputs[1], values)), 0
 
 
+def _infer_resize_nearest2d(
+    g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
+) -> tuple[list[int], int]:
+    if len(x) != 4:
+        raise GraphError("resize_nearest2d needs an NCHW input")
+    sy, sx = node.params["scale"]
+    return [x[0], x[1], x[2] * sy, x[3] * sx], 0
+
+
 def _infer_same(
     g: Graph, node: Node, x: list[int], values: list[list[int]], symbols: list[int]
 ) -> tuple[list[int], int]:
@@ -1011,6 +1022,8 @@ _MANY = 1 << 30
 
 #: 演算の名前と規則。
 _RULES: dict[str, _OpRule] = {
+    "resize_nearest2d": _OpRule((1, 1), _infer_resize_nearest2d),
+    "relu": _OpRule((1, 1), _infer_same),
     "conv2d": _OpRule((2, 3), _infer_conv2d, constant_slots=(1, 2)),
     "max_pool2d": _OpRule((1, 1), _infer_pool2d),
     "avg_pool2d": _OpRule((1, 1), _infer_pool2d),

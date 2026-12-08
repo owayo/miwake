@@ -47,6 +47,7 @@ pub(crate) enum Binary {
 /// 形を変えない単項演算。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Unary {
+    Relu,
     Sigmoid,
     Gelu,
     HardSigmoid { alpha: f32, beta: f32 },
@@ -81,6 +82,9 @@ pub(crate) enum Op {
     Binary(Binary),
     Unary(Unary),
     GlobalAvgPool2d,
+    ResizeNearest2d {
+        scale: [usize; 2],
+    },
 }
 
 impl Op {
@@ -99,6 +103,8 @@ impl Op {
             Op::Slice { .. } => "slice",
             Op::Binary(Binary::Add) => "add",
             Op::Binary(Binary::Mul) => "mul",
+            Op::ResizeNearest2d { .. } => "resize_nearest2d",
+            Op::Unary(Unary::Relu) => "relu",
             Op::Unary(Unary::Sigmoid) => "sigmoid",
             Op::Unary(Unary::Gelu) => "gelu",
             Op::Unary(Unary::HardSigmoid { .. }) => "hard_sigmoid",
@@ -119,6 +125,7 @@ impl Op {
             | Op::Transpose { .. }
             | Op::Slice { .. }
             | Op::Unary(_)
+            | Op::ResizeNearest2d { .. }
             | Op::GlobalAvgPool2d => (1, 1),
         }
     }
@@ -136,6 +143,7 @@ impl Op {
             | Op::Slice { .. }
             | Op::Binary(_)
             | Op::Unary(_)
+            | Op::ResizeNearest2d { .. }
             | Op::GlobalAvgPool2d => &[],
         }
     }

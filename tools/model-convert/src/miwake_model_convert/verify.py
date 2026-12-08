@@ -9,6 +9,7 @@ import numpy as np
 
 from miwake_model_convert import golden, mwk, ortexec, schema
 from miwake_model_convert.charset import read_charset
+from miwake_model_convert.detection import check_map
 from miwake_model_convert.errors import read_file
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.onnx_import import read_onnx
@@ -78,6 +79,27 @@ def verify(
             log(f"  charset: {len(classes)} classes match")
 
     for rec in meta["golden"]["records"]:
+        if meta["kind"] == schema.OCR_DETECTION_DB:
+            dims = rec["symbols"]
+            x = golden.lcg_input(rec["seed"], [1, 3, *dims])
+            sess = ortexec.session(ortexec.to_onnx(graph, dims), converted)
+            y = ortexec.run(sess, x, converted)
+            expected = np.array(rec["probabilities"], dtype=np.float32).reshape(
+                rec["output_shape"]
+            )
+            matches, error = check_map(y, expected, tol)
+            log(
+                f"  golden map {dims}: {'ok' if matches else 'NG'}, max difference {error:.4g}"
+            )
+            ok &= matches
+            if original is not None:
+                original_y = ortexec.run(original[0], x, original[1])
+                matches, error = check_map(y, original_y, tol)
+                log(
+                    f"  original map {dims}: {'ok' if matches else 'NG'}, max difference {error:.4g}"
+                )
+                ok &= matches
+            continue
         width = rec["width"]
         sess = ortexec.session_for(graph, width, converted)
         x = golden.input_for(graph, rec["seed"], width)

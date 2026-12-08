@@ -19,13 +19,13 @@
 
 ### v2
 
-認識モデルは従来の PP-OCRv5 (`miwake-ocr-ja.mwk`) と PP-OCRv6 small (`miwake-ocr-ja-v6.mwk`) を配布する。リリースの `OCR-DEFAULT.txt` に既定のファイル名を記録する。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
+現行の認識モデルは PP-OCRv5 (`miwake-ocr-ja.mwk`)。PP-OCRv6 small の材料を選んだリリースでは `miwake-ocr-ja-v6.mwk` も配布する。リリースの `OCR-DEFAULT.txt` に既定のファイル名を記録する。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
 
 ## 版
 
 - **major** は、古い読み手が正しく読めない変更で上げる。読み手は自分の major だけを読む (このクレートは 2)。
 - **minor** は、古い読み手が無視してよいものを足すときに上げる。読み手は自分の major のどの minor も読む。minor で足すものは、知らないキーを無視する場所 (メタデータの最上位と `provenance`) にだけ置く。
-- **`required_features`** は、ファイルを使うために読み手が実装していなければならない機能の一覧。読み手は、実装していない機能があるファイルを、メタデータのほかの検査より先に拒む (`UnsupportedFormat`)。`gelu`、`hard_sigmoid`、`global_avg_pool2d` を使うモデルは、その演算と同じ名前を列挙する。基本の演算だけのモデルは `[]` でよい。
+- **`required_features`** は、ファイルを使うために読み手が実装していなければならない機能の一覧。読み手は、実装していない機能があるファイルを、メタデータのほかの検査より先に拒む (`UnsupportedFormat`)。`gelu`、`hard_sigmoid`、`global_avg_pool2d`、`relu`、`resize_nearest2d` を使うモデルは、その演算と同じ名前を列挙する。検出モデルは `ocr.detection.db` も指定する。基本の演算だけのモデルは `[]` でよい。
 
 ## メタデータ
 
@@ -45,7 +45,7 @@
 | キー | 型 | 意味 |
 |---|---|---|
 | `required_features` | 文字列の配列 | 使用する拡張演算の名前 |
-| `kind` | 文字列 | モデルの種類。いまは `"ocr.recognition.ctc"` だけ |
+| `kind` | 文字列 | 行の文字認識は `"ocr.recognition.ctc"`、ページの行検出は `"ocr.detection.db"` |
 | `symbols` | 配列 | 入力の幅のように、実行するまで決まらない大きさ |
 | `values` | 配列 | グラフの値 (活性値) |
 | `tensors` | 配列 | payload に入れた定数のテンソル |
@@ -53,6 +53,7 @@
 | `inputs` | 値の ID 1 つの配列 | グラフの入力 |
 | `outputs` | 値の ID 1 つの配列 | グラフの出力 |
 | `recognition` | オブジェクト | 入力の作り方と出力の読み方。`ocr.recognition.ctc` では必須 |
+| `detection` | オブジェクト | `ocr.detection.db` の BGR 入力と確率マップの仕様 |
 | `golden` | オブジェクト | 自己検査の記録 |
 | `provenance` | オブジェクト | モデルの出自 |
 
@@ -247,6 +248,22 @@ CTC の貪欲な復号は、フレームごとに値が最大のクラス (同�
 
 たとえば `a\r\nあ\n\nxy\n` は `[null, "a", "あ", " ", "xy", " "]` になる。変換器は、2 文字以上の行の一覧を注記として表示する。基本のモデルでは、国旗の絵文字の 10 行がそれにあたる。
 
+## DB による行検出
+
+必須機能 `ocr.detection.db` を宣言したモデルは、ページの入力 `[1,3,H,W]` から確率マップ `[1,1,H,W]` を返す。記号は高さ H、幅 W の順で、どちらも32の倍数。変換器は高さ32〜1,088、幅32〜1,920を受け付け、全組み合わせでグラフを検査する。
+
+`detection` には `color="bgr"`、`normalize="imagenet_255"`、`resize="bilinear_half_pixel_round32"`、`output="probability_map"` を指定する。モデルに収まる倍率で縦横を拡縮し、各辺を最寄りの許容寸法に丸める（中央では32で割った商が偶数の側）。画素中心を合わせた双線形補間を使い、端の外は端の画素を使う。BGR の順に、平均 `[0.485,0.456,0.406]` と標準偏差 `[0.229,0.224,0.225]` で `(画素 / 255 - 平均) / 標準偏差` を計算する。出力の各画素は同じ入力位置が文字領域である確率を表す。矩形の辺は、元画像とモデル入力の辺の実寸比を縦横別に掛けて戻す。
+
+`resize_nearest2d` は正の整数倍率 `[sy,sx]` を受け、出力位置 `(y,x)` に入力位置 `(y / sy,x / sx)` の値をそのまま写す（整数除算）。`relu` は各要素に `max(x,0)` を適用する。両演算は名前を `required_features` に列挙する。埋め草のない2×2・ストライド2の転置畳み込みは、1×1の畳み込み、reshape、transpose、reshape の順に変換する。
+
+検出の golden は `seed`、`symbols: [H,W]`、`output_shape: [1,1,H,W]`、行優先に並べた `probabilities` を持つ。変換時に縦横を入れ替えた2件を記録し、全画素を元の ONNX と指定の絶対・相対許容誤差で照合する。
+
+```sh
+miwake-model-convert convert-detection inference.onnx --license Apache-2.0 -o detector.mwk
+miwake-model-convert verify detector.mwk --onnx inference.onnx
+cargo run --release -p miwake-nn --example model_check -- detector.mwk --threads 4 --bench 1280x736,1920x1088
+```
+
 ## golden
 
 変換器は、変換したモデルをいくつかの入力で ONNX Runtime で実行し、フレームごとに値が大きい 2 つのクラスを記録する。読み手は `Model::verify_golden` で、自分の結果をこの記録と照らす。
@@ -261,7 +278,7 @@ CTC の貪欲な復号は、フレームごとに値が最大のクラス (同�
 }
 ```
 
-- golden を持てるのは、記号が入力の幅 (入力の最後の次元) だけのモデル。記録は 1 つ以上。
+- 認識の記録では入力の幅を、検出の記録では前節の高さと幅を指定する。どちらのモデルも少なくとも1件の記録を持つ。
 - 記録した値 `v` の許容幅は `abs + rel * |v|` (`f32` で計算)。`abs >= 0`、`0 <= rel < 1`。
 - 記録は、32 bit の種、モデルが受け付ける幅、その幅での出力の形 (`[1, T, K]`)、フレームごとの `[[c1, v1], [c2, v2]]` からなる。`c1` は値が最大のクラス (同じ値なら小さい ID)、`c2` はそれ以外で値が最大のクラス。`c1` と `c2` は違い、`v1 - v2` は `band(v1) + band(v2)` より大きい。そのため、許容幅の中の誤差で 2 つが入れ替わることはない。
 - 記録の入力は線形合同法で作る。`state = seed` から始めて、行優先 (NCHW) の順の要素ごとに `state = (state * 1664525 + 1013904223) mod 2^32` と進め、要素を `(state >> 8) / 2^24 * 2 - 1` にする。値は `[-1, 1)` に入り、`f32` で正確に表せる。種 12345 の最初の 4 つの要素は -0.95919466 (`0xbf758dc8`)、-0.9669044 (`0xbf77870c`)、0.08631158 (`0x3db0c420`)、0.26980805 (`0x3e8a2448`)。
