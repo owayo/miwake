@@ -8,7 +8,7 @@ use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
 use crate::plane::Plane;
-use crate::profile::{column_counts, has_multiple_text_rows, row_has_ink, runs, upper_median};
+use crate::profile::{column_counts, has_multiple_text_rows, runs, upper_median};
 use crate::result::Direction;
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
@@ -275,16 +275,74 @@ fn column_ink_minimum(height: usize) -> usize {
     (height as f64 * 0.01).max(1.0) as usize
 }
 
-/// 行ごとの射影で横書きの行を探す。前景が幅の 1% 以上ある行の連なり (高さ 2 以上) が 1 行。
-/// 検出した行の高さの中央値の半分 (ページの高さの 1/50 を超えない、2 以上) より低い行は捨てる。
+/// 画素が少ない帯を独立した行に加えるとき、横に文字が並ぶ幅があるかを見る。
+/// すでに十分な前景のある帯にはこの条件を課さないので、1 字の行も残る。
+fn spans_text_width(binary: &Plane, rows: std::ops::Range<usize>) -> bool {
+    let height = rows.len();
+    // 離れた縦罫線と小さな記号を合わせて、横に長い文字列と数えない。
+    runs(0..binary.width, height, |x| {
+        rows.clone().any(|y| binary.at(x, y) == 0)
+    })
+    .any(|span| span.len() > height)
+}
+
+/// 横書きの行の芯を探し、その上下に続く細い画も同じ行に含める。
 fn lines_by_projection(binary: &Plane) -> Vec<Rect> {
     let (h, w) = (binary.height, binary.width);
     if h == 0 || w == 0 {
         return Vec::new();
     }
     let minimum = row_ink_minimum(w);
-    let mut lines: Vec<Rect> = runs(0..h, 0, |y| row_has_ink(binary.row(y), minimum, |v| v == 0))
-        .filter(|rows| rows.len() >= 2)
+    let counts: Vec<_> = (0..h)
+        .map(|y| {
+            binary
+                .row(y)
+                .iter()
+                .filter(|&&v| v == 0)
+                .take(minimum)
+                .count()
+        })
+        .collect();
+    // 細い縦罫線が全行を横切る場合、その画素だけの走査線へ行を広げない。
+    let floor = counts
+        .iter()
+        .min()
+        .copied()
+        .filter(|&n| n < minimum)
+        .unwrap_or(0);
+    let seed = minimum.min(floor + 3);
+    let mut bands: Vec<std::ops::Range<usize>> = Vec::new();
+    for core in runs(0..h, 0, |y| counts[y] >= seed) {
+        let reach = (core.len() / 3).clamp(2, 8);
+        let above = counts[..core.start]
+            .iter()
+            .rev()
+            .take(reach)
+            .take_while(|&&n| n > floor)
+            .count();
+        let below = counts[core.end..]
+            .iter()
+            .take(reach)
+            .take_while(|&&n| n > floor)
+            .count();
+        let band = core.start - above..core.end + below;
+        if let Some(last) = bands.last_mut()
+            && band.start <= last.end
+        {
+            last.end = last.end.max(band.end);
+        } else {
+            bands.push(band);
+        }
+    }
+    let mut lines: Vec<Rect> = bands
+        .into_iter()
+        .filter(|rows| {
+            rows.len() >= 2
+                && (counts[rows.clone()]
+                    .windows(2)
+                    .any(|pair| pair == [minimum, minimum])
+                    || spans_text_width(binary, rows.clone()))
+        })
         .map(|rows| Rect::new(0, rows.start as u32, w as u32, rows.len() as u32))
         .collect();
     let mut heights: Vec<u32> = lines.iter().map(|r| r.height).collect();
@@ -596,6 +654,31 @@ mod tests {
             (y < 2 && x == 0) || ((y == 3 || y >= 6) && x < 2)
         });
         assert_eq!(spans(&lines_by_projection(&p)), [(0, 6, 200, 2)]);
+    }
+
+    #[test]
+    fn short_rows_include_thin_strokes_on_wide_pages() {
+        for width in [320, 1280, 2560] {
+            let page = binary(width, 120, |x, y| {
+                // 2 字の本文に、1 画素しかない上端と下端を付ける。
+                ((20..32).contains(&y) || (70..82).contains(&y))
+                    && ((40..46).contains(&x) || (57..63).contains(&x))
+                    || [18, 19, 32, 33, 68, 69, 82, 83].contains(&y) && x == 42
+                    || y == 50  // 水平罫線
+                    || (x == 300 && y == 105)
+            });
+            assert_eq!(
+                spans(&lines_by_projection(&page)),
+                [(0, 18, width as u32, 16), (0, 68, width as u32, 16)]
+            );
+        }
+        // 全高の縦罫線と離れた小さな図形を、一つの横長の行として拾わない。
+        let ruled = binary(1280, 80, |x, y| {
+            (400..403).contains(&x)
+                || ((90..96).contains(&x) && (50..58).contains(&y))
+                || ((30..40).contains(&x) || (45..55).contains(&x)) && (11..21).contains(&y)
+        });
+        assert_eq!(spans(&lines_by_projection(&ruled)), [(0, 11, 1280, 10)]);
     }
 
     #[test]
