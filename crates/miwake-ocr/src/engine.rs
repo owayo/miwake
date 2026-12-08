@@ -461,6 +461,21 @@ fn analyze(
     lines
         .candidates
         .retain(|c| c.rect.intersection(&gray.bounds()).is_some());
+    let mut light_ink = None;
+    for candidate in &mut lines.candidates {
+        if candidate.direction == crate::Direction::Vertical && candidate.normalized.is_none() {
+            // 暗い単列はページ全体の反転を見送ることがある。Sauvola の暗い縁では
+            // 句点の形を取れないため、この場合は明るいインク自体の輪郭を見る。
+            let marks = if binarization.foreground_ratio >= 0.6 {
+                light_ink.get_or_insert_with(|| {
+                    gray.map(|v| if v > binarization.threshold { 0 } else { 255 })
+                })
+            } else {
+                &binary
+            };
+            candidate.normalized = crate::vertical_marks::normalize(&gray, marks, candidate.rect);
+        }
+    }
     Ok(Page {
         width: image.width(),
         height: image.height(),
