@@ -3,8 +3,11 @@
 //!
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
+mod ruby;
+
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
+use ruby::{ink_bounds, parents};
 
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
 use crate::plane::Plane;
@@ -49,8 +52,7 @@ pub(crate) struct Lines {
     pub candidates: Vec<Candidate>,
 }
 
-/// 二値の画像から行を検出する。`ruby_separation` なら、行の上 (縦書きでは右) の小さな成分を
-/// ルビとして本文から分ける。
+/// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
 pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Lines> {
     let (width, height) = (binary.width as u32, binary.height as u32);
     let orientation = detect_orientation(binary);
@@ -73,22 +75,47 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
         }
     };
 
-    let (after_ruby, ruby) = if ruby_separation {
-        let mut splits = Vec::with_capacity(detected_rects.len());
-        // マスクは行があるときだけ要る。行が無くても、ルビの記録は空の列として残す
-        if !detected_rects.is_empty() {
-            let ink = match mask {
-                Some(ink) => ink,
-                None => ink_mask(binary)?,
-            };
-            for rect in &detected_rects {
-                splits.push(separate_ruby(&ink, rect, vertical)?);
-            }
-        }
-        (splits.iter().map(|s| s.body).collect(), Some(splits))
+    let direction = if vertical {
+        Direction::Vertical
     } else {
-        (detected_rects.clone(), None)
+        Direction::Horizontal
     };
+    let bounds: Vec<_> = detected_rects
+        .iter()
+        .map(|&r| ink_bounds(binary, r))
+        .collect();
+    let owners = parents(&bounds, |_| direction);
+    let mut annotations = vec![Vec::new(); detected_rects.len()];
+    for (i, owner) in owners.iter().enumerate() {
+        if let Some(parent) = *owner {
+            annotations[parent].push(bounds[i]);
+        }
+    }
+    let mut after_ruby = Vec::new();
+    let mut ruby = ruby_separation.then(Vec::new);
+    for (i, &line) in detected_rects.iter().enumerate() {
+        if owners[i].is_some() {
+            continue;
+        }
+        if let Some(splits) = &mut ruby {
+            let split = if annotations[i].is_empty() {
+                let ink = match &mut mask {
+                    Some(ink) => ink,
+                    None => mask.insert(ink_mask(binary)?),
+                };
+                separate_ruby(ink, &line, vertical)?
+            } else {
+                RubySplit {
+                    body: line,
+                    ruby: std::mem::take(&mut annotations[i]),
+                }
+            };
+            after_ruby.push(split.body);
+            splits.push(split);
+        } else {
+            after_ruby.push(line);
+        }
+    }
 
     let after_merge = if vertical {
         after_ruby.clone()
@@ -110,13 +137,7 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
         .map(|(a, b)| a != b)
         .collect();
 
-    let direction = if vertical {
-        Direction::Vertical
-    } else {
-        Direction::Horizontal
-    };
-    // ルビは、検出した i 番目の行のものを最後の i 番目の行に付ける (旧エンジンと同じ。行をまとめた
-    // ときは後の行のルビが落ちる。後で直す)
+    // 画をまとめる場合は、寄せた行のルビも 1 行に集める。
     let candidates = lines
         .iter()
         .enumerate()
@@ -124,11 +145,17 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
             rect,
             direction,
             normalized: None,
-            ruby: ruby
-                .as_ref()
-                .and_then(|splits| splits.get(i))
-                .map(|s| s.ruby.clone())
-                .unwrap_or_default(),
+            ruby: if merged_strokes {
+                ruby.iter()
+                    .flatten()
+                    .flat_map(|s| s.ruby.iter().copied())
+                    .collect()
+            } else {
+                ruby.as_ref()
+                    .and_then(|splits| splits.get(i))
+                    .map(|s| s.ruby.clone())
+                    .unwrap_or_default()
+            },
         })
         .collect();
 
@@ -251,6 +278,29 @@ fn has_single_glyph_column(rows: &[f64], columns: &[f64]) -> bool {
     glyphs >= 3 && covered * 2 >= ink.len()
 }
 
+/// 細いルビの列が繰り返し本文の右に付くと、縦の射影には列間の広い余白が残らない。
+fn has_annotated_columns(binary: &Plane) -> bool {
+    let bounds: Vec<_> = columns(binary)
+        .into_iter()
+        .map(|r| ink_bounds(binary, r))
+        .collect();
+    if bounds.len() < 4 {
+        return false;
+    }
+    let owners = parents(&bounds, |_| Direction::Vertical);
+    let mut bodies = 0;
+    for (i, b) in bounds.iter().enumerate() {
+        if owners[i].is_some() {
+            continue;
+        }
+        if b.height < 3 * b.width || !owners.contains(&Some(i)) {
+            return false;
+        }
+        bodies += 1;
+    }
+    bodies >= 2
+}
+
 /// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
 fn detect_orientation(binary: &Plane) -> OrientationInfo {
     let (h, w) = (binary.height, binary.width);
@@ -277,7 +327,9 @@ fn detect_orientation(binary: &Plane) -> OrientationInfo {
     };
     let looks_vertical = looks_vertical(w as u32, h as u32);
     let used = if (looks_vertical
-        && (detected == Orientation::Vertical || has_single_glyph_column(&rows, &columns)))
+        && (detected == Orientation::Vertical
+            || has_single_glyph_column(&rows, &columns)
+            || (detected == Orientation::Mixed && has_annotated_columns(binary))))
         || has_spaced_columns(&rows, &columns)
     {
         Orientation::Vertical
@@ -444,10 +496,7 @@ fn columns(binary: &Plane) -> Vec<Rect> {
     rects
 }
 
-/// 行の中の連結成分 (8 近傍) のうち、高さが中央値の 65% 以下で、行の中心より上 (縦書きでは右) に
-/// あるものをルビとし、残りの外接矩形を本文にする。`ink` は前景が 0 でないページのマスク。
-///
-/// 成分が無いか、すべてルビなら、本文は行の矩形のまま。ルビは成分の番号の順。
+/// 本文と同じ枠に入ったルビ。本文の帯より完全に外にある成分だけを取り出す。
 fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> {
     let unchanged = RubySplit {
         body: *line,
@@ -457,38 +506,52 @@ fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> 
         return Ok(unchanged);
     };
     let labels = connected_components(&ink.crop(area)?, Connectivity::Eight)?;
-    let mut heights: Vec<u32> = labels
-        .components()
-        .iter()
-        .map(|c| c.bounds.height)
-        .collect();
-    let Some(median) = upper_median(&mut heights) else {
+    let size = |b: Rect| if vertical { b.width } else { b.height };
+    let boxes = labels.components();
+    let Some(largest) = boxes.iter().map(|c| size(c.bounds)).max() else {
         return Ok(unchanged);
     };
-    let threshold = (median as f64 * 0.65) as u32;
-    let (center_x, center_y) = (area.width / 2, area.height / 2);
-    // 成分の矩形は行の中の座標。ページの座標に移す
-    let on_page = |b: Rect| Rect::new(b.x + area.x, b.y + area.y, b.width, b.height);
-
+    let core = boxes
+        .iter()
+        .map(|c| c.bounds)
+        .filter(|&b| size(b) * 3 >= largest * 2)
+        .reduce(union);
+    let Some(core) = core else {
+        return Ok(unchanged);
+    };
     let mut ruby = Vec::new();
-    let mut body: Option<Rect> = None;
-    for c in labels.components() {
-        let b = c.bounds;
-        // 成分の中心は、右と下の端の画素の座標 (端を含む) から求める
-        let (right, bottom) = (b.x + b.width - 1, b.y + b.height - 1);
-        let small = b.height <= threshold;
+    let mut body = None;
+    for component in boxes {
+        let b = component.bounds;
         let outside = if vertical {
-            (b.x + right) / 2 > center_x
+            u64::from(b.x) >= core.right()
         } else {
-            (b.y + bottom) / 2 < center_y
+            b.bottom() <= u64::from(core.y)
         };
-        if small && outside {
-            ruby.push(on_page(b));
+        let cross = size(b);
+        if outside && cross >= 3 && cross * 5 >= size(core) && cross * 5 <= size(core) * 3 {
+            ruby.push(Rect::new(area.x + b.x, area.y + b.y, b.width, b.height));
         } else {
-            body = Some(body.map_or(b, |body| union(body, b)));
+            body = Some(body.map_or(b, |rest| union(rest, b)));
         }
     }
-    let body = body.map_or(*line, on_page);
+    let Some(b) = body else {
+        return Ok(unchanged);
+    };
+    if ruby.is_empty() {
+        return Ok(unchanged);
+    }
+    let body = Rect::new(area.x + b.x, area.y + b.y, b.width, b.height);
+    // 分離したものが本文の帯に残る点・画と交差する場合は元の行を保つ。
+    if ruby.iter().any(|r| {
+        if vertical {
+            u64::from(r.x) < body.right()
+        } else {
+            r.bottom() > u64::from(body.y)
+        }
+    }) {
+        return Ok(unchanged);
+    }
     Ok(RubySplit { body, ruby })
 }
 
@@ -870,6 +933,30 @@ mod tests {
         assert!(without.candidates.iter().all(|c| c.ruby.is_empty()));
         // 右の余白は行の高さの 1/4 を残して切り詰める
         assert_eq!(without.candidates[0].rect, Rect::new(0, 10, 307, 30));
+    }
+
+    #[test]
+    fn detached_ruby_belongs_to_the_body_and_ordinary_strokes_stay_inside() {
+        let p = binary(200, 100, |x, y| {
+            ((10..16).contains(&y) && (50..82).contains(&x))
+                || ((20..38).contains(&y) && (25..145).contains(&x) && x % 25 < 17)
+                || ((21..25).contains(&y) && (69..73).contains(&x))
+        });
+        let on = detect_lines(&p, true).unwrap();
+        let off = detect_lines(&p, false).unwrap();
+        assert_eq!(on.candidates.len(), 1);
+        assert_eq!(off.candidates.len(), 1);
+        assert_eq!(on.candidates[0].rect, off.candidates[0].rect);
+        assert_eq!(on.candidates[0].ruby, [Rect::new(50, 10, 32, 6)]);
+        assert!(off.candidates[0].ruby.is_empty());
+
+        let plain = binary(200, 60, |x, y| {
+            ((20..38).contains(&y) && x < 120 && x % 25 < 17)
+                || ((21..25).contains(&y) && (69..73).contains(&x))
+        });
+        let on = detect_lines(&plain, true).unwrap();
+        let off = detect_lines(&plain, false).unwrap();
+        assert_eq!(on.candidates, off.candidates);
     }
 
     #[test]

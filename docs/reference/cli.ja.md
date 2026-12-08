@@ -486,7 +486,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `miwake recognize IMAGE [--model-dir DIR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `miwake-ocr-ja.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。
+画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは指定ディレクトリの `miwake-ocr-ja.mwk`。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。
 
 ## エラー
 
