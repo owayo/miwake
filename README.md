@@ -52,6 +52,8 @@ miwake recognize page.png --format json
 
 The current release uses PP-OCRv5. The installer follows the model selected for each release. On a release that includes PP-OCRv6 small, use `MIWAKE_OCR_MODEL=v6` or `MIWAKE_OCR_MODEL=v5` to select a model explicitly. The installer writes `miwake-ocr-ja-current.mwk`, which updated engines load first. Older engines continue to use their original model file. On 602 annotated lines from 23 screens, v6 small had a 2.06% character error rate with the supplied line rectangles, before normalizing Japanese middle dots. [Model format](docs/model-format.md)
 
+To enable learned line detection on pages, run `miwake recognize page.png --detector`. The model installer also verifies and installs `miwake-det-db-small.mwk` on releases that include it. Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific file. The default uses projection and connected components. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text.
+
 To use another directory, set `MIWAKE_MODEL_DIR` or pass `--model-dir` for a single command.
 
 The model installer downloads the latest release model and verifies its SHA-256. On Windows, run [install_ocr_model.bat](install_ocr_model.bat). On macOS, run `sh install_ocr_model.sh` from the checkout. The macOS default is `~/Library/Application Support/miwake/models`. Both installers honor `MIWAKE_MODEL_DIR`. [macOS installer](install_ocr_model.sh)

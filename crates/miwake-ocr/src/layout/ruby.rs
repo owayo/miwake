@@ -5,7 +5,7 @@ use crate::result::Direction;
 use miwake_core::Rect;
 
 /// 射影による行や列にはページ端まで余白がある。親子の照合だけに使うインクの範囲。
-pub(super) fn ink_bounds(plane: &Plane, rect: Rect) -> Rect {
+pub(crate) fn ink_bounds(plane: &Plane, rect: Rect) -> Rect {
     let Some(rect) = rect.intersection(&plane.bounds()) else {
         return Rect::default();
     };
@@ -62,7 +62,7 @@ fn can_attach(child: Rect, parent: Rect, direction: Direction) -> bool {
 }
 
 /// 親がちょうど1行に決まった注記の添字を、その本文の添字に対応付ける。
-pub(super) fn parents(
+pub(crate) fn parents(
     bounds: &[Rect],
     direction: impl Fn(usize) -> Direction,
 ) -> Vec<Option<usize>> {

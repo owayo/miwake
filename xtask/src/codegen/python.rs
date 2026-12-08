@@ -1552,7 +1552,7 @@ class Histogram:
 class OcrEngine:
     """A reusable OCR engine. With no model path, load the default recognition model."""
 
-    def __init__(self, model: str | PathLike[str] | None = None) -> None: ...
+    def __init__(self, model: str | PathLike[str] | None = None, *, detector: str | PathLike[str] | None = None, detector_scale: float = 1.0) -> None: ...
     def recognize(
         self,
         image: Image,
