@@ -65,7 +65,7 @@ fn fixing_the_level_to_scalar_gives_the_same_matches() {
     let (slow, report) = slow.unwrap();
     assert_eq!(
         report.simd,
-        SimdLevel::Scalar.name(),
+        Some(SimdLevel::Scalar),
         "the search did not use the scalar kernels"
     );
     assert_eq!(hits(&slow), hits(&fast));
