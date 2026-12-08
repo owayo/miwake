@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +19,6 @@ from miwake_model_convert import (
     schema,
 )
 from miwake_model_convert.charset import read_charset
-from miwake_model_convert.errors import read_file
 from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.graph import (
     OP_FEATURES,
@@ -99,10 +97,6 @@ class Result:
     meta: dict[str, Any]
     graph: Graph
     notes: list[str]
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(read_file(path)).hexdigest()
 
 
 def _golden(
@@ -208,7 +202,7 @@ def convert(
             "the minimum and maximum widths must be multiples of the width multiple"
         )
 
-    model = read_onnx(onnx_path)
+    model, model_sha256 = read_onnx(onnx_path)
     # 変換器が定数を読む前に、ONNX Runtime がモデルを受け付けることを確かめる (壊れた
     # テンソルや属性は、ここで ONNX Runtime の文で報告する)。golden の確認にも使う
     original = ortexec.session(model, onnx_path.name)
@@ -297,7 +291,7 @@ def convert(
             **({"revision": options.revision} if options.revision else {}),
             "model": {
                 "path": options.model_path or onnx_path.name,
-                "sha256": _sha256(onnx_path),
+                "sha256": model_sha256,
             },
             "charset": {
                 "path": options.charset_path or charset_path.name,

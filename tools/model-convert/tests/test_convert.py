@@ -955,6 +955,66 @@ def test_cli_reports_unusable_files(
     assert re.fullmatch(f"error: {message}\n", err), err
 
 
+@pytest.mark.parametrize("case", ["node name", "unused tensor"])
+def test_cli_reports_malformed_graph_fields(
+    case: str,
+    tiny_files: tuple[Path, Path],
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    model = tiny.build()
+    if case == "node name":
+        model.graph.node[0].name = "utf8-test-node"
+        data = model.SerializeToString().replace(
+            b"utf8-test-node", b"\xfftf8-test-node"
+        )
+        message = "not valid UTF-8"
+    else:
+        tensor = numpy_helper.from_array(np.array([1], dtype=np.float32), "unused")
+        tensor.dims[0] = 2
+        model.graph.initializer.append(tensor)
+        data = model.SerializeToString()
+        message = "invalid ONNX tensor 'unused'"
+    source = tmp_path / "input.onnx"
+    source.write_bytes(data)
+    output = tmp_path / "result.mwk"
+    args = ["convert", str(source), "--charset", str(tiny_files[1]), "-o", str(output)]
+    assert main([*args, "--license", "MIT"]) == 2
+    lines = capfd.readouterr().err.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("error: ") and message in lines[0]
+    assert not output.exists()
+
+
+def test_probe_rejects_an_oversize_shape_before_allocating() -> None:
+    model = tiny.build()
+    graph = load(model)
+    graph.height = 1 << 20
+    with pytest.raises(ConversionError, match="probe input.*elements.*limit"):
+        probe(model, graph, [8, 1024], 17, "test.onnx")
+
+
+def test_source_is_read_once_per_conversion_or_verification(
+    tiny_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, charset = tiny_files
+    original = Path.read_bytes
+    reads = 0
+
+    def count_read(path: Path) -> bytes:
+        nonlocal reads
+        if path == source:
+            reads += 1
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", count_read)
+    result = convert(source, charset, tiny.options(), log=_quiet)
+    assert reads == 1
+    output = tmp_path / "out.mwk"
+    output.write_bytes(result.data)
+    assert verify(output, source, charset, log=_quiet)
+    assert reads == 2
+
+
 def test_external_data_is_read_with_the_model(
     tiny_f16: tuple[Result, Path], tiny_files: tuple[Path, Path], tmp_path: Path
 ) -> None:
