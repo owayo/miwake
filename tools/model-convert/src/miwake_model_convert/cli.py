@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import errno
 import io
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -174,3 +177,25 @@ def main(argv: list[str] | None = None) -> int:
     except InputError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+
+
+def entrypoint() -> int:
+    """パイプの読み手が閉じたら表示を終える。プロセスとして呼ぶときの入口。"""
+    try:
+        try:
+            return main()
+        finally:
+            # 短い出力や --help でも、終了処理に入る前に書き込みエラーを受け取る。
+            sys.stdout.flush()
+    except OSError as e:
+        # Windows の CRT は、閉じたパイプへの書き込みに EINVAL を返す。
+        if not isinstance(e, BrokenPipeError) and not (
+            os.name == "nt"
+            and e.errno == errno.EINVAL
+            and stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+        ):
+            raise
+        # 終了時に残ったバッファを同じパイプへ書き直すのを防ぐ。
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 0

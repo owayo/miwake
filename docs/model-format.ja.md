@@ -350,7 +350,7 @@ mise exec -- uv run miwake-model-convert verify miwake-ocr-ja.mwk --onnx rec.onn
 mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 ```
 
-`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナが正しければ調べられる。コンテナが正しいとは、ヘッダー、セクションと CRC が正しく、読み手が読める JSON であること ([メタデータ](#メタデータ) を参照)。数は読み手と同じ値で表示する (`-0` は `-0.0`)。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。エラーは、どのファイルの何が失敗したかを、標準エラーに `error: ...` の 1 行で書く。読めない・書けないファイル (`cannot read rec.onnx: No such file or directory`)、ONNX のモデルとして読めないファイル、ONNX Runtime が受け付けないか実行に失敗するモデル、規則に合わないファイルがエラーになる。
+`convert` はファイルを書く。`verify` と `inspect` は、まず Rust の読み手と同じ規則でファイルを検査する (コンテナ、[メタデータ](#メタデータ) のキー・型・値、受け付けるすべての幅でのグラフ)。規則に合わないファイルは、`invalid metadata: meta: the key "golden" is required` のように項目を名指しするエラーで止まる。そのうえで `verify` は golden を ONNX Runtime で照らし (`--onnx` と `--charset` を付けると、ファイルがそれらから作られたことと、元のモデルでも argmax が同じことも確かめる)、`inspect` は概要を表示する。`inspect --json` は、この検査をせずに、保存されたままのメタデータを表示する。項目が欠けていたり規則に合わなかったりするメタデータも、コンテナが正しければ調べられる。コンテナが正しいとは、ヘッダー、セクションと CRC が正しく、読み手が読める JSON であること ([メタデータ](#メタデータ) を参照)。数は読み手と同じ値で表示する (`-0` は `-0.0`)。出力を受け取る側が先にパイプを閉じた場合は、何も表示せず終了コード 0 を返す。終了コードは、成功が 0、検証の不一致が 1、エラーが 2。エラーは、どのファイルの何が失敗したかを、標準エラーに `error: ...` の 1 行で書く。読めない・書けないファイル (`cannot read rec.onnx: No such file or directory`)、ONNX のモデルとして読めないファイル、ONNX Runtime が受け付けないか実行に失敗するモデル、規則に合わないファイルがエラーになる。
 
 `convert` のオプション:
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -636,6 +638,33 @@ TINY_CONVERT_OPTIONS = [
     "--license",
     "MIT OR Apache-2.0",
 ]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_closed_output_pipe(
+    tiny_f16: tuple[Result, Path], tmp_path: Path, as_json: bool
+) -> None:
+    """短い概要の flush と、大きな JSON の書き込みで、読み手が閉じても静かに終わる。"""
+    _, path = tiny_f16
+    args = ["inspect", str(path)]
+    if as_json:
+        container = mwk.unpack(path.read_bytes())
+        model = tmp_path / "large.mwk"
+        meta = {**container.meta, "note": "x" * 262144}
+        model.write_bytes(mwk.pack(meta, container.payload))
+        args = ["inspect", "--json", str(model)]
+    # 子の起動前に読み手を閉じるため、書き込みと競合しない。
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        result = subprocess.run(
+            [sys.executable, "-m", "miwake_model_convert", *args],
+            stdout=pipe,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+    assert (result.returncode, result.stderr) == (0, b"")
 
 
 def test_cli(
