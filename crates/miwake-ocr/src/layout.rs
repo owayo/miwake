@@ -11,7 +11,7 @@ use crate::plane::Plane;
 use crate::profile::{column_counts, has_multiple_text_rows, row_has_ink, runs, upper_median};
 use crate::result::Direction;
 
-/// 縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
+/// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
 const VERTICAL_ASPECT: f32 = 1.5;
 /// 1 字しか入らない枠の縦横比の上限 (幅 ÷ 高さと、その逆)。
 const GLYPH_FRAME_ASPECT: f32 = 2.0;
@@ -53,23 +53,8 @@ pub(crate) struct Lines {
 /// ルビとして本文から分ける。
 pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Lines> {
     let (width, height) = (binary.width as u32, binary.height as u32);
-    let (row_sharpness, column_sharpness, detected) = detect_orientation(binary);
-    // 縦長でないページを縦書きとして読むと、行を 90° 回して壊す。1 字の画像では射影の比べ合いが
-    // 当てにならないので、縦書きは縦長のページに限る
-    let looks_vertical = looks_vertical(width, height);
-    let used = if detected == Orientation::Vertical && !looks_vertical {
-        Orientation::Horizontal
-    } else {
-        detected
-    };
-    let orientation = OrientationInfo {
-        row_sharpness,
-        column_sharpness,
-        detected,
-        looks_vertical,
-        used,
-    };
-    let vertical = used == Orientation::Vertical;
+    let orientation = detect_orientation(binary);
+    let vertical = orientation.used == Orientation::Vertical;
 
     // 連結成分のマスク。要るときだけ、1 度だけ作る
     let mut mask: Option<Image> = None;
@@ -105,7 +90,11 @@ pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Line
         (detected_rects.clone(), None)
     };
 
-    let after_merge = merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary);
+    let after_merge = if vertical {
+        after_ruby.clone()
+    } else {
+        merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary)
+    };
     let merged_strokes = after_merge != after_ruby;
     let after_tiny_mark = keep_frame_for_tiny_mark(after_merge.clone(), width, height);
     let tiny_mark_frame = after_tiny_mark != after_merge;
@@ -201,13 +190,38 @@ fn profile_sharpness(profile: &[f64]) -> f64 {
     variance / (mean * mean)
 }
 
-/// 行ごと・列ごとの前景の数の鋭さと、それを比べた書字方向。行の方が 1.5 倍より鋭ければ横書き、
-/// 0.67 倍未満なら縦書き、その間は Mixed。
-fn detect_orientation(binary: &Plane) -> (f64, f64, Orientation) {
-    let (h, w) = (binary.height, binary.width);
-    if h == 0 || w == 0 {
-        return (0.0, 0.0, Orientation::Horizontal);
+/// 前景の帯の数と、帯の太さ・帯の間の空白の中央値。外側の余白は含めない。
+fn band_spacing(profile: &[f64], minimum: f64) -> Option<(usize, usize, usize)> {
+    let bands: Vec<_> = runs(0..profile.len(), 0, |i| profile[i] >= minimum).collect();
+    let mut gaps: Vec<_> = bands.windows(2).map(|p| p[1].start - p[0].end).collect();
+    let gap = upper_median(&mut gaps)?;
+    let mut widths: Vec<_> = bands.iter().map(|b| b.len()).collect();
+    Some((bands.len(), upper_median(&mut widths)?, gap))
+}
+
+/// 字の間隔が詰まり、列の間に広い余白がある縦組み。縦横に同じ大きさの字が並ぶことを
+/// 確かめ、表の横長のセルや、横書きの段組みを列として読まないようにする。
+fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
+    let Some((_, width, column_gap)) = band_spacing(columns, column_ink_minimum(rows.len()) as f64)
+    else {
+        return false;
+    };
+    if width < 3 || column_gap * 2 < width {
+        return false;
     }
+    let Some((bands, height, glyph_gap)) = band_spacing(rows, 1.0) else {
+        return false;
+    };
+    bands >= 3
+        && height * 2 >= width
+        && width * 2 >= height
+        && column_gap >= 2 * glyph_gap
+        && glyph_gap * 2 <= height
+}
+
+/// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
+fn detect_orientation(binary: &Plane) -> OrientationInfo {
+    let (h, w) = (binary.height, binary.width);
     let rows: Vec<f64> = (0..h)
         .map(|y| binary.row(y).iter().filter(|&&v| v == 0).count() as f64)
         .collect();
@@ -217,22 +231,35 @@ fn detect_orientation(binary: &Plane) -> (f64, f64, Orientation) {
         .collect();
     let row_sharpness = profile_sharpness(&rows);
     let column_sharpness = profile_sharpness(&columns);
-    if column_sharpness < 1e-9 && row_sharpness < 1e-9 {
-        return (row_sharpness, column_sharpness, Orientation::Horizontal);
-    }
     let ratio = if column_sharpness < 1e-9 {
         f64::INFINITY
     } else {
         row_sharpness / column_sharpness
     };
-    let orientation = if ratio > 1.5 {
+    let detected = if ratio > 1.5 {
         Orientation::Horizontal
     } else if ratio < 0.67 {
         Orientation::Vertical
     } else {
         Orientation::Mixed
     };
-    (row_sharpness, column_sharpness, orientation)
+    let looks_vertical = looks_vertical(w as u32, h as u32);
+    let used = if (detected == Orientation::Vertical && looks_vertical)
+        || has_spaced_columns(&rows, &columns)
+    {
+        Orientation::Vertical
+    } else if detected == Orientation::Vertical {
+        Orientation::Horizontal
+    } else {
+        detected
+    };
+    OrientationInfo {
+        row_sharpness,
+        column_sharpness,
+        detected,
+        looks_vertical,
+        used,
+    }
 }
 
 /// 行を前景のある行と数える画素の数の下限。ページの幅の 1% (1 以上) を `f32` で計算する。
@@ -304,15 +331,15 @@ fn shares_a_line(a: &Rect, b: &Rect) -> bool {
     bottom > top && lower > 0 && (bottom - top) * 2 >= lower
 }
 
-/// 列ごとの射影で縦書きの列を探す。前景が高さの 1% 以上ある列の連なり (幅がページの 1/50 以上、
-/// 2 以上) が 1 列。右の列から並べる。
+/// 列ごとの射影で縦書きの列を探す。前景が高さの 1% 以上ある列を右から並べる。
+/// 細い帯を除く幅の下限はページの短辺を基準にし、列が増えても横幅に比例して大きくしない。
 fn columns(binary: &Plane) -> Vec<Rect> {
     let (h, w) = (binary.height, binary.width);
     if h == 0 || w == 0 {
         return Vec::new();
     }
     let minimum = column_ink_minimum(h);
-    let min_width = (w / 50).max(2);
+    let min_width = (w.min(h) / 50).max(2);
     let counts = column_counts(binary, |v| v == 0);
     let mut rects: Vec<Rect> = runs(0..w, 0, |x| counts[x] >= minimum)
         .filter(|xs| xs.len() >= min_width)
@@ -477,19 +504,44 @@ mod tests {
         let bars = binary(200, 100, |x, y| {
             ((20..30).contains(&y) || (60..70).contains(&y)) && (10..190).contains(&x)
         });
-        assert_eq!(detect_orientation(&bars).2, Orientation::Horizontal);
+        assert_eq!(detect_orientation(&bars).detected, Orientation::Horizontal);
         let columns = binary(200, 200, |x, y| {
             (10..190).contains(&y)
                 && ((20..35).contains(&x) || (80..95).contains(&x) || (140..155).contains(&x))
         });
-        assert_eq!(detect_orientation(&columns).2, Orientation::Vertical);
+        assert_eq!(detect_orientation(&columns).detected, Orientation::Vertical);
         let blank = binary(100, 100, |_, _| false);
-        assert_eq!(
-            detect_orientation(&blank),
-            (0.0, 0.0, Orientation::Horizontal)
-        );
+        let empty = detect_orientation(&blank);
+        assert_eq!((empty.row_sharpness, empty.column_sharpness), (0.0, 0.0));
+        assert_eq!(empty.used, Orientation::Horizontal);
         assert!(looks_vertical(100, 150));
         assert!(!looks_vertical(100, 149));
+    }
+
+    #[test]
+    fn wide_vertical_pages_keep_every_column_in_reading_order() {
+        for columns in [2, 3, 5, 8, 32] {
+            let page = binary(16 + columns * 24, 120, |x, y| {
+                (8..8 + columns * 24).contains(&x)
+                    && (x - 8) % 24 < 11
+                    && (10..106).contains(&y)
+                    && (y - 10) % 12 < 10
+            });
+            let lines = detect_lines(&page, false).unwrap();
+            assert_eq!(lines.orientation.used, Orientation::Vertical);
+            assert_eq!(lines.candidates.len(), columns);
+            for (i, line) in lines.candidates.iter().enumerate() {
+                assert_eq!(line.direction, Direction::Vertical);
+                assert_eq!(line.rect.x as usize, 8 + (columns - 1 - i) * 24);
+            }
+            // 同じ字を横に詰め、行間を広く取ったページ。
+            let horizontal = binary(page.height, page.width, |x, y| page.at(y, x) == 0);
+            assert_eq!(
+                detect_lines(&horizontal, false).unwrap().candidates.len(),
+                columns
+            );
+            assert_ne!(detect_orientation(&horizontal).used, Orientation::Vertical);
+        }
     }
 
     #[test]

@@ -93,9 +93,9 @@ pub struct OrientationInfo {
     pub column_sharpness: f64,
     /// 射影から判定した方向。
     pub detected: Orientation,
-    /// ページが縦長 (高さが幅の 1.5 倍以上) か。縦書きはこのときだけ採る。
+    /// ページが縦長 (高さが幅の 1.5 倍以上) か。
     pub looks_vertical: bool,
-    /// 採った方向。
+    /// ページの縦横比と、字間・列間の空白を考慮して採った方向。
     pub used: Orientation,
 }
 
