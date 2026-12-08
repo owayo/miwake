@@ -46,7 +46,7 @@ pub fn generate(root: &Path) -> Result<Vec<File>, String> {
     let mut files = vec![
         File {
             path: "crates/miwake/src/generated/image_ext.rs",
-            content: rustfmt(root, &rust::image_ext(&ops))?,
+            content: rustfmt(root, &rust::image_ext(&ops, crate::ops::IMAGE_ALIASES))?,
         },
         File {
             path: "crates/miwake/src/generated/pipeline_op.rs",
