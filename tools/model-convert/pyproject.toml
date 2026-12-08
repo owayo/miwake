@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-miwake-model-convert = "miwake_model_convert.cli:main"
+miwake-model-convert = "miwake_model_convert.cli:entrypoint"
 
 [dependency-groups]
 dev = ["pytest==9.2.0"]
