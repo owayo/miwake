@@ -640,6 +640,29 @@ TINY_CONVERT_OPTIONS = [
 ]
 
 
+@pytest.mark.parametrize("args", [["--help"], ["convert", "--help"], ["inspect"]])
+def test_read_only_cli_does_not_import_runtime(
+    tiny_f16: tuple[Result, Path], args: list[str]
+) -> None:
+    """引数処理とモデル情報の表示は推論ランタイムを必要としない。"""
+    if args == ["inspect"]:
+        args = [*args, str(tiny_f16[1])]
+    script = """
+import sys
+sys.modules["onnxruntime"] = None
+from miwake_model_convert.cli import entrypoint
+sys.exit(entrypoint())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert result.stdout
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_cli_closed_output_pipe(
     tiny_f16: tuple[Result, Path], tmp_path: Path, as_json: bool
@@ -664,10 +687,7 @@ def test_cli_closed_output_pipe(
             timeout=30,
             check=False,
         )
-    assert result.returncode == 0, result.stderr
-    # 推論ランタイムが起動時に出す機器検出のログと、CLI の書き込みエラーを区別する。
-    for line in result.stderr.splitlines():
-        assert b"[W:onnxruntime:" in line and b"GetPciBusId]" in line, line
+    assert (result.returncode, result.stderr) == (0, b"")
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")

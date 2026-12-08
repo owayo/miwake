@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,6 @@ from miwake_model_convert import (
     schema,
 )
 from miwake_model_convert.charset import read_charset
-from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.graph import (
     OP_FEATURES,
     Graph,
@@ -34,6 +33,7 @@ from miwake_model_convert.onnx_import import (
     probe,
     read_onnx,
 )
+from miwake_model_convert.options import Options
 
 #: 前処理の正規化 `p * (1 / 127.5) - 1` (float32)。
 NORMALIZE_SCALE = float(np.float32(1.0) / np.float32(127.5))
@@ -42,51 +42,6 @@ NORMALIZE_OFFSET = -1.0
 PAD_VALUE = -1.0
 #: 誤りの文で、変換したグラフを指す名前。
 _CONVERTED = "the converted graph"
-
-
-@dataclass
-class Options:
-    """変換のオプション。"""
-
-    #: 重みを保存する型 (f16 か f32)。
-    dtype: str = "f16"
-    min_width: int = 8
-    max_width: int = 2048
-    width_multiple: int = 8
-    #: 形の当てはめと定数の畳み込みのために ONNX Runtime を動かす幅。
-    probe_widths: list[int] = field(
-        default_factory=lambda: [8, 16, 24, 32, 48, 64, 104, 160, 320]
-    )
-    #: golden を記録する幅。
-    golden_widths: list[int] = field(default_factory=lambda: [8, 104, 320, 2048])
-    #: golden の入力の種 (順位の差が小さすぎるフレームがあれば次の種を試す)。
-    seed: int = 12345
-    seed_tries: int = 64
-    tolerance: Tolerance = field(default_factory=lambda: Tolerance(1e-4, 1e-3))
-    #: 上流の公開 ID (例: `huggingface:org/name`)。
-    repository: str | None = None
-    revision: str | None = None
-    #: 上流のリポジトリの中での重みと文字表の場所 (省略時はファイル名)。
-    model_path: str | None = None
-    charset_path: str | None = None
-    license: str = ""
-
-    def recorded(self) -> dict[str, Any]:
-        """provenance.converter.options に記録する値を返す。
-
-        Returns:
-            結果に効くオプション (ローカルのパスは含めない)。
-
-        """
-        return {
-            "dtype": self.dtype,
-            "probe_widths": self.probe_widths,
-            "golden_widths": self.golden_widths,
-            "seed": self.seed,
-            "tolerance": self.tolerance.to_json(),
-            "golden_reference": f"onnxruntime {ort.__version__} "
-            "CPUExecutionProvider, graph optimizations disabled, 1 thread",
-        }
 
 
 @dataclass

@@ -13,11 +13,9 @@ import sys
 from pathlib import Path
 
 from miwake_model_convert import mwk, schema
-from miwake_model_convert.convert import Options, convert
-from miwake_model_convert.detection import convert_detection
 from miwake_model_convert.errors import InputError, read_file, write_file
 from miwake_model_convert.golden import Tolerance
-from miwake_model_convert.verify import verify
+from miwake_model_convert.options import Options
 
 
 def _widths(text: str) -> list[int]:
@@ -135,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "convert":
+            from miwake_model_convert.convert import convert
+
             options = Options(
                 dtype=args.dtype,
                 min_width=args.min_width,
@@ -158,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0
         if args.command == "convert-detection":
+            from miwake_model_convert.detection import convert_detection
+
             result = convert_detection(
                 args.model,
                 dtype=args.dtype,
@@ -169,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0
         if args.command == "verify":
+            from miwake_model_convert.verify import verify
+
             ok = verify(args.file, args.onnx, args.charset)
             print("verified" if ok else "verification failed")
             return 0 if ok else 1
