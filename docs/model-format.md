@@ -374,7 +374,7 @@ The options of `convert`:
 6. Fuses a LayerNorm written as `ReduceMean`, `Sub`, `Pow` (2), `ReduceMean`, `Add` (epsilon), `Sqrt`, `Div`, `Mul` (scale), `Add` (bias) over the last axis into `layer_norm`.
 7. Maps the remaining operators (table below) and fits the shape of every value to dimensions.
 8. Checks the graph at every accepted width with the same rules as the reader, requires a softmax over the last axis that gives `[1, T, K]`, and builds the class table, which must have `K` entries.
-9. Records the golden outputs: for each golden width, ONNX Runtime runs an ONNX graph rebuilt from the converted graph and its stored weights (opset 17, `CPUExecutionProvider`, graph optimizations disabled, one thread). The original ONNX model runs on the same input, and every frame must keep its argmax.
+9. Records the golden outputs: for each golden width, ONNX Runtime runs an ONNX graph rebuilt from the converted graph and its stored weights (opset 20, `CPUExecutionProvider`, graph optimizations disabled, one thread). The original ONNX model runs on the same input, and every frame must keep its argmax.
 10. Writes the file, reads it back with the same checks as `verify`, and checks that the tensors are unchanged.
 
 The converter stops with an error rather than guess. The same model, charset and options give the same file, byte for byte; the file has no time stamps or local paths.
@@ -391,6 +391,24 @@ The converter stops with an error rather than guess. The same model, charset and
 | `Slice` | `slice` | Opset 10 or later, one axis, a positive step, bounds that are constants or come from shapes. The axis and the step are constants, or come from shapes and are the same at every width |
 | `Add`, `Mul`, `Sigmoid` | `add`, `mul`, `sigmoid` | |
 | `BatchNormalization`, `Relu` | fused | Only right after a `Conv` |
+| `Identity` | forwards its input | Includes chains and the model output |
+| `Conv` followed by `Add` | convolution bias | Bias-free convolution, single consumer, constant of shape `[1, C_out, 1, 1]` |
+| `Gelu` or its erf decomposition | `gelu` | Exact GELU. The decomposition divides by √2, takes erf, adds 1, multiplies by the original input and scales by 0.5. Each intermediate has one consumer |
+| `HardSigmoid` | `hard_sigmoid` | Finite alpha and beta |
+| `GlobalAveragePool` or `ReduceMean` | `global_avg_pool2d` | NCHW, both spatial axes, keep dimensions |
+
+### PP-OCRv6 recognizers
+
+For the official small and medium ONNX files, extract the character list from the matching revision of `inference.yml` using PyYAML. Preserve its order and pass the resulting UTF-8 file to `--charset`. The converter adds the CTC blank and trailing space.
+
+```python
+from pathlib import Path
+import yaml
+
+settings = yaml.safe_load(Path("inference.yml").read_text(encoding="utf-8"))
+chars = settings["PostProcess"]["character_dict"]
+Path("charset.txt").write_text("".join(f"{c}\n" for c in chars), encoding="utf-8", newline="\n")
+```
 
 ### Tests
 

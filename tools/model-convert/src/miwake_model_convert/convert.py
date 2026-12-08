@@ -231,6 +231,12 @@ def convert(
         f"{imported.layernorms} layer norms"
     )
     log(
+        f"  removed {imported.identities} Identity nodes; fused {imported.biases} channel biases "
+        f"and {imported.gelus} erf GELUs; imported "
+        f"{sum(n.op == 'hard_sigmoid' for n in graph.nodes)} HardSigmoids and "
+        f"{sum(n.op == 'global_avg_pool2d' for n in graph.nodes)} global average pools"
+    )
+    log(
         f"  {len(graph.nodes)} operators, {len(graph.tensors)} tensors "
         f"({options.dtype})"
     )
@@ -265,7 +271,9 @@ def convert(
 
     graph_part, payload = mwk.graph_meta(graph)
     meta: dict[str, Any] = {
-        "required_features": sorted(OP_FEATURES.intersection(n.op for n in graph.nodes)),
+        "required_features": sorted(
+            OP_FEATURES.intersection(n.op for n in graph.nodes)
+        ),
         "kind": "ocr.recognition.ctc",
         **graph_part,
         "recognition": {
