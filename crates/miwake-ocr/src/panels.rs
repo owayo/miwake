@@ -14,7 +14,7 @@ mod strokes;
 use miwake_core::{Image, Rect, Result};
 
 use crate::Direction;
-use crate::diagnostics::LineMethod;
+use crate::diagnostics::{LineMethod, LineOrigin, PanelRefinement};
 use crate::layout::{Candidate, Lines};
 use planes::BandPlanes;
 
@@ -32,20 +32,34 @@ pub(crate) fn refine(image: &Image, lines: &mut Lines) -> Result<()> {
     }
     let mut refined = Vec::new();
     let mut changed = false;
-    for c in std::mem::take(&mut lines.candidates) {
+    let mut origins = Vec::new();
+    for (parent, c) in std::mem::take(&mut lines.candidates)
+        .into_iter()
+        .enumerate()
+    {
         if merged(&c) {
             let labels = labels_in_band(image, c.rect)?;
             if !labels.is_empty() {
+                origins.extend(std::iter::repeat_n(
+                    LineOrigin::PanelLabel(parent),
+                    labels.len(),
+                ));
                 refined.extend(labels);
                 changed = true;
                 continue;
             }
         }
         refined.push(c);
+        origins.push(LineOrigin::Kept(parent));
     }
     if changed {
+        let final_lines = refined.iter().map(|c| c.rect).collect();
+        lines.layout.panel_refinement = Some(PanelRefinement {
+            method: lines.layout.method,
+            before: std::mem::replace(&mut lines.layout.lines, final_lines),
+            origins,
+        });
         lines.layout.method = LineMethod::ColorPanels;
-        lines.layout.lines = refined.iter().map(|c| c.rect).collect();
     }
     lines.candidates = refined;
     Ok(())
@@ -224,6 +238,11 @@ mod tests {
         let opts = Options::default();
         let prep = engine.prepare(&image, &opts).unwrap();
         assert_eq!(prep.layout.method, LineMethod::ColorPanels);
+        let panels = prep.layout.panel_refinement.as_ref().unwrap();
+        assert_eq!(panels.method, LineMethod::Projection);
+        assert_eq!(panels.before, [image.bounds()]);
+        assert_eq!(panels.origins, [LineOrigin::PanelLabel(0); 3]);
+        assert_eq!(prep.layout.trimmed, [false]);
         assert_eq!(
             prep.layout.lines,
             [
@@ -271,6 +290,7 @@ mod tests {
         let engine = tiny_engine();
         let prep = engine.prepare(&screen(false), &Options::default()).unwrap();
         assert_ne!(prep.layout.method, LineMethod::ColorPanels);
+        assert!(prep.layout.panel_refinement.is_none());
         assert_eq!(prep.lines.len(), 1);
     }
 }

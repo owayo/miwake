@@ -113,6 +113,28 @@ pub enum LineMethod {
     ColorPanels,
 }
 
+/// 色面による分割前の行を指す。番号は [`PanelRefinement::before`] の添字。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LineOrigin {
+    /// そのまま認識に渡した行。
+    Kept(usize),
+    /// この親の色面から取り出したラベル。
+    PanelLabel(usize),
+}
+
+/// 色面による分割直前と、認識に渡す行との対応。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PanelRefinement {
+    /// 親の行を得た方法。
+    pub method: LineMethod,
+    /// 左右の余白を切り詰めた後の、分割前の行。
+    pub before: Vec<Rect>,
+    /// 最終行 [`LayoutInfo::lines`] と同じ順の由来。
+    pub origins: Vec<LineOrigin>,
+}
+
 /// 行の検出の各段の矩形。どれも読む順。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -133,8 +155,10 @@ pub struct LayoutInfo {
     pub tiny_mark_frame: bool,
     /// 枠を残した後の行。
     pub after_tiny_mark: Vec<Rect>,
-    /// 行ごとに、左右の余白を切り詰めたか。
+    /// `after_tiny_mark[i]` の左右の余白を切り詰めたか。件数はその段の行数。
     pub trimmed: Vec<bool>,
+    /// 色面からラベルを取り出した場合の親子の記録。分け直しが無いときは `None`。
+    pub panel_refinement: Option<PanelRefinement>,
     /// 認識する行。
     pub lines: Vec<Rect>,
 }
