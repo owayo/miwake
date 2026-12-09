@@ -169,13 +169,24 @@ loaded models with `miwake::ocr::Engine::load_default()` and `engine.recognize(&
 OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equivalents,
 and full-width katakana. For example, `￥９，０００　ﾎﾟｲﾝﾄ` becomes `¥9,000 ポイント`.
 
+When the positions of the lines are known (a subtitle area, the labels of a UI, the output
+of another detector), read them without detecting lines. `miwake recognize page.png --regions
+regions.json` reads each listed region as one line, and `miwake recognize line.png --line`
+reads the whole image as one line (`--line=vertical` for a vertical line). The output has one
+line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions,
+&options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers
+`engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
+
 Build the OCR examples with `cargo build --release -p miwake-cli --examples`.
 `recognize_batch MODEL_DIR THREADS` reads a JSON array of image paths from standard input
 and returns an array of recognition results in the same order.
 `prepare_inputs PATHS.json OUTPUT_DIR` uses the default model (`MIWAKE_MODEL_DIR` can
 select its directory) and writes one little-endian float32 tensor per line. The new
-directory contains a manifest with each tensor's filename, NCHW shape and bounding box
-as `[left, top, right, bottom]`, with exclusive right and bottom coordinates.
+directory contains a manifest with each tensor's filename, NCHW shape, direction, content
+width and bounding box as `[left, top, right, bottom]`, with exclusive right and bottom
+coordinates. An entry of `PATHS.json` is an image path, whose lines are detected, or
+`{"image": PATH, "regions": [...]}` with regions in the form of `recognize --regions`,
+which writes the inputs of those regions.
 
 ## Cargo features
 
