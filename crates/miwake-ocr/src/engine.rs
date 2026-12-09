@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use miwake_core::{Error, Execution, Image, Rect, Result, parallel};
 use miwake_nn::{ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor};
@@ -19,15 +19,89 @@ use crate::gray::to_gray;
 use crate::input::line_input;
 use crate::kana;
 use crate::layout::{self, Candidate, Lines};
-use crate::model_path::DEFAULT_MODEL_FILE;
+use crate::model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, DefaultSet};
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
 use crate::plane::Plane;
-use crate::result::{Direction, OcrResult, TextLine};
+use crate::result::{Detection, Direction, OcrResult, TextLine};
 use crate::spacing;
 
 /// 同時に認識する行の数の上限。行ごとのモデルの出力 (最大で数十 MB) を抱える数を抑える。
 const LINES_IN_FLIGHT: usize = 4;
+
+/// 行の検出に使うモデルの選び方。
+///
+/// ページの行を見つける方法は 2 つある。学習した検出 (DB の検出モデル) と、古典的な検出 (射影と
+/// 連結成分)。学習した検出を選んでも、小さい画像 (短い辺が 64 px 以下、または長い辺が 96 px 以下)
+/// は古典的な検出で読む。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetectorChoice {
+    /// モデルのディレクトリの既定の組 ([`DEFAULT_SET_FILE`](crate::DEFAULT_SET_FILE)) に従う。
+    /// 組の設定が無いディレクトリと、認識モデルを 1 つ指定して開くとき ([`Engine::open_with`]) は、
+    /// 古典的な検出。
+    #[default]
+    Default,
+    /// 古典的な検出。検出モデルは読み込まない。
+    Classic,
+    /// モデルのディレクトリ ([`Engine::open_with`] では、認識モデルと同じディレクトリ) に置かれた
+    /// 検出モデル ([`DEFAULT_DETECTOR_FILE`](crate::DEFAULT_DETECTOR_FILE))。組の設定が無くても使う。
+    Installed,
+    /// 指定のファイル。
+    File(PathBuf),
+}
+
+/// エンジンを開くときの設定。
+///
+/// ```
+/// use miwake_ocr::{DetectorChoice, EngineOptions};
+///
+/// // 古典的な検出で読む
+/// let classic = EngineOptions::new().detector(DetectorChoice::Classic);
+/// // 既定の検出の入力を 1.5 倍にする
+/// let larger = EngineOptions::new().detector_scale(1.5);
+/// assert_eq!(larger.detector, DetectorChoice::Default);
+/// # let _ = classic;
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct EngineOptions {
+    /// 行の検出に使うモデル。既定は [`DetectorChoice::Default`]。
+    pub detector: DetectorChoice,
+    /// 検出の入力の倍率 (正の有限の数)。`None` なら、既定の組の検出にはその組の倍率、明示した
+    /// 検出モデルには 1。検出モデルを使わない組み合わせで指定すると [`Error::InvalidArgument`]。
+    pub detector_scale: Option<f64>,
+}
+
+impl EngineOptions {
+    /// 既定の設定。
+    pub fn new() -> EngineOptions {
+        EngineOptions::default()
+    }
+
+    /// 行の検出に使うモデルを選ぶ。
+    pub fn detector(mut self, choice: DetectorChoice) -> EngineOptions {
+        self.detector = choice;
+        self
+    }
+
+    /// 検出の入力の倍率を指定する。
+    pub fn detector_scale(mut self, scale: f64) -> EngineOptions {
+        self.detector_scale = Some(scale);
+        self
+    }
+
+    /// 検出モデルを使わないのに倍率を指定していれば誤り。
+    fn check_scale(&self, with_detector: bool) -> Result<()> {
+        if with_detector || self.detector_scale.is_none() {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "detector_scale needs a detector (classic line detection is selected)",
+            ))
+        }
+    }
+}
 
 /// 文字認識のエンジン。モデル、クラスの表、補正の辞書を持つ。
 ///
@@ -39,7 +113,7 @@ const LINES_IN_FLIGHT: usize = 4;
 ///
 /// # fn main() -> miwake_core::Result<()> {
 /// # let image: miwake_core::Image = unimplemented!();
-/// let engine = Engine::open("miwake-ocr-ja.mwk")?;
+/// let engine = Engine::load_default()?;
 /// let result = engine.recognize(&image, &Options::default())?;
 /// println!("{}", result.full_text());
 /// # Ok(())
@@ -51,26 +125,105 @@ pub struct Engine {
     classes: Classes,
     dictionary: Option<Dictionary>,
     detector: Option<crate::detector::Detector>,
+    /// 認識モデルを読んだファイル。
+    model_path: Option<PathBuf>,
 }
 
 impl Engine {
-    /// 文字認識のモデル (`.mwk`) を読み込む。
+    /// 文字認識のモデル (`.mwk`) を 1 つ読み込む。行の検出は古典的な検出。
+    ///
+    /// 検出モデルは [`Engine::open_with`] か [`Engine::with_detector`] で付ける。モデルのディレクトリの
+    /// 既定の組を使うなら [`Engine::open_dir`]。
     pub fn open(path: impl AsRef<Path>) -> Result<Engine> {
         let path = path.as_ref();
-        Model::open(path)
+        let mut engine = Model::open(path)
             .and_then(Engine::new)
-            .map_err(|e| e.with_context(path.display().to_string()))
+            .map_err(|e| e.with_context(path.display().to_string()))?;
+        engine.model_path = Some(path.to_owned());
+        Ok(engine)
     }
 
-    /// 指定したディレクトリから、インストーラで選択したモデルか従来の認識モデルを読む。
+    /// 文字認識のモデルを 1 つ読み込み、`options` の検出モデルを付ける。
+    ///
+    /// 既定の組は読まない。[`DetectorChoice::Default`] は古典的な検出、
+    /// [`DetectorChoice::Installed`] は認識モデルと同じディレクトリの検出モデル。
+    pub fn open_with(path: impl AsRef<Path>, options: &EngineOptions) -> Result<Engine> {
+        let path = path.as_ref();
+        let detector = match &options.detector {
+            DetectorChoice::Default | DetectorChoice::Classic => None,
+            DetectorChoice::Installed => Some(
+                path.parent()
+                    .unwrap_or(Path::new(""))
+                    .join(DEFAULT_DETECTOR_FILE),
+            ),
+            DetectorChoice::File(file) => Some(file.clone()),
+        };
+        options.check_scale(detector.is_some())?;
+        let engine = Engine::open(path)?;
+        match detector {
+            Some(file) => engine.with_detector(file, options.detector_scale.unwrap_or(1.0)),
+            None => Ok(engine),
+        }
+    }
+
+    /// 指定したディレクトリの既定の組を読む。
+    ///
+    /// ディレクトリに組の設定 ([`DEFAULT_SET_FILE`](crate::DEFAULT_SET_FILE)) があれば、その認識
+    /// モデル・検出モデル・検出の倍率で開く。設定が無ければ、インストーラが選択した認識モデルか
+    /// 従来の認識モデルを、古典的な検出で開く (検出モデルのファイルがあっても使わない)。
+    ///
+    /// 設定が読めない、設定の指すモデルが無い・壊れているときはエラー (ほかの組には切り替えない)。
     pub fn open_dir(directory: impl AsRef<Path>) -> Result<Engine> {
-        Engine::open(crate::model_path::installed_model(directory.as_ref())?)
+        Engine::open_dir_with(directory, &EngineOptions::default())
     }
 
-    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定のモデルを読む。
+    /// 指定したディレクトリから、`options` の選び方で開く。
+    ///
+    /// 認識モデルは [`Engine::open_dir`] と同じ (組があれば組のもの)。検出モデルは `options` で選ぶ。
+    /// 組の検出を使わない選び方 ([`DetectorChoice::Classic`] など) では、組の検出モデルは読み込まない。
+    pub fn open_dir_with(directory: impl AsRef<Path>, options: &EngineOptions) -> Result<Engine> {
+        let directory = directory.as_ref();
+        let set = DefaultSet::read(directory)?;
+        // 組が選んだモデルの誤りには、設定の場所も添える
+        let named_by_set =
+            |e: Error| e.with_context(directory.join(DEFAULT_SET_FILE).display().to_string());
+        let scale = |default: f64| options.detector_scale.unwrap_or(default);
+        // 検出モデル、倍率、組が選んだものかどうか
+        let detector = match (
+            &options.detector,
+            set.as_ref().and_then(|s| s.detector.as_ref()),
+        ) {
+            (DetectorChoice::Default, Some((file, factor))) => {
+                Some((directory.join(file), scale(*factor), true))
+            }
+            (DetectorChoice::Default, None) | (DetectorChoice::Classic, _) => None,
+            (DetectorChoice::Installed, _) => {
+                Some((directory.join(DEFAULT_DETECTOR_FILE), scale(1.0), false))
+            }
+            (DetectorChoice::File(file), _) => Some((file.clone(), scale(1.0), false)),
+        };
+        options.check_scale(detector.is_some())?;
+        let engine = match &set {
+            Some(set) => Engine::open(directory.join(&set.recognition)).map_err(named_by_set)?,
+            None => Engine::open(crate::model_path::installed_model(directory)?)?,
+        };
+        match detector {
+            Some((file, factor, true)) => engine.with_detector(file, factor).map_err(named_by_set),
+            Some((file, factor, false)) => engine.with_detector(file, factor),
+            None => Ok(engine),
+        }
+    }
+
+    /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定の組を読む
+    /// ([`Engine::open_dir`] と同じ決まり)。
     pub fn load_default() -> Result<Engine> {
-        let path = crate::model_path::default_model_path()?;
-        Engine::open(path).map_err(|e| {
+        Engine::load_default_with(&EngineOptions::default())
+    }
+
+    /// 既定のディレクトリから、`options` の選び方で開く ([`Engine::open_dir_with`] と同じ決まり)。
+    pub fn load_default_with(options: &EngineOptions) -> Result<Engine> {
+        let directory = crate::model_path::default_model_dir()?;
+        Engine::open_dir_with(directory, options).map_err(|e| {
             e.with_context(format!(
                 "default OCR model (set MIWAKE_MODEL_DIR to the directory containing {DEFAULT_MODEL_FILE})"
             ))
@@ -119,13 +272,32 @@ impl Engine {
             classes,
             dictionary: None,
             detector: None,
+            model_path: None,
         })
     }
 
-    /// ページに使う行検出モデルと入力倍率を指定する。
+    /// ページに使う行検出モデルと入力倍率を指定する。すでに付いている検出モデルは置き換える。
     pub fn with_detector(mut self, path: impl AsRef<Path>, scale: f64) -> Result<Self> {
         self.detector = Some(crate::detector::Detector::open(path.as_ref(), scale)?);
         Ok(self)
+    }
+
+    /// 認識モデルを読んだファイル。読み込んだモデルから作ったエンジン ([`Engine::new`]) では `None`。
+    pub fn model_path(&self) -> Option<&Path> {
+        self.model_path.as_deref()
+    }
+
+    /// 検出モデルのファイルと、検出の入力の倍率。古典的な検出で読むエンジンでは `None`。
+    ///
+    /// 倍率は指定した値 (既定の組の値か、明示した値)。画像ごとに、検出モデルの入力の上限に収まる
+    /// ように小さくなることがある。
+    pub fn detector(&self) -> Option<(&Path, f64)> {
+        self.detector.as_ref().map(|d| (d.path(), d.scale()))
+    }
+
+    /// 検出モデル。
+    pub fn detector_model(&self) -> Option<&Model> {
+        self.detector.as_ref().map(crate::detector::Detector::model)
     }
 
     /// 補正の辞書を付ける。認識した行の文字列を辞書で置き換える。
@@ -195,6 +367,7 @@ impl Engine {
         Ok(OcrResult {
             width: page.width,
             height: page.height,
+            detection: page.method,
             lines,
         })
     }
@@ -435,6 +608,8 @@ struct Page {
     inversion: Inversion,
     binarization: Binarization,
     binary: Plane,
+    /// 行の検出に使った方式。
+    method: Detection,
     detection: Option<crate::diagnostics::DetectionInfo>,
     lines: Lines,
 }
@@ -449,13 +624,14 @@ fn analyze(
     let mut gray = to_gray(image);
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
-    let (mut lines, detection) =
+    let (mut lines, method, detection) =
         if let Some(db) = detector.filter(|_| crate::detector::is_page(image)) {
-            db.detect(image, &binary, options, record)?
+            let (lines, detection) = db.detect(image, &binary, options, record)?;
+            (lines, Detection::Learned { scale: db.scale() }, detection)
         } else {
             let mut lines = layout::detect_lines(&binary, options.ruby_separation)?;
             crate::panels::refine(image, &mut lines)?;
-            (lines, None)
+            (lines, Detection::Classic, None)
         };
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
     lines
@@ -484,6 +660,7 @@ fn analyze(
         inversion,
         binarization,
         binary,
+        method,
         detection,
         lines,
     })

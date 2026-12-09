@@ -21,6 +21,15 @@
 //! # }
 //! ```
 //!
+//! # 行の検出
+//!
+//! ページの行は、学習した検出 (DB の検出モデル) か、古典的な検出 (射影と連結成分) で見つける。
+//! [`Engine::open_dir`] と [`Engine::load_default`] は、モデルのディレクトリの既定の組
+//! ([`DEFAULT_SET_FILE`]: 認識モデル・検出モデル・検出の倍率) に従う。組の設定が無いディレクトリと、
+//! 認識モデルを 1 つ指定する [`Engine::open`] は、古典的な検出で読む。選び方は [`EngineOptions`] で
+//! 変えられる。検出モデルを付けたエンジンでも、短い辺が 64 px 以下、または長い辺が 96 px 以下の
+//! 画像は古典的な検出で読む。画像ごとに使った方式は [`OcrResult::detection`] に入る。
+//!
 //! # 互換
 //!
 //! アルファのある入力は白い背景に合成して読む。
@@ -77,10 +86,12 @@ mod vertical_marks;
 mod width;
 
 pub use dictionary::Dictionary;
-pub use engine::Engine;
-pub use model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, default_model_dir};
+pub use engine::{DetectorChoice, Engine, EngineOptions};
+pub use model_path::{
+    DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, default_model_dir,
+};
 pub use options::{Charset, Mode, Options};
-pub use result::{Direction, OcrResult, TextLine};
+pub use result::{Detection, Direction, OcrResult, TextLine};
 
 #[cfg(test)]
 mod testutil;

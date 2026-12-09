@@ -1,0 +1,6 @@
+# The default OCR set of this release. The model installers place this file in the model
+# directory as miwake-ocr-default.txt, next to the files it names.
+format = 1
+recognition = miwake-ocr-ja-current.mwk
+detector = miwake-det-db-small.mwk
+detector-scale = 1

@@ -14,10 +14,11 @@ miwake-nn.workspace = true
 miwake-ops.workspace = true
 unicode-normalization.workspace = true
 
-# 試験のモデルの meta を書き換えるのに使う
+# 試験のモデルの meta を書き換えるのと、モデルのディレクトリを作るのに使う
 [dev-dependencies]
 crc32fast.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
