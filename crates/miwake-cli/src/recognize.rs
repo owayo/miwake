@@ -7,7 +7,10 @@ use std::process::ExitCode;
 
 use crate::ocr_json;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use miwake::ocr::{Charset, DEFAULT_MODEL_FILE, Engine, Mode, Options};
+use miwake::ocr::{
+    Charset, DEFAULT_DETECTOR_FILE, DEFAULT_SET_FILE, DetectorChoice, Engine, EngineOptions, Mode,
+    Options,
+};
 
 use crate::report::Failure;
 use crate::{input, report};
@@ -28,15 +31,34 @@ pub(crate) fn command() -> Command {
                 .value_name("DIR")
                 .value_parser(value_parser!(PathBuf))
                 .help(format!(
-                    "Directory containing the selected OCR model or {DEFAULT_MODEL_FILE} (default: MIWAKE_MODEL_DIR or the user data directory)"
+                    "Directory of the OCR models and their default set, {DEFAULT_SET_FILE} (default: MIWAKE_MODEL_DIR or the user data directory)"
                 )),
         )
-        .arg(Arg::new("detector").long("detector").value_name("FILE")
-            .num_args(0..=1).require_equals(true).value_parser(value_parser!(PathBuf))
-            .help("Use the installed DB line detector, or --detector=FILE"))
-        .arg(Arg::new("detector-scale").long("detector-scale").value_name("FACTOR")
-            .value_parser(value_parser!(f64)).requires("detector")
-            .help("Scale the detector input (default 1, capped by model dimensions)"))
+        .arg(
+            Arg::new("detector")
+                .long("detector")
+                .value_name("FILE")
+                .num_args(0..=1)
+                .require_equals(true)
+                .value_parser(value_parser!(PathBuf))
+                .help(format!(
+                    "Detect lines with {DEFAULT_DETECTOR_FILE} of the model directory, or with --detector=FILE (default: the detector of the default set)"
+                )),
+        )
+        .arg(
+            Arg::new("no-detector")
+                .long("no-detector")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["detector", "detector-scale"])
+                .help("Detect lines by projection and connected components, without a detector model"),
+        )
+        .arg(
+            Arg::new("detector-scale")
+                .long("detector-scale")
+                .value_name("FACTOR")
+                .value_parser(value_parser!(f64))
+                .help("Scale the detector input (default: the scale of the default set, or 1; capped by model dimensions)"),
+        )
         .arg(
             Arg::new("format")
                 .long("format")
@@ -106,31 +128,28 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
         }
     }
     let image = input::image(args.get_one::<PathBuf>("image").expect("required"))?;
-    let engine = match args.get_one::<PathBuf>("model-dir") {
-        Some(dir) => Engine::open_dir(dir)?,
-        None => Engine::load_default()?,
-    };
-    let engine = if args.contains_id("detector") {
-        let path = match args.get_one::<PathBuf>("detector") {
-            Some(path) => path.clone(),
-            None => match args.get_one::<PathBuf>("model-dir") {
-                Some(dir) => dir.clone(),
-                None => miwake::ocr::default_model_dir()?,
-            }
-            .join(miwake::ocr::DEFAULT_DETECTOR_FILE),
-        };
-        engine.with_detector(
-            path,
-            args.get_one::<f64>("detector-scale")
-                .copied()
-                .unwrap_or(1.0),
-        )?
+    // 検出の選び方。無指定は、モデルのディレクトリの既定の組に従う
+    let detector = if args.get_flag("no-detector") {
+        DetectorChoice::Classic
+    } else if args.contains_id("detector") {
+        match args.get_one::<PathBuf>("detector") {
+            Some(file) => DetectorChoice::File(file.clone()),
+            None => DetectorChoice::Installed,
+        }
     } else {
-        engine
+        DetectorChoice::Default
+    };
+    let mut selection = EngineOptions::new().detector(detector);
+    if let Some(&scale) = args.get_one::<f64>("detector-scale") {
+        selection = selection.detector_scale(scale);
+    }
+    let engine = match args.get_one::<PathBuf>("model-dir") {
+        Some(dir) => Engine::open_dir_with(dir, &selection)?,
+        None => Engine::load_default_with(&selection)?,
     };
     let page = engine.recognize(&image, &opts)?;
     if json_output {
-        report::print_json(&ocr_json::document(&page))?;
+        report::print_json(&ocr_json::document(&engine, &page))?;
     } else if !page.lines.is_empty() {
         report::print(&format!("{}\n", page.full_text()))?;
     }

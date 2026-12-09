@@ -701,13 +701,56 @@ fn info_section(out: &mut String, lang: Lang) {
 fn recognize_section(out: &mut String, lang: Lang) {
     let t = |en, ja| lang.text(en, ja);
     writeln!(out, "## recognize\n").unwrap();
-    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE]] [--detector-scale FACTOR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
+    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
     writeln!(out, "{}\n", t(
-        "Read a file or standard input (`-`). Use `--detector` to load `miwake-det-db-small.mwk` from the model directory or `--detector=FILE` for another path. `--detector-scale` defaults to 1. The installed recognition model is `miwake-ocr-ja-current.mwk`, with `miwake-ocr-ja.mwk` as the fallback. It defaults to `MIWAKE_MODEL_DIR` or the platform's user data directory under `miwake/models`. Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width, height and ordered lines with text, bounding box, direction, confidence and ruby boxes. A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. With `--detector`, the rule applies to furigana that the detector reports as a box of its own. Furigana that it merges into the box of the body line (8 px furigana on 16 px text, for example) stays in that line. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.",
-        "画像ファイルまたは標準入力 (`-`) の文字を読む。`--detector` でモデル用ディレクトリの `miwake-det-db-small.mwk` を使う。別のファイルは `--detector=FILE`、倍率は `--detector-scale` で指定する (既定は1)。認識モデルは `miwake-ocr-ja-current.mwk` を優先し、未配置なら `miwake-ocr-ja.mwk` を使う。省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` を使う。テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さと読み順の行を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。`--detector` では、検出がルビに独立した枠を出したときに、この決まりを当てる。本文と同じ枠にまとまったルビ (16 px の本文に付いた 8 px のルビなど) は、その行に残る。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。"
+        "Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja-current.mwk`, with `miwake-ocr-ja.mwk` as the fallback, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.",
+        "画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは `--model-dir`、省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` から読む。ディレクトリに既定の組 (`miwake-ocr-default.txt`。モデルのインストーラが書く) があれば、その認識モデル・行の検出モデル・検出の倍率を使う。組が無ければ、認識モデルは `miwake-ocr-ja-current.mwk` を優先し、未配置なら `miwake-ocr-ja.mwk` を使い、行は射影と連結成分で検出する (検出モデルのファイルがあっても使わない)。読めない設定と、設定が指すモデルが無い・壊れているときはエラーにする。"
+    )).unwrap();
+    writeln!(
+        out,
+        "{}",
+        t("| Option | Line detection |", "| オプション | 行の検出 |")
+    )
+    .unwrap();
+    writeln!(out, "|---|---|").unwrap();
+    for (option, en, ja) in [
+        (
+            t("(none)", "(指定なし)"),
+            "The detector of the default set. Projection and connected components without a set.",
+            "既定の組の検出モデル。組が無ければ射影と連結成分。",
+        ),
+        (
+            "`--detector`",
+            "`miwake-det-db-small.mwk` of the model directory, also without a set.",
+            "モデルのディレクトリの `miwake-det-db-small.mwk`。組が無くても使う。",
+        ),
+        (
+            "`--detector=FILE`",
+            "That detector model.",
+            "指定の検出モデル。",
+        ),
+        (
+            "`--no-detector`",
+            "Projection and connected components. No detector model is loaded.",
+            "射影と連結成分。検出モデルは読み込まない。",
+        ),
+    ] {
+        writeln!(out, "| {option} | {} |", t(en, ja)).unwrap();
+    }
+    writeln!(out).unwrap();
+    writeln!(out, "{}\n", t(
+        "`--detector-scale FACTOR` scales the input of the detector (default: the scale of the set, or 1 with `--detector`). It is an error when no detector model is used. `--no-detector` cannot be combined with `--detector` or `--detector-scale`. Images whose short side is 64 px or less, or whose long side is 96 px or less, are read with projection and connected components whatever the options.",
+        "`--detector-scale FACTOR` は検出モデルの入力の倍率 (既定は組の倍率、`--detector` では 1)。検出モデルを使わない指定に付けるとエラーになる。`--no-detector` は `--detector`・`--detector-scale` と同時には書けない。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、どの指定でも射影と連結成分で検出する。"
+    )).unwrap();
+    writeln!(out, "{}\n", t(
+        "Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width and height, `detection` and the ordered `lines` with text, bounding box, direction, confidence and ruby boxes. `detection.method` is the method used for this image, `learned` or `classic`. `detection.scale` is the requested detector scale, present with `learned`. `models.recognition` and `models.detector` name the loaded model files (`path`) and the weights they were converted from (`source.path` and `source.sha256`). `models.detector` is `null` when no detector model is loaded. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.",
+        "テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。"
+    )).unwrap();
+    writeln!(out, "{}\n", t(
+        "A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. With the learned detector, the rule applies to furigana that the detector reports as a box of its own. Furigana that it merges into the box of the body line (8 px furigana on 16 px text, for example) stays in that line.",
+        "親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。学習済みの検出では、検出がルビに独立した枠を出したときに、この決まりを当てる。本文と同じ枠にまとまったルビ (16 px の本文に付いた 8 px のルビなど) は、その行に残る。"
     )).unwrap();
 }
-
 /// エラーの節。
 fn errors_section(out: &mut String, lang: Lang) {
     let t = |en, ja| lang.text(en, ja);
