@@ -9,6 +9,9 @@
 //! 行が 2 つ以上あるページには当てない。行の上下の位置はページのどこに書いたかで決まり、字の大きさを
 //! 表さない (ページの下半分にある 1 文字の行が、どれも小書きになってしまう)。
 //!
+//! 呼ぶ側が領域を渡して読むとき ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) にも
+//! 当てない。領域の位置は呼ぶ側が決めたもので、字の枠ではない。
+//!
 //! 2 文字以上の行にも当てない。行には複数の字があり、1 字ごとの位置は分からない (隣の字と比べられる
 //! ので、モデルはそこを正しく読む)。
 
@@ -22,8 +25,9 @@ pub(crate) const SMALL_KANA_CENTER: f32 = 0.525;
 pub(crate) struct Page {
     /// ページの高さ。
     pub height: u32,
-    /// ページの行の数。
-    pub lines: usize,
+    /// 行の検出が見つけた行の数。呼ぶ側が領域を渡したページは `None` (領域の位置は字の大きさを
+    /// 表さないので、小書きには直さない)。
+    pub lines: Option<usize>,
 }
 
 /// 仮名の小書きの形。対応が無ければ `None`。
@@ -70,7 +74,7 @@ pub(crate) fn line_center(text: &str, bbox: &Rect, page_height: u32) -> Option<f
 /// 行が 1 つだけのページの、1 文字の行の仮名を、行が下寄りなら小書きにした文字列。直さないときは
 /// `None`。
 pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
-    if page.lines != 1 {
+    if page.lines != Some(1) {
         return None;
     }
     let center = line_center(text, bbox, page.height)?;
@@ -84,7 +88,10 @@ mod tests {
 
     /// 行が 1 つだけの、高さ `height` のページ。
     fn frame(height: u32) -> Page {
-        Page { height, lines: 1 }
+        Page {
+            height,
+            lines: Some(1),
+        }
     }
 
     #[test]
@@ -125,10 +132,19 @@ mod tests {
     fn a_page_with_other_lines_keeps_the_large_kana() {
         // 同じ位置の同じ字でも、ページにほかの行があれば、位置は字の大きさを表さない
         let low = Rect::new(0, 60, 20, 20);
-        for lines in [0, 2, 3, 40] {
+        // 呼ぶ側が領域を渡したページ (`None`) も、位置では決めない
+        for lines in [Some(0), Some(2), Some(3), Some(40), None] {
             let page = Page { height: 100, lines };
-            assert_eq!(correct_small_kana("つ", &low, page), None, "{lines} lines");
-            assert_eq!(correct_small_kana("ヨ", &low, page), None, "{lines} lines");
+            assert_eq!(
+                correct_small_kana("つ", &low, page),
+                None,
+                "{lines:?} lines"
+            );
+            assert_eq!(
+                correct_small_kana("ヨ", &low, page),
+                None,
+                "{lines:?} lines"
+            );
         }
         // 行の中心は、ページの行の数に関係なく決まる
         assert_eq!(line_center("つ", &low, 100), Some(0.7));

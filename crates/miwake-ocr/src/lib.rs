@@ -30,6 +30,33 @@
 //! 変えられる。検出モデルを付けたエンジンでも、短い辺が 64 px 以下、または長い辺が 96 px 以下の
 //! 画像は古典的な検出で読む。画像ごとに使った方式は [`OcrResult::detection`] に入る。
 //!
+//! # 領域を渡して読む
+//!
+//! 行の位置を呼ぶ側が知っているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、
+//! [`Engine::recognize_lines`] に領域 ([`LineRegion`]: 矩形と書字方向) を渡す。行の検出をせずに、
+//! 1 つの領域を 1 行として読む。結果の行は領域と同じ順に 1 つずつで、何も読めなかった領域の行は
+//! 文字列が空になる。[`Engine::recognize_line`] は、画像の全体を 1 行として読む。
+//!
+//! 行の入力の作り方と読み方は、ページを読むときと同じ。矩形はそのまま切り出し、ルビは分けず、
+//! 小書きの仮名の補正はしない。
+//!
+//! ```no_run
+//! use miwake_core::Rect;
+//! use miwake_ocr::{Direction, Engine, LineRegion, Options};
+//!
+//! # fn main() -> miwake_core::Result<()> {
+//! # let image: miwake_core::Image = unimplemented!();
+//! let engine = Engine::load_default()?;
+//! let regions = [
+//!     LineRegion::new(Rect::new(40, 600, 1200, 48)),
+//!     LineRegion::new(Rect::new(1180, 80, 40, 400)).direction(Direction::Vertical),
+//! ];
+//! let result = engine.recognize_lines(&image, &regions, &Options::default())?;
+//! assert_eq!(result.lines.len(), regions.len());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # 互換
 //!
 //! アルファのある入力は白い背景に合成して読む。
@@ -59,7 +86,8 @@
 //! # 診断
 //!
 //! [`Engine::prepare`] と [`Engine::trace_line`] は、前処理・レイアウト・行の入力・復号の途中の値を
-//! [`diagnostics`] の型で返す。学習の入力の取り出しと、認識の調査に使う。
+//! [`diagnostics`] の型で返す。学習の入力の取り出しと、認識の調査に使う。渡した領域の入力は
+//! [`Engine::prepare_lines`] で取り出す (同じ領域をほかの推論の実装に読ませて、比べられる)。
 
 #![warn(missing_docs)]
 
@@ -91,7 +119,7 @@ pub use model_path::{
     DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, default_model_dir,
 };
 pub use options::{Charset, Mode, Options};
-pub use result::{Detection, Direction, OcrResult, TextLine};
+pub use result::{Detection, Direction, LineRegion, OcrResult, TextLine};
 
 #[cfg(test)]
 mod testutil;

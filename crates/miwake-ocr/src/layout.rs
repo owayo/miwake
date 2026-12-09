@@ -17,7 +17,7 @@ use crate::plane::Plane;
 use crate::profile::{
     column_counts, extent, fold, glyph_pitches, has_multiple_text_rows, runs, upper_median,
 };
-use crate::result::Direction;
+use crate::result::{Direction, LineRegion};
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
 const VERTICAL_ASPECT: f32 = 1.5;
@@ -388,8 +388,9 @@ fn has_annotated_columns(binary: &Plane) -> bool {
     bodies >= 2
 }
 
-/// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
-pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
+/// 行ごと・列ごとの前景の数と、その鋭さから見た向き。採った向き (`used`) は、射影から見た向きの
+/// ままにしてある。
+fn projections(binary: &Plane) -> (Vec<f64>, Vec<f64>, OrientationInfo) {
     let (h, w) = (binary.height, binary.width);
     let rows: Vec<f64> = (0..h)
         .map(|y| binary.row(y).iter().filter(|&&v| v == 0).count() as f64)
@@ -412,8 +413,21 @@ pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     } else {
         Orientation::Mixed
     };
-    let looks_vertical = looks_vertical(w as u32, h as u32);
-    let used = if (looks_vertical
+    let info = OrientationInfo {
+        row_sharpness,
+        column_sharpness,
+        detected,
+        looks_vertical: looks_vertical(w as u32, h as u32),
+        used: detected,
+    };
+    (rows, columns, info)
+}
+
+/// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
+pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
+    let (rows, columns, mut info) = projections(binary);
+    let detected = info.detected;
+    info.used = if (info.looks_vertical
         && (detected == Orientation::Vertical
             || has_single_glyph_column(binary, ink, &rows, &columns)
             || (detected == Orientation::Mixed && has_annotated_columns(binary))))
@@ -425,12 +439,59 @@ pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     } else {
         detected
     };
-    OrientationInfo {
-        row_sharpness,
-        column_sharpness,
-        detected,
-        looks_vertical,
-        used,
+    info
+}
+
+/// 行の向きが射影の外で決まるページ (学習した検出、渡した領域) の、書字方向の記録。
+///
+/// 射影の値は診断のために測る。採った向きは行の向きから決める。全部が横書きなら横書き、全部が
+/// 縦書きなら縦書き、混じるか行が無ければ [`Orientation::Mixed`]。
+pub(crate) fn orientation_of(
+    binary: &Plane,
+    directions: impl IntoIterator<Item = Direction>,
+) -> OrientationInfo {
+    let (_, _, mut info) = projections(binary);
+    let (mut horizontal, mut vertical) = (false, false);
+    for direction in directions {
+        match direction {
+            Direction::Horizontal => horizontal = true,
+            Direction::Vertical => vertical = true,
+        }
+    }
+    info.used = match (horizontal, vertical) {
+        (true, false) => Orientation::Horizontal,
+        (false, true) => Orientation::Vertical,
+        _ => Orientation::Mixed,
+    };
+    info
+}
+
+/// 呼ぶ側が渡した領域を、検出せずに、そのまま認識する行にする。順は渡した順で、ルビは分けない。
+pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
+    Lines {
+        orientation: orientation_of(binary, regions.iter().map(|region| region.direction)),
+        layout: LayoutInfo {
+            method: LineMethod::Given,
+            detected: Vec::new(),
+            ruby: None,
+            after_ruby: Vec::new(),
+            merged_strokes: false,
+            after_merge: Vec::new(),
+            tiny_mark_frame: false,
+            after_tiny_mark: Vec::new(),
+            trimmed: Vec::new(),
+            panel_refinement: None,
+            lines: regions.iter().map(|region| region.rect).collect(),
+        },
+        candidates: regions
+            .iter()
+            .map(|region| Candidate {
+                rect: region.rect,
+                direction: region.direction,
+                ruby: Vec::new(),
+                normalized: None,
+            })
+            .collect(),
     }
 }
 

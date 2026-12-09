@@ -11,8 +11,8 @@ use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
-    Binarization, DecodeTrace, Decoded, Inversion, LineTrace, Preparation, PreparedLine, SmallKana,
-    Spaces, Vote,
+    Binarization, DecodeTrace, Decoded, Inversion, LineMethod, LineTrace, Preparation,
+    PreparedLine, SmallKana, Spaces, Vote,
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
@@ -23,7 +23,7 @@ use crate::model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_F
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
 use crate::plane::Plane;
-use crate::result::{Detection, Direction, OcrResult, TextLine};
+use crate::result::{Detection, Direction, LineRegion, OcrResult, TextLine};
 use crate::spacing;
 
 /// 同時に認識する行の数の上限。行ごとのモデルの出力 (最大で数十 MB) を抱える数を抑える。
@@ -329,16 +329,68 @@ impl Engine {
     /// モデルの実行の中、結果を返す前に確かめ、[`Error::Cancelled`] か [`Error::TimeLimit`] を返す
     /// (途中までの結果は返さない)。
     pub fn recognize(&self, image: &Image, options: &Options) -> Result<OcrResult> {
+        self.read(image, LineSource::Detect(self.detector.as_ref()), options)
+    }
+
+    /// 渡した領域を、行の検出をせずに読む。1 つの領域を 1 行として読む。
+    ///
+    /// 行の位置を呼ぶ側が知っているとき (字幕の領域、UI のラベル、ほかの検出の結果) に使う。結果の
+    /// `lines[i]` は `regions[i]` を読んだもので、矩形と書字方向は渡したまま。何も読めなかった領域の
+    /// 行は文字列が空になる。領域は重なっていてもよい。`regions` が空なら行も空。
+    ///
+    /// 行の入力の作り方 (グレー、暗い背景の反転、切り出し、縮尺、読み方ごとの入力)、推論、復号、
+    /// 空白の復元、辞書、文字の幅は [`Engine::recognize`] と同じで、設定も同じに効く。その行の矩形と
+    /// 書字方向を渡せば、同じ入力を読む。違いは次のとおり。
+    ///
+    /// - 矩形はそのまま切り出す (インクに合わせて詰め直さない)。
+    /// - ルビは分けない ([`Options::ruby_separation`] は使わず、[`TextLine::ruby`] は空)。
+    /// - 小書きの仮名の補正はしない。領域の位置は呼ぶ側が決めたもので、字の大きさを表さない。
+    /// - 色面から取り出したラベルの行 ([`LineMethod::ColorPanels`](crate::diagnostics::LineMethod))
+    ///   は、ページを読むときに作り直した面から読むので、矩形を渡しても同じ入力にはならない。
+    ///
+    /// 空の矩形と、画像の外に出る矩形は [`Error::InvalidArgument`] (何番目の領域かを添える)。
+    /// 中断と期限は [`Engine::recognize`] と同じ所で確かめる。
+    pub fn recognize_lines(
+        &self,
+        image: &Image,
+        regions: &[LineRegion],
+        options: &Options,
+    ) -> Result<OcrResult> {
+        self.read(image, LineSource::Given(regions), options)
+    }
+
+    /// 画像の全体を 1 行として読む ([`Engine::recognize_lines`] に、画像の全体を 1 つの領域として
+    /// 渡すのと同じ)。行の矩形は画像の全体。何も読めなければ文字列が空の行。
+    ///
+    /// 1 行だけを切り出した画像を読むときに使う。[`Engine::recognize`] は切り出しの中でも行を探し、
+    /// 縁の枠線や隣の行の端を行として読むことがある。
+    pub fn recognize_line(
+        &self,
+        image: &Image,
+        direction: Direction,
+        options: &Options,
+    ) -> Result<TextLine> {
+        let whole = LineRegion::new(image.bounds()).direction(direction);
+        let mut result = self.recognize_lines(image, &[whole], options)?;
+        result
+            .lines
+            .pop()
+            .ok_or_else(|| Error::internal("a region has no line"))
+    }
+
+    /// 行を決めて読む。[`Engine::recognize`] と [`Engine::recognize_lines`] の本体。
+    fn read(&self, image: &Image, source: LineSource<'_>, options: &Options) -> Result<OcrResult> {
         options.validate()?;
+        source.check(image)?;
         let execution = &options.execution;
         execution.check()?;
-        let page = analyze(image, options, self.detector.as_ref(), false)?;
+        let page = analyze(image, options, source, false)?;
         execution.check()?;
         let variants = variants(page.gray, options.mode);
         let mask = self.decode_mask(options);
         let kana_page = kana::Page {
             height: page.height,
-            lines: page.lines.candidates.len(),
+            lines: source.detected_lines(page.lines.candidates.len()),
         };
         let mut candidates = page.lines.candidates.into_iter();
         let mut lines = Vec::with_capacity(candidates.len());
@@ -379,10 +431,37 @@ impl Engine {
     /// `layout.panel_refinement.origins` の親番号で `before` を参照する。
     /// `layout.trimmed` は色面の分割前の、`after_tiny_mark` の各要素に対応する。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
+        self.record(image, LineSource::Detect(self.detector.as_ref()), options)
+    }
+
+    /// 渡した領域の、前処理の記録と行ごとのモデルの入力を返す (診断と学習のため)。
+    ///
+    /// 入力は [`Engine::recognize_lines`] が同じ画像・領域・設定で作るものと同じ。`lines[i]` は
+    /// `regions[i]` の入力。`layout.method` は [`LineMethod::Given`](crate::diagnostics::LineMethod)、
+    /// `layout.lines` は渡した矩形で、検出の各段の記録と `detection` は空。書字方向の射影の値は
+    /// 測るが、採った向きは領域の向きから決まる。行の認識は [`Engine::trace_line`] で行う。
+    pub fn prepare_lines(
+        &self,
+        image: &Image,
+        regions: &[LineRegion],
+        options: &Options,
+    ) -> Result<Preparation> {
+        self.record(image, LineSource::Given(regions), options)
+    }
+
+    /// 行を決めて、前処理の記録と行の入力を作る。[`Engine::prepare`] と [`Engine::prepare_lines`] の
+    /// 本体。
+    fn record(
+        &self,
+        image: &Image,
+        source: LineSource<'_>,
+        options: &Options,
+    ) -> Result<Preparation> {
         options.validate()?;
+        source.check(image)?;
         let execution = &options.execution;
         execution.check()?;
-        let page = analyze(image, options, self.detector.as_ref(), true)?;
+        let page = analyze(image, options, source, true)?;
         execution.check()?;
         let gray = page
             .original
@@ -420,9 +499,11 @@ impl Engine {
         })
     }
 
-    /// [`Engine::prepare`] の `index` 番目の行を認識し、途中の値を返す (診断のため)。
+    /// [`Engine::prepare`] か [`Engine::prepare_lines`] の `index` 番目の行を認識し、途中の値を返す
+    /// (診断のため)。
     ///
-    /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ。`index` が範囲外なら
+    /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ (領域を渡した記録では、
+    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。`index` が範囲外なら
     /// [`Error::InvalidArgument`]。
     pub fn trace_line(
         &self,
@@ -439,9 +520,10 @@ impl Engine {
             ))
         })?;
         let mask = self.decode_mask(options);
+        let given = preparation.layout.method == LineMethod::Given;
         let kana_page = kana::Page {
             height: preparation.height,
-            lines: preparation.lines.len(),
+            lines: (!given).then_some(preparation.lines.len()),
         };
         self.read_line(line, kana_page, options, mask.as_deref(), true)
     }
@@ -614,26 +696,71 @@ struct Page {
     lines: Lines,
 }
 
-/// グレー化、暗い背景の反転、二値化、行の検出。
-fn analyze(
-    image: &Image,
-    options: &Options,
-    detector: Option<&crate::detector::Detector>,
-    record: bool,
-) -> Result<Page> {
+/// ページの行の決め方。
+#[derive(Clone, Copy)]
+enum LineSource<'a> {
+    /// 行を検出する。検出モデルがあり、画像がページの大きさなら学習した検出、ほかは古典的な検出。
+    Detect(Option<&'a crate::detector::Detector>),
+    /// 呼ぶ側が渡した領域を、そのまま行にする。
+    Given(&'a [LineRegion]),
+}
+
+impl LineSource<'_> {
+    /// 渡した領域が、どれも空でなく、画像の中にあることを確かめる。
+    fn check(self, image: &Image) -> Result<()> {
+        let LineSource::Given(regions) = self else {
+            return Ok(());
+        };
+        let bounds = image.bounds();
+        for (i, region) in regions.iter().enumerate() {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = region.rect;
+            if region.rect.is_empty() {
+                return Err(Error::invalid(format!(
+                    "regions[{i}] is empty ({width}x{height} at {x}, {y})"
+                )));
+            }
+            if !bounds.contains(&region.rect) {
+                return Err(Error::invalid(format!(
+                    "regions[{i}] ({width}x{height} at {x}, {y}) is outside the {}x{} image",
+                    bounds.width, bounds.height
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 小書きの仮名の補正が見る、行の検出が見つけた行の数。渡した領域では `None`。
+    fn detected_lines(self, lines: usize) -> Option<usize> {
+        matches!(self, LineSource::Detect(_)).then_some(lines)
+    }
+}
+
+/// グレー化、暗い背景の反転、二値化と、行の検出 (領域を渡したときは、その領域を行にする)。
+fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: bool) -> Result<Page> {
     let mut gray = to_gray(image);
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
     let ink = binarization.ink();
-    let (mut lines, method, detection) =
-        if let Some(db) = detector.filter(|_| crate::detector::is_page(image)) {
+    let (mut lines, method, detection) = match source {
+        LineSource::Given(regions) => {
+            let lines = layout::given_lines(&binary, regions);
+            (lines, Detection::Given, None)
+        }
+        LineSource::Detect(Some(db)) if crate::detector::is_page(image) => {
             let (lines, detection) = db.detect(image, &binary, options, record)?;
             (lines, Detection::Learned { scale: db.scale() }, detection)
-        } else {
+        }
+        LineSource::Detect(_) => {
             let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
             crate::panels::refine(image, &mut lines)?;
             (lines, Detection::Classic, None)
-        };
+        }
+    };
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
     lines
         .candidates
@@ -1509,6 +1636,330 @@ mod tests {
             engine.prepare(&image, &options).unwrap_err().kind(),
             ErrorKind::Cancelled
         );
+    }
+
+    /// 読んだ行の矩形と書字方向の領域。
+    fn regions_of(result: &OcrResult) -> Vec<LineRegion> {
+        result.lines.iter().map(LineRegion::from).collect()
+    }
+
+    #[test]
+    fn given_regions_are_read_like_the_detected_lines() {
+        let engine = tiny_engine();
+        let image = six_lines();
+        for mode in [Mode::Auto, Mode::Accurate] {
+            for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                let options = Options {
+                    mode,
+                    execution: Execution {
+                        parallelism,
+                        ..Execution::default()
+                    },
+                    ..Options::default()
+                };
+                let page = engine.recognize(&image, &options).unwrap();
+                assert_eq!(page.detection, Detection::Classic);
+                let regions = regions_of(&page);
+                assert_eq!(regions.len(), 6);
+                // 同時に読む行の数 (4) より多い領域も、渡した順に 1 行ずつ返す
+                let given = engine.recognize_lines(&image, &regions, &options).unwrap();
+                assert_eq!((given.width, given.height), (200, 150));
+                assert_eq!(given.detection, Detection::Given);
+                assert_eq!(given.lines, page.lines);
+
+                // 行の入力は、ページを読むときと同じ
+                let detected = engine.prepare(&image, &options).unwrap();
+                let prep = engine.prepare_lines(&image, &regions, &options).unwrap();
+                assert_eq!(prep.layout.method, LineMethod::Given);
+                assert_eq!(prep.layout.lines, detected.layout.lines);
+                assert!(prep.layout.detected.is_empty() && prep.layout.after_tiny_mark.is_empty());
+                assert!(prep.layout.ruby.is_none() && prep.layout.panel_refinement.is_none());
+                assert!(prep.detection.is_none());
+                // 射影の値は測り、採った向きは領域の向きから決める
+                assert_eq!(prep.orientation.detected, detected.orientation.detected);
+                assert_eq!(
+                    prep.orientation.row_sharpness,
+                    detected.orientation.row_sharpness
+                );
+                assert_eq!(prep.orientation.used, Orientation::Horizontal);
+                for (i, (line, expected)) in prep.lines.iter().zip(&detected.lines).enumerate() {
+                    assert_eq!(
+                        (line.rect, line.direction, line.content_width),
+                        (expected.rect, expected.direction, expected.content_width)
+                    );
+                    assert!(line.ruby.is_empty());
+                    assert_eq!(line.inputs, expected.inputs, "line {i}");
+                    let trace = engine.trace_line(&prep, i, &options).unwrap();
+                    assert_eq!(trace.line, given.lines[i]);
+                }
+
+                // ページの順に並べ直さない
+                let reversed: Vec<_> = regions.iter().rev().copied().collect();
+                let backwards = engine.recognize_lines(&image, &reversed, &options).unwrap();
+                let expected: Vec<_> = page.lines.iter().rev().cloned().collect();
+                assert_eq!(backwards.lines, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn every_region_keeps_its_line_even_when_nothing_is_read() {
+        let engine = tiny_engine();
+        let image = two_lines();
+        let page = engine.recognize(&image, &Options::default()).unwrap();
+        let whole = LineRegion::new(image.bounds());
+        let margin = LineRegion::new(Rect::new(0, 24, 160, 8));
+        let regions = [whole, margin, LineRegion::from(&page.lines[1]), whole];
+        // 文字の表に無い字だけを許すと、どの領域も何も読めない。行は領域の数だけ残る
+        let options = Options {
+            allowed_chars: Some("123".into()),
+            ..Options::default()
+        };
+        let empty = engine.recognize_lines(&image, &regions, &options).unwrap();
+        assert_eq!(empty.lines.len(), 4);
+        for (line, region) in empty.lines.iter().zip(regions) {
+            assert_eq!((line.bbox, line.direction), (region.rect, region.direction));
+            assert!(line.text.is_empty() && line.ruby.is_empty());
+        }
+        assert_eq!(empty.full_text(), "\n\n\n");
+        // 重なる領域も、同じ領域も、渡したとおりに読む
+        let free = engine
+            .recognize_lines(&image, &regions, &Options::default())
+            .unwrap();
+        assert_eq!(free.lines[2], page.lines[1]);
+        assert_eq!(free.lines[0], free.lines[3]);
+        // ルビを分ける指定は使わない
+        let ruby = Options {
+            ruby_separation: true,
+            ..Options::default()
+        };
+        let with_ruby = engine.recognize_lines(&image, &regions, &ruby).unwrap();
+        assert_eq!(with_ruby.lines, free.lines);
+
+        // 領域が無ければ行も無い
+        let none = engine
+            .recognize_lines(&image, &[], &Options::default())
+            .unwrap();
+        assert_eq!((none.width, none.height), (160, 64));
+        assert_eq!(none.detection, Detection::Given);
+        assert!(none.lines.is_empty());
+        let prep = engine
+            .prepare_lines(&image, &[], &Options::default())
+            .unwrap();
+        assert!(prep.lines.is_empty() && prep.layout.lines.is_empty());
+        assert_eq!(prep.orientation.used, Orientation::Mixed);
+    }
+
+    #[test]
+    fn regions_must_lie_inside_the_image() {
+        let engine = tiny_engine();
+        let image = two_lines();
+        let options = Options::default();
+        let inside = LineRegion::new(Rect::new(0, 0, 160, 64));
+        for (rect, message) in [
+            (
+                Rect::new(10, 10, 0, 5),
+                "regions[1] is empty (0x5 at 10, 10)",
+            ),
+            (
+                Rect::new(10, 10, 5, 0),
+                "regions[1] is empty (5x0 at 10, 10)",
+            ),
+            (
+                Rect::new(150, 0, 11, 8),
+                "regions[1] (11x8 at 150, 0) is outside the 160x64 image",
+            ),
+            (
+                Rect::new(0, 60, 8, 5),
+                "regions[1] (8x5 at 0, 60) is outside the 160x64 image",
+            ),
+            (
+                Rect::new(u32::MAX, 0, 2, 2),
+                "regions[1] (2x2 at 4294967295, 0) is outside the 160x64 image",
+            ),
+        ] {
+            let regions = [inside, LineRegion::new(rect)];
+            let error = engine
+                .recognize_lines(&image, &regions, &options)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{rect:?}");
+            assert!(error.to_string().contains(message), "{error}");
+            let error = engine
+                .prepare_lines(&image, &regions, &options)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{rect:?}");
+        }
+        // 右端と下端が画像の端に重なる矩形は、画像の中
+        let corner = [LineRegion::new(Rect::new(152, 56, 8, 8))];
+        let read = engine.recognize_lines(&image, &corner, &options).unwrap();
+        assert_eq!(read.lines[0].bbox, corner[0].rect);
+
+        // 設定の誤りと中断は、ページを読むときと同じに返す
+        let invalid = Options {
+            beam_threshold: f32::NAN,
+            ..Options::default()
+        };
+        assert_eq!(
+            engine
+                .recognize_lines(&image, &[inside], &invalid)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let cancelled = Options {
+            execution: Execution {
+                cancel: Some(cancel),
+                ..Execution::default()
+            },
+            ..Options::default()
+        };
+        for regions in [&[inside][..], &[]] {
+            assert_eq!(
+                engine
+                    .recognize_lines(&image, regions, &cancelled)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Cancelled
+            );
+            assert_eq!(
+                engine
+                    .prepare_lines(&image, regions, &cancelled)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Cancelled
+            );
+        }
+        assert_eq!(
+            engine
+                .recognize_line(&image, Direction::Horizontal, &cancelled)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Cancelled
+        );
+    }
+
+    #[test]
+    fn given_regions_are_not_corrected_to_small_kana() {
+        // 国旗の代わりに「つ」を読むエンジン。辞書は小書きの「っ」だけを置き換える
+        let dictionary = Dictionary::parse("っ\tＹ\n").unwrap();
+        let engine = relabeled(&[(3, "つ")]).with_dictionary(dictionary);
+        let image = low_line(false);
+        let options = Options::default();
+        // ページとして読むと、行が 1 つだけなので、下寄りの「つ」が小書きになり、辞書に当たる
+        let page = engine.recognize(&image, &options).unwrap();
+        assert_eq!(page.lines.len(), 1);
+        assert_eq!(page.lines[0].text, "Y");
+        // 同じ矩形を渡すと、位置では小書きにしない (このページの行は色面から取り出したラベルなので、
+        // 入力はページを読むときと同じではない)
+        let regions = regions_of(&page);
+        let given = engine.recognize_lines(&image, &regions, &options).unwrap();
+        assert_eq!(given.lines[0].text, "つ");
+        let prep = engine.prepare_lines(&image, &regions, &options).unwrap();
+        let trace = engine.trace_line(&prep, 0, &options).unwrap();
+        assert_eq!(trace.voted.text, "つ");
+        // 行の中心は記録する
+        assert_eq!(
+            trace.small_kana,
+            SmallKana {
+                center: Some(46.0 / 64.0),
+                corrected: false
+            }
+        );
+        assert_eq!(trace.line, given.lines[0]);
+        // 行を切り出した画像を 1 行として読んでも、小書きにしない
+        let crop = image.crop(regions[0].rect).unwrap();
+        let alone = engine
+            .recognize_line(&crop, Direction::Horizontal, &options)
+            .unwrap();
+        assert_eq!(alone.text, "つ");
+    }
+
+    #[test]
+    fn a_whole_image_is_read_as_one_line() {
+        let engine = tiny_engine();
+        let image = two_lines();
+        let options = Options::default();
+        let page = engine.recognize(&image, &options).unwrap();
+        assert_eq!(page.lines.len(), 2);
+        for line in &page.lines {
+            // 行を切り出した画像は、ページのその行と同じ読みになる。矩形は切り出しの全体
+            let crop = image.crop(line.bbox).unwrap();
+            let alone = engine
+                .recognize_line(&crop, Direction::Horizontal, &options)
+                .unwrap();
+            assert_eq!(alone.bbox, crop.bounds());
+            assert_eq!(alone.direction, Direction::Horizontal);
+            assert_eq!(alone.text, line.text);
+            assert_eq!(alone.confidence.to_bits(), line.confidence.to_bits());
+            assert!(alone.ruby.is_empty());
+        }
+        // 縦書きを指定すると、90° 回した入力を読む (160 × 64 の列は、高さ 8 に合わせると最小の幅)
+        let column = engine
+            .recognize_line(&image, Direction::Vertical, &options)
+            .unwrap();
+        assert_eq!(
+            (column.bbox, column.direction),
+            (image.bounds(), Direction::Vertical)
+        );
+        let regions = [LineRegion::new(image.bounds()).direction(Direction::Vertical)];
+        let prep = engine.prepare_lines(&image, &regions, &options).unwrap();
+        assert_eq!(prep.orientation.used, Orientation::Vertical);
+        assert_eq!(prep.lines[0].inputs[0].shape(), [1, 3, 8, 8]);
+        assert_eq!(engine.trace_line(&prep, 0, &options).unwrap().line, column);
+    }
+
+    #[test]
+    fn given_regions_share_the_inversion_and_the_vertical_marks_of_the_page() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        // 暗い地のページは、渡した領域を読むときも反転する
+        let light = Image::from_fn_u8(1200, 32, Layout::Gray, |x, y, _| {
+            if (8..20).contains(&y) && (12..130).contains(&x) && x % 20 < 9 {
+                0
+            } else {
+                255
+            }
+        })
+        .unwrap();
+        let dark = Image::from_fn_u8(1200, 32, Layout::Gray, |x, y, _| {
+            255 - light.row(y)[x as usize]
+        })
+        .unwrap();
+        let page = engine.prepare(&light, &options).unwrap();
+        let regions = [LineRegion::new(page.lines[0].rect)];
+        let given = engine.prepare_lines(&dark, &regions, &options).unwrap();
+        assert!(given.inversion.inverted);
+        assert_eq!(given.lines[0].inputs, page.lines[0].inputs);
+
+        // 縦書きの列。4 つ目の升目には、右上に小さい点 (読点) だけがある
+        let column = Image::from_fn_u8(40, 120, Layout::Gray, |x, y, _| {
+            let (cell, row) = (y / 20, y % 20);
+            let ink = if cell == 3 {
+                (24..28).contains(&x) && (2..6).contains(&row)
+            } else {
+                (11..29).contains(&x) && (1..18).contains(&row)
+            };
+            if ink { 15 } else { 245 }
+        })
+        .unwrap();
+        let page = engine.prepare(&column, &options).unwrap();
+        assert_eq!(page.lines.len(), 1);
+        assert_eq!(page.lines[0].direction, Direction::Vertical);
+        let rect = page.lines[0].rect;
+        let regions = [LineRegion::new(rect).direction(Direction::Vertical)];
+        let given = engine.prepare_lines(&column, &regions, &options).unwrap();
+        assert_eq!(given.lines[0].inputs, page.lines[0].inputs);
+        // どちらも、点を升目の中で動かした面から入力を作る (ページのグレーの切り出しとは違う)
+        let plain = line_input(&to_gray(&column), &rect, true, &engine.spec).unwrap();
+        assert_ne!(given.lines[0].inputs[0], plain.tensor);
+        // 横書きとして渡せば、回さず、点も動かさない
+        let sideways = engine
+            .prepare_lines(&column, &[LineRegion::new(rect)], &options)
+            .unwrap();
+        let plain = line_input(&to_gray(&column), &rect, false, &engine.spec).unwrap();
+        assert_eq!(sideways.lines[0].inputs[0], plain.tensor);
     }
 
     #[test]

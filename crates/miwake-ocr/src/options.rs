@@ -30,6 +30,8 @@ pub struct Options {
     /// [`Charset::Jis`] または `allowed_chars` で文字を制限したときはビーム探索を使わない。
     pub beam_threshold: f32,
     /// 本文の上（縦書きでは右）のルビの矩形を返すか。親が一意な独立ルビは常に本文から外す。
+    /// 領域を渡して読むとき ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) は使わない
+    /// (ルビを分けない)。
     pub ruby_separation: bool,
     /// 中断の合図、期限、並列。
     ///

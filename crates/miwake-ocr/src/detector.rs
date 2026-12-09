@@ -9,9 +9,8 @@ use miwake_nn::{Model, RunOptions, Symbol, Tensor};
 use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
-use crate::binarize::Ink;
-use crate::diagnostics::{DetectionInfo, LayoutInfo, LineMethod, Orientation, RubySplit};
-use crate::layout::{Candidate, Lines, detect_orientation, ruby};
+use crate::diagnostics::{DetectionInfo, LayoutInfo, LineMethod, RubySplit};
+use crate::layout::{Candidate, Lines, orientation_of, ruby};
 use crate::plane::Plane;
 use crate::{Direction, Options};
 
@@ -276,19 +275,7 @@ fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
             normalized: None,
         })
         .collect();
-    // 採った向きは、下で候補の向きに置き換える (列を升目で確かめなくてよい)。
-    let mut orientation = detect_orientation(binary, Ink::Rims);
-    let horizontal = candidates
-        .iter()
-        .any(|c| c.direction == Direction::Horizontal);
-    let vertical = candidates
-        .iter()
-        .any(|c| c.direction == Direction::Vertical);
-    orientation.used = match (horizontal, vertical) {
-        (true, false) => Orientation::Horizontal,
-        (false, true) => Orientation::Vertical,
-        _ => Orientation::Mixed,
-    };
+    let orientation = orientation_of(binary, candidates.iter().map(|c| c.direction));
     let ruby = include_ruby.then(|| {
         candidates
             .iter()
