@@ -174,22 +174,50 @@ fn regions(
     Ok(found)
 }
 
+/// 本文の枠 `rect` から、ルビのインク `ruby` がかかる端を切り落とす。`own` は本文のインクの範囲。
+///
+/// 切るのは、ルビが本文のインクの外にある側だけ (横書きは上下、縦書きは左右)。本文のインクは残る。
+fn without_ruby(
+    mut rect: Rect,
+    own: Rect,
+    direction: Direction,
+    ruby: impl Iterator<Item = Rect>,
+) -> Rect {
+    if own.is_empty() {
+        return rect;
+    }
+    for r in ruby {
+        if rect.intersection(&r).is_none() {
+            continue;
+        }
+        // 重なるので、ルビの終わりは枠の始まりより後、ルビの始まりは枠の終わりより前にある
+        match direction {
+            Direction::Horizontal if r.bottom() <= u64::from(own.y) => {
+                let top = r.bottom() as u32;
+                rect.height -= top - rect.y;
+                rect.y = top;
+            }
+            Direction::Horizontal if u64::from(r.y) >= own.bottom() => rect.height = r.y - rect.y,
+            Direction::Vertical if u64::from(r.x) >= own.right() => rect.width = r.x - rect.x,
+            Direction::Vertical if r.right() <= u64::from(own.x) => {
+                let left = r.right() as u32;
+                rect.width -= left - rect.x;
+                rect.x = left;
+            }
+            _ => {}
+        }
+    }
+    rect
+}
+
 fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
     let dirs = order::directions(bounds);
-    // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。
-    // 外周を除いた範囲の実際のインクで、古典検出と同じ親子判定をする。
+    // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
+    // インクの範囲を取り出して、古典検出と同じ親子判定をする。
     let ink: Vec<_> = bounds
         .iter()
-        .map(|&r| {
-            let inset = r.width.min(r.height) / 8;
-            let area = Rect::new(
-                r.x + inset,
-                r.y + inset,
-                r.width - 2 * inset,
-                r.height - 2 * inset,
-            );
-            ruby::ink_bounds(binary, area)
-        })
+        .zip(&dirs)
+        .map(|(&r, &d)| ruby::own_ink(binary, r, d))
         .collect();
     let owners = ruby::parents(&ink, |i| dirs[i]);
     let mut annotations = vec![Vec::new(); bounds.len()];
@@ -198,10 +226,24 @@ fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
             annotations[parent].push(bounds[i]);
         }
     }
+    // 親が決まったルビのインクは、どの本文の枠にも残さない (上の行のルビの下端や、次の行の
+    // ルビの上端が、広げた枠にかかる)
+    let ruby_ink: Vec<_> = (0..bounds.len())
+        .filter(|&j| owners[j].is_some() && !ink[j].is_empty())
+        .map(|j| (dirs[j], ink[j]))
+        .collect();
     let candidates: Vec<_> = order::reading_order(bounds, &dirs, &owners)
         .into_iter()
         .map(|i| Candidate {
-            rect: bounds[i],
+            rect: without_ruby(
+                bounds[i],
+                ink[i],
+                dirs[i],
+                ruby_ink
+                    .iter()
+                    .filter(|(direction, _)| *direction == dirs[i])
+                    .map(|&(_, r)| r),
+            ),
             direction: dirs[i],
             ruby: if include_ruby {
                 std::mem::take(&mut annotations[i])
@@ -292,6 +334,178 @@ mod tests {
             let expected = if flag { vec![child] } else { vec![] };
             assert_eq!(lines.candidates[0].ruby, expected);
         }
+    }
+
+    #[test]
+    fn tight_frames_and_frames_that_cover_the_ruby_still_find_the_parent() {
+        // 横書きの 2 行。本文は y 14..30 と 42..58、ルビは本文の 2 画素上の y 6..12 と 34..40
+        let mut binary = Plane::from_vec(120, 60, vec![255; 120 * 60]);
+        for (rows, columns) in [
+            (14..30, 10..110),
+            (42..58, 10..110),
+            (6..12, 20..60),
+            (34..40, 20..60),
+        ] {
+            for y in rows {
+                binary.data[y * 120 + columns.start..y * 120 + columns.end].fill(0);
+            }
+        }
+        // 1 行目の枠はインクにぴったりで、ルビの枠は本文の上端にかかる。2 行目の枠は、自分のルビの
+        // 下の 3 行を含み、ルビの枠はその本文の上の 2 行を含む
+        let first = Rect::new(10, 14, 100, 16);
+        let first_ruby = Rect::new(18, 4, 44, 12);
+        let second = Rect::new(8, 37, 104, 23);
+        let second_ruby = Rect::new(18, 32, 44, 12);
+        for flag in [false, true] {
+            let lines = arrange(&[first_ruby, first, second_ruby, second], &binary, flag);
+            // 本文の枠は、ルビのインクの終わり (y 40) から始まる
+            let trimmed = Rect::new(8, 40, 104, 20);
+            assert_eq!(lines.layout.lines, [first, trimmed]);
+            assert_eq!(lines.layout.detected.len(), 4);
+            let ruby: Vec<_> = lines.candidates.iter().map(|c| c.ruby.clone()).collect();
+            if flag {
+                assert_eq!(ruby, [vec![first_ruby], vec![second_ruby]]);
+            } else {
+                assert_eq!(ruby, [vec![], vec![]]);
+            }
+        }
+        // 親の無いルビの大きさの枠は、行として残り、ほかの枠も切らない
+        let lines = arrange(&[first, second_ruby], &binary, true);
+        assert_eq!(lines.layout.lines, [first, second_ruby]);
+    }
+
+    /// 横書きの配置を、ルビが本文の右に来る縦書きの配置に回す (上が右、左が上)。
+    fn turned(page: &Plane, rects: &[Rect]) -> (Plane, Vec<Rect>) {
+        let (w, h) = (page.height, page.width);
+        let data = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| page.at(y, w - 1 - x))
+            .collect();
+        let rects = rects
+            .iter()
+            .map(|r| Rect::new(w as u32 - r.y - r.height, r.x, r.height, r.width))
+            .collect();
+        (Plane::from_vec(w, h, data), rects)
+    }
+
+    #[test]
+    fn a_frame_gives_up_the_rows_of_the_next_ruby_but_never_its_measured_body() {
+        // 1 行目の本文 (y 14..30)、2 行目のルビ (y 32..40、左)、2 行目の本文 (y 42..58)。2 行目のルビと
+        // 同じ高さの右に、1 行目の離れた画 (y 32..36、x 100..104) がある
+        let mut page = Plane::from_vec(120, 64, vec![255; 120 * 64]);
+        for (rows, columns) in [
+            (14..30, 10..110),
+            (32..36, 100..104),
+            (32..40, 20..60),
+            (42..58, 10..110),
+        ] {
+            for y in rows {
+                page.data[y * 120 + columns.start..y * 120 + columns.end].fill(0);
+            }
+        }
+        // 1 行目の枠は 2 行目のルビの上の 2 行を、2 行目の枠はルビの下の 2 行を含む
+        let frames = [
+            Rect::new(8, 12, 104, 22),
+            Rect::new(18, 30, 44, 12),
+            Rect::new(8, 38, 104, 22),
+        ];
+        // 切った後の枠。1 行目はルビの始まり (y 32) まで、2 行目はルビの終わり (y 40) から。
+        // 1 行目の離れた画は、ルビと同じ帯にあって外へ続くので、本文の範囲には数えていない。
+        // 枠が途中までしか含んでいなかった分も合わせて、枠から外れる
+        let cut = [Rect::new(8, 12, 104, 20), Rect::new(8, 40, 104, 20)];
+        let bodies = [Rect::new(10, 14, 100, 16), Rect::new(10, 42, 100, 16)];
+        for vertical in [false, true] {
+            let (page, frames, cut, bodies) = if vertical {
+                let (turned_page, frames) = turned(&page, &frames);
+                (
+                    turned_page,
+                    frames,
+                    turned(&page, &cut).1,
+                    turned(&page, &bodies).1,
+                )
+            } else {
+                (page.clone(), frames.to_vec(), cut.to_vec(), bodies.to_vec())
+            };
+            let lines = arrange(&frames, &page, true);
+            assert_eq!(lines.layout.lines, cut, "vertical: {vertical}");
+            assert!(lines.candidates[0].ruby.is_empty());
+            assert_eq!(lines.candidates[1].ruby, [frames[1]]);
+            // 本文として測ったインクは、切った後の枠に残っている
+            for (line, body) in lines.layout.lines.iter().zip(&bodies) {
+                assert!(line.contains(body), "vertical: {vertical}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ruby_with_two_possible_parents_stays_a_line_and_cuts_nothing() {
+        // 本文 (y 14..30) と、その上のルビ (y 4..12)。本文には、重なる 2 つの枠が付いている
+        let mut page = Plane::from_vec(120, 40, vec![255; 120 * 40]);
+        for (rows, columns) in [(14..30, 10..110), (4..12, 40..64)] {
+            for y in rows {
+                page.data[y * 120 + columns.start..y * 120 + columns.end].fill(0);
+            }
+        }
+        // どちらの本文の枠も、ルビの下の 2 行を含む
+        let ruby = Rect::new(38, 2, 28, 12);
+        let whole = Rect::new(8, 10, 104, 22);
+        let part = Rect::new(30, 10, 82, 22);
+        let mut expected = vec![ruby, whole, part];
+        for frames in [[ruby, whole, part], [part, ruby, whole]] {
+            let lines = arrange(&frames, &page, true);
+            let mut found = lines.layout.lines.clone();
+            found.sort_by_key(|r| (r.y, r.x));
+            expected.sort_by_key(|r| (r.y, r.x));
+            assert_eq!(found, expected);
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+        // 枠が 1 つなら親が決まり、ルビの行は本文の枠から外れる
+        let lines = arrange(&[ruby, whole], &page, true);
+        assert_eq!(lines.layout.lines, [Rect::new(8, 12, 104, 20)]);
+        assert_eq!(lines.candidates[0].ruby, [ruby]);
+    }
+
+    #[test]
+    fn the_ruby_of_the_next_line_is_cut_from_the_end_of_a_frame() {
+        let own = Rect::new(10, 14, 100, 16);
+        let frame = Rect::new(8, 9, 104, 27);
+        let cut =
+            |ruby: &[Rect], direction| without_ruby(frame, own, direction, ruby.iter().copied());
+        // 上のルビの終わりと、下のルビの始まりで切る。重ならないルビと、本文のインクに重なる
+        // 矩形では切らない
+        let above = Rect::new(20, 6, 40, 6);
+        let below = Rect::new(20, 34, 40, 6);
+        assert_eq!(
+            cut(&[above, below], Direction::Horizontal),
+            Rect::new(8, 12, 104, 22)
+        );
+        assert_eq!(
+            cut(&[Rect::new(20, 0, 40, 6)], Direction::Horizontal),
+            frame
+        );
+        assert_eq!(
+            cut(&[Rect::new(20, 10, 40, 6)], Direction::Horizontal),
+            frame
+        );
+        // 縦書きは左右を切る
+        let own = Rect::new(14, 10, 16, 100);
+        let frame = Rect::new(9, 8, 27, 104);
+        let right = Rect::new(32, 20, 6, 30);
+        let left = Rect::new(4, 20, 8, 30);
+        assert_eq!(
+            without_ruby(frame, own, Direction::Vertical, [right, left].into_iter()),
+            Rect::new(12, 8, 20, 104)
+        );
+        // 本文のインクが分からない枠は切らない
+        assert_eq!(
+            without_ruby(
+                frame,
+                Rect::default(),
+                Direction::Vertical,
+                [right].into_iter()
+            ),
+            frame
+        );
     }
 
     #[test]
