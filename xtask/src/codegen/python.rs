@@ -1602,6 +1602,72 @@ class OcrEngine:
         Set allowed_chars to restrict the decoder to the characters of a counter or label.
         """
 
+    def recognize_lines(
+        self,
+        image: Image,
+        regions: Sequence[LineRegion],
+        *,
+        mode: Literal["auto", "accurate"] = "auto",
+        charset: Literal["full", "jis"] = "full",
+        beam_width: int = 5,
+        beam_threshold: float = 0.5,
+        allowed_chars: str | None = None,
+    ) -> OcrResult:
+        """Read the given regions as one line each, without detecting lines.
+
+        regions is a sequence of LineRegion. The result has one line for each region, in the
+        same order. A region where nothing is read gives a line with an empty text. Use it when
+        the positions are known: a subtitle area, the labels of a UI, the output of another
+        detector.
+
+        A region is cropped as given and read like a detected line. Ruby is not separated, and
+        a single kana is not turned into its small form by its position. An empty rectangle, or
+        one that leaves the image, raises InvalidArgumentError.
+        """
+
+    def recognize_line(
+        self,
+        image: Image,
+        *,
+        direction: Literal["horizontal", "vertical"] = "horizontal",
+        mode: Literal["auto", "accurate"] = "auto",
+        charset: Literal["full", "jis"] = "full",
+        beam_width: int = 5,
+        beam_threshold: float = 0.5,
+        allowed_chars: str | None = None,
+    ) -> TextLine:
+        """Read the whole image as one line, without detecting lines.
+
+        Use it for an image that was cropped to one line: recognize detects lines again inside
+        the crop. The rectangle of the line is the whole image, and its text is empty when
+        nothing is read. direction is "horizontal" or "vertical".
+        """
+
+@final
+class LineRegion:
+    """A region of an image to read as one line: a rectangle and a writing direction.
+
+    rect is a Rect or an (x, y, width, height) tuple, in pixels of the image passed to
+    OcrEngine.recognize_lines. direction is "horizontal" or "vertical".
+    """
+
+    def __init__(
+        self,
+        rect: Rect | tuple[int, int, int, int],
+        *,
+        direction: Literal["horizontal", "vertical"] = "horizontal",
+    ) -> None: ...
+    @property
+    def rect(self) -> Rect:
+        """Rectangle of the line in image coordinates."""
+
+    @property
+    def direction(self) -> Literal["horizontal", "vertical"]:
+        """Writing direction of the line."""
+
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 @final
 class OcrResult:
     """Text recognized in one image."""
@@ -1615,10 +1681,10 @@ class OcrResult:
         """Height of the input image."""
 
     @property
-    def detection(self) -> Literal["classic", "learned"]:
-        """How the lines of this image were found: "learned" with the detector model, or "classic"
-        by projection and connected components (also for small images of an engine with a
-        detector model).
+    def detection(self) -> Literal["classic", "learned", "given"]:
+        """How the lines of this image were found: "learned" with the detector model, "classic" by
+        projection and connected components (also for small images of an engine with a detector
+        model), or "given" when the regions were given to recognize_lines.
         """
 
     @property
@@ -1627,7 +1693,9 @@ class OcrResult:
 
     @property
     def lines(self) -> list[TextLine]:
-        """Recognized lines in reading order."""
+        """Recognized lines in reading order. With recognize_lines, one line for each region in
+        the order of the regions.
+        """
 
     @property
     def full_text(self) -> str:

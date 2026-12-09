@@ -38,6 +38,7 @@ fn _miwake(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ocr::PyOcrEngine>()?;
     m.add_class::<ocr::PyOcrResult>()?;
     m.add_class::<ocr::PyTextLine>()?;
+    m.add_class::<ocr::PyLineRegion>()?;
     errors::register(m)?;
     ops::register(m)?;
     m.add_function(wrap_pyfunction!(image::image_from_state, m)?)?;
