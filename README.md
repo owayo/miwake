@@ -44,19 +44,23 @@ Download the CLI archive for your system and extract the `miwake` executable. Ea
 | macOS Intel / Apple silicon | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
 | Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
 
-On Windows, the default OCR model directory is `%LOCALAPPDATA%\miwake\models` (usually `C:\Users\<username>\AppData\Local\miwake\models`). Create the directory if needed and save `miwake-ocr-ja.mwk` from the same release there. The CLI then finds the model automatically. [Download the Japanese OCR model](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+On Windows, the default OCR model directory is `%LOCALAPPDATA%\miwake\models` (usually `C:\Users\<username>\AppData\Local\miwake\models`). Create the directory if needed and save `miwake-ocr-ja.mwk` from the same release there. The CLI then finds the model automatically. A directory that has only a recognition model finds lines by projection and connected components. The installer below adds the default set, which includes the learned line detector. [Download the Japanese OCR model](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
 ```sh
 miwake recognize page.png --format json
 ```
 
-The current release uses PP-OCRv5. The installer follows the model selected for each release. On a release that includes PP-OCRv6 small, use `MIWAKE_OCR_MODEL=v6` or `MIWAKE_OCR_MODEL=v5` to select a model explicitly. The installer writes `miwake-ocr-ja-current.mwk`, which updated engines load first. Older engines continue to use their original model file. On 602 annotated lines from 23 screens, v6 small had a 2.06% character error rate with the supplied line rectangles, before normalizing Japanese middle dots. [Model format](docs/model-format.md)
+The current release uses PP-OCRv5. The installer follows the model selected for each release. On a release that includes PP-OCRv6 small, use `MIWAKE_OCR_MODEL=v6` or `MIWAKE_OCR_MODEL=v5` to select a model explicitly. The installer writes the selected recognition model as `miwake-ocr-ja-current.mwk` and the detector as `miwake-det-db-small.mwk`, and records this set in `miwake-ocr-default.txt`. Engines up to v26.12.105 do not read that file and load `miwake-ocr-ja-current.mwk`. On 602 annotated lines from 23 screens, v6 small had a 2.06% character error rate with the supplied line rectangles, before normalizing Japanese middle dots. [Model format](docs/model-format.md)
 
-To enable learned line detection on pages, run `miwake recognize page.png --detector`. The model installer also verifies and installs `miwake-det-db-small.mwk` on releases that include it. Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific file. The default uses projection and connected components. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text.
+In a directory with the default set (`miwake-ocr-default.txt`), the lines of a page are found by the learned detector (`miwake-det-db-small.mwk`, input scale 1). The CLI without detector options or with `--model-dir`, `Engine::load_default()` and `Engine::open_dir()` in Rust, and `OcrEngine()` in Python read the same set. Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components. Pass `--no-detector` (`OcrEngine(detector=False)` in Python) to use them for pages as well. Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).
+
+A directory without the set uses projection and connected components even when it has a detector file. Directories made by the installers up to v26.12.105 are like this, so updating the engine alone changes nothing until the installer runs again. When the set names a model that is missing or broken, miwake reports an error and does not switch to another set.
+
+The learned detector takes more time and memory than projection and connected components. On 23 screens, most of them 1,280×720, the median time per screen went from 0.26 s to 0.79 s and the peak working set from 97 MiB to 259 MiB (Ryzen 7 5700X, 4 threads, PP-OCRv6 small). PP-OCRv6 small misses more punctuation and brackets in vertical text than PP-OCRv5 ([#88](https://github.com/owayo/miwake/issues/88)). Select PP-OCRv5 with `MIWAKE_OCR_MODEL=v5` when vertical punctuation matters.
 
 To use another directory, set `MIWAKE_MODEL_DIR` or pass `--model-dir` for a single command.
 
-The model installer downloads the latest release model and verifies its SHA-256. On Windows, run [install_ocr_model.bat](install_ocr_model.bat). On macOS, run `sh install_ocr_model.sh` from the checkout. The macOS default is `~/Library/Application Support/miwake/models`. Both installers honor `MIWAKE_MODEL_DIR`. [macOS installer](install_ocr_model.sh)
+The model installer downloads the recognition model, the detector and the default set of the latest release. It verifies every SHA-256 before it replaces a file of the model directory. On Windows, run [install_ocr_model.bat](install_ocr_model.bat). On macOS, run `sh install_ocr_model.sh` from the checkout. The macOS default is `~/Library/Application Support/miwake/models`. Both installers honor `MIWAKE_MODEL_DIR`. Set `MIWAKE_OCR_RELEASE_URL` to the asset URL of a release (`https://github.com/owayo/miwake/releases/download/<tag>`) to install that release instead of the latest. [macOS installer](install_ocr_model.sh)
 
 ## Usage
 
@@ -160,7 +164,8 @@ value syntax, every option, the output formats and the errors.
 
 Once the model is installed, run `miwake recognize page.png` for plain text or add
 `--format json` for line positions and confidence scores. Rust callers can reuse
-a loaded model with `miwake::ocr::Engine::open(path)` and `engine.recognize(&image, &options)`.
+loaded models with `miwake::ocr::Engine::load_default()` and `engine.recognize(&image, &options)`.
+`Engine::open(path)` loads one recognition model without the default set.
 OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equivalents,
 and full-width katakana. For example, `￥９，０００　ﾎﾟｲﾝﾄ` becomes `¥9,000 ポイント`.
 
@@ -211,7 +216,7 @@ change could look faster or slower ([#28](https://github.com/owayo/miwake/issues
 depend on miwake do not inherit the flag: copy the table into their own Cargo configuration to
 build the same way.
 
-The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream hashes and rebuilds the selected recognition model. The v5 recipe restores the fine-tuned classifier. The v6 recipe uses the official ONNX and the character list from its matching settings, then checks the complete evaluated MWK file by SHA-256. The workflow checks both recognition models with Rust. A release using the v5 recipe ships v5 alone. Selecting the v6 recipe also publishes v6 small and marks it as the default. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
+The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. It verifies the upstream hashes and rebuilds the selected recognition model. The v5 recipe restores the fine-tuned classifier. The v6 recipe uses the official ONNX and the character list from its matching settings, then checks the complete evaluated MWK file by SHA-256. The workflow checks both recognition models with Rust. A release using the v5 recipe ships v5 alone. Selecting the v6 recipe also publishes v6 small and marks it as the default. The default set (`.github/model-inputs/OCR-DEFAULT-SET.txt`) is published as `OCR-DEFAULT-SET.txt`. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
 
 ## License
 

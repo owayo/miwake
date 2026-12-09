@@ -30,7 +30,7 @@
 
 - **テンプレート照合**　画像内からテンプレートを探し、一致位置・中心座標・スコアを取得します。複数の候補を列挙したり、全位置のスコアマップを求めたりできます。
 - **画像処理**　切り抜き、色の階調変換、リサイズなどの操作を順番に適用します。一連の操作を JSON に保存し、別の画像にも適用できます。
-- **文字認識**　ローカルの `miwake-ocr-ja.mwk` で画像を読み取り、テキストまたは行ごとの位置と確信度を含む JSON を返します。CLI、Rust、Python ともに、英数字・空白・半角形のある記号は半角、カタカナは全角で返します。たとえば `￥９，０００　ﾎﾟｲﾝﾄ` は `¥9,000 ポイント` になります。
+- **文字認識**　ローカルに置いたモデルで画像を読み取り、テキストまたは行ごとの位置と確信度を含む JSON を返します。CLI、Rust、Python ともに、英数字・空白・半角形のある記号は半角、カタカナは全角で返します。たとえば `￥９，０００　ﾎﾟｲﾝﾄ` は `¥9,000 ポイント` になります。
 
 ## インストール
 
@@ -44,15 +44,19 @@ GitHub Releases から、OS と CPU に合うアーカイブをダウンロー�
 
 Python では、同じリリースの環境に合う `.whl` をダウンロードし、`python -m pip install <wheelのファイル名>` でインストールします。通常版の CPython 3.11 以降に対応しています。Linux の wheel は Ubuntu 24.04 でビルドしており、互換性のある glibc 環境が必要です。
 
-Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`（通常は `C:\Users\<ユーザー名>\AppData\Local\miwake\models`）です。ディレクトリがなければ作成し、同じリリースの `miwake-ocr-ja.mwk` をその中に保存してください。`miwake recognize` が自動で読み込みます。[日本語 OCR モデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`（通常は `C:\Users\<ユーザー名>\AppData\Local\miwake\models`）です。ディレクトリがなければ作成し、同じリリースの `miwake-ocr-ja.mwk` をその中に保存してください。`miwake recognize` が自動で読み込みます。認識モデルだけを置いたディレクトリでは、行の検出に射影と連結成分を使います。学習済みの行検出まで含めた既定の組は、下のインストーラが置きます。[日本語 OCR モデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
-現在のリリースでは PP-OCRv5 を配布しています。インストーラはリリースごとの既定モデルを取得します。PP-OCRv6 small を同梱した版では、環境変数 `MIWAKE_OCR_MODEL=v6` または `MIWAKE_OCR_MODEL=v5` で使うモデルを選べます。更新済みのエンジンはインストーラが配置した `miwake-ocr-ja-current.mwk` を優先します。旧エンジンは従来のファイルを使います。23画面の正解矩形602行で測った v6 small の文字誤り率は、日本語の中黒をそろえる前で 2.06% でした。[モデル形式](docs/model-format.ja.md)
+現在のリリースでは PP-OCRv5 を配布しています。インストーラはリリースごとの既定モデルを取得します。PP-OCRv6 small を同梱した版では、環境変数 `MIWAKE_OCR_MODEL=v6` または `MIWAKE_OCR_MODEL=v5` で使うモデルを選べます。インストーラは、選んだ認識モデルを `miwake-ocr-ja-current.mwk`、検出モデルを `miwake-det-db-small.mwk` として置き、この組を `miwake-ocr-default.txt` に書きます。v26.12.105 までのエンジンは、この設定を読まずに `miwake-ocr-ja-current.mwk` を使います。23画面の正解矩形602行で測った v6 small の文字誤り率は、日本語の中黒をそろえる前で 2.06% でした。[モデル形式](docs/model-format.ja.md)
 
-画面の行を学習済みモデルで検出するには、`miwake recognize page.png --detector` を実行します。インストーラは、リリースに付属する検出モデル `miwake-det-db-small.mwk` のハッシュを照合して配置します。ファイルを指定するには `--detector=FILE` または Python の `OcrEngine(detector=path)` を使います。既定の検出は射影と連結成分を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。
+既定の組 (`miwake-ocr-default.txt`) があるディレクトリでは、ページの行を学習済みモデル (`miwake-det-db-small.mwk`、入力の倍率 1) で検出します。CLI の無指定と `--model-dir`、Rust の `Engine::load_default()` と `Engine::open_dir()`、Python の `OcrEngine()` が、同じ組を読みます。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、射影と連結成分で検出します。`--no-detector`（Python は `OcrEngine(detector=False)`）を付けると、ページも射影と連結成分で検出します。検出モデルのファイルを指定するには `--detector=FILE` または `OcrEngine(detector=path)` を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。`--format json` の出力には、読み込んだモデル (`models`) と、その画像で使った検出の方式と倍率 (`pages[0].detection`) が入ります。
+
+組の設定が無いディレクトリは、検出モデルのファイルがあっても、射影と連結成分で検出します。v26.12.105 までのインストーラで作ったディレクトリがこれに当たり、エンジンだけを更新しても、インストーラをもう一度実行するまで動きは変わりません。設定が指すモデルが無い、または壊れているときは、ほかの組に切り替えずにエラーにします。
+
+学習済みの検出は、射影と連結成分より時間とメモリを使います。1,280×720 が中心の画面 23 枚では、1 枚あたりの時間の中央値が 0.26 秒から 0.79 秒に、最大のワーキングセットが 97 MiB から 259 MiB になりました (Ryzen 7 5700X、4 スレッド、PP-OCRv6 small)。PP-OCRv6 small は、縦書きの句読点とかぎかっこを PP-OCRv5 より多く読み落とします ([#88](https://github.com/owayo/miwake/issues/88))。縦書きの文章の句読点が要る用途では、`MIWAKE_OCR_MODEL=v5` で PP-OCRv5 を選んでください。
 
 別のディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定するか、実行時に `--model-dir` で指定します。
 
-Windows は [install_ocr_model.bat](install_ocr_model.bat)、macOS はリポジトリ直下で `sh install_ocr_model.sh` を実行すると、最新リリースのモデルをダウンロードして SHA-256 を照合します。macOS の既定の配置先は `~/Library/Application Support/miwake/models` です。どちらも `MIWAKE_MODEL_DIR` が設定されていれば、そのディレクトリを使います。[macOS 用スクリプト](install_ocr_model.sh)
+Windows は [install_ocr_model.bat](install_ocr_model.bat)、macOS はリポジトリ直下で `sh install_ocr_model.sh` を実行すると、最新リリースの認識モデル・検出モデル・既定の組をダウンロードします。すべての SHA-256 を照合してから、モデルのディレクトリのファイルを置き換えます。macOS の既定の配置先は `~/Library/Application Support/miwake/models` です。どちらも `MIWAKE_MODEL_DIR` が設定されていれば、そのディレクトリを使います。`MIWAKE_OCR_RELEASE_URL` にリリースの配布物の URL (`https://github.com/owayo/miwake/releases/download/<タグ>`) を設定すると、最新版の代わりにその版を入れます。[macOS 用スクリプト](install_ocr_model.sh)
 
 ## 使い方
 
@@ -123,7 +127,7 @@ cargo test --locked
 
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 
-**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。v5 は追加学習した分類層を復元し、v6 は公式 ONNX と同じ版の設定から文字表を取り出して、評価済みの MWK 全体と SHA-256 が一致することを確かめます。両モデルの推論を Rust で照合します。v5 の材料を指定したリリースは v5 のみを配布し、v6 の材料を指定すると v6 small も配布して既定にします。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
+**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。v5 は追加学習した分類層を復元し、v6 は公式 ONNX と同じ版の設定から文字表を取り出して、評価済みの MWK 全体と SHA-256 が一致することを確かめます。両モデルの推論を Rust で照合します。v5 の材料を指定したリリースは v5 のみを配布し、v6 の材料を指定すると v6 small も配布して既定にします。既定の組 (`.github/model-inputs/OCR-DEFAULT-SET.txt`) は `OCR-DEFAULT-SET.txt` として配布します。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
 
 ## ライセンス
 
