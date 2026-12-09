@@ -143,14 +143,27 @@ NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレー
 
 ## 文字認識
 
-モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から `miwake-ocr-ja.mwk` を読む。
+モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から、インストーラが置いた既定の組 (認識モデル・行の検出モデル・検出の倍率) を読む。組の設定 (`miwake-ocr-default.txt`) が無いディレクトリでは、認識モデルだけを読み、行は射影と連結成分で検出する。
 
 ```python
-engine = mw.OcrEngine("miwake-ocr-ja.mwk")
+engine = mw.OcrEngine()
 page = engine.recognize(mw.open("page.png"))
 for line in page.lines:
     print(line.text, line.bbox, line.confidence)
+print(page.detection, engine.model_path, engine.detector_path)
 ```
+
+`detector` で行の検出を選ぶ。倍率は `detector_scale` で変える (既定は組の倍率、検出モデルを指定したときは 1)。検出モデルを使わない組み合わせで倍率を渡すとエラーになる。
+
+| 指定 | 行の検出 |
+|---|---|
+| `OcrEngine()` | 既定の組に従う。組が無ければ射影と連結成分 |
+| `OcrEngine(detector=False)` | 射影と連結成分。検出モデルは読み込まない |
+| `OcrEngine(detector=True)` | モデルのディレクトリの `miwake-det-db-small.mwk` |
+| `OcrEngine(detector="det.mwk")` | 指定の検出モデル |
+| `OcrEngine("rec.mwk")` | 認識モデルを 1 つだけ読む。組は読まず、射影と連結成分 (`detector=True` は同じディレクトリの検出モデル) |
+
+短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出の倍率。
 
 数字やカウンターには `engine.recognize(image, allowed_chars="0123456789/")` を使う。
 指定した文字と CTC の blank だけを復号候補に残し、自動の空白挿入、小書きの仮名の補正、辞書置換を省く。

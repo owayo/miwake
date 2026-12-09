@@ -10,8 +10,33 @@ pub struct OcrResult {
     pub width: u32,
     /// 入力の画像の高さ。
     pub height: u32,
+    /// この画像の行を見つけるのに使った方式。
+    pub detection: Detection,
     /// 読む順の行。文字が見つからなければ空。
     pub lines: Vec<TextLine>,
+}
+
+/// 行の検出の方式。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Detection {
+    /// 古典的な検出 (射影と連結成分)。検出モデルを付けたエンジンでも、小さい画像はこの方式で読む。
+    Classic,
+    /// 学習した検出 (DB の検出モデル)。
+    Learned {
+        /// 指定した入力の倍率。検出モデルの入力の上限に収まるように小さくする前の値。
+        scale: f64,
+    },
+}
+
+impl Detection {
+    /// 名前 (`classic` / `learned`)。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Detection::Classic => "classic",
+            Detection::Learned { .. } => "learned",
+        }
+    }
 }
 
 impl OcrResult {
@@ -73,8 +98,11 @@ mod tests {
         let mut result = OcrResult {
             width: 1,
             height: 1,
+            detection: Detection::Classic,
             lines: Vec::new(),
         };
+        assert_eq!(result.detection.name(), "classic");
+        assert_eq!(Detection::Learned { scale: 1.5 }.name(), "learned");
         assert_eq!(result.full_text(), "");
         result.lines = vec![line("ab"), line(""), line("c")];
         assert_eq!(result.full_text(), "ab\n\nc");

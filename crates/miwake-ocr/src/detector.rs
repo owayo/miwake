@@ -2,7 +2,7 @@
 
 mod order;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use miwake_core::{Error, Image, Layout, Rect, Result, SampleType};
 use miwake_nn::{Model, RunOptions, Symbol, Tensor};
@@ -17,6 +17,7 @@ use crate::{Direction, Options};
 pub(crate) struct Detector {
     model: Model,
     scale: f64,
+    path: PathBuf,
 }
 
 // 解像度の低い単文字と、認識高に近い切り出し済みの行には、ページ用の DB を掛けない。
@@ -29,11 +30,32 @@ impl Detector {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Error::invalid("detector scale must be positive and finite"));
         }
-        let model = Model::open(path)?;
-        if model.meta().detection().is_none() {
-            return Err(Error::unsupported("expected a DB text detection model"));
-        }
-        Ok(Self { model, scale })
+        let model = Model::open(path)
+            .and_then(|model| match model.meta().detection() {
+                Some(_) => Ok(model),
+                None => Err(Error::unsupported("expected a DB text detection model")),
+            })
+            .map_err(|e| e.with_context(path.display().to_string()))?;
+        Ok(Self {
+            model,
+            scale,
+            path: path.to_owned(),
+        })
+    }
+
+    /// 検出モデルを読んだファイル。
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 指定した入力の倍率 (画像ごとに、モデルの入力の上限に収める前の値)。
+    pub(crate) fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// 検出モデル。
+    pub(crate) fn model(&self) -> &Model {
+        &self.model
     }
 
     pub(crate) fn detect(

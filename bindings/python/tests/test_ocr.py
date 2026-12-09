@@ -8,7 +8,12 @@ import miwake as mw
 import numpy as np
 import pytest
 
-MODEL = Path(__file__).resolve().parents[3] / "crates/miwake-nn/tests/data/tiny.mwk"
+ROOT = Path(__file__).resolve().parents[3]
+MODEL = ROOT / "crates/miwake-nn/tests/data/tiny.mwk"
+#: A tiny detector model. It reports one box that covers the page, whatever the page.
+DETECTOR = ROOT / "crates/miwake-nn/tests/data/tiny-det.mwk"
+#: The default set that releases distribute.
+RELEASED_SET = ROOT / ".github/model-inputs/OCR-DEFAULT-SET.txt"
 #: A white page with nothing to read.
 BLANK = mw.Image.from_buffer(bytes([255]) * 128, width=16, height=8, layout="gray")
 #: The largest beam_width (usize on 64-bit platforms).
@@ -76,6 +81,151 @@ def test_ocr_model_paths_and_shared_engine(tmp_path: Path, monkeypatch) -> None:
         engine.recognize(image, allowed_chars="")
     with pytest.raises(mw.IoError):
         mw.OcrEngine(tmp_path / "missing.mwk")
+
+
+@pytest.fixture
+def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Model directory as the installer leaves it, selected by MIWAKE_MODEL_DIR.
+
+    Returns:
+        The directory with the recognition model, the detector model and the default set.
+
+    """
+    (tmp_path / "miwake-ocr-ja-current.mwk").write_bytes(MODEL.read_bytes())
+    (tmp_path / "miwake-det-db-small.mwk").write_bytes(DETECTOR.read_bytes())
+    (tmp_path / "miwake-ocr-default.txt").write_bytes(RELEASED_SET.read_bytes())
+    monkeypatch.setenv("MIWAKE_MODEL_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_the_default_set_selects_the_detector(installed: Path) -> None:
+    """With no arguments the engine follows the set of the model directory."""
+    recognition = str(installed / "miwake-ocr-ja-current.mwk")
+    detector = str(installed / "miwake-det-db-small.mwk")
+    page = block_page(6, 200)
+    engine = mw.OcrEngine()
+    assert (engine.model_path, engine.detector_path, engine.detector_scale) == (
+        recognition,
+        detector,
+        1.0,
+    )
+    learned = engine.recognize(page)
+    assert (learned.detection, learned.detector_scale) == ("learned", 1.0)
+    assert len(learned.lines) == 1
+    # an image too small for the detector model is read with classic detection
+    small = engine.recognize(block_page(2, 120))
+    assert (small.detection, small.detector_scale) == ("classic", None)
+
+    classic = mw.OcrEngine(detector=False)
+    assert (classic.model_path, classic.detector_path) == (recognition, None)
+    assert classic.detector_scale is None
+    lines = classic.recognize(page)
+    assert (lines.detection, lines.detector_scale, len(lines.lines)) == (
+        "classic",
+        None,
+        6,
+    )
+    # one recognition model alone reads the same lines
+    alone = mw.OcrEngine(recognition)
+    assert (alone.model_path, alone.detector_path) == (recognition, None)
+    assert [(x.text, x.bbox) for x in alone.recognize(page).lines] == [
+        (x.text, x.bbox) for x in lines.lines
+    ]
+
+    scaled = mw.OcrEngine(detector_scale=1.5)
+    assert (scaled.detector_path, scaled.detector_scale) == (detector, 1.5)
+    assert scaled.recognize(page).detector_scale == 1.5
+    for explicit in (
+        mw.OcrEngine(detector=True),
+        mw.OcrEngine(detector=detector),
+        mw.OcrEngine(recognition, detector=True),
+        mw.OcrEngine(recognition, detector=Path(detector)),
+    ):
+        assert (explicit.detector_path, explicit.detector_scale) == (detector, 1.0)
+        assert explicit.recognize(page).detection == "learned"
+
+
+def test_a_directory_without_a_set_keeps_classic_detection(installed: Path) -> None:
+    """A detector model in the directory is not used unless the set names it."""
+    (installed / "miwake-ocr-default.txt").unlink()
+    engine = mw.OcrEngine()
+    assert engine.detector_path is None
+    assert engine.recognize(block_page(6, 200)).detection == "classic"
+    assert mw.OcrEngine(detector=True).detector_path is not None
+    with pytest.raises(
+        mw.InvalidArgumentError, match="detector_scale needs a detector"
+    ):
+        mw.OcrEngine(detector_scale=1.5)
+
+
+def test_a_set_that_cannot_be_followed_is_an_error(installed: Path) -> None:
+    """A missing detector model of the set is reported, not replaced."""
+    (installed / "miwake-det-db-small.mwk").unlink()
+    with pytest.raises(mw.IoError, match=re.escape("miwake-ocr-default.txt")):
+        mw.OcrEngine()
+    assert mw.OcrEngine(detector=False).detector_path is None
+    (installed / "miwake-ocr-default.txt").write_text("format = 2\n")
+    with pytest.raises(mw.UnsupportedFormatError, match="update miwake"):
+        mw.OcrEngine()
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "error", "message"),
+    [
+        pytest.param(
+            (),
+            {"detector": False, "detector_scale": 1.0},
+            mw.InvalidArgumentError,
+            "detector_scale needs a detector",
+            id="classic with a scale",
+        ),
+        pytest.param(
+            (MODEL,),
+            {"detector_scale": 1.0},
+            mw.InvalidArgumentError,
+            "detector_scale needs a detector",
+            id="one model with a scale",
+        ),
+        pytest.param(
+            (),
+            {"detector_scale": 0},
+            mw.InvalidArgumentError,
+            "detector scale must be positive and finite",
+            id="detector_scale=0",
+        ),
+        pytest.param(
+            (),
+            {"detector": 1},
+            TypeError,
+            "detector must be a bool, a str or os.PathLike, not int",
+            id="detector=1",
+        ),
+        pytest.param(
+            (),
+            {"detector_scale": "1"},
+            TypeError,
+            "detector_scale must be a number, not str",
+            id="detector_scale='1'",
+        ),
+        pytest.param(
+            (),
+            {"detector_scale": True},
+            TypeError,
+            "detector_scale must be a number, not bool",
+            id="detector_scale=True",
+        ),
+    ],
+)
+def test_the_detector_arguments_are_checked(
+    installed: Path,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    error: type[Exception],
+    message: str,
+) -> None:
+    """The detector and its scale follow the rules of every other argument."""
+    with pytest.raises(error, match=re.escape(message)):
+        mw.OcrEngine(*args, **kwargs)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

@@ -56,19 +56,25 @@ impl Dir {
 
     /// 標準入力に `input` を渡して、コマンドを実行する。
     pub fn run_with_input(&self, args: &[&str], input: &[u8]) -> Run {
-        self.spawn(args, input, false)
+        self.spawn(args, input, false, &[])
+    }
+
+    /// 環境変数 `env` を足して、コマンドを実行する。
+    pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        self.spawn(args, &[], false, env)
     }
 
     /// 標準出力の読み手が先に閉じたときの実行 (`| head` で読み手が先に終わったときと同じ)。
     /// 読み手は標準入力を渡す前に閉じるので、標準入力を読み終えてから書くコマンドなら、書く
     /// ときには必ず閉じている。
     pub fn run_closed(&self, args: &[&str], input: &[u8]) -> Run {
-        self.spawn(args, input, true)
+        self.spawn(args, input, true, &[])
     }
 
-    fn spawn(&self, args: &[&str], input: &[u8], close_stdout: bool) -> Run {
+    fn spawn(&self, args: &[&str], input: &[u8], close_stdout: bool, env: &[(&str, &str)]) -> Run {
         let mut child = Command::new(env!("CARGO_BIN_EXE_miwake"))
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(self.0.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

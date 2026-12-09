@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {
-    /// Directory containing the installed recognition model.
+    /// Directory of the installed models and their default set.
     model_dir: PathBuf,
     /// Number of worker threads for recognition.
     threads: NonZeroUsize,
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut documents = Vec::with_capacity(paths.len());
     for path in paths {
         let page = engine.recognize(&miwake::open(&path)?, &options)?;
-        documents.push(ocr_json::document(&page));
+        documents.push(ocr_json::document(&engine, &page));
     }
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &documents)?;

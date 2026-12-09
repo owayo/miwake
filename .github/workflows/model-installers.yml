@@ -2,9 +2,19 @@ name: Model installers
 on:
   push:
     branches: [main]
-    paths: [install_ocr_model.bat, install_ocr_model.sh, .github/workflows/model-installers.yml]
+    paths:
+      - install_ocr_model.bat
+      - install_ocr_model.sh
+      - .github/workflows/model-installers.yml
+      - .github/scripts/test_model_installers.ps1
+      - .github/model-inputs/OCR-DEFAULT-SET.txt
   pull_request:
-    paths: [install_ocr_model.bat, install_ocr_model.sh, .github/workflows/model-installers.yml]
+    paths:
+      - install_ocr_model.bat
+      - install_ocr_model.sh
+      - .github/workflows/model-installers.yml
+      - .github/scripts/test_model_installers.ps1
+      - .github/model-inputs/OCR-DEFAULT-SET.txt
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +29,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install fixed releases with and without a default set
+        shell: pwsh
+        run: ./.github/scripts/test_model_installers.ps1
       - name: Install the selected model and reuse the verified download
         shell: pwsh
         env:
