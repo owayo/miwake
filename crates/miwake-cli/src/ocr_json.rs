@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use miwake::Rect;
-use miwake::ocr::{Detection, Direction, Engine, OcrResult, TextLine};
+use miwake::ocr::{Detection, Engine, OcrResult, TextLine};
 use serde_json::{Value, json};
 
 /// 1 枚の画像の結果。`pages[0]` に画像の大きさ、行の検出の方式、読んだ行を書き、`models` に
@@ -56,15 +56,11 @@ fn rect(r: &Rect) -> Value {
 }
 
 fn line_json(line: &TextLine) -> Value {
-    let direction = match line.direction {
-        Direction::Horizontal => "horizontal",
-        Direction::Vertical => "vertical",
-    };
     json!({
         "text": line.text,
         "bbox": rect(&line.bbox),
         "confidence": line.confidence,
-        "direction": direction,
+        "direction": line.direction.name(),
         "ruby": line.ruby.iter().map(rect).collect::<Vec<_>>(),
     })
 }

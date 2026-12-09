@@ -8,12 +8,15 @@ use std::process::ExitCode;
 use crate::ocr_json;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use miwake::ocr::{
-    Charset, DEFAULT_DETECTOR_FILE, DEFAULT_SET_FILE, DetectorChoice, Engine, EngineOptions, Mode,
-    Options,
+    Charset, DEFAULT_DETECTOR_FILE, DEFAULT_SET_FILE, DetectorChoice, Direction, Engine,
+    EngineOptions, LineRegion, Mode, Options,
 };
 
 use crate::report::Failure;
-use crate::{input, report};
+use crate::{input, regions, report};
+
+/// 行の検出をしない読み方 (`--regions`、`--line`) と併用できない、行の検出の指定。
+const DETECTION_OPTIONS: [&str; 4] = ["detector", "no-detector", "detector-scale", "ruby"];
 
 pub(crate) fn command() -> Command {
     Command::new("recognize")
@@ -58,6 +61,26 @@ pub(crate) fn command() -> Command {
                 .value_name("FACTOR")
                 .value_parser(value_parser!(f64))
                 .help("Scale the detector input (default: the scale of the default set, or 1; capped by model dimensions)"),
+        )
+        .arg(
+            Arg::new("regions")
+                .long("regions")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("line")
+                .conflicts_with_all(DETECTION_OPTIONS)
+                .help("Read the regions listed in FILE (JSON; - for standard input) as one line each, without detecting lines"),
+        )
+        .arg(
+            Arg::new("line")
+                .long("line")
+                .value_name("DIRECTION")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("horizontal")
+                .value_parser(["horizontal", "vertical"])
+                .conflicts_with_all(DETECTION_OPTIONS)
+                .help("Read the whole image as one line, without detecting lines (--line=vertical for a vertical line)"),
         )
         .arg(
             Arg::new("format")
@@ -127,9 +150,34 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
             opts.execution.parallelism = miwake_core::Parallelism::Serial;
         }
     }
-    let image = input::image(args.get_one::<PathBuf>("image").expect("required"))?;
-    // 検出の選び方。無指定は、モデルのディレクトリの既定の組に従う
-    let detector = if args.get_flag("no-detector") {
+    let image_path = args.get_one::<PathBuf>("image").expect("required");
+    let regions_path = args.get_one::<PathBuf>("regions");
+    input::only_one_stdin(
+        "recognize",
+        [Some(image_path), regions_path]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path),
+    )?;
+    let image = input::image(image_path)?;
+    // 読む領域。`--regions` は一覧の領域、`--line` は画像の全体。どちらも無ければ行を検出する
+    let given = match (regions_path, args.get_one::<String>("line")) {
+        (Some(path), _) => {
+            // エラーには、一覧の入力の名前を添える
+            let name = || input::input_name(path);
+            let bytes =
+                input::read_raw(path).map_err(|e| miwake::Error::from(e).with_context(name()))?;
+            Some(regions::parse(&bytes).map_err(|e| e.with_context(name()))?)
+        }
+        (None, Some(direction)) => {
+            let direction = Direction::parse(direction)?;
+            Some(vec![LineRegion::new(image.bounds()).direction(direction)])
+        }
+        (None, None) => None,
+    };
+    // 検出の選び方。無指定は、モデルのディレクトリの既定の組に従う。領域を渡すときは行を検出しない
+    // ので、検出モデルを読み込まない
+    let detector = if given.is_some() || args.get_flag("no-detector") {
         DetectorChoice::Classic
     } else if args.contains_id("detector") {
         match args.get_one::<PathBuf>("detector") {
@@ -147,7 +195,10 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
         Some(dir) => Engine::open_dir_with(dir, &selection)?,
         None => Engine::load_default_with(&selection)?,
     };
-    let page = engine.recognize(&image, &opts)?;
+    let page = match &given {
+        Some(regions) => engine.recognize_lines(&image, regions, &opts)?,
+        None => engine.recognize(&image, &opts)?,
+    };
     if json_output {
         report::print_json(&ocr_json::document(&engine, &page))?;
     } else if !page.lines.is_empty() {

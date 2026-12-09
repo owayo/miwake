@@ -484,7 +484,7 @@ A file that cannot be read is reported on standard error and the other files are
 
 ## recognize
 
-`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
+`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
 Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja-current.mwk`, with `miwake-ocr-ja.mwk` as the fallback, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.
 
@@ -497,9 +497,22 @@ Read a file or standard input (`-`). The models are read from `--model-dir`, or 
 
 `--detector-scale FACTOR` scales the input of the detector (default: the scale of the set, or 1 with `--detector`). It is an error when no detector model is used. `--no-detector` cannot be combined with `--detector` or `--detector-scale`. Images whose short side is 64 px or less, or whose long side is 96 px or less, are read with projection and connected components whatever the options.
 
-Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width and height, `detection` and the ordered `lines` with text, bounding box, direction, confidence and ruby boxes. `detection.method` is the method used for this image, `learned` or `classic`. `detection.scale` is the requested detector scale, present with `learned`. `models.recognition` and `models.detector` name the loaded model files (`path`) and the weights they were converted from (`source.path` and `source.sha256`). `models.detector` is `null` when no detector model is loaded. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.
+Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width and height, `detection` and the ordered `lines` with text, bounding box, direction, confidence and ruby boxes. `detection.method` is the method used for this image, `learned` or `classic`, or `given` when the lines were given with `--regions` or `--line`. `detection.scale` is the requested detector scale, present with `learned`. `models.recognition` and `models.detector` name the loaded model files (`path`) and the weights they were converted from (`source.path` and `source.sha256`). `models.detector` is `null` when no detector model is loaded. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.
 
 A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. With the learned detector, the rule applies to furigana that the detector reports as a box of its own. Furigana that it merges into the box of the body line (8 px furigana on 16 px text, for example) stays in that line.
+
+### Reading given regions
+
+`--regions FILE` reads the regions listed in FILE (`-` for standard input) instead of detecting lines. Each region is read as one line, in the order of the list, and the output has one line per region: a region where nothing is read gives a line with an empty text. `--line` reads the whole image as one horizontal line, and `--line=vertical` as one vertical line. Use them when the positions are known (a subtitle area, the labels of a UI, the output of another detector), or when the image is one cropped line: without them, lines are detected again inside the crop.
+
+```json
+[{"bbox": {"x": 40, "y": 600, "width": 1200, "height": 48}},
+ {"bbox": {"x": 1180, "y": 80, "width": 40, "height": 400}, "direction": "vertical"}]
+```
+
+The list is an array of regions, or the JSON output of `recognize` for one image (its `pages[0].lines`). A region has `bbox` (`x`, `y`, `width` and `height` in pixels of the image, after the EXIF orientation is applied) and `direction` (`horizontal` or `vertical`, `horizontal` when omitted). Other keys are ignored. An empty rectangle, a rectangle that leaves the image and a malformed list are errors that name the region (`regions[2]`).
+
+A region is cropped as given and read like a detected line: `--mode`, `--charset` and `--threads` apply. Furigana is not separated, and a single kana is not turned into its small form by its position. Passing the rectangle and direction of a line that `recognize` detected reads the same input, except for labels that were taken out of a colored panel. `--regions` and `--line` cannot be combined with each other or with `--detector`, `--no-detector`, `--detector-scale` and `--ruby`, and no detector model is loaded.
 
 ## Errors
 

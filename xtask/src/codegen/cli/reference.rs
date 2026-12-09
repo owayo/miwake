@@ -701,7 +701,7 @@ fn info_section(out: &mut String, lang: Lang) {
 fn recognize_section(out: &mut String, lang: Lang) {
     let t = |en, ja| lang.text(en, ja);
     writeln!(out, "## recognize\n").unwrap();
-    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
+    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
     writeln!(out, "{}\n", t(
         "Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja-current.mwk`, with `miwake-ocr-ja.mwk` as the fallback, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.",
         "画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは `--model-dir`、省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` から読む。ディレクトリに既定の組 (`miwake-ocr-default.txt`。モデルのインストーラが書く) があれば、その認識モデル・行の検出モデル・検出の倍率を使う。組が無ければ、認識モデルは `miwake-ocr-ja-current.mwk` を優先し、未配置なら `miwake-ocr-ja.mwk` を使い、行は射影と連結成分で検出する (検出モデルのファイルがあっても使わない)。読めない設定と、設定が指すモデルが無い・壊れているときはエラーにする。"
@@ -743,12 +743,37 @@ fn recognize_section(out: &mut String, lang: Lang) {
         "`--detector-scale FACTOR` は検出モデルの入力の倍率 (既定は組の倍率、`--detector` では 1)。検出モデルを使わない指定に付けるとエラーになる。`--no-detector` は `--detector`・`--detector-scale` と同時には書けない。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、どの指定でも射影と連結成分で検出する。"
     )).unwrap();
     writeln!(out, "{}\n", t(
-        "Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width and height, `detection` and the ordered `lines` with text, bounding box, direction, confidence and ruby boxes. `detection.method` is the method used for this image, `learned` or `classic`. `detection.scale` is the requested detector scale, present with `learned`. `models.recognition` and `models.detector` name the loaded model files (`path`) and the weights they were converted from (`source.path` and `source.sha256`). `models.detector` is `null` when no detector model is loaded. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.",
-        "テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。"
+        "Plain text has one recognized line per output line. With `--format json` or `--json`, `pages[0]` contains the image width and height, `detection` and the ordered `lines` with text, bounding box, direction, confidence and ruby boxes. `detection.method` is the method used for this image, `learned` or `classic`, or `given` when the lines were given with `--regions` or `--line`. `detection.scale` is the requested detector scale, present with `learned`. `models.recognition` and `models.detector` name the loaded model files (`path`) and the weights they were converted from (`source.path` and `source.sha256`). `models.detector` is `null` when no detector model is loaded. Page dimensions and line coordinates are measured after applying EXIF orientation. Like `--json`, `--format json` also writes errors as JSON, errors in the command line included.",
+        "テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`。`--regions` か `--line` で行を渡したときは `given`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。"
     )).unwrap();
     writeln!(out, "{}\n", t(
         "A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. With the learned detector, the rule applies to furigana that the detector reports as a box of its own. Furigana that it merges into the box of the body line (8 px furigana on 16 px text, for example) stays in that line.",
         "親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。学習済みの検出では、検出がルビに独立した枠を出したときに、この決まりを当てる。本文と同じ枠にまとまったルビ (16 px の本文に付いた 8 px のルビなど) は、その行に残る。"
+    )).unwrap();
+    writeln!(
+        out,
+        "### {}\n",
+        t("Reading given regions", "領域を渡して読む")
+    )
+    .unwrap();
+    writeln!(out, "{}\n", t(
+        "`--regions FILE` reads the regions listed in FILE (`-` for standard input) instead of detecting lines. Each region is read as one line, in the order of the list, and the output has one line per region: a region where nothing is read gives a line with an empty text. `--line` reads the whole image as one horizontal line, and `--line=vertical` as one vertical line. Use them when the positions are known (a subtitle area, the labels of a UI, the output of another detector), or when the image is one cropped line: without them, lines are detected again inside the crop.",
+        "`--regions FILE` は、行を検出する代わりに、FILE (`-` は標準入力) に並べた領域を読む。1 つの領域を 1 行として、一覧の順に読み、出力には領域ごとに 1 行が入る (何も読めなかった領域は、文字列が空の行になる)。`--line` は画像の全体を横書きの 1 行として、`--line=vertical` は縦書きの 1 行として読む。行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) と、1 行を切り出した画像を読むときに使う (指定しないと、切り出しの中でもう一度 行を検出する)。"
+    )).unwrap();
+    writeln!(
+        out,
+        "```json\n[{{\"bbox\": {{\"x\": 40, \"y\": 600, \"width\": 1200, \"height\": 48}}}},\n \
+         {{\"bbox\": {{\"x\": 1180, \"y\": 80, \"width\": 40, \"height\": 400}}, \
+         \"direction\": \"vertical\"}}]\n```\n"
+    )
+    .unwrap();
+    writeln!(out, "{}\n", t(
+        "The list is an array of regions, or the JSON output of `recognize` for one image (its `pages[0].lines`). A region has `bbox` (`x`, `y`, `width` and `height` in pixels of the image, after the EXIF orientation is applied) and `direction` (`horizontal` or `vertical`, `horizontal` when omitted). Other keys are ignored. An empty rectangle, a rectangle that leaves the image and a malformed list are errors that name the region (`regions[2]`).",
+        "一覧は、領域の配列か、1 枚の画像を読んだ `recognize` の JSON の出力 (その `pages[0].lines`)。領域は `bbox` (`x`・`y`・`width`・`height`。EXIF の向きを反映した後の画像の画素) と `direction` (`horizontal` か `vertical`。省くと `horizontal`) を持つ。ほかのキーは読まない。空の矩形、画像の外に出る矩形、形の違う一覧は、何番目の領域かを添えたエラーになる (`regions[2]`)。"
+    )).unwrap();
+    writeln!(out, "{}\n", t(
+        "A region is cropped as given and read like a detected line: `--mode`, `--charset` and `--threads` apply. Furigana is not separated, and a single kana is not turned into its small form by its position. Passing the rectangle and direction of a line that `recognize` detected reads the same input, except for labels that were taken out of a colored panel. `--regions` and `--line` cannot be combined with each other or with `--detector`, `--no-detector`, `--detector-scale` and `--ruby`, and no detector model is loaded.",
+        "領域は渡した矩形のまま切り出し、検出した行と同じに読む (`--mode`・`--charset`・`--threads` が効く)。ルビは分けず、1 文字の仮名を位置から小書きに直すこともしない。`recognize` が検出した行の矩形と向きを渡すと、同じ入力を読む (色面から取り出したラベルの行を除く)。`--regions` と `--line` は、互いに、また `--detector`・`--no-detector`・`--detector-scale`・`--ruby` と同時には書けない。検出モデルは読み込まない。"
     )).unwrap();
 }
 /// エラーの節。
