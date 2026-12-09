@@ -72,6 +72,8 @@ miwake recognize page.png --format json
 
 `find` は一致すれば終了コード 0、候補がなければ 1 を返します。`recognize` は既定でテキストを出力します。[コマンドラインリファレンス](docs/reference/cli.ja.md)
 
+行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、行を検出せずに読めます。`miwake recognize page.png --regions regions.json` は一覧の領域を 1 つずつ 1 行として読み、`miwake recognize line.png --line` は画像の全体を 1 行として読みます (縦書きは `--line=vertical`)。出力には、渡した順に、領域ごとの 1 行が入ります。Rust では `engine.recognize_lines(&image, &regions, &options)` と `engine.recognize_line(&image, direction, &options)`、Python では `engine.recognize_lines(image, regions)` と `engine.recognize_line(image)` を使います。
+
 ### Python
 
 ```python

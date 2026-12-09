@@ -249,6 +249,278 @@ fn no_detector_excludes_the_detector_options() {
     }
 }
 
+/// `recognize <args> --model-dir . --format json` のエラー。
+fn error(dir: &Dir, args: &[&str]) -> Value {
+    let line = [
+        &["recognize"],
+        args,
+        &["--model-dir", ".", "--format", "json"],
+    ]
+    .concat();
+    dir.run(&line).error_json()["error"].clone()
+}
+
+#[test]
+fn regions_are_read_without_detecting_lines() {
+    let dir = installed("recognize_regions");
+    // ページを読んだ出力を、そのまま領域の一覧として渡せる。行を探さずに、同じ行を読む
+    let classic = read(&dir, &["page.png", "--no-detector"]);
+    let lines = classic["pages"][0]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 6);
+    dir.file("lines.json", classic.to_string());
+    let given = read(&dir, &["page.png", "--regions", "lines.json"]);
+    assert_eq!(given["pages"][0]["detection"], json!({"method": "given"}));
+    assert_eq!(given["pages"][0]["lines"], classic["pages"][0]["lines"]);
+    assert_eq!(
+        (
+            given["pages"][0]["width"].as_u64(),
+            given["pages"][0]["height"].as_u64()
+        ),
+        (Some(200), Some(150))
+    );
+    // 既定の組に検出モデルがあっても、読み込まない
+    assert_eq!(given["models"]["detector"], Value::Null);
+    assert_eq!(
+        given["models"]["recognition"],
+        classic["models"]["recognition"]
+    );
+
+    // 領域の配列。渡した順に読み、向きを省いた領域は横書き
+    let picked = json!([
+        {"bbox": lines[4]["bbox"]},
+        {"bbox": lines[0]["bbox"], "direction": "horizontal"},
+    ])
+    .to_string();
+    dir.file("picked.json", &picked);
+    let two = read(&dir, &["page.png", "--regions", "picked.json"]);
+    assert_eq!(two["pages"][0]["lines"], json!([lines[4], lines[0]]));
+    // 標準入力からも読める
+    let piped = dir.run_with_input(
+        &[
+            "recognize",
+            "page.png",
+            "--regions",
+            "-",
+            "--model-dir",
+            ".",
+            "--format",
+            "json",
+        ],
+        picked.as_bytes(),
+    );
+    assert_eq!(piped.success().json(), two);
+    // テキストは領域ごとに 1 行
+    let text = dir.run(&[
+        "recognize",
+        "page.png",
+        "--regions",
+        "picked.json",
+        "--model-dir",
+        ".",
+    ]);
+    assert_eq!(text.success().stdout().lines().count(), 2);
+
+    // 縦書きの領域は、回して読む。矩形と向きは渡したまま返す
+    let column =
+        json!([{"bbox": {"x": 150, "y": 0, "width": 12, "height": 150}, "direction": "vertical"}]);
+    dir.file("column.json", column.to_string());
+    let vertical = read(&dir, &["page.png", "--regions", "column.json"]);
+    let line = &vertical["pages"][0]["lines"][0];
+    assert_eq!(
+        (&line["bbox"], &line["direction"]),
+        (&column[0]["bbox"], &json!("vertical"))
+    );
+    assert_eq!(line["ruby"], json!([]));
+
+    // 領域が無ければ行も無く、テキストには何も書かない
+    dir.file("none.json", "[]");
+    let none = read(&dir, &["page.png", "--regions", "none.json"]);
+    assert_eq!(none["pages"][0]["detection"], json!({"method": "given"}));
+    assert_eq!(none["pages"][0]["lines"], json!([]));
+    let text = dir.run(&[
+        "recognize",
+        "page.png",
+        "--regions",
+        "none.json",
+        "--model-dir",
+        ".",
+    ]);
+    assert!(text.success().stdout.is_empty());
+}
+
+#[test]
+fn the_whole_image_is_read_as_one_line() {
+    let dir = installed("recognize_line");
+    let whole = json!({"x": 0, "y": 0, "width": 200, "height": 150});
+    for (option, direction) in [
+        ("--line", "horizontal"),
+        ("--line=horizontal", "horizontal"),
+        ("--line=vertical", "vertical"),
+    ] {
+        let page = read(&dir, &["page.png", option]);
+        assert_eq!(
+            page["pages"][0]["detection"],
+            json!({"method": "given"}),
+            "{option}"
+        );
+        let lines = page["pages"][0]["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1, "{option}");
+        assert_eq!(
+            (&lines[0]["bbox"], &lines[0]["direction"]),
+            (&whole, &json!(direction))
+        );
+        assert_eq!(page["models"]["detector"], Value::Null);
+    }
+    // 同じ領域を一覧で渡すのと同じ
+    dir.file(
+        "whole.json",
+        json!([{"bbox": whole, "direction": "vertical"}]).to_string(),
+    );
+    assert_eq!(
+        read(&dir, &["page.png", "--line=vertical"]),
+        read(&dir, &["page.png", "--regions", "whole.json"])
+    );
+    // 行を 1 つ切り出した画像は、行を探して読むと、もう一度 行の検出が走る。--line は全体を 1 行に読む
+    let text = dir.run(&["recognize", "in.png", "--line", "--model-dir", "."]);
+    assert_eq!(text.success().stdout().lines().count(), 1);
+    // 値は = でつなぐ (離した語は画像の名前になる)
+    let failure = dir.run(&[
+        "recognize",
+        "--line",
+        "vertical",
+        "page.png",
+        "--model-dir",
+        ".",
+    ]);
+    assert!(
+        failure.failure().starts_with("error[usage]:"),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn regions_and_the_whole_line_exclude_the_detection_options() {
+    let dir = installed("recognize_regions_usage");
+    dir.file("none.json", "[]");
+    for given in [
+        &["--regions", "none.json"][..],
+        &["--line"],
+        &["--line=vertical"],
+    ] {
+        for option in [
+            &["--detector"][..],
+            &["--detector=miwake-det-db-small.mwk"],
+            &["--no-detector"],
+            &["--detector-scale", "2"],
+            &["--ruby"],
+        ] {
+            let line = [
+                &["recognize", "page.png", "--model-dir", "."],
+                given,
+                option,
+            ]
+            .concat();
+            let failure = dir.run(&line);
+            assert!(
+                failure.failure().starts_with("error[usage]:"),
+                "{given:?} {option:?}: {failure:?}"
+            );
+        }
+    }
+    let both = dir.run(&[
+        "recognize",
+        "page.png",
+        "--regions",
+        "none.json",
+        "--line",
+        "--model-dir",
+        ".",
+    ]);
+    assert!(both.failure().starts_with("error[usage]:"), "{both:?}");
+    // 画像と領域の一覧の両方を標準入力からは読めない
+    let stdin = dir.run_with_input(
+        &["recognize", "-", "--regions", "-", "--model-dir", "."],
+        b"[]",
+    );
+    assert!(
+        stdin.failure().contains("only one input can be -"),
+        "{stdin:?}"
+    );
+    // ほかの設定は、行を探して読むときと同じに効く
+    let restricted = read(
+        &dir,
+        &[
+            "page.png",
+            "--line",
+            "--mode",
+            "accurate",
+            "--charset",
+            "jis",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(restricted["pages"][0]["lines"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn malformed_and_misplaced_regions_are_reported_with_their_index() {
+    let dir = installed("recognize_regions_errors");
+    let message = |name: &str, content: &str| {
+        dir.file(name, content);
+        let error = error(&dir, &["page.png", "--regions", name]);
+        assert_eq!(error["kind"], "invalid_argument", "{content}");
+        error["message"].as_str().unwrap().to_string()
+    };
+    let inside = r#"{"bbox": {"x": 0, "y": 0, "width": 200, "height": 150}}"#;
+    // 読めない一覧。ファイルの名前と、何番目の領域のどこかを添える
+    let text = message("broken.json", "[");
+    assert!(
+        text.contains("broken.json") && text.contains("the regions are not JSON"),
+        "{text}"
+    );
+    let text = message("shape.json", r#"{"lines": []}"#);
+    assert!(text.contains("expected an array of regions"), "{text}");
+    let text = message(
+        "field.json",
+        &format!(r#"[{inside}, {{"bbox": {{"x": 0, "y": 0, "width": -3, "height": 4}}}}]"#),
+    );
+    assert!(
+        text.contains("field.json") && text.contains("regions[1].bbox.width"),
+        "{text}"
+    );
+    let text = message(
+        "direction.json",
+        r#"[{"bbox": {"x": 0, "y": 0, "width": 3, "height": 4}, "direction": "up"}]"#,
+    );
+    assert!(text.contains("regions[0].direction"), "{text}");
+    // 空の矩形と、画像の外に出る矩形
+    let text = message(
+        "empty.json",
+        &format!(r#"[{inside}, {{"bbox": {{"x": 5, "y": 5, "width": 0, "height": 4}}}}]"#),
+    );
+    assert!(text.contains("regions[1] is empty"), "{text}");
+    let text = message(
+        "outside.json",
+        &format!(
+            r#"[{inside}, {inside}, {{"bbox": {{"x": 190, "y": 0, "width": 11, "height": 4}}}}]"#
+        ),
+    );
+    assert!(
+        text.contains("regions[2]") && text.contains("outside the 200x150 image"),
+        "{text}"
+    );
+    // 無い一覧
+    let missing = error(&dir, &["page.png", "--regions", "missing.json"]);
+    assert_eq!(missing["kind"], "io");
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing.json")
+    );
+}
+
 #[test]
 fn without_a_set_the_detector_is_opt_in_and_validates_the_model_kind() {
     let (dir, _) = with_input("recognize_detector");

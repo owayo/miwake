@@ -1,4 +1,5 @@
-//! 診断と学習のための記録。[`Engine::prepare`](crate::Engine::prepare) と
+//! 診断と学習のための記録。[`Engine::prepare`](crate::Engine::prepare)、
+//! [`Engine::prepare_lines`](crate::Engine::prepare_lines)、
 //! [`Engine::trace_line`](crate::Engine::trace_line) が返す。
 //!
 //! 前処理・レイアウト・行の入力・復号の途中の値を、比較と学習の入力の取り出しのために公開する。
@@ -111,7 +112,8 @@ pub struct OrientationInfo {
     pub detected: Orientation,
     /// ページが縦長 (高さが幅の 1.5 倍以上) か。
     pub looks_vertical: bool,
-    /// ページの縦横比と、字間・列間の空白を考慮して採った方向。
+    /// ページの縦横比と、字間・列間の空白を考慮して採った方向。学習した検出と、渡した領域では、
+    /// 行の向きから決める (全部が横書きなら横書き、全部が縦書きなら縦書き、ほかは `Mixed`)。
     pub used: Orientation,
 }
 
@@ -129,6 +131,8 @@ pub enum LineMethod {
     ColorPanels,
     /// 学習済みモデルが出した行の確率から矩形を取った。
     Learned,
+    /// 検出していない。呼ぶ側が渡した領域 ([`Engine::prepare_lines`](crate::Engine::prepare_lines))。
+    Given,
 }
 
 /// 色面による分割前の行を指す。番号は [`PanelRefinement::before`] の添字。
@@ -154,6 +158,9 @@ pub struct PanelRefinement {
 }
 
 /// 行の検出の各段の矩形。`lines` は読み順。学習済み検出の `detected` は成分を見つけた順。
+///
+/// 領域を渡したとき ([`LineMethod::Given`]) は、`lines` が渡した領域の矩形 (渡した順) で、検出の
+/// 各段の記録は空。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutInfo {
@@ -224,7 +231,8 @@ pub struct LineTrace {
     pub spaces: Spaces,
     /// 小書きの仮名の補正。
     pub small_kana: SmallKana,
-    /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ)。
+    /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ。領域を渡した記録では
+    /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。
     pub line: TextLine,
 }
 
@@ -324,6 +332,7 @@ pub struct Spaces {
 pub struct SmallKana {
     /// 1 文字の行の、ページの高さに対する行の中心の位置。1 文字でなければ `None`。
     pub center: Option<f32>,
-    /// 小書きに直したか。直すのは、行が 1 つだけのページの、下寄りの 1 文字の行だけ。
+    /// 小書きに直したか。直すのは、行の検出が行を 1 つだけ見つけたページの、下寄りの 1 文字の行
+    /// だけ。領域を渡して読んだ行は直さない。
     pub corrected: bool,
 }

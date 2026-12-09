@@ -1,5 +1,7 @@
 """Recognition through the Python extension."""
 
+import copy
+import pickle
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -366,6 +368,229 @@ def test_recognize_takes_numbers_of_any_kind(engine: mw.OcrEngine) -> None:
     )
     assert result.full_text == expected
     assert engine.recognize(BLANK, beam_width=0, beam_threshold=1).full_text == expected
+
+
+def seen(result: mw.OcrResult) -> list[tuple[object, ...]]:
+    """List what a result holds for each line.
+
+    Args:
+        result: A recognition result.
+
+    Returns:
+        The text, rectangle, direction, confidence and ruby rectangles of each line.
+
+    """
+    return [
+        (line.text, line.bbox, line.direction, line.confidence, line.ruby)
+        for line in result.lines
+    ]
+
+
+def test_given_regions_are_read_like_the_detected_lines(engine: mw.OcrEngine) -> None:
+    """The rectangles of the lines of a page read the same lines without detection."""
+    image = block_page(6, 200)
+    page = engine.recognize(image)
+    assert (page.detection, len(page.lines)) == ("classic", 6)
+    regions = [
+        mw.LineRegion(line.bbox, direction=line.direction) for line in page.lines
+    ]
+    given = engine.recognize_lines(image, regions)
+    assert (given.width, given.height) == (page.width, page.height)
+    assert (given.detection, given.detector_scale) == ("given", None)
+    assert seen(given) == seen(page)
+    assert given.full_text == page.full_text
+    # the lines come in the order of the regions, not of the page
+    backwards = engine.recognize_lines(
+        image, tuple(reversed(regions)), mode="accurate", charset="jis"
+    )
+    assert [line.bbox for line in backwards.lines] == [
+        region.rect for region in reversed(regions)
+    ]
+    # a region that reads nothing still has its line
+    empty = engine.recognize_lines(image, regions, allowed_chars="123")
+    assert [line.text for line in empty.lines] == [""] * 6
+    assert empty.full_text == "\n" * 5
+    assert [line.bbox for line in empty.lines] == [region.rect for region in regions]
+    # no regions, no lines
+    none = engine.recognize_lines(image, [])
+    assert (none.detection, none.lines, none.full_text) == ("given", [], "")
+
+
+def test_a_whole_image_is_read_as_one_line(engine: mw.OcrEngine) -> None:
+    """A crop of one line is read without detecting lines in it again."""
+    image = block_page(6, 200)
+    page = engine.recognize(image)
+    line = page.lines[3]
+    crop = image.crop(*line.bbox)
+    alone = engine.recognize_line(crop)
+    assert isinstance(alone, mw.TextLine)
+    assert (alone.text, alone.confidence) == (line.text, line.confidence)
+    assert (alone.bbox, alone.direction, alone.ruby) == (
+        mw.Rect(0, 0, crop.width, crop.height),
+        "horizontal",
+        [],
+    )
+    # the same as one region that covers the image
+    whole = mw.LineRegion((0, 0, image.width, image.height), direction="vertical")
+    column = engine.recognize_line(image, direction="vertical", mode="accurate")
+    assert (column.bbox, column.direction) == (whole.rect, "vertical")
+    [expected] = engine.recognize_lines(image, [whole], mode="accurate").lines
+    assert (column.text, column.confidence) == (expected.text, expected.confidence)
+    # a blank image is still one line
+    blank = engine.recognize_line(BLANK, allowed_chars="123")
+    assert (blank.text, blank.bbox) == ("", mw.Rect(0, 0, 16, 8))
+
+
+def test_a_line_region_is_a_rectangle_and_a_direction() -> None:
+    """LineRegion is an immutable value that compares, hashes and pickles."""
+    region = mw.LineRegion(mw.Rect(1, 2, 30, 4))
+    assert (region.rect, region.direction) == (mw.Rect(1, 2, 30, 4), "horizontal")
+    column = mw.LineRegion((1, 2, 30, 4), direction="vertical")
+    assert (column.rect, column.direction) == (region.rect, "vertical")
+    assert (
+        repr(column)
+        == "LineRegion(Rect(x=1, y=2, width=30, height=4), direction='vertical')"
+    )
+    assert region == mw.LineRegion([1, 2, 30, 4], direction="horizontal")
+    assert region != column
+    assert region != mw.LineRegion((1, 2, 30, 5))
+    assert {region, column, mw.LineRegion((1, 2, 30, 4))} == {region, column}
+    for value in (region, column):
+        assert pickle.loads(pickle.dumps(value)) == value
+        assert copy.deepcopy(value) == value
+    with pytest.raises(AttributeError):
+        region.direction = "vertical"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "error", "message"),
+    [
+        pytest.param(
+            (1,),
+            {},
+            TypeError,
+            "rect must be a miwake.Rect or an (x, y, width, height) tuple, not int",
+            id="rect=1",
+        ),
+        pytest.param(
+            ((1, 2, 3),),
+            {},
+            mw.InvalidArgumentError,
+            "rect must have 4 values (x, y, width, height), got 3",
+            id="three values",
+        ),
+        pytest.param(
+            ((1, 2, 3, 4),),
+            {"direction": "up"},
+            mw.InvalidArgumentError,
+            'unknown direction "up" (expected horizontal or vertical)',
+            id="direction='up'",
+        ),
+        pytest.param(
+            ((1, 2, 3, 4),),
+            {"direction": 1},
+            TypeError,
+            "direction must be a str, not int",
+            id="direction=1",
+        ),
+        pytest.param(
+            ((1, 2, 3, 4),),
+            {"direction": None},
+            TypeError,
+            "direction must not be None (omit it to use the default)",
+            id="direction=None",
+        ),
+    ],
+)
+def test_a_line_region_checks_its_arguments(
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    error: type[Exception],
+    message: str,
+) -> None:
+    """The rectangle and the direction follow the rules of every other argument."""
+    with pytest.raises(error, match=exactly(message)):
+        mw.LineRegion(*args, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("regions", "error", "message"),
+    [
+        pytest.param(
+            mw.LineRegion((0, 0, 16, 8)),
+            TypeError,
+            "regions must be a sequence of miwake.LineRegion, not miwake.LineRegion",
+            id="one region",
+        ),
+        pytest.param(
+            [mw.LineRegion((0, 0, 16, 8)), mw.Rect(0, 0, 16, 8)],
+            TypeError,
+            "regions[1] must be a miwake.LineRegion, not miwake.Rect",
+            id="a rectangle",
+        ),
+        pytest.param(
+            [mw.LineRegion((0, 0, 16, 8)), mw.LineRegion((3, 2, 0, 5))],
+            mw.InvalidArgumentError,
+            "regions[1] is empty (0x5 at 3, 2)",
+            id="an empty rectangle",
+        ),
+        pytest.param(
+            [mw.LineRegion((10, 0, 7, 8))],
+            mw.InvalidArgumentError,
+            "regions[0] (7x8 at 10, 0) is outside the 16x8 image",
+            id="outside the image",
+        ),
+    ],
+)
+def test_recognize_lines_checks_its_regions(
+    engine: mw.OcrEngine,
+    regions: object,
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Regions must be LineRegion values inside the image."""
+    with pytest.raises(error, match=exactly(message)):
+        engine.recognize_lines(BLANK, regions)  # type: ignore[arg-type]
+
+
+def test_reading_regions_takes_the_settings_of_recognize(engine: mw.OcrEngine) -> None:
+    """The settings are checked as in recognize. Ruby separation is not offered."""
+    whole = [mw.LineRegion((0, 0, 16, 8))]
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly('unknown mode "fast" (expected auto or accurate)'),
+    ):
+        engine.recognize_lines(BLANK, whole, mode="fast")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=exactly("beam_width must be an int, not bool")):
+        engine.recognize_line(BLANK, beam_width=True)
+    with pytest.raises(
+        mw.InvalidArgumentError,
+        match=exactly('unknown direction "up" (expected horizontal or vertical)'),
+    ):
+        engine.recognize_line(BLANK, direction="up")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="ruby_separation"):
+        engine.recognize_lines(BLANK, whole, ruby_separation=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="ruby_separation"):
+        engine.recognize_line(BLANK, ruby_separation=True)  # type: ignore[call-arg]
+    result = engine.recognize_lines(
+        BLANK,
+        whole,
+        beam_width=np.int64(3),
+        beam_threshold=np.float32(0.25),
+        allowed_chars=None,
+    )
+    assert len(result.lines) == 1
+
+
+def test_ctrl_c_interrupts_reading_regions(
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """KeyboardInterrupt stops the reading of given regions on the main thread."""
+    engine = mw.OcrEngine(MODEL)
+    # seconds of work in accurate mode, so the interrupt surely comes during it
+    image = block_page(100, 4000)
+    regions = [mw.LineRegion((0, 10 + row * 18, 4000, 8)) for row in range(100)]
+    ctrl_c(lambda: engine.recognize_lines(image, regions, mode="accurate"))
 
 
 def test_ctrl_c_interrupts_recognition(

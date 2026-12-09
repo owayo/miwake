@@ -241,7 +241,7 @@ fn number(v: &Bound<'_, PyAny>, name: &str, expected: &str) -> PyResult<f64> {
 }
 
 /// 列の要素。文字列とバイト列は列として受けない。
-pub(super) fn items<'py>(
+pub(crate) fn items<'py>(
     v: &Bound<'py, PyAny>,
     name: &str,
     expected: &str,

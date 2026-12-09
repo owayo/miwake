@@ -171,6 +171,40 @@ keeps those characters and the CTC blank. It skips automatic spacing, the small-
 and dictionary corrections. Character widths are still normalized (narrow Latin letters, digits
 and punctuation, full-width katakana).
 
+### Reading given regions
+
+When the positions of the lines are known (a subtitle area, the labels of a UI, the output of
+another detector), pass them to `recognize_lines`. It reads each region as one line, without
+detecting lines.
+
+```python
+regions = [
+    mw.LineRegion((40, 600, 1200, 48)),
+    mw.LineRegion(mw.Rect(1180, 80, 40, 400), direction="vertical"),
+]
+page = engine.recognize_lines(mw.open("page.png"), regions)
+for region, line in zip(regions, page.lines):
+    print(region.rect, repr(line.text))
+
+# an image that was cropped to one line is read as one line
+line = engine.recognize_line(mw.open("line.png"))
+print(line.text, line.confidence)
+```
+
+- `page.lines` has one line for each region, in the same order. A region where nothing is read
+  gives a line with an empty `text`. `page.detection` is `"given"`.
+- In `LineRegion(rect, direction="horizontal")`, `rect` is a `Rect` or `(x, y, width, height)`.
+  The direction is horizontal when omitted. To read a line again, use
+  `mw.LineRegion(line.bbox, direction=line.direction)`.
+- A rectangle is cropped as given. An empty rectangle, or one that leaves the image, raises
+  `InvalidArgumentError` and names the region (`regions[2] ...`).
+- Regions are read like the lines of `recognize`: `mode`, `charset`, `beam_width`,
+  `beam_threshold` and `allowed_chars` apply. Ruby is not separated (there is no
+  `ruby_separation`), and a single kana is not turned into its small form by its position.
+- `recognize_line(image, direction="horizontal")` is the same as passing the whole image as one
+  region, and returns a `TextLine`. `recognize` detects lines again inside an image that was
+  cropped to one line, and may read a border or the edge of the next line as a line.
+
 ## Pipelines
 
 ```python

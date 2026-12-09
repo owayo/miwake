@@ -484,7 +484,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 ## recognize
 
-`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
+`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
 画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは `--model-dir`、省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` から読む。ディレクトリに既定の組 (`miwake-ocr-default.txt`。モデルのインストーラが書く) があれば、その認識モデル・行の検出モデル・検出の倍率を使う。組が無ければ、認識モデルは `miwake-ocr-ja-current.mwk` を優先し、未配置なら `miwake-ocr-ja.mwk` を使い、行は射影と連結成分で検出する (検出モデルのファイルがあっても使わない)。読めない設定と、設定が指すモデルが無い・壊れているときはエラーにする。
 
@@ -497,9 +497,22 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `--detector-scale FACTOR` は検出モデルの入力の倍率 (既定は組の倍率、`--detector` では 1)。検出モデルを使わない指定に付けるとエラーになる。`--no-detector` は `--detector`・`--detector-scale` と同時には書けない。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、どの指定でも射影と連結成分で検出する。
 
-テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。
+テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`。`--regions` か `--line` で行を渡したときは `given`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。
 
 親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。学習済みの検出では、検出がルビに独立した枠を出したときに、この決まりを当てる。本文と同じ枠にまとまったルビ (16 px の本文に付いた 8 px のルビなど) は、その行に残る。
+
+### 領域を渡して読む
+
+`--regions FILE` は、行を検出する代わりに、FILE (`-` は標準入力) に並べた領域を読む。1 つの領域を 1 行として、一覧の順に読み、出力には領域ごとに 1 行が入る (何も読めなかった領域は、文字列が空の行になる)。`--line` は画像の全体を横書きの 1 行として、`--line=vertical` は縦書きの 1 行として読む。行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) と、1 行を切り出した画像を読むときに使う (指定しないと、切り出しの中でもう一度 行を検出する)。
+
+```json
+[{"bbox": {"x": 40, "y": 600, "width": 1200, "height": 48}},
+ {"bbox": {"x": 1180, "y": 80, "width": 40, "height": 400}, "direction": "vertical"}]
+```
+
+一覧は、領域の配列か、1 枚の画像を読んだ `recognize` の JSON の出力 (その `pages[0].lines`)。領域は `bbox` (`x`・`y`・`width`・`height`。EXIF の向きを反映した後の画像の画素) と `direction` (`horizontal` か `vertical`。省くと `horizontal`) を持つ。ほかのキーは読まない。空の矩形、画像の外に出る矩形、形の違う一覧は、何番目の領域かを添えたエラーになる (`regions[2]`)。
+
+領域は渡した矩形のまま切り出し、検出した行と同じに読む (`--mode`・`--charset`・`--threads` が効く)。ルビは分けず、1 文字の仮名を位置から小書きに直すこともしない。`recognize` が検出した行の矩形と向きを渡すと、同じ入力を読む (色面から取り出したラベルの行を除く)。`--regions` と `--line` は、互いに、また `--detector`・`--no-detector`・`--detector-scale`・`--ruby` と同時には書けない。検出モデルは読み込まない。
 
 ## エラー
 

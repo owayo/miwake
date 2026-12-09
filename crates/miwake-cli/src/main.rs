@@ -12,6 +12,7 @@ mod ocr_json;
 #[path = "generated/options.rs"]
 mod options;
 mod recognize;
+mod regions;
 mod report;
 mod syntax;
 

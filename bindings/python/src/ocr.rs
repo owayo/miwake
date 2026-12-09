@@ -9,11 +9,58 @@ use crate::convert::{self, Kw};
 use crate::types::PyRect;
 use crate::{errors, run};
 use miwake::ocr::{
-    Charset, Detection, DetectorChoice, Direction, Engine, EngineOptions, Mode, OcrResult, Options,
-    TextLine,
+    Charset, Detection, DetectorChoice, Direction, Engine, EngineOptions, LineRegion, Mode,
+    OcrResult, Options, TextLine,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyBool;
+use pyo3::types::{PyBool, PyDict, PyTuple};
+
+/// 書字方向の名前 (`"horizontal"` か `"vertical"`)。
+fn direction(py: Python<'_>, v: &Bound<'_, PyAny>, name: &str) -> PyResult<Direction> {
+    Direction::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e))
+}
+
+/// 読み方の設定。既定値はシグネチャ (text_signature と型スタブ) に書いたもの。領域を渡す読み方は
+/// ルビを分けないので、`ruby_separation` を受けない (`None`)。
+fn read_options<'py>(
+    py: Python<'py>,
+    mode: Kw<'py>,
+    charset: Kw<'py>,
+    ruby_separation: Option<Kw<'py>>,
+    beam_width: Kw<'py>,
+    beam_threshold: Kw<'py>,
+    allowed_chars: Kw<'py>,
+) -> PyResult<Options> {
+    let mode = convert::or_default(
+        mode,
+        "mode",
+        || Mode::Auto,
+        |v, name| Mode::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
+    )?;
+    let charset = convert::or_default(
+        charset,
+        "charset",
+        || Charset::Full,
+        |v, name| Charset::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
+    )?;
+    let ruby_separation = match ruby_separation {
+        Some(kw) => convert::or_default(kw, "ruby_separation", || false, convert::boolean)?,
+        None => false,
+    };
+    let beam_width = convert::or_default(beam_width, "beam_width", || 5, convert::usize)?;
+    let beam_threshold =
+        convert::or_default(beam_threshold, "beam_threshold", || 0.5, convert::f32)?;
+    let allowed_chars = convert::optional(allowed_chars, "allowed_chars", convert::string)?;
+    Ok(Options {
+        mode,
+        charset,
+        ruby_separation,
+        beam_width,
+        beam_threshold,
+        allowed_chars,
+        ..Options::default()
+    })
+}
 
 /// A reusable OCR engine.
 ///
@@ -105,43 +152,183 @@ impl PyOcrEngine {
         allowed_chars: Kw<'py>,
     ) -> PyResult<PyOcrResult> {
         let image = convert::image(image, "image")?;
-        // 既定値はシグネチャ (text_signature と型スタブ) に書いたもの
-        let mode = convert::or_default(
-            mode,
-            "mode",
-            || Mode::Auto,
-            |v, name| Mode::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
-        )?;
-        let charset = convert::or_default(
-            charset,
-            "charset",
-            || Charset::Full,
-            |v, name| Charset::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
-        )?;
-        let ruby_separation = convert::or_default(
-            ruby_separation,
-            "ruby_separation",
-            || false,
-            convert::boolean,
-        )?;
-        let beam_width = convert::or_default(beam_width, "beam_width", || 5, convert::usize)?;
-        let beam_threshold =
-            convert::or_default(beam_threshold, "beam_threshold", || 0.5, convert::f32)?;
-        let allowed_chars = convert::optional(allowed_chars, "allowed_chars", convert::string)?;
-        let mut options = Options {
+        let mut options = read_options(
+            py,
             mode,
             charset,
-            ruby_separation,
+            Some(ruby_separation),
             beam_width,
             beam_threshold,
             allowed_chars,
-            ..Options::default()
-        };
+        )?;
         run::cancellable(py, |cancel| {
             options.execution.cancel = Some(cancel);
             self.0.recognize(&image, &options)
         })
         .map(PyOcrResult)
+    }
+
+    /// Read the given regions as one line each, without detecting lines.
+    ///
+    /// regions is a sequence of LineRegion. The result has one line for each region, in the
+    /// same order. A region where nothing is read gives a line with an empty text. Use it when
+    /// the positions are known: a subtitle area, the labels of a UI, the output of another
+    /// detector.
+    ///
+    /// A region is cropped as given and read like a detected line. Ruby is not separated, and
+    /// a single kana is not turned into its small form by its position. An empty rectangle, or
+    /// one that leaves the image, raises InvalidArgumentError.
+    #[pyo3(
+        signature = (image, regions, *, mode = Kw::omitted(), charset = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
+        text_signature = "($self, image, regions, *, mode='auto', charset='full', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+    )]
+    fn recognize_lines<'py>(
+        &self,
+        py: Python<'py>,
+        image: &Bound<'py, PyAny>,
+        regions: &Bound<'py, PyAny>,
+        mode: Kw<'py>,
+        charset: Kw<'py>,
+        beam_width: Kw<'py>,
+        beam_threshold: Kw<'py>,
+        allowed_chars: Kw<'py>,
+    ) -> PyResult<PyOcrResult> {
+        let image = convert::image(image, "image")?;
+        let regions: Vec<LineRegion> =
+            convert::items(regions, "regions", "a sequence of miwake.LineRegion")?
+                .iter()
+                .enumerate()
+                .map(|(i, item)| match item.cast::<PyLineRegion>() {
+                    Ok(region) => Ok(region.get().0),
+                    Err(_) => Err(convert::type_error(
+                        &format!("regions[{i}]"),
+                        "a miwake.LineRegion",
+                        item,
+                    )),
+                })
+                .collect::<PyResult<_>>()?;
+        let mut options = read_options(
+            py,
+            mode,
+            charset,
+            None,
+            beam_width,
+            beam_threshold,
+            allowed_chars,
+        )?;
+        run::cancellable(py, |cancel| {
+            options.execution.cancel = Some(cancel);
+            self.0.recognize_lines(&image, &regions, &options)
+        })
+        .map(PyOcrResult)
+    }
+
+    /// Read the whole image as one line, without detecting lines.
+    ///
+    /// Use it for an image that was cropped to one line: recognize detects lines again inside
+    /// the crop. The rectangle of the line is the whole image, and its text is empty when
+    /// nothing is read. direction is "horizontal" or "vertical".
+    #[pyo3(
+        signature = (image, *, direction = Kw::omitted(), mode = Kw::omitted(), charset = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
+        text_signature = "($self, image, *, direction='horizontal', mode='auto', charset='full', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+    )]
+    fn recognize_line<'py>(
+        &self,
+        py: Python<'py>,
+        image: &Bound<'py, PyAny>,
+        direction: Kw<'py>,
+        mode: Kw<'py>,
+        charset: Kw<'py>,
+        beam_width: Kw<'py>,
+        beam_threshold: Kw<'py>,
+        allowed_chars: Kw<'py>,
+    ) -> PyResult<PyTextLine> {
+        let image = convert::image(image, "image")?;
+        let direction = convert::or_default(
+            direction,
+            "direction",
+            || Direction::Horizontal,
+            |v, name| self::direction(py, v, name),
+        )?;
+        let mut options = read_options(
+            py,
+            mode,
+            charset,
+            None,
+            beam_width,
+            beam_threshold,
+            allowed_chars,
+        )?;
+        run::cancellable(py, |cancel| {
+            options.execution.cancel = Some(cancel);
+            self.0.recognize_line(&image, direction, &options)
+        })
+        .map(PyTextLine)
+    }
+}
+
+/// A region of an image to read as one line: a rectangle and a writing direction.
+///
+/// rect is a Rect or an (x, y, width, height) tuple, in pixels of the image passed to
+/// OcrEngine.recognize_lines. direction is "horizontal" or "vertical".
+#[pyclass(module = "miwake", name = "LineRegion", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PyLineRegion(LineRegion);
+
+#[pymethods]
+impl PyLineRegion {
+    #[new]
+    #[pyo3(
+        signature = (rect, *, direction = Kw::omitted()),
+        text_signature = "(rect, *, direction='horizontal')"
+    )]
+    fn py_new<'py>(
+        py: Python<'py>,
+        rect: &Bound<'py, PyAny>,
+        direction: Kw<'py>,
+    ) -> PyResult<Self> {
+        let rect = convert::rect(rect, "rect")?;
+        let direction = convert::or_default(
+            direction,
+            "direction",
+            || Direction::Horizontal,
+            |v, name| self::direction(py, v, name),
+        )?;
+        Ok(Self(LineRegion::new(rect).direction(direction)))
+    }
+
+    /// Rectangle of the line in image coordinates.
+    #[getter]
+    fn rect(&self) -> PyRect {
+        PyRect::new(self.0.rect)
+    }
+
+    /// Writing direction of the line.
+    #[getter]
+    fn direction(&self) -> &'static str {
+        self.0.direction.name()
+    }
+
+    fn __repr__(&self) -> String {
+        let r = self.0.rect;
+        format!(
+            "LineRegion(Rect(x={}, y={}, width={}, height={}), direction='{}')",
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            self.0.direction.name()
+        )
+    }
+
+    /// 引数とキーワード引数 (pickle と copy が、同じ領域を作り直すのに使う)。
+    fn __getnewargs_ex__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let keywords = PyDict::new(py);
+        keywords.set_item("direction", self.0.direction.name())?;
+        Ok((PyTuple::new(py, [self.rect()])?, keywords))
     }
 }
 
@@ -163,9 +350,9 @@ impl PyOcrResult {
         self.0.height
     }
 
-    /// How the lines of this image were found: "learned" with the detector model, or "classic"
-    /// by projection and connected components (also for small images of an engine with a
-    /// detector model).
+    /// How the lines of this image were found: "learned" with the detector model, "classic" by
+    /// projection and connected components (also for small images of an engine with a detector
+    /// model), or "given" when the regions were given to recognize_lines.
     #[getter]
     fn detection(&self) -> &'static str {
         self.0.detection.name()
@@ -180,7 +367,8 @@ impl PyOcrResult {
         }
     }
 
-    /// Recognized lines in reading order.
+    /// Recognized lines in reading order. With recognize_lines, one line for each region in
+    /// the order of the regions.
     #[getter]
     fn lines(&self) -> Vec<PyTextLine> {
         self.0.lines.iter().cloned().map(PyTextLine).collect()
@@ -214,10 +402,7 @@ impl PyTextLine {
     /// Writing direction of this line.
     #[getter]
     fn direction(&self) -> &'static str {
-        match self.0.direction {
-            Direction::Horizontal => "horizontal",
-            Direction::Vertical => "vertical",
-        }
+        self.0.direction.name()
     }
 
     /// Recognition confidence before dictionary correction.

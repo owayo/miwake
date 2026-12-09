@@ -8,7 +8,9 @@
 use std::time::Instant;
 
 use miwake_core::{Execution, Image, Layout, Parallelism};
-use miwake_ocr::{Charset, DEFAULT_MODEL_FILE, Engine, Mode, OcrResult, Options};
+use miwake_ocr::{
+    Charset, DEFAULT_MODEL_FILE, Detection, Engine, LineRegion, Mode, OcrResult, Options,
+};
 
 fn load() -> Option<Engine> {
     let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") else {
@@ -95,6 +97,13 @@ fn results_do_not_depend_on_parallelism_or_the_entry_point() {
                 .recognize(&image, &options(Parallelism::Serial))
                 .unwrap();
             assert_eq!(bits(&auto), bits(&serial), "{mode:?} {charset:?}");
+            // 読んだ行の矩形と向きを渡すと、行を探さずに同じ行を読む
+            let regions: Vec<_> = auto.lines.iter().map(LineRegion::from).collect();
+            let given = engine
+                .recognize_lines(&image, &regions, &options(Parallelism::Auto))
+                .unwrap();
+            assert_eq!(given.detection, Detection::Given);
+            assert_eq!(bits(&given), bits(&auto), "{mode:?} {charset:?}");
 
             let prep = engine.prepare(&image, &options(Parallelism::Auto)).unwrap();
             assert_eq!(prep.lines.len(), 3);

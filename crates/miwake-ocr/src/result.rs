@@ -1,6 +1,6 @@
 //! 認識の結果。
 
-use miwake_core::Rect;
+use miwake_core::{Error, Rect, Result};
 
 /// 1 枚の画像の認識の結果。
 #[derive(Clone, Debug, PartialEq)]
@@ -12,7 +12,9 @@ pub struct OcrResult {
     pub height: u32,
     /// この画像の行を見つけるのに使った方式。
     pub detection: Detection,
-    /// 読む順の行。文字が見つからなければ空。
+    /// 読む順の行。文字が見つからなければ空。領域を渡して読んだとき
+    /// ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) は、領域と同じ順に 1 つずつ
+    /// (何も読めなかった領域の行は、文字列が空)。
     pub lines: Vec<TextLine>,
 }
 
@@ -27,15 +29,63 @@ pub enum Detection {
         /// 指定した入力の倍率。検出モデルの入力の上限に収まるように小さくする前の値。
         scale: f64,
     },
+    /// 行の検出をしていない。呼ぶ側が渡した領域を読んだ
+    /// ([`Engine::recognize_lines`](crate::Engine::recognize_lines))。
+    Given,
 }
 
 impl Detection {
-    /// 名前 (`classic` / `learned`)。
+    /// 名前 (`classic` / `learned` / `given`)。
     pub const fn name(self) -> &'static str {
         match self {
             Detection::Classic => "classic",
             Detection::Learned { .. } => "learned",
+            Detection::Given => "given",
         }
+    }
+}
+
+/// 読む領域。1 つの領域を 1 行として読む
+/// ([`Engine::recognize_lines`](crate::Engine::recognize_lines))。
+///
+/// ```
+/// use miwake_core::{Error, Rect, Result};
+/// use miwake_ocr::{Direction, LineRegion};
+///
+/// let caption = LineRegion::new(Rect::new(40, 600, 1200, 48));
+/// assert_eq!(caption.direction, Direction::Horizontal);
+/// let column = LineRegion::new(Rect::new(900, 80, 40, 400)).direction(Direction::Vertical);
+/// assert_eq!(column.rect.height, 400);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct LineRegion {
+    /// 行の矩形 (渡す画像の座標、半開区間)。そのまま切り出して読む。
+    pub rect: Rect,
+    /// 書字方向。
+    pub direction: Direction,
+}
+
+impl LineRegion {
+    /// 横書きの領域。
+    pub const fn new(rect: Rect) -> LineRegion {
+        LineRegion {
+            rect,
+            direction: Direction::Horizontal,
+        }
+    }
+
+    /// 書字方向を指定する。
+    pub const fn direction(mut self, direction: Direction) -> LineRegion {
+        self.direction = direction;
+        self
+    }
+}
+
+/// 読んだ行の矩形と書字方向の領域。ルビは引き継がない。
+impl From<&TextLine> for LineRegion {
+    fn from(line: &TextLine) -> LineRegion {
+        LineRegion::new(line.bbox).direction(line.direction)
     }
 }
 
@@ -66,7 +116,7 @@ pub struct TextLine {
     /// 確信度 (0〜1)。補正の辞書で置き換える前の認識の値。
     pub confidence: f32,
     /// ルビ (ふりがな) の矩形。[`Options::ruby_separation`](crate::Options::ruby_separation)
-    /// が偽なら空。ルビの文字はまだ読まない。
+    /// が偽なら空。領域を渡して読んだ行でも空。ルビの文字はまだ読まない。
     pub ruby: Vec<Rect>,
 }
 
@@ -77,6 +127,27 @@ pub enum Direction {
     Horizontal,
     /// 縦書き (上から下。列は右から左の順に並べる)。
     Vertical,
+}
+
+impl Direction {
+    /// 名前 (`horizontal` / `vertical`)。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Direction::Horizontal => "horizontal",
+            Direction::Vertical => "vertical",
+        }
+    }
+
+    /// 名前から作る (大文字小文字と前後の空白は無視する)。
+    pub fn parse(name: &str) -> Result<Direction> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => Ok(Direction::Horizontal),
+            "vertical" => Ok(Direction::Vertical),
+            _ => Err(Error::invalid(format!(
+                "unknown direction {name:?} (expected horizontal or vertical)"
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,8 +174,49 @@ mod tests {
         };
         assert_eq!(result.detection.name(), "classic");
         assert_eq!(Detection::Learned { scale: 1.5 }.name(), "learned");
+        assert_eq!(Detection::Given.name(), "given");
         assert_eq!(result.full_text(), "");
         result.lines = vec![line("ab"), line(""), line("c")];
         assert_eq!(result.full_text(), "ab\n\nc");
+    }
+
+    #[test]
+    fn directions_have_names() {
+        for direction in [Direction::Horizontal, Direction::Vertical] {
+            assert_eq!(Direction::parse(direction.name()).unwrap(), direction);
+        }
+        assert_eq!(Direction::Vertical.name(), "vertical");
+        assert_eq!(
+            Direction::parse(" Horizontal ").unwrap(),
+            Direction::Horizontal
+        );
+        let error = Direction::parse("up").unwrap_err();
+        assert_eq!(error.kind(), miwake_core::ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.to_string(),
+            "unknown direction \"up\" (expected horizontal or vertical)"
+        );
+    }
+
+    #[test]
+    fn a_region_is_horizontal_unless_told_otherwise() {
+        let rect = Rect::new(3, 4, 50, 12);
+        let region = LineRegion::new(rect);
+        assert_eq!(
+            (region.rect, region.direction),
+            (rect, Direction::Horizontal)
+        );
+        let column = region.direction(Direction::Vertical);
+        assert_eq!((column.rect, column.direction), (rect, Direction::Vertical));
+        // 読んだ行からは、矩形と向きを引き継ぐ
+        let read = TextLine {
+            direction: Direction::Vertical,
+            ruby: vec![Rect::new(0, 0, 2, 2)],
+            ..line("ab")
+        };
+        assert_eq!(
+            LineRegion::from(&read),
+            LineRegion::new(read.bbox).direction(Direction::Vertical)
+        );
     }
 }
