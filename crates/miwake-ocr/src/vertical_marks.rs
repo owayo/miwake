@@ -3,6 +3,7 @@ use miwake_core::Rect;
 
 use crate::layout::ruby::ink_bounds;
 use crate::plane::Plane;
+use crate::profile::{fold, glyph_pitches};
 
 #[derive(Clone, Copy)]
 enum Mark {
@@ -19,31 +20,14 @@ fn grid(rows: &[usize], width: usize) -> Option<(usize, usize)> {
     }
     let mut best = None;
     let mut score = 0.0;
-    for pitch in (width * 4 / 5).max(8)..=width * 7 / 5 {
-        let mut sums = vec![0.0; pitch];
-        let mut counts = vec![0; pitch];
-        for (y, &n) in rows.iter().enumerate().take(last + 1).skip(first) {
-            sums[y % pitch] += n.min(width / 2) as f64;
-            counts[y % pitch] += 1;
-        }
-        for (v, n) in sums.iter_mut().zip(counts) {
-            *v /= f64::from(n.max(1));
-        }
-        let mean = sums.iter().sum::<f64>() / pitch as f64;
-        if mean == 0.0 {
+    for pitch in glyph_pitches(width) {
+        let Some(fold) = fold(rows, first..last + 1, pitch, width / 2) else {
             continue;
-        }
-        let variance = sums.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / pitch as f64;
-        let quality = variance / (mean * mean);
-        if quality <= score {
-            continue;
-        }
-        let valley =
-            |i: usize| sums[(i + pitch - 1) % pitch] + 2.0 * sums[i] + sums[(i + 1) % pitch];
-        let phase = (0..pitch).min_by(|&a, &b| valley(a).total_cmp(&valley(b)))?;
-        if valley(phase) <= 1.8 * mean {
-            score = quality;
-            best = Some((pitch, phase));
+        };
+        // 谷の浅い周期は、字の間の余白が揃っていない。
+        if fold.sharpness > score && fold.valley <= 1.8 * fold.mean {
+            score = fold.sharpness;
+            best = Some((pitch, fold.phase));
         }
     }
     best
