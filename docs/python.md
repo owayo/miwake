@@ -144,14 +144,27 @@ the offset of an `roi` passed to `find` or `find_all`.
 
 ## Text recognition
 
-Load a model once and reuse it for multiple images. With no path, `OcrEngine()` looks for `miwake-ocr-ja.mwk` in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`.
+Load the models once and reuse them for multiple images. With no path, `OcrEngine()` reads the default set that the installer placed in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`: the recognition model, the line detector and its scale. A directory without the set file (`miwake-ocr-default.txt`) loads its recognition model alone and finds lines by projection and connected components.
 
 ```python
-engine = mw.OcrEngine("miwake-ocr-ja.mwk")
+engine = mw.OcrEngine()
 page = engine.recognize(mw.open("page.png"))
 for line in page.lines:
     print(line.text, line.bbox, line.confidence)
+print(page.detection, engine.model_path, engine.detector_path)
 ```
+
+`detector` chooses how lines are found, and `detector_scale` scales the input of the detector (default: the scale of the set, or 1 for a detector given here). A scale without a detector is an error.
+
+| Arguments | Line detection |
+|---|---|
+| `OcrEngine()` | Follows the default set. Projection and connected components without a set |
+| `OcrEngine(detector=False)` | Projection and connected components. No detector model is loaded |
+| `OcrEngine(detector=True)` | `miwake-det-db-small.mwk` of the model directory |
+| `OcrEngine(detector="det.mwk")` | That detector model |
+| `OcrEngine("rec.mwk")` | Loads one recognition model without the set, with projection and connected components (`detector=True` is the detector in the same directory) |
+
+Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the scale of the learned detector.
 
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
 keeps those characters and the CTC blank. It skips automatic spacing, the small-kana correction

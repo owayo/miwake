@@ -964,9 +964,42 @@ class Histogram:
 
 @final
 class OcrEngine:
-    """A reusable OCR engine. With no model path, load the default recognition model."""
+    """A reusable OCR engine.
 
-    def __init__(self, model: str | PathLike[str] | None = None, *, detector: str | PathLike[str] | None = None, detector_scale: float = 1.0) -> None: ...
+    With no model path, load the default set of the model directory: the recognition model, the
+    line detector and its scale that the model installer selected. A directory without a set
+    reads its recognition model with classic line detection (projection and connected
+    components). With a model path, load that recognition model alone.
+
+    detector chooses the line detector: None follows the set (classic detection with a model
+    path), False is classic detection, True is the detector model installed in the model
+    directory (or next to the model), and a path is that detector model. detector_scale scales
+    the input of the detector. It defaults to the scale of the set, or 1 for a detector given
+    here, and is an error without a detector.
+
+    Images whose short side is 64 px or less, or whose long side is 96 px or less, are always
+    read with classic detection.
+    """
+
+    def __init__(
+        self,
+        model: str | PathLike[str] | None = None,
+        *,
+        detector: bool | str | PathLike[str] | None = None,
+        detector_scale: float | None = None,
+    ) -> None: ...
+    @property
+    def model_path(self) -> str | None:
+        """File of the recognition model."""
+
+    @property
+    def detector_path(self) -> str | None:
+        """File of the line detector model, or None when the engine uses classic line detection."""
+
+    @property
+    def detector_scale(self) -> float | None:
+        """Scale of the input of the line detector, or None without a detector model."""
+
     def recognize(
         self,
         image: Image,
@@ -994,6 +1027,17 @@ class OcrResult:
     @property
     def height(self) -> int:
         """Height of the input image."""
+
+    @property
+    def detection(self) -> Literal["classic", "learned"]:
+        """How the lines of this image were found: "learned" with the detector model, or "classic"
+        by projection and connected components (also for small images of an engine with a
+        detector model).
+        """
+
+    @property
+    def detector_scale(self) -> float | None:
+        """Scale of the input of the detector model for this image, or None with classic detection."""
 
     @property
     def lines(self) -> list[TextLine]:

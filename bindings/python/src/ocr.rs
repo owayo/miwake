@@ -3,42 +3,87 @@
 //! 引数は、ほかのクラスと同じく `convert` の変換で読む (型の誤りは TypeError、範囲の外の値は
 //! InvalidArgumentError)。
 
+use std::path::PathBuf;
+
 use crate::convert::{self, Kw};
 use crate::types::PyRect;
 use crate::{errors, run};
-use miwake::ocr::{Charset, Direction, Engine, Mode, OcrResult, Options, TextLine};
+use miwake::ocr::{
+    Charset, Detection, DetectorChoice, Direction, Engine, EngineOptions, Mode, OcrResult, Options,
+    TextLine,
+};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
-/// A reusable OCR engine. With no model path, load the default recognition model.
+/// A reusable OCR engine.
+///
+/// With no model path, load the default set of the model directory: the recognition model, the
+/// line detector and its scale that the model installer selected. A directory without a set
+/// reads its recognition model with classic line detection (projection and connected
+/// components). With a model path, load that recognition model alone.
+///
+/// detector chooses the line detector: None follows the set (classic detection with a model
+/// path), False is classic detection, True is the detector model installed in the model
+/// directory (or next to the model), and a path is that detector model. detector_scale scales
+/// the input of the detector. It defaults to the scale of the set, or 1 for a detector given
+/// here, and is an error without a detector.
+///
+/// Images whose short side is 64 px or less, or whose long side is 96 px or less, are always
+/// read with classic detection.
 #[pyclass(module = "miwake", name = "OcrEngine", frozen)]
 pub(crate) struct PyOcrEngine(Engine);
 
 #[pymethods]
 impl PyOcrEngine {
     #[new]
-    #[pyo3(signature = (model=None, *, detector=None, detector_scale=1.0))]
+    #[pyo3(signature = (model=None, *, detector=None, detector_scale=None))]
     fn new(
         py: Python<'_>,
         model: Option<&Bound<'_, PyAny>>,
         detector: Option<&Bound<'_, PyAny>>,
-        detector_scale: f64,
+        detector_scale: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let model = model.map(|m| convert::path(m, "model")).transpose()?;
-        let detector = detector.map(|p| convert::path(p, "detector")).transpose()?;
-        run::compute(py, move || {
-            let engine = match model {
-                Some(path) => Engine::open(path)?,
-                None => Engine::load_default()?,
-            };
-            match detector {
-                Some(path) => engine.with_detector(path, detector_scale),
-                None if detector_scale == 1.0 => Ok(engine),
-                None => Err(miwake_core::Error::invalid(
-                    "detector_scale requires a detector",
-                )),
-            }
+        let choice = match detector {
+            None => DetectorChoice::Default,
+            Some(v) => match v.cast::<PyBool>() {
+                Ok(installed) if installed.is_true() => DetectorChoice::Installed,
+                Ok(_) => DetectorChoice::Classic,
+                Err(_) => DetectorChoice::File(convert::type_checked(
+                    v.extract::<PathBuf>(),
+                    v,
+                    "detector",
+                    "a bool, a str or os.PathLike",
+                )?),
+            },
+        };
+        let mut options = EngineOptions::new().detector(choice);
+        if let Some(scale) = detector_scale {
+            options = options.detector_scale(convert::f64(scale, "detector_scale")?);
+        }
+        run::compute(py, move || match model {
+            Some(path) => Engine::open_with(path, &options),
+            None => Engine::load_default_with(&options),
         })
         .map(Self)
+    }
+
+    /// File of the recognition model.
+    #[getter]
+    fn model_path(&self) -> Option<String> {
+        self.0.model_path().map(|p| p.display().to_string())
+    }
+
+    /// File of the line detector model, or None when the engine uses classic line detection.
+    #[getter]
+    fn detector_path(&self) -> Option<String> {
+        self.0.detector().map(|(p, _)| p.display().to_string())
+    }
+
+    /// Scale of the input of the line detector, or None without a detector model.
+    #[getter]
+    fn detector_scale(&self) -> Option<f64> {
+        self.0.detector().map(|(_, scale)| scale)
     }
 
     /// Read text lines from an image in reading order.
@@ -116,6 +161,23 @@ impl PyOcrResult {
     #[getter]
     fn height(&self) -> u32 {
         self.0.height
+    }
+
+    /// How the lines of this image were found: "learned" with the detector model, or "classic"
+    /// by projection and connected components (also for small images of an engine with a
+    /// detector model).
+    #[getter]
+    fn detection(&self) -> &'static str {
+        self.0.detection.name()
+    }
+
+    /// Scale of the input of the detector model for this image, or None with classic detection.
+    #[getter]
+    fn detector_scale(&self) -> Option<f64> {
+        match self.0.detection {
+            Detection::Learned { scale } => Some(scale),
+            _ => None,
+        }
     }
 
     /// Recognized lines in reading order.
