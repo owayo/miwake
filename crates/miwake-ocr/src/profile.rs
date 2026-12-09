@@ -79,6 +79,58 @@ pub(crate) fn has_multiple_text_rows(plane: &Plane, ink: impl Fn(u8) -> bool + C
     text_bands >= 2 && text_bands * 2 > bands
 }
 
+/// 縦書きの 1 列で、字 1 つ分の升目の周期として試す範囲。列の幅の 4/5 (8 以上) から 7/5 まで。
+pub(crate) fn glyph_pitches(width: usize) -> std::ops::RangeInclusive<usize> {
+    (width * 4 / 5).max(8)..=width * 7 / 5
+}
+
+/// 行ごとのインク量を、ある周期で畳んだ平均の様子。
+pub(crate) struct Fold {
+    /// 畳んだ平均の鋭さ (分散 ÷ 平均²)。同じ周期で余白が繰り返すほど大きい。
+    pub sharpness: f64,
+    /// 畳んだ平均の平均。
+    pub mean: f64,
+    /// 谷 (前後の位相と合わせた和が最も小さい位相)。升目の境の位相になる。
+    pub phase: usize,
+    /// 谷の位相と、その前後の位相の、畳んだ平均の和 (谷の位相は 2 倍に数える)。
+    pub valley: f64,
+}
+
+/// `rows` の `range` の行のインク量を、周期 `pitch` で畳む。位相は `rows` の先頭から数える。
+/// 1 行のインクは `limit` で頭打ちにする。`pitch` が 0 か、インクが無ければ `None`。
+pub(crate) fn fold(
+    rows: &[usize],
+    range: Range<usize>,
+    pitch: usize,
+    limit: usize,
+) -> Option<Fold> {
+    if pitch == 0 {
+        return None;
+    }
+    let mut sums = vec![0.0; pitch];
+    let mut counts = vec![0u32; pitch];
+    for y in range {
+        sums[y % pitch] += rows[y].min(limit) as f64;
+        counts[y % pitch] += 1;
+    }
+    for (sum, n) in sums.iter_mut().zip(counts) {
+        *sum /= f64::from(n.max(1));
+    }
+    let mean = sums.iter().sum::<f64>() / pitch as f64;
+    if mean == 0.0 {
+        return None;
+    }
+    let variance = sums.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / pitch as f64;
+    let valley = |i: usize| sums[(i + pitch - 1) % pitch] + 2.0 * sums[i] + sums[(i + 1) % pitch];
+    let phase = (0..pitch).min_by(|&a, &b| valley(a).total_cmp(&valley(b)))?;
+    Some(Fold {
+        sharpness: variance / (mean * mean),
+        mean,
+        phase,
+        valley: valley(phase),
+    })
+}
+
 /// 上側の中央値 (小さい順に並べたときの、0 から数えて `len / 2` 番目)。`values` の並びは変わる。
 /// 空なら `None`。
 pub(crate) fn upper_median<T: Ord + Copy>(values: &mut [T]) -> Option<T> {
@@ -185,6 +237,34 @@ mod tests {
         });
         assert!(!has_multiple_text_rows(&four, |v| v > 100));
         assert!(!has_multiple_text_rows(&plane(0, 0, |_, _| 0), |_| true));
+    }
+
+    #[test]
+    fn glyph_pitches_span_the_width_of_a_column() {
+        assert_eq!(glyph_pitches(16), 12..=22);
+        assert_eq!(glyph_pitches(30), 24..=42);
+        // 8 より小さい周期は試さない。狭い列では範囲が空になる。
+        assert_eq!(glyph_pitches(9), 8..=12);
+        assert!(glyph_pitches(5).is_empty());
+    }
+
+    #[test]
+    fn folding_at_the_pitch_of_the_rows_finds_the_gap() {
+        // 高さ 6 の帯が 8 行ごとに並ぶ。1 行のインクは 4 で頭打ちになる。
+        let rows: Vec<usize> = (0..64).map(|y| if y % 8 < 6 { 10 } else { 0 }).collect();
+        let at = |pitch| fold(&rows, 0..rows.len(), pitch, 4).unwrap();
+        let exact = at(8);
+        assert_eq!((exact.mean, exact.phase, exact.valley), (3.0, 6, 4.0));
+        assert!((exact.sharpness - 1.0 / 3.0).abs() < 1e-12);
+        // 周期の倍数でも同じ鋭さになり、合わない周期ではならされる。
+        assert!((at(16).sharpness - exact.sharpness).abs() < 1e-12);
+        assert!(at(7).sharpness < exact.sharpness / 10.0);
+        // 位相は rows の先頭から数え、範囲の外の行は見ない。
+        let part = fold(&rows, 8..14, 8, 4).unwrap();
+        assert_eq!((part.mean, part.phase), (3.0, 6));
+        assert!(fold(&rows, 6..8, 8, 4).is_none());
+        assert!(fold(&rows, 0..rows.len(), 0, 4).is_none());
+        assert!(fold(&[], 0..0, 8, 4).is_none());
     }
 
     #[test]
