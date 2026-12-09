@@ -203,6 +203,8 @@ jobs:
             preferred=$small
           fi
           printf '%s\n' "$preferred" > "$MIWAKE_MODEL_DIR/OCR-DEFAULT.txt"
+          # 既定の組 (認識モデル・検出モデル・検出の倍率)。インストーラが、モデルのディレクトリにそのまま置く
+          cp .github/model-inputs/OCR-DEFAULT-SET.txt "$MIWAKE_MODEL_DIR/OCR-DEFAULT-SET.txt"
           for model in "$legacy" "$small"; do
             MIWAKE_TEST_MODEL_FILE="$model" cargo test --release --locked -p miwake-nn --test real_model -- --ignored
           done
@@ -233,6 +235,11 @@ jobs:
           path: ${{ runner.temp }}/model/OCR-DEFAULT.txt
           archive: false
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/model/OCR-DEFAULT-SET.txt
+          archive: false
+          if-no-files-found: error
 
   release:
     needs: [prepare, build, model]
@@ -260,11 +267,14 @@ jobs:
           unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
           wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
           case "$(cat OCR-DEFAULT.txt)" in
-            miwake-ocr-ja.mwk) expected=15; [[ ! -e miwake-ocr-ja-v6.mwk ]] ;;
-            miwake-ocr-ja-v6.mwk) expected=16; [[ -s miwake-ocr-ja-v6.mwk ]] ;;
+            miwake-ocr-ja.mwk) expected=16; [[ ! -e miwake-ocr-ja-v6.mwk ]] ;;
+            miwake-ocr-ja-v6.mwk) expected=17; [[ -s miwake-ocr-ja-v6.mwk ]] ;;
             *) exit 1 ;;
           esac
           [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && -s miwake-det-db-small.mwk && $(find . -maxdepth 1 -type f | wc -l) == "$expected" ]]
+          # 既定の組が指す名前は、インストーラが置く名前 (選択した認識モデルと、配布する検出モデル)
+          grep -Fxq 'recognition = miwake-ocr-ja-current.mwk' OCR-DEFAULT-SET.txt
+          grep -Fxq 'detector = miwake-det-db-small.mwk' OCR-DEFAULT-SET.txt
           for wheel in "${wheels[@]}"; do unzip -tq "$wheel"; done
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
