@@ -4,6 +4,27 @@ use crate::diagnostics::{Binarization, BinarizeMethod, Inversion};
 use crate::plane::Plane;
 use crate::profile::has_multiple_text_rows;
 
+/// 二値の画像の前景 (インク) が表すもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ink {
+    /// 文字の画。
+    Strokes,
+    /// 明るい文字のまわりの縁。暗い地のページを反転しなかったときは、局所のしきい値が、文字に近い
+    /// 地を前景にする (文字の画は抜ける)。
+    Rims,
+}
+
+impl Binarization {
+    /// 二値の画像のインクが表すもの。Otsu の暗い側が 6 割以上のまま二値化したページは、縁になる。
+    pub(crate) fn ink(&self) -> Ink {
+        if self.foreground_ratio >= 0.6 {
+            Ink::Rims
+        } else {
+            Ink::Strokes
+        }
+    }
+}
+
 /// Otsu のしきい値。この値以下が暗い側。
 fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
     let total = pixels as f64;

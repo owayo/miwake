@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use miwake_core::{Error, Execution, Image, Rect, Result, parallel};
 use miwake_nn::{ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor};
 
-use crate::binarize::binarize_page;
+use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
@@ -624,12 +624,13 @@ fn analyze(
     let mut gray = to_gray(image);
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
+    let ink = binarization.ink();
     let (mut lines, method, detection) =
         if let Some(db) = detector.filter(|_| crate::detector::is_page(image)) {
             let (lines, detection) = db.detect(image, &binary, options, record)?;
             (lines, Detection::Learned { scale: db.scale() }, detection)
         } else {
-            let mut lines = layout::detect_lines(&binary, options.ruby_separation)?;
+            let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
             crate::panels::refine(image, &mut lines)?;
             (lines, Detection::Classic, None)
         };
@@ -642,7 +643,7 @@ fn analyze(
         if candidate.direction == crate::Direction::Vertical && candidate.normalized.is_none() {
             // 暗い単列はページ全体の反転を見送ることがある。Sauvola の暗い縁では
             // 句点の形を取れないため、この場合は明るいインク自体の輪郭を見る。
-            let marks = if binarization.foreground_ratio >= 0.6 {
+            let marks = if ink == Ink::Rims {
                 light_ink.get_or_insert_with(|| {
                     gray.map(|v| if v > binarization.threshold { 0 } else { 255 })
                 })

@@ -5,13 +5,18 @@
 
 pub(crate) mod ruby;
 
+use std::ops::Range;
+
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
 use ruby::{ink_bounds, parents};
 
+use crate::binarize::Ink;
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
 use crate::plane::Plane;
-use crate::profile::{column_counts, extent, has_multiple_text_rows, runs, upper_median};
+use crate::profile::{
+    column_counts, extent, fold, glyph_pitches, has_multiple_text_rows, runs, upper_median,
+};
 use crate::result::Direction;
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
@@ -22,6 +27,13 @@ const GLYPH_FRAME_ASPECT: f32 = 2.0;
 const GLYPH_INK_COVERAGE: f32 = 0.4;
 /// 枠の高さに対してこれ以下の高さのインクは、文字ではなく句読点などの記号。
 const TINY_MARK_COVERAGE: f32 = 0.20;
+/// 1 列を升目に区切って確かめる前に求める、1 字分の高さの行の帯の数。
+const GLYPH_BAND_EVIDENCE: usize = 2;
+/// 字より小さい周期で畳んだ行のインク量の鋭さが、升目の周期での鋭さのこの割合以上なら、
+/// 小さい字の横書きの行が積まれていると見る。
+const SMALL_PITCH_SHARPNESS: f64 = 0.6;
+/// 升目の境をまたいで上下に続くインクが、列の幅をこの数で割った値を超えると、字の切れ目ではない。
+const CELL_BRIDGE_DIVISOR: usize = 4;
 
 /// 認識する行の候補。
 #[derive(Clone, Debug, PartialEq)]
@@ -53,9 +65,9 @@ pub(crate) struct Lines {
 }
 
 /// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
-pub(crate) fn detect_lines(binary: &Plane, ruby_separation: bool) -> Result<Lines> {
+pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> Result<Lines> {
     let (width, height) = (binary.width as u32, binary.height as u32);
-    let orientation = detect_orientation(binary);
+    let orientation = detect_orientation(binary, ink);
     let vertical = orientation.used == Orientation::Vertical;
 
     // 連結成分のマスク。要るときだけ、1 度だけ作る
@@ -249,7 +261,11 @@ fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
 
 /// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか。
 /// 画が離れた字もあるので、すべての帯が 1 字分の高さになる必要はない。
-fn has_single_glyph_column(rows: &[f64], columns: &[f64]) -> bool {
+///
+/// 字と字が触れた帯や、1 字が上下に割れた帯は 1 字分の高さにならない。行の帯で決まらないときは、
+/// 1 字分の高さの帯が [`GLYPH_BAND_EVIDENCE`] 本以上あれば、列を升目に区切って ([`glyph_cells`])
+/// 同じことを確かめる。
+fn has_single_glyph_column(binary: &Plane, ink: Ink, rows: &[f64], columns: &[f64]) -> bool {
     let minimum = column_ink_minimum(rows.len()) as f64;
     let min_width = minimum_column_width(columns.len(), rows.len());
     let mut bands =
@@ -260,23 +276,93 @@ fn has_single_glyph_column(rows: &[f64], columns: &[f64]) -> bool {
     if bands.next().is_some() {
         return false;
     }
-    let Some(ink) = extent(0..rows.len(), |y| rows[y] > 0.0) else {
+    let Some(span) = extent(0..rows.len(), |y| rows[y] > 0.0) else {
         return false;
     };
     let width = column.len();
-    if ink.len() < 3 * width {
+    if span.len() < 3 * width {
         return false;
     }
-    let mut glyphs = 0;
-    let mut covered = 0;
-    for band in runs(ink.clone(), 0, |y| rows[y] > 0.0) {
-        let height = band.len();
-        if 3 * height >= 2 * width && 2 * height <= 3 * width {
-            glyphs += 1;
-            covered += height;
-        }
+    let is_glyph = |height: usize| 3 * height >= 2 * width && 2 * height <= 3 * width;
+    // 字の高さのものが 3 つ以上あり、インクの範囲の半分以上を覆うか。
+    let cover = |heights: &[usize]| {
+        let glyphs = heights.iter().filter(|&&height| is_glyph(height));
+        glyphs.clone().count() >= 3 && glyphs.sum::<usize>() * 2 >= span.len()
+    };
+    let bands: Vec<_> = runs(span.clone(), 0, |y| rows[y] > 0.0)
+        .map(|band| band.len())
+        .collect();
+    if cover(&bands) {
+        return true;
     }
-    glyphs >= 3 && covered * 2 >= ink.len()
+    // 縁のインクは字の画ではないので、升目には区切れない。1 字分の高さの帯が足りない列も、
+    // 1 行に 1 字が並ぶ証拠が無いので、升目では確かめない。
+    if ink != Ink::Strokes
+        || bands.iter().filter(|&&height| is_glyph(height)).count() < GLYPH_BAND_EVIDENCE
+    {
+        return false;
+    }
+    // 間に空の升目がある並びは、字の間を空けたラベル。
+    glyph_cells(binary, column).is_some_and(|cells| !cells.contains(&0) && cover(&cells))
+}
+
+/// 列 `xs` のインクのある範囲を字の升目に区切ったときの、升目ごとのインクの高さ (インクの無い
+/// 升目は 0)。字の升目に区切れなければ `None`。
+///
+/// 升目の周期は、行のインク量を畳んだ平均が最も鋭くなる、字 1 つ分の周期 ([`glyph_pitches`])。
+/// 字より小さい周期でも [`SMALL_PITCH_SHARPNESS`] 倍以上鋭ければ、小さい字の横書きの行が積まれている。
+/// 升目の境は、近くの、上下に続くインクが最も少ない行の間に置く。そこでも列の幅の
+/// 1/[`CELL_BRIDGE_DIVISOR`] より多くの画素が続くなら、字の切れ目ではない (塗り面や図)。
+fn glyph_cells(binary: &Plane, xs: Range<usize>) -> Option<Vec<usize>> {
+    let ink_in = |y: usize| binary.row(y)[xs.clone()].iter().map(|&v| v == 0);
+    let ys = extent(0..binary.height, |y| ink_in(y).any(|ink| ink))?;
+    let rows: Vec<_> = ys
+        .clone()
+        .map(|y| ink_in(y).filter(|&ink| ink).count())
+        .collect();
+    // 行 y と、その上の行の両方にインクのある列の数。
+    let bridges: Vec<_> = std::iter::once(0)
+        .chain((ys.start + 1..ys.end).map(|y| {
+            ink_in(y - 1)
+                .zip(ink_in(y))
+                .filter(|&(above, below)| above && below)
+                .count()
+        }))
+        .collect();
+    let width = xs.len();
+    let limit = width / 2;
+    let (pitch, best) = glyph_pitches(width)
+        .filter_map(|pitch| Some((pitch, fold(&rows, 0..rows.len(), pitch, limit)?)))
+        .max_by(|a, b| {
+            let by_pitch = b.0.cmp(&a.0);
+            a.1.sharpness.total_cmp(&b.1.sharpness).then(by_pitch)
+        })?;
+    let repeats_within_a_glyph = (3..=width * 7 / 10)
+        .filter_map(|small| fold(&rows, 0..rows.len(), small, limit))
+        .any(|small| small.sharpness >= SMALL_PITCH_SHARPNESS * best.sharpness);
+    if repeats_within_a_glyph {
+        return None;
+    }
+    let ink_height = |cell: Range<usize>| extent(cell, |y| rows[y] > 0).map_or(0, |ink| ink.len());
+    let radius = (pitch / 9).max(1);
+    let mut cells = Vec::new();
+    let mut top = 0;
+    // 端から radius 以内の境は置かない (端の半端な升目は、隣の升目に含める)。
+    for center in (best.phase..rows.len())
+        .step_by(pitch)
+        .filter(|&center| center > radius && center + radius < rows.len())
+    {
+        let cut = (center - radius..=center + radius)
+            .min_by_key(|&y| (bridges[y], rows[y], y.abs_diff(center)))
+            .expect("the range around a boundary is not empty");
+        if bridges[cut] * CELL_BRIDGE_DIVISOR > width {
+            return None;
+        }
+        cells.push(ink_height(top..cut));
+        top = cut;
+    }
+    cells.push(ink_height(top..rows.len()));
+    Some(cells)
 }
 
 /// 細いルビの列が繰り返し本文の右に付くと、縦の射影には列間の広い余白が残らない。
@@ -303,7 +389,7 @@ fn has_annotated_columns(binary: &Plane) -> bool {
 }
 
 /// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
-pub(crate) fn detect_orientation(binary: &Plane) -> OrientationInfo {
+pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     let (h, w) = (binary.height, binary.width);
     let rows: Vec<f64> = (0..h)
         .map(|y| binary.row(y).iter().filter(|&&v| v == 0).count() as f64)
@@ -329,7 +415,7 @@ pub(crate) fn detect_orientation(binary: &Plane) -> OrientationInfo {
     let looks_vertical = looks_vertical(w as u32, h as u32);
     let used = if (looks_vertical
         && (detected == Orientation::Vertical
-            || has_single_glyph_column(&rows, &columns)
+            || has_single_glyph_column(binary, ink, &rows, &columns)
             || (detected == Orientation::Mixed && has_annotated_columns(binary))))
         || has_spaced_columns(&rows, &columns)
     {
@@ -663,14 +749,20 @@ mod tests {
         let bars = binary(200, 100, |x, y| {
             ((20..30).contains(&y) || (60..70).contains(&y)) && (10..190).contains(&x)
         });
-        assert_eq!(detect_orientation(&bars).detected, Orientation::Horizontal);
+        assert_eq!(
+            detect_orientation(&bars, Ink::Strokes).detected,
+            Orientation::Horizontal
+        );
         let columns = binary(200, 200, |x, y| {
             (10..190).contains(&y)
                 && ((20..35).contains(&x) || (80..95).contains(&x) || (140..155).contains(&x))
         });
-        assert_eq!(detect_orientation(&columns).detected, Orientation::Vertical);
+        assert_eq!(
+            detect_orientation(&columns, Ink::Strokes).detected,
+            Orientation::Vertical
+        );
         let blank = binary(100, 100, |_, _| false);
-        let empty = detect_orientation(&blank);
+        let empty = detect_orientation(&blank, Ink::Strokes);
         assert_eq!((empty.row_sharpness, empty.column_sharpness), (0.0, 0.0));
         assert_eq!(empty.used, Orientation::Horizontal);
         assert!(looks_vertical(100, 150));
@@ -686,7 +778,7 @@ mod tests {
                     && (10..106).contains(&y)
                     && (y - 10) % 12 < 10
             });
-            let lines = detect_lines(&page, false).unwrap();
+            let lines = detect_lines(&page, Ink::Strokes, false).unwrap();
             assert_eq!(lines.orientation.used, Orientation::Vertical);
             assert!(lines.layout.panel_refinement.is_none());
             assert_eq!(lines.candidates.len(), columns);
@@ -697,10 +789,16 @@ mod tests {
             // 同じ字を横に詰め、行間を広く取ったページ。
             let horizontal = binary(page.height, page.width, |x, y| page.at(y, x) == 0);
             assert_eq!(
-                detect_lines(&horizontal, false).unwrap().candidates.len(),
+                detect_lines(&horizontal, Ink::Strokes, false)
+                    .unwrap()
+                    .candidates
+                    .len(),
                 columns
             );
-            assert_ne!(detect_orientation(&horizontal).used, Orientation::Vertical);
+            assert_ne!(
+                detect_orientation(&horizontal, Ink::Strokes).used,
+                Orientation::Vertical
+            );
         }
     }
 
@@ -709,7 +807,7 @@ mod tests {
         let page = binary(20, 156, |x, y| {
             (2..18).contains(&x) && (8..148).contains(&y) && (y - 8) % 20 < 15
         });
-        let lines = detect_lines(&page, false).unwrap();
+        let lines = detect_lines(&page, Ink::Strokes, false).unwrap();
         assert_ne!(lines.orientation.detected, Orientation::Vertical);
         assert_eq!(lines.orientation.used, Orientation::Vertical);
         assert_eq!(spans(&lines.layout.lines), [(2, 0, 16, 156)]);
@@ -717,8 +815,158 @@ mod tests {
         // 同じ幅の帯でも、薄い横書きの行や、間が大きく空いたラベルはまとめない。
         for (height, pitch) in [(4, 20), (15, 44)] {
             let p = binary(20, 200, |x, y| (2..18).contains(&x) && y % pitch < height);
-            assert_ne!(detect_orientation(&p).used, Orientation::Vertical);
+            assert_ne!(
+                detect_orientation(&p, Ink::Strokes).used,
+                Orientation::Vertical
+            );
         }
+    }
+
+    /// `#` をインクにした二値のページ。
+    fn drawn(art: &str) -> Plane {
+        let rows: Vec<_> = art.lines().map(str::as_bytes).collect();
+        binary(rows[0].len(), rows.len(), |x, y| rows[y][x] == b'#')
+    }
+
+    /// 幅 16 の列を x 8 から置いた、幅 32 のページ。`bands` は列のインクのある行の範囲。
+    fn column_page(height: usize, bands: &[Range<usize>]) -> Plane {
+        binary(32, height, |x, y| {
+            (8..24).contains(&x) && bands.iter().any(|band| band.contains(&y))
+        })
+    }
+
+    fn is_single_glyph_column(page: &Plane, ink: Ink) -> bool {
+        let rows: Vec<f64> = (0..page.height)
+            .map(|y| page.row(y).iter().filter(|&&v| v == 0).count() as f64)
+            .collect();
+        let columns: Vec<f64> = column_counts(page, |v| v == 0)
+            .into_iter()
+            .map(|n| n as f64)
+            .collect();
+        has_single_glyph_column(page, ink, &rows, &columns)
+    }
+
+    #[test]
+    fn touching_and_broken_glyphs_still_make_a_single_column() {
+        // 明るい地に BIZ UDGothic 16 px で組んだ縦の 1 列を二値化したもの。字と字が触れた行の帯は
+        // 2〜3 字分の高さになり、「覧」「認」は 1 行の空きで 2 つに割れ、「一」は 1 行しかない。
+        for (art, glyphs) in [
+            // 通知の一覧を表示する
+            (include_str!("../tests/data/vertical-column-1.txt"), 10),
+            // 一時停止中の申請
+            (include_str!("../tests/data/vertical-column-2.txt"), 8),
+            // 承認済みの一覧
+            (include_str!("../tests/data/vertical-column-3.txt"), 7),
+        ] {
+            let page = drawn(art);
+            assert_eq!((page.width, page.height), (32, 16 * glyphs + 16));
+            let lines = detect_lines(&page, Ink::Strokes, false).unwrap();
+            assert_ne!(lines.orientation.detected, Orientation::Vertical);
+            assert_eq!(lines.orientation.used, Orientation::Vertical);
+            assert_eq!(lines.candidates.len(), 1, "{glyphs} glyphs");
+            assert_eq!(lines.candidates[0].direction, Direction::Vertical);
+            // 文字のまわりの縁がインクのページは、升目に区切らない。
+            assert!(!is_single_glyph_column(&page, Ink::Rims));
+        }
+    }
+
+    #[test]
+    fn a_column_is_cut_into_glyph_cells_only_at_breaks_between_glyphs() {
+        // 字の高さの帯は 4 本で、インクの範囲の半分に届かない (「認」と「覧」が割れ、「一」は 1 行)。
+        let broken = [
+            1..15,
+            17..24,
+            25..31,
+            32..47,
+            50..63,
+            66..78,
+            87..88,
+            97..102,
+            103..111,
+        ];
+        assert!(is_single_glyph_column(
+            &column_page(120, &broken),
+            Ink::Strokes
+        ));
+        assert!(!is_single_glyph_column(
+            &column_page(120, &broken),
+            Ink::Rims
+        ));
+        // 「一」が先頭や末尾に来ても、端の半端な升目は空の升目に数えない (字の高さの帯は 2 本)。
+        for bands in [
+            [7..8, 17..31, 33..37, 38..47, 49..59, 60..63, 65..79],
+            [1..15, 17..21, 22..31, 33..43, 44..47, 49..63, 71..72],
+        ] {
+            assert!(
+                is_single_glyph_column(&column_page(88, &bands), Ink::Strokes),
+                "{bands:?}"
+            );
+        }
+
+        // 字の高さの帯が 2 本あっても、塗り面は升目に切らない (切る位置の上下でインクが続く)。
+        let figure = column_page(112, &[8..23, 24..39, 40..104]);
+        assert!(!is_single_glyph_column(&figure, Ink::Strokes));
+        // 高さ 16 の升目を 8 行目から順に詰めた列。升目は、空 (`None`) か、高さ 15 の字。
+        // `Some(gap)` の字は、升目の上から `gap` 行目が空いて 2 つに割れている (0 は割れていない字)。
+        let column = |cells: &[Option<usize>]| {
+            let mut bands = Vec::new();
+            for (k, cell) in cells.iter().enumerate() {
+                let top = 8 + 16 * k;
+                match *cell {
+                    None => {}
+                    Some(0) => bands.push(top..top + 15),
+                    Some(gap) => bands.extend([top..top + gap, top + gap + 1..top + 15]),
+                }
+            }
+            column_page(16 * cells.len() + 16, &bands)
+        };
+        let whole = Some(0);
+        // 割れた字が続く列も、升目に区切ると字の高さになる (字の高さの帯は 3 本)。
+        let packed = [
+            whole,
+            whole,
+            Some(6),
+            Some(9),
+            Some(7),
+            Some(4),
+            Some(10),
+            whole,
+        ];
+        assert!(is_single_glyph_column(&column(&packed), Ink::Strokes));
+        // 途中の升目が空なら、字の間を空けたラベルの並び。
+        let mut spaced = packed;
+        spaced[5] = None;
+        assert!(!is_single_glyph_column(&column(&spaced), Ink::Strokes));
+        // 字の高さの帯が 1 本だけの列は、升目で確かめない。
+        assert!(!is_single_glyph_column(
+            &column(&packed[1..7]),
+            Ink::Strokes
+        ));
+    }
+
+    #[test]
+    fn rows_of_small_glyphs_are_not_cut_into_glyph_cells() {
+        // 幅 32 に小さい字が 4 つ並んだ高さ 7 の行を、8 行ごとに 16 行積む。字の位置は行ごとにずれ、
+        // 列の間の空きはそろわない。`joined` の行は、下の行と画でつながる。
+        let page = |joined: &[usize]| {
+            binary(32, 136, |x, y| {
+                let (line, row) = ((y.max(4) - 4) / 8, (y.max(4) - 4) % 8);
+                (4..132).contains(&y)
+                    && if row < 7 {
+                        (x + 3 * line) % 8 < 6
+                    } else {
+                        joined.contains(&line) && x % 8 == 2
+                    }
+            })
+        };
+        // 3 行分の帯 (高さ 23) が 2 本あり、4 行分の升目にも区切れる。しかし行は、字より小さい周期で
+        // 繰り返している。
+        let stacked = page(&[0, 1, 4, 5]);
+        assert!(!is_single_glyph_column(&stacked, Ink::Strokes));
+        assert_eq!(
+            detect_orientation(&stacked, Ink::Strokes).used,
+            Orientation::Horizontal
+        );
     }
 
     #[test]
@@ -912,7 +1160,7 @@ mod tests {
                 || ((70..78).contains(&y) && (28..34).contains(&x))
                 || ((78..100).contains(&y) && x % 40 < 25 && x < 300)
         });
-        let lines = detect_lines(&p, true).unwrap();
+        let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
         assert_eq!(lines.orientation.used, Orientation::Horizontal);
         assert_eq!(lines.layout.method, LineMethod::Projection);
         assert_eq!(
@@ -930,7 +1178,7 @@ mod tests {
                 .all(|c| c.direction == Direction::Horizontal)
         );
 
-        let without = detect_lines(&p, false).unwrap();
+        let without = detect_lines(&p, Ink::Strokes, false).unwrap();
         assert!(without.layout.ruby.is_none());
         assert!(without.candidates.iter().all(|c| c.ruby.is_empty()));
         // 右の余白は行の高さの 1/4 を残して切り詰める
@@ -944,8 +1192,8 @@ mod tests {
                 || ((20..38).contains(&y) && (25..145).contains(&x) && x % 25 < 17)
                 || ((21..25).contains(&y) && (69..73).contains(&x))
         });
-        let on = detect_lines(&p, true).unwrap();
-        let off = detect_lines(&p, false).unwrap();
+        let on = detect_lines(&p, Ink::Strokes, true).unwrap();
+        let off = detect_lines(&p, Ink::Strokes, false).unwrap();
         assert_eq!(on.candidates.len(), 1);
         assert_eq!(off.candidates.len(), 1);
         assert_eq!(on.candidates[0].rect, off.candidates[0].rect);
@@ -956,20 +1204,26 @@ mod tests {
             ((20..38).contains(&y) && x < 120 && x % 25 < 17)
                 || ((21..25).contains(&y) && (69..73).contains(&x))
         });
-        let on = detect_lines(&plain, true).unwrap();
-        let off = detect_lines(&plain, false).unwrap();
+        let on = detect_lines(&plain, Ink::Strokes, true).unwrap();
+        let off = detect_lines(&plain, Ink::Strokes, false).unwrap();
         assert_eq!(on.candidates, off.candidates);
     }
 
     #[test]
     fn a_page_without_lines_still_records_the_ruby_separation() {
         let blank = binary(100, 100, |_, _| false);
-        let lines = detect_lines(&blank, true).unwrap();
+        let lines = detect_lines(&blank, Ink::Strokes, true).unwrap();
         assert_eq!(lines.layout.method, LineMethod::Components);
         assert!(lines.layout.detected.is_empty());
         assert_eq!(lines.layout.ruby, Some(Vec::new()));
         assert!(lines.candidates.is_empty());
-        assert!(detect_lines(&blank, false).unwrap().layout.ruby.is_none());
+        assert!(
+            detect_lines(&blank, Ink::Strokes, false)
+                .unwrap()
+                .layout
+                .ruby
+                .is_none()
+        );
     }
 
     #[test]
