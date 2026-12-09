@@ -1,4 +1,12 @@
-"""縦横を入れ替えたページで DB 検出器の変換と検証を試す。"""
+"""縦横を入れ替えたページで DB 検出器の変換と検証を試す。
+
+Rust の試験が読む検出モデル (crates/miwake-nn/tests/data/tiny-det.mwk) は、ここの小さなモデルを
+f16 にしたもの。変換器かモデルを変えたら、`MIWAKE_UPDATE_FIXTURE=1` を付けてこの試験を実行し、
+作り直す。
+"""
+
+import os
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -9,6 +17,15 @@ from miwake_model_convert import mwk, schema
 from miwake_model_convert.cli import main
 from miwake_model_convert.detection import convert_detection
 from miwake_model_convert.onnx_import import ConversionError
+
+FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "crates"
+    / "miwake-nn"
+    / "tests"
+    / "data"
+    / "tiny-det.mwk"
+)
 
 
 def db_model(mode="nearest"):
@@ -67,6 +84,28 @@ def test_detection_round_trip(tmp_path):
     records[0]["output_shape"][-2:] = [96, 64]
     with pytest.raises(mwk.FormatError, match="shape or length"):
         schema.read_model(blob)
+
+
+def test_fixture_matches_the_converter(tmp_path):
+    """置いてあるファイルは、いまの変換器で作るものと同じグラフと重みを持つ。
+
+    Golden の値は ONNX Runtime の計算 (CPU の命令) で最後の桁が変わりうるので、
+    バイト列では比べず、この環境の ONNX Runtime で照らす。
+    """
+    source = tmp_path / "db.onnx"
+    onnx.save(db_model(), source)
+    result = convert_detection(source, dtype="f16", license="MIT", log=lambda _: None)
+    if os.environ.get("MIWAKE_UPDATE_FIXTURE") == "1":
+        FIXTURE.write_bytes(result.data)
+    stored = mwk.unpack(FIXTURE.read_bytes())
+    fresh = mwk.unpack(result.data)
+    for key in fresh.meta:
+        if key != "golden":
+            assert stored.meta[key] == fresh.meta[key], key
+    assert stored.meta.keys() == fresh.meta.keys()
+    assert stored.meta["golden"]["tolerance"] == fresh.meta["golden"]["tolerance"]
+    assert stored.payload == fresh.payload
+    assert main(["verify", str(FIXTURE), "--onnx", str(source)]) == 0
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
