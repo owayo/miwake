@@ -14,8 +14,14 @@
 //!
 //! 2 文字以上の行にも当てない。行には複数の字があり、1 字ごとの位置は分からない (隣の字と比べられる
 //! ので、モデルはそこを正しく読む)。
+//!
+//! 縦に長いページ (高さが幅の [`GLYPH_FRAME_ASPECT`] 倍を超える) の縦書きの行にも当てない。ページが
+//! 字の枠にならず、行の上下の位置は、列のどこに字を書いたかで決まる。
 
 use miwake_core::Rect;
+
+use crate::layout::GLYPH_FRAME_ASPECT;
+use crate::result::Direction;
 
 /// 小書きとみなす、ページの高さに対する行の中心の位置の下限。
 pub(crate) const SMALL_KANA_CENTER: f32 = 0.525;
@@ -23,6 +29,8 @@ pub(crate) const SMALL_KANA_CENTER: f32 = 0.525;
 /// 小書きの補正が見るページ。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Page {
+    /// ページの幅。
+    pub width: u32,
     /// ページの高さ。
     pub height: u32,
     /// 行の検出が見つけた行の数。呼ぶ側が領域を渡したページは `None` (領域の位置は字の大きさを
@@ -72,9 +80,18 @@ pub(crate) fn line_center(text: &str, bbox: &Rect, page_height: u32) -> Option<f
 }
 
 /// 行が 1 つだけのページの、1 文字の行の仮名を、行が下寄りなら小書きにした文字列。直さないときは
-/// `None`。
-pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
+/// `None`。`direction` は行の書字方向。
+pub(crate) fn correct_small_kana(
+    text: &str,
+    bbox: &Rect,
+    direction: Direction,
+    page: Page,
+) -> Option<String> {
     if page.lines != Some(1) {
+        return None;
+    }
+    let tall = f64::from(page.height) > f64::from(page.width) * f64::from(GLYPH_FRAME_ASPECT);
+    if direction == Direction::Vertical && tall {
         return None;
     }
     let center = line_center(text, bbox, page.height)?;
@@ -86,12 +103,18 @@ pub(crate) fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<
 mod tests {
     use super::*;
 
-    /// 行が 1 つだけの、高さ `height` のページ。
+    /// 行が 1 つだけの、幅 100・高さ `height` のページ。
     fn frame(height: u32) -> Page {
         Page {
+            width: 100,
             height,
             lines: Some(1),
         }
+    }
+
+    /// 横書きの行の補正。
+    fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
+        super::correct_small_kana(text, bbox, Direction::Horizontal, page)
     }
 
     #[test]
@@ -134,7 +157,11 @@ mod tests {
         let low = Rect::new(0, 60, 20, 20);
         // 呼ぶ側が領域を渡したページ (`None`) も、位置では決めない
         for lines in [Some(0), Some(2), Some(3), Some(40), None] {
-            let page = Page { height: 100, lines };
+            let page = Page {
+                width: 100,
+                height: 100,
+                lines,
+            };
             assert_eq!(
                 correct_small_kana("つ", &low, page),
                 None,
@@ -148,5 +175,17 @@ mod tests {
         }
         // 行の中心は、ページの行の数に関係なく決まる
         assert_eq!(line_center("つ", &low, 100), Some(0.7));
+    }
+
+    #[test]
+    fn a_vertical_line_on_a_tall_page_keeps_the_large_kana() {
+        // 縦に長いページの列の下のほうにある 1 字。ページは字の枠ではないので、位置では決めない
+        let low = Rect::new(40, 150, 20, 20);
+        let tall = frame(201);
+        let vertical = |page| super::correct_small_kana("つ", &low, Direction::Vertical, page);
+        assert_eq!(vertical(tall), None);
+        // 横書きの行と、1 字の枠 (高さが幅の 2 倍以下) のページの縦書きの行は、位置で決める
+        assert_eq!(correct_small_kana("つ", &low, tall).as_deref(), Some("っ"));
+        assert_eq!(vertical(frame(200)).as_deref(), Some("っ"));
     }
 }

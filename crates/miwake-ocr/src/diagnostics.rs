@@ -151,7 +151,7 @@ pub enum LineOrigin {
 pub struct PanelRefinement {
     /// 親の行を得た方法。
     pub method: LineMethod,
-    /// 左右の余白を切り詰めた後の、分割前の行。
+    /// 行の前後の余白を切り詰めた後の、分割前の行。
     pub before: Vec<Rect>,
     /// 最終行 [`LayoutInfo::lines`] と同じ順の由来。
     pub origins: Vec<LineOrigin>,
@@ -180,7 +180,8 @@ pub struct LayoutInfo {
     pub tiny_mark_frame: bool,
     /// 枠を残した後の行。
     pub after_tiny_mark: Vec<Rect>,
-    /// `after_tiny_mark[i]` の左右の余白を切り詰めたか。件数はその段の行数。
+    /// `after_tiny_mark[i]` の行の前後の余白 (横書きは左右、縦書きは上下) を切り詰めたか。件数は
+    /// その段の行数。
     pub trimmed: Vec<bool>,
     /// 色面からラベルを取り出した場合の親子の記録。分け直しが無いときは `None`。
     pub panel_refinement: Option<PanelRefinement>,

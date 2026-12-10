@@ -196,8 +196,12 @@ print(line.text, line.confidence)
 - In `LineRegion(rect, direction="horizontal")`, `rect` is a `Rect` or `(x, y, width, height)`.
   The direction is horizontal when omitted. To read a line again, use
   `mw.LineRegion(line.bbox, direction=line.direction)`.
-- A rectangle is cropped as given. An empty rectangle, or one that leaves the image, raises
-  `InvalidArgumentError` and names the region (`regions[2] ...`).
+- A rectangle is cropped as given. A vertical region is prepared like a detected vertical line
+  (punctuation and corner brackets in their vertical forms are turned into the forms the model
+  reads, and margins in the background color are added on both sides of the column; pixels
+  outside the rectangle are not copied), so the rectangle may be tight around the ink. An empty
+  rectangle, or one that leaves the image, raises `InvalidArgumentError` and names the region
+  (`regions[2] ...`).
 - Regions are read like the lines of `recognize`: `mode`, `charset`, `beam_width`,
   `beam_threshold` and `allowed_chars` apply. Ruby is not separated (there is no
   `ruby_separation`), and a single kana is not turned into its small form by its position.
