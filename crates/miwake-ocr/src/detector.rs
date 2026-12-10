@@ -1,7 +1,7 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
 mod order;
-mod tail;
+pub(crate) mod tail;
 
 use std::path::{Path, PathBuf};
 
