@@ -15,6 +15,7 @@ use miwake_core::{Image, Rect};
 use crate::binarize::otsu_threshold;
 use crate::layout::ruby::own_ink;
 use crate::plane::Plane;
+use crate::profile::fold;
 use crate::result::Direction;
 use crate::vertical_marks::grid;
 
@@ -361,7 +362,15 @@ impl Tail {
 /// 枠の下端は、行末の字の下に、枠の上の余白と同じだけ足した所にする。余白は、足したインクのほかの
 /// 地でない画素の手前と、ページの下端で止める。字の位置 (升目の左下、中央) は問わない。全角の
 /// 句読点は升目の左下、半角の句読点は中央寄りにある。
-pub(super) fn find(gray: &Plane, colors: Option<&Image>, frame: Rect) -> Option<Tail> {
+///
+/// `hint` は、1 字ずつの検出の枠をまとめた列の、枠の並びから測った字送り。あれば、升目の周期の
+/// 候補に足す ([`cells`])。
+pub(super) fn find(
+    gray: &Plane,
+    colors: Option<&Image>,
+    frame: Rect,
+    hint: Option<u32>,
+) -> Option<Tail> {
     let page = gray.bounds();
     let frame = frame.intersection(&page)?;
     // 窓は、枠の左右と上に 1 画素 (枠のすぐ外のインクを見る) と、下に次の升目が入る長さを足す
@@ -387,7 +396,7 @@ pub(super) fn find(gray: &Plane, colors: Option<&Image>, frame: Rect) -> Option<
     let inked = |y: usize, xs: Range<usize>| ink.row(y)[xs].iter().filter(|&&v| v == 0).count();
     let rows: Vec<usize> = (0..ink.height).map(|y| inked(y, xs.clone())).collect();
     let (start, bottom) = (body.y as usize, body.bottom() as usize);
-    let (pitch, phase) = grid(&rows[start..bottom], width)?;
+    let (pitch, phase) = cells(&rows[start..bottom], width, hint)?;
     // 本文の下端がある升目の、下の境と上の境。字のインクは、境を radius までは越えてよい
     let radius = (pitch / 9).max(1);
     let past = (bottom - radius).saturating_sub(start + phase);
@@ -595,6 +604,40 @@ pub(super) fn find(gray: &Plane, colors: Option<&Image>, frame: Rect) -> Option<
     })
 }
 
+/// 本文のインクの行ごとのインクの数 `rows` (本文の幅 `width` の中) から、升目の周期と位相を取る
+/// ([`grid`])。
+///
+/// `hint` (1 字ずつの枠をまとめた列の、枠の並びから測った字送り) があれば、その 7/8 倍から 3/2 倍
+/// までの周期も試し、[`grid`] と同じ決まり (字の間の余白が最もそろう周期) で採る。字送りの広い列の
+/// 周期は、[`grid`] が試す範囲 (本文の幅の 7/5 倍まで) を超える。枠の並びから測った字送りは、縦に
+/// 伸びた枠が混じると短めになる。
+fn cells(rows: &[usize], width: usize, hint: Option<u32>) -> Option<(usize, usize)> {
+    let found = grid(rows, width);
+    let Some(hint) = hint else {
+        return found;
+    };
+    let first = rows.iter().position(|&v| v > 0)?;
+    let last = rows.iter().rposition(|&v| v > 0)?;
+    if last - first < 2 * width {
+        return found;
+    }
+    let hint = hint as usize;
+    let tried = found.map(|(pitch, _)| pitch).into_iter();
+    let mut best: Option<(f64, usize, usize)> = None;
+    for pitch in tried.chain(hint * 7 / 8..=hint * 3 / 2) {
+        // 谷の浅い周期は、字の間の余白がそろっていない ([`grid`] と同じ)
+        let Some(fold) = fold(rows, first..last + 1, pitch, width / 2)
+            .filter(|fold| fold.valley <= 1.8 * fold.mean)
+        else {
+            continue;
+        };
+        if best.is_none_or(|(score, _, _)| fold.sharpness > score) {
+            best = Some((fold.sharpness, pitch, fold.phase));
+        }
+    }
+    best.map(|(_, pitch, phase)| (pitch, phase)).or(found)
+}
+
 /// 面 `ink` の、列 `across`・行 `down` の矩形の中の、インクでない画素のうち、インクに囲まれたもの
 /// (矩形のすぐ外から、インクを通らずに、上下左右へ進んで届かない画素)。
 fn enclosed(ink: &Plane, across: &Range<usize>, down: &Range<usize>) -> Vec<bool> {
@@ -777,7 +820,7 @@ mod tests {
 
     /// 色の無いページの [`find`]。
     fn find_gray(gray: &Plane, frame: Rect) -> Option<Tail> {
-        find(gray, None, frame)
+        find(gray, None, frame, None)
     }
 
     /// 色の無いページの [`crate::detector::arrange`]。
@@ -852,6 +895,24 @@ mod tests {
     /// 上から `cells` 個の升目のインクを囲む、検出の枠 (インクの外に 4 画素の余白)。
     fn frame_of(cells: usize) -> Rect {
         Rect::new(7, 8, 26, 20 * cells as u32 + 5)
+    }
+
+    #[test]
+    fn the_pitch_of_gathered_frames_finds_the_cells_of_a_wide_pitch_column() {
+        // 升目の周期 30 の 4 字の列 (本文の幅 18 の 5/3 倍。[`grid`] が探すのは幅の 7/5 倍まで) の、
+        // 次の升目の左下に句読点がある
+        let mut page = Plane::from_vec(40, 200, vec![245; 40 * 200]);
+        for k in 0..4 {
+            paint(&mut page, 11..29, 12 + 30 * k..29 + 30 * k, 15);
+        }
+        paint(&mut page, 12..16, 143..147, 15);
+        let frame = Rect::new(7, 8, 26, 115);
+        assert!(find(&page, None, frame, None).is_none());
+        // 枠の並びから測った字送りを候補に足すと、升目に区切れて、句読点まで延びる
+        let tail = find(&page, None, frame, Some(30)).unwrap();
+        assert_eq!(tail.mark(), Rect::new(12, 143, 4, 4));
+        // 測った字送りが短め (縦に伸びた枠が混じる列) でも、その 3/2 倍までの周期を試す
+        assert!(find(&page, None, frame, Some(24)).is_some());
     }
 
     #[test]
@@ -1277,7 +1338,8 @@ mod tests {
         let page = column(&[Full, Full, Full, Full, Low], 149, 15);
         let (image, gray) = tinted(&page, [149; 3], (9..31, 89..91), [255, 0, 0]);
         let cut = Rect::new(7, 8, 26, 81);
-        let bottom = |colors: Option<&Image>| find(&gray, colors, cut).map(|t| t.frame.bottom());
+        let bottom =
+            |colors: Option<&Image>| find(&gray, colors, cut, None).map(|t| t.frame.bottom());
         assert_eq!(bottom(None), Some(111));
         assert_eq!(bottom(Some(&image)), None);
         // 本文と同じ色の画の残りは、色を見ても入れる
@@ -1285,7 +1347,7 @@ mod tests {
         paint(&mut page, 12..16, 89..91, 15);
         let (image, gray) = tinted(&page, [149; 3], (0..0, 0..0), [0; 3]);
         assert_eq!(
-            find(&gray, Some(&image), cut).map(|t| t.frame.bottom()),
+            find(&gray, Some(&image), cut, None).map(|t| t.frame.bottom()),
             Some(111)
         );
         // 枠の下端 (y 95) までの黒い点 (y 92..95) の、すぐ下の青い横の線 (x 22..30、y 95)。点と線を
@@ -1295,10 +1357,10 @@ mod tests {
         let (image, gray) = tinted(&page, [149; 3], (22..30, 95..96), [255, 0, 0]);
         let cut = Rect::new(7, 8, 26, 87);
         assert_eq!(
-            find(&gray, None, cut).map(|t| t.mark()),
+            find(&gray, None, cut, None).map(|t| t.mark()),
             Some(Rect::new(22, 92, 8, 4))
         );
-        assert!(find(&gray, Some(&image), cut).is_none());
+        assert!(find(&gray, Some(&image), cut, None).is_none());
         // 配色が逆の印。青い点 (y 92..95) は検出の枠の中にあり、新しく枠に入るのは、本文と同じ黒の
         // 線 (y 95) だけ。印の色は、枠の中の画素も含めて確かめる
         let mut page = column(&[Full, Full, Full, Full, Blank], 149, 15);
@@ -1306,8 +1368,8 @@ mod tests {
         paint(&mut page, 22..30, 95..96, 15);
         let (image, gray) = tinted(&page, [149; 3], (24..28, 92..95), [255, 0, 0]);
         assert!(gray == page);
-        assert!(find(&gray, None, cut).is_some());
-        assert!(find(&gray, Some(&image), cut).is_none());
+        assert!(find(&gray, None, cut, None).is_some());
+        assert!(find(&gray, Some(&image), cut, None).is_none());
         // 枠の下端 (y 89) が色の境で切った画 (x 26..28)。枠の中 (y 85..89) は赤、枠の下 (y 89..92) は
         // 本文と同じ黒。新しく枠に入る画素は黒いが、つながった画の、枠の中の側は、別の色
         let narrow = Rect::new(7, 8, 22, 81);
@@ -1316,10 +1378,10 @@ mod tests {
         paint(&mut page, 26..28, 85..92, 15);
         let (image, gray) = tinted(&page, [149; 3], (26..28, 85..89), [0, 0, 255]);
         assert_eq!(
-            find(&gray, None, narrow).map(|t| t.frame.bottom()),
+            find(&gray, None, narrow, None).map(|t| t.frame.bottom()),
             Some(111)
         );
-        assert!(find(&gray, Some(&image), narrow).is_none());
+        assert!(find(&gray, Some(&image), narrow, None).is_none());
         // 最後の字の横画 (y 88) に接した、黒い輪郭 (x 16..20、y 89..93) の中 (2 × 2) が緑の印。
         // 輪郭は、最後の字とつながって画の残りに見える。輪郭に囲まれた画素の色も数える
         let cut = Rect::new(7, 8, 26, 81);
@@ -1328,16 +1390,16 @@ mod tests {
         paint(&mut page, 17..19, 90..92, 149);
         let (image, gray) = tinted(&page, [149; 3], (17..19, 90..92), [0, 255, 0]);
         assert!(gray == page);
-        assert!(find(&gray, None, cut).is_some());
-        assert!(find(&gray, Some(&image), cut).is_none());
+        assert!(find(&gray, None, cut, None).is_some());
+        assert!(find(&gray, Some(&image), cut, None).is_none());
         // 中が地の色の輪は、色を見ても、画の残り
         let (image, gray) = tinted(&page, [149; 3], (0..0, 0..0), [0; 3]);
-        assert!(find(&gray, Some(&image), cut).is_some());
+        assert!(find(&gray, Some(&image), cut, None).is_some());
         // 行末の字が赤 (R 200・G 0・B 0) で、本文が黒。別の印かもしれないので、延ばさない
         let page = column(&[Full, Full, Full, Full, Low], 149, 15);
         let (image, gray) = tinted(&page, [149; 3], (12..16, 103..107), [0, 0, 200]);
-        assert!(find(&gray, None, frame_of(4)).is_some());
-        assert!(find(&gray, Some(&image), frame_of(4)).is_none());
+        assert!(find(&gray, None, frame_of(4), None).is_some());
+        assert!(find(&gray, Some(&image), frame_of(4), None).is_none());
     }
 
     #[test]
@@ -1415,10 +1477,10 @@ mod tests {
         assert_eq!(find_gray(&page, frame_of(4)).unwrap().frame.bottom(), 111);
         let (image, gray) = tinted(&page, [149; 3], (13..15, 104..106), [0, 255, 0]);
         assert!(gray == page);
-        assert!(find(&gray, Some(&image), frame_of(4)).is_none());
+        assert!(find(&gray, Some(&image), frame_of(4), None).is_none());
         // 中が地の色の輪は、色を見ても、行末の字
         let (image, gray) = tinted(&page, [149; 3], (0..0, 0..0), [0; 3]);
-        let bottom = find(&gray, Some(&image), frame_of(4)).map(|t| t.frame.bottom());
+        let bottom = find(&gray, Some(&image), frame_of(4), None).map(|t| t.frame.bottom());
         assert_eq!(bottom, Some(111));
     }
 
@@ -1462,8 +1524,8 @@ mod tests {
         let page = column(&[Full, Full, Full, Full, Low], 149, 15);
         let (image, gray) = tinted(&page, [149; 3], (0..29, 89..90), [0, 255, 0]);
         assert_eq!(gray, page);
-        assert_eq!(find(&gray, None, frame).unwrap().frame.bottom(), 111);
-        assert!(find(&gray, Some(&image), frame).is_none());
+        assert_eq!(find(&gray, None, frame, None).unwrap().frame.bottom(), 111);
+        assert!(find(&gray, Some(&image), frame, None).is_none());
     }
 
     #[test]
@@ -1477,7 +1539,7 @@ mod tests {
         let (red, blue) = ((12..13, 98..99), (19..20, 105..106));
         let patches = [(red, [0, 0, 139]), (blue, [255, 0, 0])];
         let (image, gray) = colored(&page, [149; 3], &patches);
-        assert!(find(&gray, Some(&image), frame_of(4)).is_none());
+        assert!(find(&gray, Some(&image), frame_of(4), None).is_none());
         // 離れた 4 つの画素も同じ。本文と同じ色の画素は 4 つあるが、まとまっていない
         paint(&mut page, 14..15, 101..102, 15);
         paint(&mut page, 17..18, 99..100, 15);
@@ -1498,8 +1560,8 @@ mod tests {
         // (色を見ないとき、色を見るとき) に延びるか
         let extends = |page: &Plane, ground: [u8; 3], patches: &[Patch], frame: Rect| {
             let (image, gray) = colored(page, ground, patches);
-            let plain = find(&gray, None, frame).is_some();
-            (plain, find(&gray, Some(&image), frame).is_some())
+            let plain = find(&gray, None, frame, None).is_some();
+            (plain, find(&gray, Some(&image), frame, None).is_some())
         };
         // 黒い字 3 つと、青い字 (または紺の字) 1 つ。黒い行末の字も、赤・青・暗い赤の行末の字も、
         // 入らない
@@ -1579,8 +1641,8 @@ mod tests {
         let page = column(&[Full, Full, Full, Full, Low], 240, 96);
         let extends = |page: &Plane, patches: &[Patch], frame: Rect| {
             let (image, gray) = colored(page, [240; 3], patches);
-            let plain = find(&gray, None, frame).is_some();
-            (plain, find(&gray, Some(&image), frame).is_some())
+            let plain = find(&gray, None, frame, None).is_some();
+            (plain, find(&gray, Some(&image), frame, None).is_some())
         };
         let (near, third) = ([106, 94, 97], [87, 93, 108]);
         assert_eq!(

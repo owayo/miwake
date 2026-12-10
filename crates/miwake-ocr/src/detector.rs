@@ -1,5 +1,6 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
+mod columns;
 mod merged;
 mod order;
 pub(crate) mod tail;
@@ -248,6 +249,10 @@ fn without_ruby(
 /// `colors` は、検出モデルに渡すのと同じ 8 bit の BGR の画像 ([`bgr_on_white`]。色の無いページは
 /// `None`)。
 ///
+/// 縦に並んだ 1 字の枠 (と、それに続く同じ列の縦長の枠) は、先に 1 つの縦の列の枠にまとめ
+/// ([`columns::gather`])、以下は、まとめた後の枠で行を組む。診断の [`LayoutInfo::detected`] には、
+/// まとめる前の検出の枠を残す。
+///
 /// 親が決まったルビの枠は行から外し、本文の枠からそのインクのかかる端を切る。検出が本文と同じ枠に
 /// まとめたルビ (枠の中のルビの側の帯。[`ruby::measure`]) も、ルビの字を取り出せて、親がその枠の
 /// 本文だけに決まり、切ってもどこにも返らない画を落とさなければ、本文の枠から切り、ルビの字の
@@ -263,6 +268,16 @@ fn arrange(
     binary: &Plane,
     include_ruby: bool,
 ) -> Lines {
+    // 縦に並んだ 1 字の枠を、列の枠にまとめる。以下の `bounds` は、まとめた後の枠。まとめた列は、
+    // 枠の並びから測った字送りを持つ (行末の延長で、升目の周期の候補にする)
+    let detected = bounds;
+    let groups = columns::gather(detected, binary);
+    let gathered: Vec<_> = groups
+        .iter()
+        .map(|group| columns::frame(detected, &group.members))
+        .collect();
+    let pitches: Vec<_> = groups.iter().map(|group| group.pitch).collect();
+    let bounds = gathered.as_slice();
     let dirs = order::directions(bounds);
     // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
     // インクの範囲を取り出して、古典検出と同じ親子判定をする。
@@ -290,7 +305,9 @@ fn arrange(
         .map(|i| {
             let column =
                 owners[i].is_none() && order::anchor(bounds[i]) == Some(Direction::Vertical);
-            column.then(|| tail::find(gray, colors, rects[i])).flatten()
+            column
+                .then(|| tail::find(gray, colors, rects[i], pitches[i]))
+                .flatten()
         })
         .collect();
     // 列を延ばすのは、新しく枠に入る範囲に、ほかの枠が重ならないときだけ。ほかの枠は、検出の枠と、
@@ -344,7 +361,7 @@ fn arrange(
     let lines: Vec<_> = candidates.iter().map(|c| c.rect).collect();
     let layout = LayoutInfo {
         method: LineMethod::Learned,
-        detected: bounds.to_vec(),
+        detected: detected.to_vec(),
         ruby,
         after_ruby: lines.clone(),
         merged_strokes: false,
@@ -1174,5 +1191,153 @@ mod tests {
         ];
         assert_eq!(input.data(), expected);
         assert!(!is_page(&img));
+    }
+
+    /// 1 辺 20 の字 (塗りつぶした正方形) を、ページ `page` の `(x, y)` から、送り `pitch` で縦に
+    /// `count` 個描く。返すのは、字ごとの検出の枠 (字のまわりに 3 画素の余白)。
+    fn glyphs(page: &mut Plane, x: usize, y: usize, pitch: usize, count: usize) -> Vec<Rect> {
+        (0..count)
+            .map(|k| {
+                let top = y + pitch * k;
+                for row in top..top + 20 {
+                    page.data[row * page.width + x..row * page.width + x + 20].fill(0);
+                }
+                Rect::new(x as u32 - 3, top as u32 - 3, 26, 26)
+            })
+            .collect()
+    }
+
+    /// 白い、幅 `width`・高さ `height` のページ。
+    fn white(width: usize, height: usize) -> Plane {
+        Plane::from_vec(width, height, vec![255; width * height])
+    }
+
+    /// 行の向き。
+    fn directions(lines: &Lines) -> Vec<Direction> {
+        lines.candidates.iter().map(|c| c.direction).collect()
+    }
+
+    #[test]
+    fn single_glyph_frames_stacked_in_a_column_are_read_as_one_vertical_line() {
+        let mut page = white(80, 160);
+        // 字送りは字の大きさの 1.5 倍。検出は字ごとに正方形の枠を出す
+        let frames = glyphs(&mut page, 20, 20, 30, 3);
+        for flag in [false, true] {
+            let lines = arrange(&frames, &page, &page, flag);
+            assert_eq!(lines.layout.lines, [Rect::new(17, 17, 26, 86)]);
+            assert_eq!(directions(&lines), [Direction::Vertical]);
+            // 診断には、まとめる前の検出の枠が残る
+            assert_eq!(lines.layout.detected, frames);
+        }
+        // 2 つだけの枠は、1 字の横書きの行が 2 つ縦に並んだものと見分けられないので、そのまま
+        let lines = arrange(&frames[..2], &page, &page, true);
+        assert_eq!(lines.layout.lines, frames[..2]);
+        assert_eq!(directions(&lines), [Direction::Horizontal; 2]);
+    }
+
+    #[test]
+    fn a_single_glyph_frame_joins_the_tall_frame_of_its_column() {
+        // 3 字の列。検出は、1 字目に 1 字の枠を、2・3 字目に縦長の枠を出した
+        let mut page = white(80, 160);
+        let first = glyphs(&mut page, 20, 20, 30, 3)[0];
+        let rest = Rect::new(17, 47, 26, 56);
+        for frames in [[first, rest], [rest, first]] {
+            let lines = arrange(&frames, &page, &page, true);
+            assert_eq!(lines.layout.lines, [Rect::new(17, 17, 26, 86)]);
+            assert_eq!(directions(&lines), [Direction::Vertical]);
+            assert_eq!(lines.layout.detected, frames);
+        }
+    }
+
+    #[test]
+    fn a_gathered_column_is_extended_to_its_end_mark_at_its_own_pitch() {
+        // 字送り 30 の 4 字の列 (字の幅 18)。検出は字ごとに枠を出し、次の升目の左下の句読点
+        // (y 143..147) には枠を出さない。升目の周期は、字の幅の 7/5 倍を超える
+        let mut page = white(40, 200);
+        for k in 0..4 {
+            for row in 12 + 30 * k..29 + 30 * k {
+                page.data[row * 40 + 11..row * 40 + 29].fill(0);
+            }
+        }
+        for row in 143..147 {
+            page.data[row * 40 + 12..row * 40 + 16].fill(0);
+        }
+        let frames: Vec<_> = (0..4).map(|k| Rect::new(8, 9 + 30 * k, 24, 23)).collect();
+        let lines = arrange(&frames, &page, &page, true);
+        assert_eq!(lines.candidates.len(), 1);
+        let line = &lines.candidates[0];
+        assert_eq!(line.direction, Direction::Vertical);
+        let shorter = line.unextended.as_ref().map(|s| s.rect);
+        assert_eq!(shorter, Some(Rect::new(8, 9, 24, 113)));
+        assert!(line.rect.bottom() >= 147);
+    }
+
+    #[test]
+    fn two_single_glyph_frames_join_when_a_column_stands_beside_them() {
+        let mut page = white(140, 160);
+        let pair = glyphs(&mut page, 90, 20, 30, 2);
+        // 左の 4 字の列には、検出が 1 つの縦長の枠を出した
+        glyphs(&mut page, 30, 20, 30, 4);
+        let column = Rect::new(27, 17, 26, 116);
+        let lines = arrange(&[pair[0], pair[1], column], &page, &page, true);
+        // 縦書きは右の列から読む
+        assert_eq!(lines.layout.lines, [Rect::new(87, 17, 26, 56), column]);
+        assert_eq!(directions(&lines), [Direction::Vertical; 2]);
+    }
+
+    #[test]
+    fn labels_of_a_table_and_glyphs_in_a_grid_stay_lines_of_their_own() {
+        // 1 字のラベルの右に、値 (横長の枠) が並ぶ表
+        let mut page = white(140, 160);
+        let mut frames = glyphs(&mut page, 20, 20, 30, 3);
+        for k in 0..3 {
+            for row in 22 + 30 * k..38 + 30 * k {
+                page.data[row * 140 + 60..row * 140 + 100].fill(0);
+            }
+            frames.push(Rect::new(57, 19 + 30 * k as u32, 46, 22));
+        }
+        let lines = arrange(&frames, &page, &page, true);
+        assert_eq!(lines.layout.lines.len(), 6);
+        assert_eq!(directions(&lines), [Direction::Horizontal; 6]);
+        // 升目に並んだ字 (3 × 3。横と縦の送りが同じ)
+        let mut page = white(140, 160);
+        let frames: Vec<_> = (0..3)
+            .flat_map(|column| glyphs(&mut page, 20 + 30 * column, 20, 30, 3))
+            .collect();
+        let lines = arrange(&frames, &page, &page, true);
+        assert_eq!(lines.layout.lines.len(), 9);
+        assert_eq!(directions(&lines), [Direction::Horizontal; 9]);
+    }
+
+    #[test]
+    fn ink_between_two_frames_ends_the_column() {
+        // 1 字目と 2 字目の間 (y 41..47) に、罫線 (y 44) がある
+        let mut page = white(80, 160);
+        let frames = glyphs(&mut page, 20, 20, 30, 4);
+        page.data[44 * 80 + 10..44 * 80 + 50].fill(0);
+        let lines = arrange(&frames, &page, &page, true);
+        let mut found = lines.layout.lines.clone();
+        found.sort_by_key(|r| r.y);
+        assert_eq!(found, [frames[0], Rect::new(17, 47, 26, 86)]);
+    }
+
+    #[test]
+    fn frames_of_ruby_are_not_gathered_into_a_column() {
+        // 4 字の本文の列 (検出は縦長の枠を 1 つ) と、その右の 3 字のルビ (字ごとの枠)
+        let mut page = white(80, 140);
+        glyphs(&mut page, 20, 20, 24, 4);
+        let body = Rect::new(17, 17, 26, 98);
+        let ruby: Vec<_> = (0..3)
+            .map(|k| {
+                for row in 30 + 10 * k..38 + 10 * k {
+                    page.data[row * 80 + 44..row * 80 + 52].fill(0);
+                }
+                Rect::new(42, 28 + 10 * k as u32, 12, 12)
+            })
+            .collect();
+        let frames = [body, ruby[0], ruby[1], ruby[2]];
+        let lines = arrange(&frames, &page, &page, true);
+        assert_eq!(lines.layout.lines, [body]);
+        assert_eq!(lines.candidates[0].ruby, ruby);
     }
 }
