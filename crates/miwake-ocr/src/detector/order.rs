@@ -9,19 +9,19 @@ fn gap(a: Rect, b: Rect) -> (u64, u64) {
     )
 }
 
+/// 枠の形から決まる向き。長い辺が短い辺の 1.5 倍以上なら、その向き。ほかは `None`。
+pub(super) fn anchor(r: Rect) -> Option<Direction> {
+    if u64::from(r.height) * 2 >= u64::from(r.width) * 3 {
+        Some(Direction::Vertical)
+    } else if u64::from(r.width) * 2 >= u64::from(r.height) * 3 {
+        Some(Direction::Horizontal)
+    } else {
+        None
+    }
+}
+
 pub(super) fn directions(rects: &[Rect]) -> Vec<Direction> {
-    let anchors: Vec<_> = rects
-        .iter()
-        .map(|r| {
-            if u64::from(r.height) * 2 >= u64::from(r.width) * 3 {
-                Some(Direction::Vertical)
-            } else if u64::from(r.width) * 2 >= u64::from(r.height) * 3 {
-                Some(Direction::Horizontal)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let anchors: Vec<_> = rects.iter().map(|&r| anchor(r)).collect();
     rects
         .iter()
         .enumerate()
@@ -144,5 +144,10 @@ mod tests {
         let d = directions(&r);
         assert_eq!(d[3], Direction::Vertical);
         assert_eq!(reading_order(&r, &d, &[None; 6]), [0, 1, 3, 2, 5, 4]);
+        // 向きが形で決まるのは、長い辺が短い辺の 1.5 倍以上の枠
+        assert_eq!(anchor(Rect::new(0, 0, 20, 30)), Some(Direction::Vertical));
+        assert_eq!(anchor(Rect::new(0, 0, 30, 20)), Some(Direction::Horizontal));
+        assert_eq!(anchor(Rect::new(0, 0, 20, 29)), None);
+        assert_eq!(anchor(r[3]), None);
     }
 }

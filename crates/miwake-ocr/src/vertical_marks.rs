@@ -27,7 +27,10 @@ struct Found {
 }
 
 /// 行ごとのインク量を升目の周期で畳む。複数の字で繰り返す余白が最も揃う周期と位相を採る。
-fn grid(rows: &[usize], width: usize) -> Option<(usize, usize)> {
+///
+/// `rows` は列の幅 `width` の中の、行ごとのインクの数。位相は `rows` の先頭から数えた、升目の境の
+/// 位置。インクの範囲が幅の 2 倍に満たない列と、字の間の余白がそろわない列は `None`。
+pub(crate) fn grid(rows: &[usize], width: usize) -> Option<(usize, usize)> {
     let first = rows.iter().position(|&v| v > 0)?;
     let last = rows.iter().rposition(|&v| v > 0)?;
     if last - first < 2 * width {

@@ -11,8 +11,8 @@ use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
-    Binarization, DecodeTrace, Decoded, Inversion, LineMethod, LineTrace, Preparation,
-    PreparedLine, SmallKana, Spaces, Vote,
+    Binarization, DecodeTrace, Decoded, Extension, Inversion, LineMethod, LineTrace, Preparation,
+    PreparedLine, SmallKana, Spaces, Unextended, Vote,
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
@@ -558,32 +558,71 @@ impl Engine {
             direction,
             ruby,
             normalized,
+            unextended,
         } = candidate;
-        let local;
-        let (planes, area) = match normalized {
-            Some(gray) => {
-                let area = gray.bounds();
-                local = variants(gray, mode);
-                (local.as_slice(), area)
-            }
-            None => (page, rect),
-        };
         let vertical = direction == Direction::Vertical;
-        let mut inputs = Vec::with_capacity(planes.len());
-        let mut content_width = 0;
-        for plane in planes {
-            let input = line_input(plane, &area, vertical, &self.spec)
-                .ok_or_else(|| Error::internal("a line rectangle has no pixels"))?;
-            content_width = input.content_width;
-            inputs.push(input.tensor);
-        }
+        // 矩形 `rect` (入力面 `normalized` があれば、その面) の、読み方ごとの入力と、行の画像の幅
+        let inputs_of = |normalized: Option<Plane>, rect: Rect| {
+            let local;
+            let (planes, area) = match normalized {
+                Some(gray) => {
+                    let area = gray.bounds();
+                    local = variants(gray, mode);
+                    (local.as_slice(), area)
+                }
+                None => (page, rect),
+            };
+            let mut inputs = Vec::with_capacity(planes.len());
+            let mut content_width = 0;
+            for plane in planes {
+                let input = line_input(plane, &area, vertical, &self.spec)
+                    .ok_or_else(|| Error::internal("a line rectangle has no pixels"))?;
+                content_width = input.content_width;
+                inputs.push(input.tensor);
+            }
+            Ok::<_, Error>((inputs, content_width))
+        };
+        let (inputs, content_width) = inputs_of(normalized, rect)?;
+        let unextended = match unextended {
+            Some(shorter) => {
+                let (inputs, content_width) = inputs_of(shorter.normalized, shorter.rect)?;
+                Some(Unextended {
+                    rect: shorter.rect,
+                    inputs,
+                    content_width,
+                    cut: shorter.cut,
+                })
+            }
+            None => None,
+        };
         Ok(PreparedLine {
             rect,
             direction,
             ruby,
             inputs,
             content_width,
+            unextended,
         })
+    }
+
+    /// 行を読む。行末の小さい字まで延ばした行 ([`PreparedLine::unextended`]) は、延ばす前の枠でも
+    /// 読み、返す側を決める ([`settle`])。
+    fn read_line(
+        &self,
+        line: &PreparedLine,
+        kana_page: kana::Page,
+        options: &Options,
+        mask: Option<&[bool]>,
+        record: bool,
+    ) -> Result<LineTrace> {
+        let whole = (line.rect, line.inputs.as_slice());
+        let extended = self.read_inputs(line, whole, kana_page, options, mask, record)?;
+        let Some(shorter) = &line.unextended else {
+            return Ok(extended);
+        };
+        let part = (shorter.rect, shorter.inputs.as_slice());
+        let unextended = self.read_inputs(line, part, kana_page, options, mask, record)?;
+        Ok(settle(extended, unextended, shorter.cut))
     }
 
     /// 行の入力をモデルで読み、復号し、票・空白・小書きの仮名・辞書・文字の幅の順に仕上げる。
@@ -595,9 +634,12 @@ impl Engine {
     ///
     /// 中断と期限は、モデルの実行の中で確かめる。モデルの出力 (`outputs`) は、`record` のときだけ
     /// 残す (行ごとに最大で数十 MB ある)。
-    fn read_line(
+    ///
+    /// 読むのは、行 `line` の矩形 `rect` と、その入力 `inputs` (行の全体か、延ばす前の部分)。
+    fn read_inputs(
         &self,
         line: &PreparedLine,
+        (rect, inputs): (Rect, &[Tensor]),
         kana_page: kana::Page,
         options: &Options,
         mask: Option<&[bool]>,
@@ -610,9 +652,9 @@ impl Engine {
             beam_threshold: options.beam_threshold,
         };
         let mut outputs = Vec::new();
-        let mut decodes = Vec::with_capacity(line.inputs.len());
-        let mut frames = Vec::with_capacity(line.inputs.len());
-        for input in &line.inputs {
+        let mut decodes = Vec::with_capacity(inputs.len());
+        let mut frames = Vec::with_capacity(inputs.len());
+        for input in inputs {
             let output = self.model.run(input, &run)?;
             frames.push(decode::frame_count(&output));
             decodes.push(decode::decode(&output, &self.classes, decode_options));
@@ -624,21 +666,14 @@ impl Engine {
 
         // 文字を指定したときは、空白・小書きの仮名・辞書を通さない
         let free_text = options.allowed_chars.is_none();
-        let spaces = restore_spaces(
-            &voted.text,
-            &decodes,
-            &line.inputs,
-            &frames,
-            &line.rect,
-            free_text,
-        );
+        let spaces = restore_spaces(&voted.text, &decodes, inputs, &frames, &rect, free_text);
         let text = spaces.after.clone();
         // 行の中心は、小書きに直さないときも記録する
         let corrected = free_text
-            .then(|| kana::correct_small_kana(&text, &line.rect, line.direction, kana_page))
+            .then(|| kana::correct_small_kana(&text, &rect, line.direction, kana_page))
             .flatten();
         let small_kana = SmallKana {
-            center: kana::line_center(&text, &line.rect, kana_page.height),
+            center: kana::line_center(&text, &rect, kana_page.height),
             corrected: corrected.is_some(),
         };
         let text = corrected.unwrap_or(text);
@@ -648,7 +683,7 @@ impl Engine {
         };
         let result = TextLine {
             text: crate::width::normalize(&text),
-            bbox: line.rect,
+            bbox: rect,
             direction: line.direction,
             confidence: voted.confidence,
             ruby: line.ruby.clone(),
@@ -661,10 +696,55 @@ impl Engine {
             spaces,
             small_kana,
             line: result,
+            extension: None,
         })
     }
 }
 
+/// 行末の小さい字まで延ばした行の読み `extended` と、延ばす前の行の読み `unextended` から、返す側を
+/// 選ぶ。延ばした先に増えた字が句読点なら、延ばした側 ([`adds_an_end_mark`])。`cut` は、延ばす前の
+/// 枠が行末の字を切っていたか。確かめの記録 ([`LineTrace::extension`]) を付ける。
+fn settle(extended: LineTrace, unextended: LineTrace, cut: bool) -> LineTrace {
+    let kept = adds_an_end_mark(&extended.line.text, &unextended.line.text, cut);
+    let extension = Some(Extension {
+        extended: extended.line.clone(),
+        unextended: unextended.line.clone(),
+        kept,
+    });
+    let chosen = if kept { extended } else { unextended };
+    LineTrace {
+        extension,
+        ..chosen
+    }
+}
+
+/// 延ばした枠の読み `extended` が、延ばす前の枠の読み `unextended` の行末に、句読点を 1 字足した
+/// ものか。
+///
+/// 画素からは、行末の句読点と、同じ大きさの印 (台詞送りの印、罫の端、ノンブル) を見分けられないので、
+/// 延ばした先に増えた字で確かめる。延ばした枠の読みは、本文と、行末の句読点 1 字であること。
+/// 延ばす前の枠の読みは、その本文と同じであること。延ばす前の枠が行末の字を切っていたとき (`cut`) は、
+/// 本文の後ろに記号 (字でも数字でもない字) が 1 字あってもよい (切れた字を「…」などと読んだもの)。
+///
+/// 本文の読みが 1 字でも変わるとき、読みが同じとき、2 字以上増えるとき、増えた字が句読点でないとき、
+/// 本文が読めないときは、偽 (延ばす前の行を返す)。
+///
+/// 文字列は、文字の幅をそろえた後のもの ([`crate::width::normalize`])。全角の句読点は半角の形に
+/// なっている。「！」「？」は入れない (棒の下の点だけを足して「！」になる読みは、本文の読みが変わる)。
+fn adds_an_end_mark(extended: &str, unextended: &str, cut: bool) -> bool {
+    const END_MARKS: [char; 8] = ['｡', '､', '.', ',', '･', '·', ':', ';'];
+    let mut chars = extended.chars();
+    if !chars.next_back().is_some_and(|c| END_MARKS.contains(&c)) {
+        return false;
+    }
+    let body = chars.as_str();
+    let Some(tail) = unextended.strip_prefix(body) else {
+        return false;
+    };
+    let mut symbols = tail.chars();
+    let symbol = symbols.next().is_some_and(|c| !c.is_alphanumeric()) && symbols.next().is_none();
+    !body.is_empty() && extended != unextended && (tail.is_empty() || (cut && symbol))
+}
 impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
@@ -756,7 +836,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             (lines, Detection::Given, None)
         }
         LineSource::Detect(Some(db)) if crate::detector::is_page(image) => {
-            let (lines, detection) = db.detect(image, &binary, options, record)?;
+            let (lines, detection) = db.detect(image, &gray, &binary, options, record)?;
             (lines, Detection::Learned { scale: db.scale() }, detection)
         }
         LineSource::Detect(_) => {
@@ -782,6 +862,11 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
                 &binary
             };
             candidate.normalized = crate::vertical_marks::line_plane(&gray, marks, candidate.rect);
+            // 延ばす前の行の入力面は、延ばす前の矩形から作る (字形の直し方と左右の余白は、矩形で
+            // 決まる。延ばさないときに読む入力と同じにする)
+            if let Some(shorter) = &mut candidate.unextended {
+                shorter.normalized = crate::vertical_marks::line_plane(&gray, marks, shorter.rect);
+            }
         }
     }
     Ok(Page {
@@ -1005,6 +1090,116 @@ mod tests {
 
     fn texts(traces: &[LineTrace]) -> Vec<&str> {
         traces.iter().map(|t| t.line.text.as_str()).collect()
+    }
+
+    #[test]
+    fn an_extension_is_kept_only_when_it_adds_one_end_mark() {
+        // 延ばす前の読みの行末に、句読点が 1 字増える
+        for cut in [false, true] {
+            for mark in ["｡", "､", ".", ",", "･", "·", ":", ";"] {
+                let extended = format!("外に出る{mark}");
+                assert!(adds_an_end_mark(&extended, "外に出る", cut), "{mark}");
+            }
+            // 句読点でない字 (台詞送りの印、罫の端、ノンブル、かっこ、小書きの仮名)
+            for other in ["▼", "一", "-", "3", "o", "!", "?", "｣", "っ"] {
+                let extended = format!("外に出る{other}");
+                assert!(!adds_an_end_mark(&extended, "外に出る", cut), "{other}");
+            }
+            // 読みが同じ、2 字増える、本文の読みが変わる、本文の頭が欠ける、本文が読めない
+            assert!(!adds_an_end_mark("外に出る｡", "外に出る｡", cut));
+            assert!(!adds_an_end_mark("外に出る｡｡", "外に出る", cut));
+            assert!(!adds_an_end_mark("外に出ろ｡", "外に出る", cut));
+            assert!(!adds_an_end_mark("出る｡", "外に出る", cut));
+            assert!(!adds_an_end_mark("｡", "", cut));
+            assert!(!adds_an_end_mark("｡", "…", cut));
+            assert!(!adds_an_end_mark("", "", cut));
+        }
+        // 枠が行末の字を切っていた行では、延ばす前の読みの行末の記号 1 字 (切れた字の読み) が、
+        // 句読点に替わってもよい。字や数字が替わるとき、記号が 2 字のときは、本文の読みが変わっている
+        for misread in ["…", "“", "'", "°", "."] {
+            let unextended = format!("外に出る{misread}");
+            assert!(
+                adds_an_end_mark("外に出る｡", &unextended, true),
+                "{misread}"
+            );
+            assert!(
+                !adds_an_end_mark("外に出る｡", &unextended, false),
+                "{misread}"
+            );
+        }
+        for letter in ["o", "0", "ー", "外に出る……"] {
+            assert!(!adds_an_end_mark(
+                "外に出｡",
+                &format!("外に出{letter}"),
+                true
+            ));
+        }
+        assert!(!adds_an_end_mark("外に出｡", "外に出る", true));
+    }
+
+    #[test]
+    fn the_shorter_line_is_returned_unless_the_reading_confirms_the_extension() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        let prep = engine.prepare(&two_lines(), &options).unwrap();
+        let read = |text: &str, rect: Rect| {
+            let mut trace = engine.trace_line(&prep, 0, &options).unwrap();
+            trace.line.text = text.into();
+            trace.line.bbox = rect;
+            trace
+        };
+        let (long, short) = (Rect::new(0, 0, 10, 60), Rect::new(0, 0, 10, 40));
+        // 行末に句読点が増えれば、延ばした側
+        let kept = settle(read("あa｡", long), read("あa", short), false);
+        assert_eq!((kept.line.text.as_str(), kept.line.bbox), ("あa｡", long));
+        let extension = kept.extension.unwrap();
+        assert!(extension.kept);
+        assert_eq!(extension.extended.bbox, long);
+        assert_eq!(extension.unextended.bbox, short);
+        // 増えた字が句読点でなければ、延ばす前の側
+        let dropped = settle(read("あa▼", long), read("あa", short), false);
+        assert_eq!(
+            (dropped.line.text.as_str(), dropped.line.bbox),
+            ("あa", short)
+        );
+        let extension = dropped.extension.unwrap();
+        assert!(!extension.kept);
+        assert_eq!(extension.extended.text, "あa▼");
+        // 枠が切っていた字の読み (「…」) が句読点に替わるのは、切っていた行だけ
+        let cut = settle(read("あa｡", long), read("あa…", short), true);
+        assert_eq!((cut.line.text.as_str(), cut.line.bbox), ("あa｡", long));
+        let whole = settle(read("あa｡", long), read("あa…", short), false);
+        assert_eq!((whole.line.text.as_str(), whole.line.bbox), ("あa…", short));
+    }
+
+    #[test]
+    fn a_line_with_a_shorter_part_is_read_twice_and_traced_like_it_is_recognized() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        let mut prep = engine.prepare(&two_lines(), &options).unwrap();
+        let plain = engine.trace_line(&prep, 0, &options).unwrap();
+        assert!(plain.extension.is_none());
+        // 延ばす前の入力が、延ばした入力と同じ行。読みに何も増えないので、延ばす前の矩形の行を返す
+        let line = &mut prep.lines[0];
+        let shorter = Rect::new(
+            line.rect.x,
+            line.rect.y,
+            line.rect.width,
+            line.rect.height - 1,
+        );
+        line.unextended = Some(Unextended {
+            rect: shorter,
+            inputs: line.inputs.clone(),
+            content_width: line.content_width,
+            cut: false,
+        });
+        let trace = engine.trace_line(&prep, 0, &options).unwrap();
+        assert_eq!(trace.line.text, plain.line.text);
+        assert_eq!(trace.line.bbox, shorter);
+        let extension = trace.extension.unwrap();
+        assert!(!extension.kept);
+        assert_eq!(extension.extended, plain.line);
+        assert_eq!(extension.unextended, trace.line);
     }
 
     fn voted(traces: &[LineTrace]) -> Vec<&str> {

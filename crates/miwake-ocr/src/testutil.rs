@@ -78,6 +78,7 @@ pub fn projected(rect: Rect) -> Candidate {
         direction: Direction::Horizontal,
         ruby: Vec::new(),
         normalized: None,
+        unextended: None,
     }
 }
 

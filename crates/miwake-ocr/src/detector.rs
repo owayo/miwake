@@ -1,6 +1,7 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
 mod order;
+mod tail;
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,7 @@ use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{DetectionInfo, LayoutInfo, LineMethod, RubySplit};
-use crate::layout::{Candidate, Lines, orientation_of, ruby};
+use crate::layout::{Candidate, Lines, Shorter, orientation_of, ruby};
 use crate::plane::Plane;
 use crate::{Direction, Options};
 
@@ -58,9 +59,11 @@ impl Detector {
         &self.model
     }
 
+    /// ページの行を検出する。`gray` と `binary` は、ページのグレー (暗い背景の反転の後) と二値の画像。
     pub(crate) fn detect(
         &self,
         image: &Image,
+        gray: &Plane,
         binary: &Plane,
         options: &Options,
         record: bool,
@@ -72,7 +75,8 @@ impl Detector {
             .min(spec.height.max as f64 / f64::from(image.height()));
         let width = dimension(image.width(), scale, &spec.width);
         let height = dimension(image.height(), scale, &spec.height);
-        let input = detector_input(image, width, height)?;
+        let bgr = bgr_on_white(image)?;
+        let input = detector_input(&bgr, width, height)?;
         let map = self.model.run(
             &input,
             &RunOptions {
@@ -87,7 +91,9 @@ impl Detector {
         }
         let regions = regions(map.data(), width, height, image.width(), image.height())?;
         let bounds = regions.iter().map(|&(rect, _)| rect).collect::<Vec<_>>();
-        let lines = arrange(&bounds, binary, options.ruby_separation);
+        // 色のチャネルが無い画像では、色を見ない
+        let colors = image.format().layout.rgb_indices().map(|_| &bgr);
+        let lines = arrange(&bounds, gray, colors, binary, options.ruby_separation);
         let info = record.then(|| DetectionInfo {
             width,
             height,
@@ -104,17 +110,22 @@ fn dimension(size: u32, scale: f64, axis: &Symbol) -> usize {
     units.clamp(axis.min.div_ceil(step), axis.max / step) * step
 }
 
-fn detector_input(image: &Image, width: usize, height: usize) -> Result<Tensor> {
+/// 画像を、8 bit の BGR にする。アルファがあれば、白い背景に合成する。
+fn bgr_on_white(image: &Image) -> Result<Image> {
     let bytes = depth(image, SampleType::U8)?;
-    let bgr = if bytes.layout().has_alpha() {
+    if bytes.layout().has_alpha() {
         let bgra = premultiply(&to_layout(&bytes, Layout::Bgra)?)?;
         Image::from_fn_u8(bytes.width(), bytes.height(), Layout::Bgr, |x, y, c| {
             let pixel = &bgra.row(y)[4 * x as usize..];
             pixel[c].saturating_add(255 - pixel[3])
-        })?
+        })
     } else {
-        to_layout(&bytes, Layout::Bgr)?
-    };
+        to_layout(&bytes, Layout::Bgr)
+    }
+}
+
+/// 8 bit の BGR の画像 `bgr` ([`bgr_on_white`]) を、検出モデルの入力の大きさにする。
+fn detector_input(bgr: &Image, width: usize, height: usize) -> Result<Tensor> {
     let axis = |src: u32, dst: usize| {
         (0..dst)
             .map(|i| {
@@ -232,7 +243,21 @@ fn without_ruby(
     rect
 }
 
-fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
+/// 検出の枠 `bounds` を、読む順の行にする。`gray` と `binary` は、ページのグレーと二値の画像。
+/// `colors` は、検出モデルに渡すのと同じ 8 bit の BGR の画像 ([`bgr_on_white`]。色の無いページは
+/// `None`)。
+///
+/// 親が決まったルビの枠は行から外し、本文の枠からそのインクのかかる端を切る。縦書きの列の枠は、
+/// 行末の小さい字 (どの検出の枠にも入らなかった句読点) まで延ばす ([`tail::find`])。新しく列の枠に
+/// 入る範囲に、ほかの枠 (延ばした後の枠を含む) が重なる列は、延ばさない。検出が枠を出した字は、
+/// その枠の行のままにする。延ばした列の候補には、延ばす前の枠 ([`Candidate::unextended`]) を付ける。
+fn arrange(
+    bounds: &[Rect],
+    gray: &Plane,
+    colors: Option<&Image>,
+    binary: &Plane,
+    include_ruby: bool,
+) -> Lines {
     let dirs = order::directions(bounds);
     // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
     // インクの範囲を取り出して、古典検出と同じ親子判定をする。
@@ -254,18 +279,47 @@ fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
         .filter(|&j| owners[j].is_some() && !ink[j].is_empty())
         .map(|j| (dirs[j], ink[j]))
         .collect();
+    let mut rects: Vec<_> = (0..bounds.len())
+        .map(|i| {
+            let ruby = ruby_ink
+                .iter()
+                .filter(|(direction, _)| *direction == dirs[i]);
+            without_ruby(bounds[i], ink[i], dirs[i], ruby.map(|&(_, r)| r))
+        })
+        .collect();
+    // 縦書きの列の行末。形が縦長の枠だけを見る (近くの枠から向きを借りた短い枠は、列の根拠が弱い)。
+    // ルビの枠は列ではない
+    let tails: Vec<_> = (0..bounds.len())
+        .map(|i| {
+            let column =
+                owners[i].is_none() && order::anchor(bounds[i]) == Some(Direction::Vertical);
+            column.then(|| tail::find(gray, colors, rects[i])).flatten()
+        })
+        .collect();
+    // 列を延ばすのは、新しく枠に入る範囲に、ほかの枠が重ならないときだけ。ほかの枠は、検出の枠と、
+    // 列なら延ばした後の枠の、どちらも見る (延ばすと、重なりの画素が 2 つの枠に入る)。検出が枠を
+    // 出した字 (句読点だけを囲んだ枠も) は、その枠の行のままにする
+    // 延ばした列には、延ばす前の枠も残す。延ばした先が句読点かは、画素からは決まらないので、
+    // 両方の枠を読んで確かめる ([`crate::Engine::recognize`])
+    let mut shorter = vec![None; bounds.len()];
+    for (i, tail) in tails.iter().enumerate() {
+        let Some(tail) = tail else { continue };
+        let reaches = |j: usize| {
+            let longer = tails[j].as_ref().map(|other| other.frame);
+            let mut frames = [Some(bounds[j]), longer].into_iter().flatten();
+            frames.any(|r| tail.reaches(r))
+        };
+        if (0..bounds.len()).all(|j| j == i || !reaches(j)) {
+            let cut = u64::from(tail.mark().y) < rects[i].bottom();
+            shorter[i] = Some((rects[i], cut));
+            rects[i] = tail.frame;
+        }
+    }
+    // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
     let candidates: Vec<_> = order::reading_order(bounds, &dirs, &owners)
         .into_iter()
         .map(|i| Candidate {
-            rect: without_ruby(
-                bounds[i],
-                ink[i],
-                dirs[i],
-                ruby_ink
-                    .iter()
-                    .filter(|(direction, _)| *direction == dirs[i])
-                    .map(|&(_, r)| r),
-            ),
+            rect: rects[i],
             direction: dirs[i],
             ruby: if include_ruby {
                 std::mem::take(&mut annotations[i])
@@ -273,6 +327,11 @@ fn arrange(bounds: &[Rect], binary: &Plane, include_ruby: bool) -> Lines {
                 vec![]
             },
             normalized: None,
+            unextended: shorter[i].map(|(rect, cut)| Shorter {
+                rect,
+                normalized: None,
+                cut,
+            }),
         })
         .collect();
     let orientation = orientation_of(binary, candidates.iter().map(|c| c.direction));
@@ -311,6 +370,11 @@ mod tests {
     use super::*;
     use miwake_core::PixelFormat;
 
+    /// 色の無いページの [`super::arrange`]。
+    fn arrange(bounds: &[Rect], gray: &Plane, binary: &Plane, include_ruby: bool) -> Lines {
+        super::arrange(bounds, gray, None, binary, include_ruby)
+    }
+
     #[test]
     fn component_bounds_clip_and_scale_each_axis_independently() {
         let mut map = vec![0.0; 32 * 32];
@@ -340,7 +404,7 @@ mod tests {
         let parent = Rect::new(7, 7, 24, 96);
         let child = Rect::new(29, 20, 14, 34);
         for flag in [false, true] {
-            let lines = arrange(&[child, parent], &binary, flag);
+            let lines = arrange(&[child, parent], &binary, &binary, flag);
             assert_eq!(lines.layout.lines, [parent]);
             let expected = if flag { vec![child] } else { vec![] };
             assert_eq!(lines.candidates[0].ruby, expected);
@@ -368,7 +432,12 @@ mod tests {
         let second = Rect::new(8, 37, 104, 23);
         let second_ruby = Rect::new(18, 32, 44, 12);
         for flag in [false, true] {
-            let lines = arrange(&[first_ruby, first, second_ruby, second], &binary, flag);
+            let lines = arrange(
+                &[first_ruby, first, second_ruby, second],
+                &binary,
+                &binary,
+                flag,
+            );
             // 本文の枠は、ルビのインクの終わり (y 40) から始まる
             let trimmed = Rect::new(8, 40, 104, 20);
             assert_eq!(lines.layout.lines, [first, trimmed]);
@@ -381,7 +450,7 @@ mod tests {
             }
         }
         // 親の無いルビの大きさの枠は、行として残り、ほかの枠も切らない
-        let lines = arrange(&[first, second_ruby], &binary, true);
+        let lines = arrange(&[first, second_ruby], &binary, &binary, true);
         assert_eq!(lines.layout.lines, [first, second_ruby]);
     }
 
@@ -437,7 +506,7 @@ mod tests {
             } else {
                 (page.clone(), frames.to_vec(), cut.to_vec(), bodies.to_vec())
             };
-            let lines = arrange(&frames, &page, true);
+            let lines = arrange(&frames, &page, &page, true);
             assert_eq!(lines.layout.lines, cut, "vertical: {vertical}");
             assert!(lines.candidates[0].ruby.is_empty());
             assert_eq!(lines.candidates[1].ruby, [frames[1]]);
@@ -463,7 +532,7 @@ mod tests {
         let part = Rect::new(30, 10, 82, 22);
         let mut expected = vec![ruby, whole, part];
         for frames in [[ruby, whole, part], [part, ruby, whole]] {
-            let lines = arrange(&frames, &page, true);
+            let lines = arrange(&frames, &page, &page, true);
             let mut found = lines.layout.lines.clone();
             found.sort_by_key(|r| (r.y, r.x));
             expected.sort_by_key(|r| (r.y, r.x));
@@ -471,7 +540,7 @@ mod tests {
             assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
         }
         // 枠が 1 つなら親が決まり、ルビの行は本文の枠から外れる
-        let lines = arrange(&[ruby, whole], &page, true);
+        let lines = arrange(&[ruby, whole], &page, &page, true);
         assert_eq!(lines.layout.lines, [Rect::new(8, 12, 104, 20)]);
         assert_eq!(lines.candidates[0].ruby, [ruby]);
     }
@@ -523,7 +592,7 @@ mod tests {
     fn inputs_are_bgr_composited_on_white_at_half_pixel_centers() {
         let fmt = PixelFormat::new(SampleType::U8, Layout::Rgba);
         let img = Image::from_packed(2, 1, fmt, &[255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
-        let input = detector_input(&img, 1, 1).unwrap();
+        let input = detector_input(&bgr_on_white(&img).unwrap(), 1, 1).unwrap();
         assert_eq!(input.shape(), [1, 3, 1, 1]);
         let expected = [
             (128.0 / 255.0 - 0.485) / 0.229,
