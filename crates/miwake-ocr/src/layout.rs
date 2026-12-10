@@ -271,12 +271,7 @@ fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
         && glyph_gap * 2 <= height
 }
 
-/// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか。
-/// 画が離れた字もあるので、すべての帯が 1 字分の高さになる必要はない。
-///
-/// 字と字が触れた帯や、1 字が上下に割れた帯は 1 字分の高さにならない。行の帯で決まらないときは、
-/// 1 字分の高さの帯が [`GLYPH_BAND_EVIDENCE`] 本以上あれば、列を升目に区切って ([`glyph_cells`])
-/// 同じことを確かめる。
+/// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか ([`is_glyph_column`])。
 fn has_single_glyph_column(binary: &Plane, ink: Ink, rows: &[f64], columns: &[f64]) -> bool {
     let minimum = column_ink_minimum(rows.len()) as f64;
     let min_width = minimum_column_width(columns.len(), rows.len());
@@ -288,10 +283,25 @@ fn has_single_glyph_column(binary: &Plane, ink: Ink, rows: &[f64], columns: &[f6
     if bands.next().is_some() {
         return false;
     }
-    let Some(span) = extent(0..rows.len(), |y| rows[y] > 0.0) else {
+    is_glyph_column(binary, ink, column, |y| rows[y] > 0.0)
+}
+
+/// 列 `xs` に、ほぼ正方形の字が詰めて並ぶか。`has_ink(y)` は、行 `y` に列のインクがあるか。
+/// 画が離れた字もあるので、すべての帯が 1 字分の高さになる必要はない。
+///
+/// 字と字が触れた帯や、1 字が上下に割れた帯は 1 字分の高さにならない。行の帯で決まらないときは、
+/// 1 字分の高さの帯が [`GLYPH_BAND_EVIDENCE`] 本以上あれば、列を升目に区切って ([`glyph_cells`])
+/// 同じことを確かめる。
+fn is_glyph_column(
+    binary: &Plane,
+    ink: Ink,
+    xs: Range<usize>,
+    has_ink: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(span) = extent(0..binary.height, &has_ink) else {
         return false;
     };
-    let width = column.len();
+    let width = xs.len();
     if span.len() < 3 * width {
         return false;
     }
@@ -301,7 +311,7 @@ fn has_single_glyph_column(binary: &Plane, ink: Ink, rows: &[f64], columns: &[f6
         let glyphs = heights.iter().filter(|&&height| is_glyph(height));
         glyphs.clone().count() >= 3 && glyphs.sum::<usize>() * 2 >= span.len()
     };
-    let bands: Vec<_> = runs(span.clone(), 0, |y| rows[y] > 0.0)
+    let bands: Vec<_> = runs(span.clone(), 0, &has_ink)
         .map(|band| band.len())
         .collect();
     if cover(&bands) {
@@ -315,7 +325,7 @@ fn has_single_glyph_column(binary: &Plane, ink: Ink, rows: &[f64], columns: &[f6
         return false;
     }
     // 間に空の升目がある並びは、字の間を空けたラベル。
-    glyph_cells(binary, column).is_some_and(|cells| !cells.contains(&0) && cover(&cells))
+    glyph_cells(binary, xs).is_some_and(|cells| !cells.contains(&0) && cover(&cells))
 }
 
 /// 列 `xs` のインクのある範囲を字の升目に区切ったときの、升目ごとのインクの高さ (インクの無い
@@ -377,27 +387,120 @@ fn glyph_cells(binary: &Plane, xs: Range<usize>) -> Option<Vec<usize>> {
     Some(cells)
 }
 
-/// 細いルビの列が繰り返し本文の右に付くと、縦の射影には列間の広い余白が残らない。
-fn has_annotated_columns(binary: &Plane) -> bool {
-    let bounds: Vec<_> = columns(binary)
-        .into_iter()
-        .map(|r| ink_bounds(binary, r))
-        .collect();
-    if bounds.len() < 4 {
-        return false;
-    }
-    let owners = parents(&bounds, |_| Direction::Vertical);
-    let mut bodies = 0;
-    for (i, b) in bounds.iter().enumerate() {
-        if owners[i].is_some() {
-            continue;
+/// 細いルビの列が本文の列の右に付いた、縦書きの列の組。
+struct AnnotatedColumns {
+    /// 列のインクの範囲。右の列から並ぶ。
+    bounds: Vec<Rect>,
+    /// 列ごとの、ルビとして付いた本文の列の添字。本文の列は `None`。
+    owners: Vec<Option<usize>>,
+}
+
+impl AnnotatedColumns {
+    /// 細いルビの列が繰り返し本文の右に付くと、縦の射影には列間の広い余白が残らない。列ごとの
+    /// 前景の数 `columns` から [`columns`] と同じ決まりで探した列のうち、親が 1 つに決まる細い列
+    /// ([`parents`]) をルビとし、本文の列が 2 本以上あり、どれも高さが幅の 3 倍以上で、ルビが付く
+    /// ときの列の組。
+    fn find(binary: &Plane, columns: &[f64]) -> Option<AnnotatedColumns> {
+        // 横書きのページの多くは列が 4 本に満たないので、インクの範囲を測る前に除く
+        let rects = column_runs(binary.width, binary.height, |x| columns[x] as usize);
+        if rects.len() < 4 {
+            return None;
         }
-        if b.height < 3 * b.width || !owners.contains(&Some(i)) {
+        // どの本文の列にもルビが付くなら、列の半分以上がルビになれる細い列 (幅が 3 以上で、最も太い
+        // 列の幅の 3/5 以下。[`parents`] の条件) になる。同じ幅の帯が多数並ぶ横長の画像などを、列の
+        // 数の 2 乗の組を調べる前に除く
+        let widest = rects.iter().map(|r| u64::from(r.width)).max().unwrap_or(0);
+        let narrow = rects
+            .iter()
+            .filter(|r| r.width >= 3 && u64::from(r.width) * 5 <= widest * 3)
+            .count();
+        if narrow * 2 < rects.len() {
+            return None;
+        }
+        let bounds: Vec<_> = rects.into_iter().map(|r| ink_bounds(binary, r)).collect();
+        let owners = parents(&bounds, |_| Direction::Vertical);
+        let mut bodies = 0;
+        for (i, b) in bounds.iter().enumerate() {
+            if owners[i].is_some() {
+                continue;
+            }
+            if b.height < 3 * b.width || !owners.contains(&Some(i)) {
+                return None;
+            }
+            bodies += 1;
+        }
+        (bodies >= 2).then_some(AnnotatedColumns { bounds, owners })
+    }
+
+    /// 本文の列がどれも字の列で ([`is_glyph_column`])、右に付いた列の字がルビの大きさで、横書きの
+    /// 表の行の値ではないか。
+    ///
+    /// 横書きの表も、ラベルの列の右に値の列が付いて、同じ形の列の組になる。
+    ///
+    /// - 2 字以上のラベルの列は、行の帯 (1 字の高さ) が列の幅より低く、字の列にならない。
+    /// - 1 字のラベルの列は字の列になる。値が本文と同じ大きさの字なら、高さが列の幅の 3/4
+    ///   ほどある。ルビの字は本文の半分ほどの大きさなので、ルビの列のインクの帯 (字) の過半が、
+    ///   付いた本文の列の幅の 3/5 (ルビの列の幅の上限と同じ) 以下の高さであることを確かめる。
+    ///   帯を 1 つずつ数えるので、仮名が触れて 1 つの帯になった語が少しあっても決まる。
+    /// - 値が小さい字でも、表の値は行ごとに 1 つずつ、ラベルと同じベースラインに並ぶ。ルビの列の
+    ///   帯を、間が本文の列の幅の 1/4 に満たなければまとめて塊 (読みの語、上下に割れた 1 字) に
+    ///   する。高さが本文の列の幅の 3/5 以下の塊の下端の上下、本文の列の幅の 1/8 以内で、本文の
+    ///   列のインクが切れるなら行の値と数え、行の値が塊の過半なら表と見る。ルビは、仮名が本文の字の
+    ///   半分の送りで続く (塊が高い) か、本文の字の上端か上下の中央に寄る (塊の下端が本文の字の
+    ///   途中にある)。
+    ///
+    /// 値を行の上下の中央にそろえた表は、字ごとに 1 字の読みを中付きにしたルビと、値を行の上端に
+    /// そろえた表は、肩付きにしたルビと同じ形になり、見分けない (縦書きとして読む)。
+    fn is_ruby_beside_glyph_columns(&self, binary: &Plane, ink: Ink) -> bool {
+        // 列 `r` の x の範囲で、行 y にインクがあるか
+        let ink_in = |r: Rect| {
+            let xs = r.x as usize..r.right() as usize;
+            move |y: usize| binary.row(y)[xs.clone()].contains(&0)
+        };
+        let with_owners = || self.bounds.iter().copied().zip(self.owners.iter().copied());
+        let glyph_columns = with_owners()
+            .filter(|(_, owner)| owner.is_none())
+            .all(|(body, _)| {
+                is_glyph_column(
+                    binary,
+                    ink,
+                    body.x as usize..body.right() as usize,
+                    ink_in(body),
+                )
+            });
+        if !glyph_columns {
             return false;
         }
-        bodies += 1;
+        // ルビの列の字 (インクのある行の帯) の数と、そのうち小さい字の数。塊の数と、
+        // そのうち行の値の数
+        let (mut glyphs, mut small) = (0, 0);
+        let (mut clusters, mut row_values) = (0, 0);
+        for (ruby, owner) in with_owners() {
+            let Some(body) = owner.map(|i| self.bounds[i]) else {
+                continue;
+            };
+            let width = body.width as usize;
+            let ys = ruby.y as usize..ruby.bottom() as usize;
+            for band in runs(ys.clone(), 0, ink_in(ruby)) {
+                glyphs += 1;
+                small += usize::from(band.len() * 5 <= width * 3);
+            }
+            let in_body = ink_in(body);
+            // 本文の列のインクが、行 y の手前で切れるか (y は切れ目の下の行。ページの下端も切れ目)
+            let ink_ends_at = |y: usize| in_body(y - 1) && (y == binary.height || !in_body(y));
+            let reach = width / 8;
+            for cluster in runs(ys, (width - 1) / 4, ink_in(ruby)) {
+                clusters += 1;
+                // 塊の下端の上下 `reach` 画素の中に、本文の列のインクの切れ目があるか。ラベルの下の
+                // 画が離れていても、離れた画の下端で切れる
+                let end = cluster.end;
+                let near = (end.saturating_sub(reach).max(1)..=(end + reach).min(binary.height))
+                    .any(ink_ends_at);
+                row_values += usize::from(cluster.len() * 5 <= width * 3 && near);
+            }
+        }
+        small * 2 > glyphs && row_values * 2 <= clusters
     }
-    bodies >= 2
 }
 
 /// 行ごと・列ごとの前景の数と、その鋭さから見た向き。採った向き (`used`) は、射影から見た向きの
@@ -435,16 +538,29 @@ fn projections(binary: &Plane) -> (Vec<f64>, Vec<f64>, OrientationInfo) {
     (rows, columns, info)
 }
 
-/// 射影の鋭さから見た向きと、ページの縦横比・列間隔も考慮して採った向き。
+/// 射影の鋭さから見た向きと、ページの縦横比・列間隔・ルビの列も考慮して採った向き。
+///
+/// - 縦長のページは、射影の鋭さが縦書きか、字が詰めて 1 列に並ぶか、射影の鋭さがどちらとも言えず
+///   細いルビの列が本文の右に付くなら ([`AnnotatedColumns::find`])、縦書きにする。
+/// - 縦長でないページは、本文の字の列の右に付いた細い列が、表の値ではなくルビなら、縦書きにする
+///   ([`AnnotatedColumns::is_ruby_beside_glyph_columns`])。
+/// - どちらのページも、字の間隔が詰まって列の間に広い余白があれば ([`has_spaced_columns`])、
+///   縦書きにする。
+///
+/// ほかは、射影の鋭さが縦書きでも横書きにする。
 pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     let (rows, columns, mut info) = projections(binary);
     let detected = info.detected;
-    info.used = if (info.looks_vertical
+    let tall = info.looks_vertical;
+    // 縦長のページでは、射影の鋭さがどちらとも言えないときだけ、ルビの列の組を探す
+    info.used = if (tall
         && (detected == Orientation::Vertical
-            || has_single_glyph_column(binary, ink, &rows, &columns)
-            || (detected == Orientation::Mixed && has_annotated_columns(binary))))
+            || has_single_glyph_column(binary, ink, &rows, &columns)))
         || has_spaced_columns(&rows, &columns)
-    {
+        || ((!tall || detected == Orientation::Mixed)
+            && AnnotatedColumns::find(binary, &columns).is_some_and(|annotated| {
+                tall || annotated.is_ruby_beside_glyph_columns(binary, ink)
+            })) {
         Orientation::Vertical
     } else if detected == Orientation::Vertical {
         Orientation::Horizontal
@@ -642,16 +758,21 @@ fn shares_a_line(a: &Rect, b: &Rect) -> bool {
 /// 列ごとの射影で縦書きの列を探す。前景が高さの 1% 以上ある列を右から並べる。
 /// 細い帯を除く幅の下限はページの短辺を基準にし、列が増えても横幅に比例して大きくしない。
 fn columns(binary: &Plane) -> Vec<Rect> {
-    let (h, w) = (binary.height, binary.width);
-    if h == 0 || w == 0 {
+    let counts = column_counts(binary, |v| v == 0);
+    column_runs(binary.width, binary.height, |x| counts[x])
+}
+
+/// 幅 `width`・高さ `height` のページの、列 x ごとの前景の数 `count(x)` から、[`columns`] と同じ
+/// 決まりで列を探す。
+fn column_runs(width: usize, height: usize, count: impl Fn(usize) -> usize) -> Vec<Rect> {
+    if height == 0 || width == 0 {
         return Vec::new();
     }
-    let minimum = column_ink_minimum(h);
-    let min_width = minimum_column_width(w, h);
-    let counts = column_counts(binary, |v| v == 0);
-    let mut rects: Vec<Rect> = runs(0..w, 0, |x| counts[x] >= minimum)
+    let minimum = column_ink_minimum(height);
+    let min_width = minimum_column_width(width, height);
+    let mut rects: Vec<Rect> = runs(0..width, 0, |x| count(x) >= minimum)
         .filter(|xs| xs.len() >= min_width)
-        .map(|xs| Rect::new(xs.start as u32, 0, xs.len() as u32, h as u32))
+        .map(|xs| Rect::new(xs.start as u32, 0, xs.len() as u32, height as u32))
         .collect();
     rects.sort_by_key(|r| std::cmp::Reverse(r.x));
     rects
@@ -1049,6 +1170,157 @@ mod tests {
         assert!(!is_single_glyph_column(&stacked, Ink::Strokes));
         assert_eq!(
             detect_orientation(&stacked, Ink::Strokes).used,
+            Orientation::Horizontal
+        );
+    }
+
+    /// 縦書きの `count` 列のページ (高さ 192)。列は右から 32 画素ごとに置く。本文は 14 × 14 の字を
+    /// 16 画素ごとに 10 字 (y 17 から)、ルビは本文の 2 画素右に 7 × 7 の字を置く。`ruby` は、ルビの
+    /// 字の上端の、本文の 1 字目の升目の上端 (y 16) からの位置。
+    fn ruby_columns(count: usize, ruby: &[usize]) -> Plane {
+        let width = 32 * count + 16;
+        binary(width, 192, |x, y| {
+            (0..count).any(|k| {
+                let left = width - 32 - 32 * k;
+                let body = (left + 1..left + 15).contains(&x)
+                    && (16..176).contains(&y)
+                    && (y - 16) % 16 >= 1
+                    && (y - 16) % 16 < 15;
+                let annotation = (left + 17..left + 24).contains(&x)
+                    && ruby.iter().any(|&top| (17 + top..24 + top).contains(&y));
+                body || annotation
+            })
+        })
+    }
+
+    #[test]
+    fn ruby_beside_glyph_columns_makes_a_page_vertical_at_any_aspect() {
+        let words: Vec<_> = [0, 1, 2, 4, 5, 8, 9, 10, 14, 15]
+            .iter()
+            .map(|half| 8 * half)
+            .collect();
+        for (ruby, what) in [
+            // 3・2・3・2 字の 4 語を、本文の字の半分の送りで並べる
+            (words, "words"),
+            // 字ごとに 1 字の読みを、字の上端 (肩付き) か上下の中央 (中付き) に置く
+            ((0..10).map(|k| 16 * k).collect(), "one kana at the top"),
+            (
+                (0..10).map(|k| 16 * k + 4).collect(),
+                "one kana at the middle",
+            ),
+        ] {
+            // 高さが幅の 1.33 倍と 0.71 倍のページ。ルビが列の間を埋めるので、列の間の余白は狭い。
+            for count in [4, 8] {
+                let page = ruby_columns(count, &ruby);
+                let orientation = detect_orientation(&page, Ink::Strokes);
+                assert!(!orientation.looks_vertical);
+                assert_eq!(
+                    orientation.used,
+                    Orientation::Vertical,
+                    "{what}, {count} columns"
+                );
+                let lines = detect_lines(&page, Ink::Strokes, true).unwrap();
+                assert_eq!(lines.layout.method, LineMethod::Columns);
+                assert_eq!(lines.candidates.len(), count);
+                let (first, last) = (ruby[0] as u32, ruby[ruby.len() - 1] as u32);
+                for (k, line) in lines.candidates.iter().enumerate() {
+                    let left = page.width as u32 - 32 - 32 * k as u32;
+                    assert_eq!(line.direction, Direction::Vertical);
+                    assert_eq!(line.rect.x, left + 1);
+                    let ruby = Rect::new(left + 17, 17 + first, 7, last - first + 7);
+                    assert_eq!(line.ruby, [ruby]);
+                }
+            }
+        }
+    }
+
+    /// 横書きの表。`groups` 組のラベルの列と値の列を 16 画素あけて横に並べ、`rows` 行を
+    /// `pitch` 画素ごとに置く。ラベルは 16 画素の升目 `label` 字の幅 (左右に 1 画素あける。行ごとに
+    /// 字の形が違うので、列の射影では字の間が埋まる) で、行の画素目 `row` のうち `label_rows(row)`
+    /// が真の行に置く。値は幅 `value` の字で、行の `value_rows` 画素目に、ラベルの 2 画素右に置く。
+    fn label_table(
+        groups: usize,
+        rows: usize,
+        pitch: usize,
+        (label, label_rows): (usize, fn(usize) -> bool),
+        (value, value_rows): (usize, Range<usize>),
+    ) -> Plane {
+        let group = 16 * label + 1 + value;
+        let width = 16 + groups * group + (groups - 1) * 16 + 16;
+        binary(width, 16 + rows * pitch + 16, |x, y| {
+            if !(16..16 + rows * pitch).contains(&y) {
+                return false;
+            }
+            let row = (y - 16) % pitch;
+            (0..groups).any(|g| {
+                let left = 16 + g * (group + 16);
+                let glyphs = (left + 1..left + 16 * label - 1).contains(&x) && label_rows(row);
+                let number =
+                    (left + 16 * label + 1..left + group).contains(&x) && value_rows.contains(&row);
+                glyphs || number
+            })
+        })
+    }
+
+    /// 行の 1〜14 画素目を占めるラベル。
+    fn glyph(row: usize) -> bool {
+        (1..15).contains(&row)
+    }
+
+    #[test]
+    fn tables_of_labels_and_values_stay_horizontal_on_pages_that_are_not_tall() {
+        for (page, what) in [
+            // 2 字のラベルの列は、行の帯 (1 字の高さ) が列の幅より低く、字の列にならない
+            (
+                label_table(2, 6, 24, (2, glyph), (7, 5..15)),
+                "two-glyph labels",
+            ),
+            // 1 字のラベルの列は字の列になるが、値は本文と同じ大きさの字 (高さが列の幅の 3/4 ほど)
+            (
+                label_table(3, 7, 20, (1, glyph), (8, 4..15)),
+                "one-glyph labels",
+            ),
+            // 値が小さい字 (高さが列の幅の 3/5 以下) でも、行ごとに 1 つずつ、ラベルと下端がそろう
+            (
+                label_table(3, 7, 20, (1, glyph), (8, 7..15)),
+                "small values",
+            ),
+            // ラベルの下の画が離れていて (行の 0〜11 画素目と 16 画素目)、値の下端 (15 画素目) より
+            // 1 画素下で終わる。値の下端の行で本文の列が空いていても、行の値と数える
+            (
+                label_table(3, 7, 20, (1, |row| row < 12 || row == 16), (8, 8..16)),
+                "a label with a detached stroke below the value",
+            ),
+        ] {
+            // 値の列は、ラベルの列の右に付いた細い列 (ルビの列の形) になる
+            let (_, columns, _) = projections(&page);
+            let annotated = AnnotatedColumns::find(&page, &columns).expect(what);
+            assert!(
+                !annotated.is_ruby_beside_glyph_columns(&page, Ink::Strokes),
+                "{what}"
+            );
+            let orientation = detect_orientation(&page, Ink::Strokes);
+            assert!(!orientation.looks_vertical, "{what}");
+            assert_ne!(orientation.used, Orientation::Vertical, "{what}");
+        }
+    }
+
+    #[test]
+    fn tall_pages_take_the_ruby_columns_only_when_the_projections_are_mixed() {
+        // 値を行の上端に置いた表 (肩付きのルビと同じ形) を、下に余白を足して縦長にしたページ。
+        // 縦長でないページなら、ルビの付いた列と見分けない形。縦長のページは、射影の鋭さが横書き
+        // なら、今までどおり、細い列が本文の右に付いていても横書きにする。
+        let table = label_table(3, 7, 20, (1, glyph), (8, 1..9));
+        let page = binary(table.width, 320, |x, y| {
+            y < table.height && table.at(x, y) == 0
+        });
+        let (_, columns, info) = projections(&page);
+        assert!(info.looks_vertical);
+        assert_eq!(info.detected, Orientation::Horizontal);
+        let annotated = AnnotatedColumns::find(&page, &columns).unwrap();
+        assert!(annotated.is_ruby_beside_glyph_columns(&page, Ink::Strokes));
+        assert_eq!(
+            detect_orientation(&page, Ink::Strokes).used,
             Orientation::Horizontal
         );
     }
