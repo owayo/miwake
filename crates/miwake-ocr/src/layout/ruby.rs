@@ -1,5 +1,7 @@
 //! 本文の上または右にある独立したルビの行を、インク範囲の重なりで対応付ける。
 
+use std::ops::Range;
+
 use crate::plane::Plane;
 use crate::profile::runs;
 use crate::result::Direction;
@@ -46,8 +48,26 @@ pub(crate) fn ink_bounds(plane: &Plane, rect: Rect) -> Rect {
 /// 同じ行のインクとして残る。枠の中心にインクが無く、同じ近さの帯が 2 つあるときは、ルビの反対の側
 /// (横書きは下、縦書きは左) の帯から広げる。
 pub(crate) fn own_ink(plane: &Plane, rect: Rect, direction: Direction) -> Rect {
+    measure(plane, rect, direction).own
+}
+
+/// 学習した検出の枠の中の、行自身のインクと、ルビの側の帯。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Measured {
+    /// その行自身のインクの範囲 ([`own_ink`])。インクが無ければ空の矩形。
+    pub own: Rect,
+    /// 行自身のインクをルビの側 (横書きは上、縦書きは右) へ広げるのを止めた帯の、枠の中のインクの
+    /// 外接矩形。無ければ `None`。
+    pub band: Option<Rect>,
+}
+
+/// 学習した検出の枠 `rect` の中の、行自身のインク ([`own_ink`]) と、ルビの側の帯。
+///
+/// 帯は、行自身のインクをルビの側へ広げるのを止めた帯。検出がルビに独立した枠を出さず、本文と
+/// 1 つの枠にまとめたとき (小さいルビ) は、この帯にルビの字がある ([`glyphs`])。
+pub(crate) fn measure(plane: &Plane, rect: Rect, direction: Direction) -> Measured {
     let Some(area) = rect.intersection(&plane.bounds()) else {
-        return Rect::default();
+        return Measured::default();
     };
     let vertical = direction == Direction::Vertical;
     let xs = area.x as usize..area.right() as usize;
@@ -80,7 +100,7 @@ pub(crate) fn own_ink(plane: &Plane, rect: Rect, direction: Direction) -> Rect {
         (0..bands.len()).rev().min_by_key(distance)
     };
     let Some(main) = nearest else {
-        return Rect::default();
+        return Measured::default();
     };
     // 枠のすぐ外の行 (縦書きは列) に、枠の幅 (縦書きは高さ) の範囲でインクがあるか
     let ink_outside = |position: Option<usize>| {
@@ -132,10 +152,226 @@ pub(crate) fn own_ink(plane: &Plane, rect: Rect, direction: Direction) -> Rect {
             low -= 1;
         }
     }
-    span(low, high)
+    let own = span(low, high);
+    // 広げるのを止めた、ルビの側の帯
+    let stopped = if vertical {
+        (high + 1 < bands.len()).then_some(high + 1)
+    } else {
+        low.checked_sub(1)
+    };
+    Measured {
+        own,
+        band: stopped.map(|k| span(k, k)),
+    }
 }
 
-fn can_attach(child: Rect, parent: Rect, direction: Direction) -> bool {
+/// 矩形 `r` の、字の並ぶ向き (横書きは横、縦書きは縦) の範囲。
+pub(crate) fn along(r: Rect, direction: Direction) -> Range<u64> {
+    match direction {
+        Direction::Horizontal => u64::from(r.x)..r.right(),
+        Direction::Vertical => u64::from(r.y)..r.bottom(),
+    }
+}
+
+/// 矩形 `r` の、太さの向き (横書きは縦、縦書きは横) の範囲。
+pub(crate) fn across(r: Rect, direction: Direction) -> Range<u64> {
+    match direction {
+        Direction::Horizontal => u64::from(r.y)..r.bottom(),
+        Direction::Vertical => u64::from(r.x)..r.right(),
+    }
+}
+
+/// 2 つの範囲が重なるか。
+pub(crate) fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// 帯 `band` ([`Measured::band`]) のうち、行自身のインク `own` のルビの字の、インクの外接矩形。
+/// ルビの字が無ければ `None`。
+///
+/// - 帯が枠の端にかかり、枠の外へ続いているときは、外まで測る ([`beyond`])。太さが本文の 3/5 を
+///   越えたら、隣の行のインクなので、ルビにしない。
+/// - 帯のインクを、字の並ぶ向きに、帯の太さより短いすき間でつないだ連なりに分ける。連なりは、帯の
+///   長手の範囲の前後に帯の太さだけ広げて探す (枠の外へはみ出した字を、丸ごと 1 つにする)。ルビの
+///   字は、長さが太さとほぼ同じで、字の間は詰まっている。本文の上に離れた記号 (アクセント、
+///   ウムラウト、リング) は、1 つの長さが太さの 2 倍に届かず、記号どうしは太さ以上に離れる。
+/// - 行に、ルビの無い本文の字があること。行自身のインクを、空いた位置で字に分け、帯のどの連なりとも
+///   長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から、本文の太さの 1/4
+///   以内まで届くインクの位置が、帯の太さの 1/4 (2 以上) あること。1 字・2 字の漢字の行では、どの
+///   字の上 (縦書きは右) の部分 (艹、宀、⺮、刂) も帯になり、ルビと形で見分けられないので、
+///   ルビにしない。行の全部の字にルビがかかる行も、ルビにしない (行に残る)。
+/// - 本文の長手の範囲 (横書きは左右、縦書きは上下) にかかり、`taken` が偽の連なりを、ルビの字に
+///   する。`taken` には、ほかの枠の行のもの (その本文の上の画、行自身のインク、独立した枠のルビ)
+///   を渡す。長さが帯の太さに満たず、インクの太さが帯の太さの 3/5 に満たない連なり (アクセント、
+///   点) も、ルビの字にしない。ルビの字の間に、ルビの字でない連なりを挟むときは、ルビにしない
+///   (外接矩形に、ほかの行の画が入る)。端にあれば、返すルビに入らないので、帯で切ると落ちる画に
+///   なる (帯を採るかを決める側で、取り下げる)。
+/// - 帯の太さが 5 画素以上で、ルビの字に、字が 2 つ以上並んだ長さ (太さの 2 倍) の連なりがあること。
+///   1 字ぶんの連なり (アクセント、1 字だけのルビ) は、記号と見分けられないので、それだけでは
+///   ルビにしない (行に残る)。
+/// - ルビの字の外接矩形の太さが本文の 2/5 以上で、ほかは独立した枠のルビと同じ条件
+///   ([`can_attach`]) に合うこと。独立した枠は、検出がそこを文字と見た根拠があるので、本文の 1/5
+///   から付ける。帯にはその根拠が無く、本文の上に離れた小さい画 (i の点、ウムラウト、アクセント) も
+///   帯になる。点の帯の太さは本文の 2/5 に満たない。小文字だけの行の上のアクセント (ê、å) は、
+///   太さが本文 (小文字の高さ) の 2/5 を越えることがあるが、字が 2 つ並んだ長さの連なりにならない。
+pub(crate) fn glyphs(
+    plane: &Plane,
+    band: Rect,
+    own: Rect,
+    direction: Direction,
+    taken: impl Fn(Rect) -> bool,
+) -> Option<Rect> {
+    let piece = beyond(plane, band, own, direction)?;
+    let vertical = direction == Direction::Vertical;
+    let xs = piece.x as usize..piece.right() as usize;
+    let ys = piece.y as usize..piece.bottom() as usize;
+    let (positions, thickness) = if vertical {
+        (ys.clone(), xs.len())
+    } else {
+        (xs.clone(), ys.len())
+    };
+    if thickness < 5 {
+        return None;
+    }
+    // 連なりは、帯の長手の範囲の前後に、帯の太さだけ広げて探す。枠の外へはみ出した字 (帯の行のうち、
+    // 枠の外の行にだけ画がある字) を、丸ごと 1 つの連なりにする
+    let limit = if vertical { plane.height } else { plane.width };
+    let positions =
+        positions.start.saturating_sub(thickness)..(positions.end + thickness).min(limit);
+    let inked = |p: usize| {
+        if vertical {
+            plane.row(p)[xs.clone()].contains(&0)
+        } else {
+            ys.clone().any(|y| plane.at(p, y) == 0)
+        }
+    };
+    // 連なりごとの、インクの外接矩形。太さより短いすき間 (太さ - 1 までの空いた位置) は、同じ連なりに
+    // 数える
+    let pieces: Vec<Rect> = runs(positions, thickness - 1, inked)
+        .map(|run| {
+            let (start, len) = (run.start as u32, run.len() as u32);
+            ink_bounds(
+                plane,
+                if vertical {
+                    Rect::new(piece.x, start, piece.width, len)
+                } else {
+                    Rect::new(start, piece.y, len, piece.height)
+                },
+            )
+        })
+        .collect();
+    let body = along(own, direction);
+    // ルビの無い本文の字。行自身のインクを、空いた位置 (横書きは列、縦書きは行) で字に分け、帯の
+    // どの連なりとも長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から許容
+    // (本文の太さの 1/4) 以内までインクが届く位置を数える
+    let depth = across(own, direction);
+    let (start, end) = (depth.start as usize, depth.end as usize);
+    let tolerance = ((end - start + 2) / 4).max(1);
+    let edge = match direction {
+        Direction::Horizontal => start..start + tolerance,
+        Direction::Vertical => end - tolerance..end,
+    };
+    let inked_between = |p: usize, span: Range<usize>| match direction {
+        Direction::Horizontal => span.into_iter().any(|y| plane.at(p, y) == 0),
+        Direction::Vertical => span.into_iter().any(|x| plane.at(x, p) == 0),
+    };
+    let letters = runs(body.start as usize..body.end as usize, 0, |p| {
+        inked_between(p, start..end)
+    });
+    let bare = letters
+        .filter(|letter| {
+            let span = letter.start as u64..letter.end as u64;
+            !pieces
+                .iter()
+                .any(|r| overlaps(&along(*r, direction), &span))
+        })
+        .flatten()
+        .filter(|&p| inked_between(p, edge.clone()))
+        .count();
+    if bare < (thickness / 4).max(2) {
+        return None;
+    }
+    // 短くて細い連なり (アクセント、点) は、ルビの字にしない
+    let slight = |r: &Rect| {
+        let (span, rows) = (along(*r, direction), across(*r, direction));
+        let short = span.end - span.start < thickness as u64;
+        short && (rows.end - rows.start) * 5 < 3 * thickness as u64
+    };
+    let chosen: Vec<bool> = pieces
+        .iter()
+        .map(|&r| overlaps(&along(r, direction), &body) && !taken(r) && !slight(&r))
+        .collect();
+    let first = chosen.iter().position(|&c| c)?;
+    let last = chosen.iter().rposition(|&c| c)?;
+    let glyphs = &pieces[first..=last];
+    let long = |r: &Rect| {
+        let span = along(*r, direction);
+        span.end - span.start >= 2 * thickness as u64
+    };
+    if chosen[first..=last].contains(&false) || !glyphs.iter().any(long) {
+        return None;
+    }
+    let ruby = glyphs.iter().copied().reduce(super::union)?;
+    attaches(ruby, own, direction, (2, 5)).then_some(ruby)
+}
+
+/// 帯のインク `piece` を、ルビの側 (横書きは上、縦書きは右) へ、インクが続くかぎり広げた矩形。
+/// 字の並ぶ向きの範囲は `piece` のまま。インクは、帯のインクの並ぶ範囲 (横書きは列、縦書きは行) の
+/// うち、本文 `own` の長手の範囲にかかる所だけを見る (隣の行の画が枠の外へ続いていても、たどらない)。
+/// 太さが本文の 3/5 を越えたら `None` (隣の行のインクへ続いている)。
+fn beyond(plane: &Plane, piece: Rect, own: Rect, direction: Direction) -> Option<Rect> {
+    let seen = piece.intersection(&match direction {
+        Direction::Horizontal => Rect::new(own.x, piece.y, own.width, piece.height),
+        Direction::Vertical => Rect::new(piece.x, own.y, piece.width, own.height),
+    })?;
+    let xs = seen.x as usize..seen.right() as usize;
+    let ys = seen.y as usize..seen.bottom() as usize;
+    match direction {
+        Direction::Horizontal => {
+            let limit = u64::from(own.height) * 3 / 5;
+            let mut top = ys.start;
+            while top > 0 && plane.row(top - 1)[xs.clone()].contains(&0) {
+                top -= 1;
+                if (ys.end - top) as u64 > limit {
+                    return None;
+                }
+            }
+            let grown = (ys.start - top) as u32;
+            Some(Rect::new(
+                piece.x,
+                top as u32,
+                piece.width,
+                piece.height + grown,
+            ))
+        }
+        Direction::Vertical => {
+            let limit = u64::from(own.width) * 3 / 5;
+            let mut right = xs.end;
+            while right < plane.width && ys.clone().any(|y| plane.at(right, y) == 0) {
+                right += 1;
+                if (right - xs.start) as u64 > limit {
+                    return None;
+                }
+            }
+            let grown = (right - xs.end) as u32;
+            Some(Rect::new(
+                piece.x,
+                piece.y,
+                piece.width + grown,
+                piece.height,
+            ))
+        }
+    }
+}
+
+/// `child` が、`parent` のルビの位置と大きさにあるか (太さは、親の 1/5 以上 3/5 以下)。
+pub(crate) fn can_attach(child: Rect, parent: Rect, direction: Direction) -> bool {
+    attaches(child, parent, direction, (1, 5))
+}
+
+/// `child` が、`parent` のルビの位置と大きさにあるか。`lowest` は、子の太さの下限 (親の太さに対する
+/// 分数)。
+fn attaches(child: Rect, parent: Rect, direction: Direction, lowest: (u64, u64)) -> bool {
     let (start, end, pstart, pend, size, body_size, gap) = match direction {
         Direction::Horizontal => (
             u64::from(child.x),
@@ -158,7 +394,7 @@ fn can_attach(child: Rect, parent: Rect, direction: Direction) -> bool {
     };
     let (size, body_size) = (u64::from(size), u64::from(body_size));
     if size < 3
-        || size * 5 < body_size
+        || size * lowest.1 < body_size * lowest.0
         || size * 5 > body_size * 3
         || !gap.is_some_and(|v| v * 2 <= body_size)
     {
@@ -262,6 +498,214 @@ mod tests {
         let blank = plane(40, 40, |_, _| 255);
         assert!(own_ink(&blank, blank.bounds(), Direction::Vertical).is_empty());
         assert!(own_ink(&page, Rect::new(120, 0, 8, 8), Direction::Horizontal).is_empty());
+    }
+
+    /// 枠 `rect` の、行自身のインクと、帯のルビの字 ([`glyphs`]。ほかの枠の無いページ)。
+    fn ruby_in(page: &Plane, rect: Rect, direction: Direction) -> (Rect, Option<Rect>) {
+        let measured = measure(page, rect, direction);
+        let own = measured.own;
+        let ruby = measured
+            .band
+            .and_then(|band| glyphs(page, band, own, direction, |_| false));
+        (own, ruby)
+    }
+
+    #[test]
+    fn a_ruby_band_in_the_frame_of_its_body_is_measured_as_ruby() {
+        let page = ruby_page();
+        let (body, ruby) = (Rect::new(10, 14, 100, 16), Rect::new(20, 4, 40, 8));
+        // ルビと本文をまとめた枠。ルビ (高さ 8) は本文 (高さ 16) の 1/2
+        let whole = Rect::new(8, 2, 104, 30);
+        assert_eq!(
+            measure(&page, whole, Direction::Horizontal),
+            Measured {
+                own: body,
+                band: Some(ruby)
+            }
+        );
+        assert_eq!(
+            ruby_in(&page, whole, Direction::Horizontal),
+            (body, Some(ruby))
+        );
+        // 枠がルビの下の 3 行だけを含む。帯は枠の中の 3 行で、ルビは、枠の外まで測る
+        let cut = Rect::new(8, 9, 104, 23);
+        let band = measure(&page, cut, Direction::Horizontal).band;
+        assert_eq!(band, Some(Rect::new(20, 9, 40, 3)));
+        assert_eq!(
+            ruby_in(&page, cut, Direction::Horizontal),
+            (body, Some(ruby))
+        );
+        // 帯のインクの並ぶ範囲 (x 20..60) の外にある、枠の外のインクは見ない
+        let mut beside = page.clone();
+        for y in 0..4 {
+            beside.data[y * 120 + 70..y * 120 + 100].fill(0);
+        }
+        assert_eq!(ruby_in(&beside, cut, Direction::Horizontal).1, Some(ruby));
+        // ルビの無い枠と、ルビだけの枠
+        let plain = Rect::new(8, 13, 104, 18);
+        assert_eq!(
+            measure(&page, plain, Direction::Horizontal),
+            Measured {
+                own: body,
+                band: None
+            }
+        );
+        let alone = Rect::new(18, 2, 44, 11);
+        assert_eq!(ruby_in(&page, alone, Direction::Horizontal), (ruby, None));
+    }
+
+    #[test]
+    fn the_ruby_of_a_band_is_the_runs_over_the_text_that_are_no_one_elses() {
+        // 本文 (x 10..104、y 14..30。字の幅 14、間 2) の上の帯 (y 4..12)。連なりは x 12..30、39..43、
+        // 52..56 と、本文の範囲の外の x 110..130。本文の右の 3 字 (x 58..104) には、帯がかからない
+        let page = plane(140, 40, |x, y| {
+            let body = (10..104).contains(&x) && (x - 10) % 16 < 14 && (14..30).contains(&y);
+            let runs = [12..30, 39..43, 52..56, 110..130];
+            let band = (4..12).contains(&y) && runs.iter().any(|r| r.contains(&x));
+            if body || band { 0 } else { 255 }
+        });
+        let own = Rect::new(10, 14, 94, 16);
+        let band = Rect::new(12, 4, 118, 8);
+        let found =
+            |taken: &dyn Fn(Rect) -> bool| glyphs(&page, band, own, Direction::Horizontal, taken);
+        // 本文の範囲の外の連なりは、ルビに入れない
+        assert_eq!(found(&|_| false), Some(Rect::new(12, 4, 44, 8)));
+        // ほかの枠の行のものと決まった、端の連なりは入れない
+        assert_eq!(found(&|r| r.x == 52), Some(Rect::new(12, 4, 31, 8)));
+        // ルビの字の間に、ほかの枠の行の連なりを挟むときは、ルビにしない
+        assert_eq!(found(&|r| r.x == 39), None);
+        // 字が 2 つ並んだ長さ (16) の連なり (x 12..30) が、ほかの枠の行のものなら、残りは 1 字ぶんずつ
+        assert_eq!(found(&|r| r.x == 12), None);
+        // 本文の範囲にかかる連なりが無い帯
+        let away = Rect::new(110, 4, 20, 8);
+        assert_eq!(
+            glyphs(&page, away, own, Direction::Horizontal, |_| false),
+            None
+        );
+    }
+
+    /// 本文 (x 5..55、高さ `body`。字の幅 10、間 2) の `gap` 画素上に、高さ `band` の帯 (x 10..40) が
+    /// ある横書きの行と、それを回した縦書きの列 (帯は本文の右)。本文は y 20 から (縦書きは
+    /// x 40 - 20 - body から)。帯のかからない字 (x 41..55) がある。
+    fn banded(body: usize, band: usize, gap: usize) -> [(Plane, Direction); 2] {
+        let across = plane(60, 40, |x, y| {
+            let glyph = (5..55).contains(&x) && (x - 5) % 12 < 10;
+            let text = glyph && (20..20 + body).contains(&y);
+            let above = (10..40).contains(&x) && (20 - gap - band..20 - gap).contains(&y);
+            if text || above { 0 } else { 255 }
+        });
+        let down = plane(40, 60, |x, y| across.at(y, 39 - x));
+        [(across, Direction::Horizontal), (down, Direction::Vertical)]
+    }
+
+    #[test]
+    fn a_band_is_ruby_from_two_fifths_to_three_fifths_of_the_body() {
+        // (行自身のインクの太さ, ルビの帯があるか)。横書きと縦書きで同じ
+        let measured = |body, band, gap| {
+            let [across, down] = banded(body, band, gap).map(|(page, direction)| {
+                let (own, ruby) = ruby_in(&page, page.bounds(), direction);
+                let thickness = match direction {
+                    Direction::Horizontal => own.height,
+                    Direction::Vertical => own.width,
+                };
+                (thickness, ruby.is_some())
+            });
+            assert_eq!(across, down, "{body} {band} {gap}");
+            across
+        };
+        // 本文 15 に、帯 6 (2/5) と 9 (3/5)。帯は、行自身のインクから外れて、ルビになる
+        assert_eq!(measured(15, 6, 2), (15, true));
+        assert_eq!(measured(15, 9, 2), (15, true));
+        // 本文の上に離れた点の帯 (本文 8 に 3、本文 15 に 5)。独立した枠のルビの条件 (1/5 以上) には
+        // 合うので、行自身のインクからは外れるが、太さが 2/5 に満たないので、ルビにはしない
+        assert_eq!(measured(8, 3, 2), (8, false));
+        assert_eq!(measured(15, 5, 2), (15, false));
+        // 太さが 5 画素に満たない帯は、本文の 2/5 以上でも、ルビにしない (字に見える大きさではない)
+        assert_eq!(measured(10, 4, 2), (10, false));
+        assert_eq!(measured(10, 5, 2), (10, true));
+        // 太すぎる帯 (3/5 より大きい) と、本文から離れすぎた帯 (間が本文の 1/2 より大きい) は、
+        // ルビの条件に合わない。行自身のインクに入る (1 字の離れた画と同じ扱い)
+        assert_eq!(measured(10, 7, 2), (19, false));
+        assert_eq!(measured(10, 5, 5), (10, true));
+        assert_eq!(measured(10, 5, 6), (21, false));
+    }
+
+    #[test]
+    fn a_band_is_ruby_only_with_a_run_two_glyphs_long() {
+        // 本文 (y 14..30、高さ 16) の上の、高さ 8 の帯 (y 4..12)。帯のインクの列の範囲 (始まり, 終わり) を
+        // 変える
+        let ruby = |pieces: &[(usize, usize)]| {
+            let across = plane(120, 40, |x, y| {
+                let body = (10..110).contains(&x) && (x - 10) % 16 < 14 && (14..30).contains(&y);
+                let band = (4..12).contains(&y)
+                    && pieces.iter().any(|&(start, end)| (start..end).contains(&x));
+                if body || band { 0 } else { 255 }
+            });
+            let down = plane(40, 120, |x, y| across.at(y, 39 - x));
+            let found = [(across, Direction::Horizontal), (down, Direction::Vertical)].map(
+                |(page, direction)| {
+                    let (own, ruby) = ruby_in(&page, page.bounds(), direction);
+                    // 帯は、ルビでなくても、行自身のインクには入らない
+                    let thickness = match direction {
+                        Direction::Horizontal => own.height,
+                        Direction::Vertical => own.width,
+                    };
+                    assert_eq!(thickness, 16, "{pieces:?} {direction:?}");
+                    ruby.is_some()
+                },
+            );
+            assert_eq!(found[0], found[1], "{pieces:?}");
+            found[0]
+        };
+        // 字が 2 つ並んだ長さ (太さの 2 倍の 16) の連なり
+        assert!(ruby(&[(30, 46)]));
+        assert!(!ruby(&[(30, 45)]));
+        // 1 字ぶんの画 (アクセント、リング、1 字のルビ) は、いくつあっても、太さ以上に離れていれば
+        // 別々の連なり
+        assert!(!ruby(&[(30, 38)]));
+        assert!(!ruby(&[(30, 38), (46, 54), (62, 70)]));
+        // 太さより短いすき間は、同じ連なりに数える (字と字の間、1 字の中の画の間)
+        assert!(ruby(&[(30, 38), (45, 53)]));
+        assert!(ruby(&[(30, 34), (36, 40), (42, 46)]));
+    }
+
+    #[test]
+    fn a_band_that_runs_into_the_next_line_is_not_ruby() {
+        // 枠の上の端にかかる帯 (y 9..12) が、枠の外で上の行の本文 (y 0..12) につながっている。
+        // 太さが本文の 3/5 を越えるので、ルビにしない
+        let page = plane(120, 40, |x, y| {
+            let above = (20..60).contains(&x) && y < 12;
+            let body = (10..110).contains(&x) && (x - 10) % 16 < 14 && (14..30).contains(&y);
+            if above || body { 0 } else { 255 }
+        });
+        assert_eq!(
+            ruby_in(&page, Rect::new(8, 9, 104, 23), Direction::Horizontal),
+            (Rect::new(10, 14, 100, 16), None)
+        );
+        // 画像の上の端で終わるルビ (y 4..12 の下の 8 行ぶんだけが画像にある) は、端までを測る
+        let page = plane(120, 30, |x, y| {
+            let ruby = (20..60).contains(&x) && y < 8;
+            let body = (10..110).contains(&x) && (x - 10) % 16 < 14 && (10..26).contains(&y);
+            if ruby || body { 0 } else { 255 }
+        });
+        let found = ruby_in(&page, Rect::new(8, 5, 104, 23), Direction::Horizontal);
+        assert_eq!(found.1, Some(Rect::new(20, 0, 40, 8)));
+        // 枠の上の端にかかる帯 (y 9..17) のうち、枠の外へ続くのは、本文の長手の範囲 (x 10..110) の外の
+        // 画 (x 112..130) だけ。その画はたどらないので、帯の太さは枠の中の 8 のまま。ルビは x 20..60
+        let page = plane(140, 40, |x, y| {
+            let ruby = (20..60).contains(&x) && (9..17).contains(&y);
+            let outside = (112..130).contains(&x) && y < 17;
+            let body = (10..110).contains(&x) && (x - 10) % 16 < 14 && (19..35).contains(&y);
+            if ruby || outside || body { 0 } else { 255 }
+        });
+        let frame = Rect::new(8, 9, 116, 28);
+        let band = measure(&page, frame, Direction::Horizontal).band;
+        assert_eq!(band, Some(Rect::new(20, 9, 104, 8)));
+        let found = ruby_in(&page, frame, Direction::Horizontal);
+        assert_eq!(
+            found,
+            (Rect::new(10, 19, 100, 16), Some(Rect::new(20, 9, 40, 8)))
+        );
     }
 
     #[test]
