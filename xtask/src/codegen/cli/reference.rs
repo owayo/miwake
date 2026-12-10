@@ -747,6 +747,10 @@ fn recognize_section(out: &mut String, lang: Lang) {
         "テキストは認識行ごとに改行する。`--format json` または `--json` では `pages[0]` に画像の幅・高さ、`detection`、読み順の `lines` を返す。各行に文字列・矩形・方向・確信度・ルビの矩形が入る。`detection.method` は、その画像で使った検出の方式 (`learned` か `classic`。`--regions` か `--line` で行を渡したときは `given`)。`detection.scale` は指定した検出の倍率で、`learned` のときだけ入る。`models.recognition` と `models.detector` には、読み込んだモデルのファイル (`path`) と、変換元の重み (`source.path` と `source.sha256`) が入る。検出モデルを読み込んでいなければ `models.detector` は `null`。ページの寸法と行の座標は EXIF の向きを反映した後の画像を基準にする。`--format json` のときも、`--json` と同じく、コマンドラインの誤りを含めてエラーを JSON で書く。"
     )).unwrap();
     writeln!(out, "{}\n", t(
+        "Projection and connected-component detection reads a page as vertical, even when the page is not tall, if every column of glyphs has a column of glyphs about half its size (furigana) on its right. A horizontal table with one-glyph labels and small values on their right, aligned with the middle or the top of each row, has the same shape as vertical text with furigana on every glyph, and may be read as vertical.",
+        "射影と連結成分の検出は、縦長でないページでも、どの字の列の右にも本文の半分ほどの大きさの字 (ルビ) の列が付いていれば、縦書きとして読む。1 字のラベルの右に小さい値を行の上下の中央か上端にそろえて置いた横書きの表は、1 字ずつルビの付いた縦書きと同じ形なので、縦書きとして読むことがある。"
+    )).unwrap();
+    writeln!(out, "{}\n", t(
         "A separate furigana line with one matching parent is omitted from the body text. With `--ruby`, its box is returned with its parent. A small line with an ambiguous parent stays in the body. With the learned detector, the rule applies to furigana that the detector reports as a box of its own. Furigana that it merges into the box of the body line (8 px furigana on 16 px text, for example) stays in that line.",
         "親が1行に決まる独立したルビは本文から外し、`--ruby` を付けると親の行に矩形を返す。親を決められない小さな行は本文に残す。学習済みの検出では、検出がルビに独立した枠を出したときに、この決まりを当てる。本文と同じ枠にまとまったルビ (16 px の本文に付いた 8 px のルビなど) は、その行に残る。"
     )).unwrap();
