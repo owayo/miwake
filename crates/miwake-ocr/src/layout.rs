@@ -514,10 +514,13 @@ fn band_spacing(profile: &[f64], minimum: f64) -> Option<(usize, usize, usize)> 
 /// 字の間隔が詰まり、列の間に広い余白がある縦組み。縦横に同じ大きさの字が並ぶことを
 /// 確かめ、表の横長のセルや、横書きの段組みを列として読まないようにする。
 fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
-    let Some((_, width, column_gap)) = band_spacing(columns, column_ink_minimum(rows.len()) as f64)
-    else {
-        return false;
-    };
+    band_spacing(columns, column_ink_minimum(rows.len()) as f64)
+        .is_some_and(|(_, width, column_gap)| are_spaced_columns(rows, width, column_gap))
+}
+
+/// 列の帯の太さ `width` と列の間の空白 `column_gap` (どちらも中央値) と、行ごとの前景の数 `rows`
+/// から、字の間隔が詰まり、列の間に広い余白があるか ([`has_spaced_columns`] の決まり)。
+fn are_spaced_columns(rows: &[f64], width: usize, column_gap: usize) -> bool {
     if width < 3 || column_gap * 2 < width {
         return false;
     }
@@ -529,6 +532,53 @@ fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
         && width * 2 >= height
         && column_gap >= 2 * glyph_gap
         && glyph_gap * 2 <= height
+}
+
+/// 縦長でないページで、明暗が逆の面の列を除くと、字の間隔が詰まり、列の間に広い余白がある
+/// 縦組み ([`has_spaced_columns`]) になるか。
+///
+/// 面の列は、ページの高さのほとんどにわたってどの行にもインク (面の地) があるので、行の射影を
+/// 1 本の帯にし、字の間の空きを隠す。面の列は、列ごとの射影の帯 ([`column_runs`]) のうち、インクの
+/// 範囲 ([`ink_bounds`]) の高さが幅の 2 倍を超え、明暗が逆の面の帯 ([`is_filled_surface`]) である
+/// もの。面の列のインクを行の射影から除き、列の帯の太さからも除く。列の間は、実際の空白の幅で
+/// 測る (面の列をはさむ 2 つの空白は、面の幅を足さずに、それぞれ 1 つの間として数える)。面の列の
+/// ほかに、字の列が 2 本以上あること。
+fn has_spaced_columns_beside_panels(binary: &Plane, rows: &[f64], columns: &[f64]) -> bool {
+    let (panels, text): (Vec<Rect>, Vec<Rect>) =
+        column_runs(binary.width, binary.height, |x| columns[x] as usize)
+            .into_iter()
+            .map(|run| ink_bounds(binary, run))
+            .partition(|&b| {
+                u64::from(b.height) > 2 * u64::from(b.width)
+                    && is_filled_surface(binary, b, Direction::Vertical)
+            });
+    if panels.is_empty() || text.len() < 2 {
+        return false;
+    }
+    let xs_of = |p: &Rect| p.x as usize..p.right() as usize;
+    let mut rows = rows.to_vec();
+    for panel in &panels {
+        for (y, row) in rows.iter_mut().enumerate() {
+            *row -= binary.row(y)[xs_of(panel)]
+                .iter()
+                .filter(|&&v| v == 0)
+                .count() as f64;
+        }
+    }
+    let in_panel = |x: usize| panels.iter().any(|p| xs_of(p).contains(&x));
+    // 列の帯は、面の列も帯のまま数えて、間の空白を測る。帯の太さには、面の列を入れない
+    let minimum = column_ink_minimum(binary.height) as f64;
+    let bands: Vec<_> = runs(0..columns.len(), 0, |x| columns[x] >= minimum).collect();
+    let mut gaps: Vec<_> = bands.windows(2).map(|p| p[1].start - p[0].end).collect();
+    let mut widths: Vec<_> = bands
+        .iter()
+        .filter(|band| !in_panel(band.start))
+        .map(|band| band.len())
+        .collect();
+    match (upper_median(&mut widths), upper_median(&mut gaps)) {
+        (Some(width), Some(column_gap)) => are_spaced_columns(&rows, width, column_gap),
+        _ => false,
+    }
 }
 
 /// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか ([`is_glyph_column`])。
@@ -806,6 +856,9 @@ fn projections(binary: &Plane) -> (Vec<f64>, Vec<f64>, OrientationInfo) {
 ///   ([`AnnotatedColumns::is_ruby_beside_glyph_columns`])。
 /// - どちらのページも、字の間隔が詰まって列の間に広い余白があれば ([`has_spaced_columns`])、
 ///   縦書きにする。
+/// - 縦長でないページは、ページ全体のしきい値で二値化したページ (`Ink::Strokes`) なら、明暗が逆の
+///   面の列を除いた射影でも、字の間隔と列の間の余白を確かめる ([`has_spaced_columns_beside_panels`])。
+///   射影の鋭さとルビの列の組は、除く前の射影で確かめる。
 ///
 /// ほかは、射影の鋭さが縦書きでも横書きにする。
 pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
@@ -820,7 +873,11 @@ pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
         || ((!tall || detected == Orientation::Mixed)
             && AnnotatedColumns::find(binary, &columns).is_some_and(|annotated| {
                 tall || annotated.is_ruby_beside_glyph_columns(binary, ink)
-            })) {
+            }))
+        || (!tall
+            && ink == Ink::Strokes
+            && has_spaced_columns_beside_panels(binary, &rows, &columns))
+    {
         Orientation::Vertical
     } else if detected == Orientation::Vertical {
         Orientation::Horizontal
@@ -1617,6 +1674,77 @@ mod tests {
                     assert_eq!(line.ruby, [ruby]);
                 }
             }
+        }
+    }
+
+    /// 縦書きの列 (16 × 16 の「口」の字を 18 画素ごとに `count` 字、上端 `top`、左端 `left`) の、字の画素か。
+    /// 字ごとに、左端と右端を 0〜2 画素ずらす。
+    fn glyph_column((x, y): (usize, usize), (left, top): (usize, usize), count: usize) -> bool {
+        glyphs((y, x), (top, left), count, (16, 2))
+    }
+
+    /// 縦長でない縦書きのページ (幅 240・高さ 200)。右から、ページの列 2 本 (x 200・168)、見出しの列
+    /// (x 136、3 字)、8 画素あけて明暗が逆の面 (x 88..128、y 8..192。中に縦書きの 1 列の字の抜け)。
+    fn vertical_page_with_a_panel(x: usize, y: usize) -> bool {
+        let panel =
+            (88..128).contains(&x) && (8..192).contains(&y) && !glyph_column((x, y), (100, 16), 9);
+        glyph_column((x, y), (200, 16), 9)
+            || glyph_column((x, y), (168, 16), 7)
+            || glyph_column((x, y), (136, 16), 3)
+            || panel
+    }
+
+    #[test]
+    fn a_panel_column_does_not_make_a_vertical_page_horizontal() {
+        // 面の列は、どの行にもインク (面の地) があるので、行の射影を 1 本の帯にし、字の間の空きを
+        // 隠す。面の列を除いた射影では、字の列が詰めて並び、列の間に広い余白があるので、縦書き
+        let page = binary(240, 200, vertical_page_with_a_panel);
+        let orientation = detect_orientation(&page, Ink::Strokes);
+        assert!(!orientation.looks_vertical);
+        assert_eq!(orientation.used, Orientation::Vertical);
+        let lines = detect_lines(&page, Ink::Strokes, true).unwrap();
+        assert_eq!(lines.layout.method, LineMethod::Columns);
+        let lefts: Vec<u32> = lines.candidates.iter().map(|c| c.rect.x).collect();
+        assert_eq!(lefts, [200, 168, 136, 88]);
+        assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        // 局所のしきい値の二値の画像 (Ink::Rims) では、面の帯を見分けないので、今までどおり
+        assert_ne!(
+            detect_orientation(&page, Ink::Rims).used,
+            Orientation::Vertical
+        );
+    }
+
+    #[test]
+    fn horizontal_pages_beside_filled_bands_stay_horizontal() {
+        // 横書きのメニュー (16 × 16 の字の 5 行) の左に、幅 32 の塗りの帯 (ページの高さ)
+        let menu = binary(240, 180, |x, y| {
+            let item = (0..5).any(|k| glyphs((x, y), (56, 16 + 32 * k), 3 + k % 3, (16, 2)));
+            item || (0..32).contains(&x)
+        });
+        // 1 字のセルを 4 段 (18 画素ごと) に詰めた 2 列の表。中央の太い罫 (幅 16) の左右 2 画素に
+        // セルがある。罫を除いても、列の間は 2 画素の空白で、罫の幅を足した広い間にはならない
+        let table = binary(120, 116, |x, y| {
+            let rule = (52..68).contains(&x) && (8..108).contains(&y);
+            rule || glyph_column((x, y), (34, 18), 4) || glyph_column((x, y), (70, 18), 4)
+        });
+        // 横書きの 1 行の右に、幅 32 の塗りの帯
+        let line = binary(320, 48, |x, y| {
+            glyphs((x, y), (16, 16), 12, (16, 2)) || (288..320).contains(&x)
+        });
+        // 横書きの 6 行と、右端の幅 12 のスクロールバー (塗りの溝)
+        let scroll = binary(320, 220, |x, y| {
+            (0..6).any(|k| glyphs((x, y), (16, 16 + 32 * k), 14, (16, 2)))
+                || (308..320).contains(&x)
+        });
+        for (page, what) in [
+            (menu, "menu"),
+            (table, "table"),
+            (line, "line"),
+            (scroll, "scroll"),
+        ] {
+            let orientation = detect_orientation(&page, Ink::Strokes);
+            assert!(!orientation.looks_vertical, "{what}");
+            assert_ne!(orientation.used, Orientation::Vertical, "{what}");
         }
     }
 
@@ -2649,6 +2777,26 @@ mod tests {
                 assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
             }
         }
+    }
+
+    #[test]
+    fn ruby_of_a_heading_above_a_frame_goes_to_the_heading() {
+        // 見出し (y 69..85) の上に 2 画素あけてルビ (y 60..67)、見出しのすぐ下 (8 画素あけた y 93 から) に
+        // 高さ 48・線の太さ 3 の枠 (中の字 16)。見出しは枠の行のルビにならないので、見出しのルビは
+        // 見出しに付く (見出しが枠の行の子のままだと、子の行を親にする親子は外れる)
+        let p = binary(400, 157, |x, y| {
+            let inside = (19..381).contains(&x) && (96..138).contains(&y);
+            let frame = (16..384).contains(&x) && (93..141).contains(&y) && !inside;
+            glyphs((x, y), (24, 60), 3, (7, 1))
+                || glyphs((x, y), (20, 69), 7, (16, 2))
+                || frame
+                || glyphs((x, y), (40, 109), 12, (16, 2))
+        });
+        let on = detect_lines(&p, Ink::Strokes, true).unwrap();
+        let rects: Vec<Rect> = on.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(spans(&rects), [(16, 69, 132, 16), (0, 93, 400, 48)]);
+        assert_eq!(on.candidates[0].ruby, [Rect::new(24, 60, 25, 7)]);
+        assert!(on.candidates[1].ruby.is_empty());
     }
 
     #[test]
