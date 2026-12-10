@@ -369,6 +369,22 @@ pub(crate) fn can_attach(child: Rect, parent: Rect, direction: Direction) -> boo
     attaches(child, parent, direction, (1, 5))
 }
 
+/// ルビの太さの上限の、本文の太さに対する割合 (分子, 分母)。
+const RUBY_MAX_THICKNESS: (u64, u64) = (3, 5);
+
+/// 太さ `size` が、本文の太さ `body_size` に対して、ルビの太さの上限 ([`RUBY_MAX_THICKNESS`]) 以下か。
+fn is_ruby_thickness(size: u32, body_size: u32) -> bool {
+    let (numerator, denominator) = RUBY_MAX_THICKNESS;
+    u64::from(size) * denominator <= u64::from(body_size) * numerator
+}
+
+/// [`is_ruby_thickness`] の上限を、整数の画素に切り上げて比べる (本文の太さ 12 なら、上限 7.2 を 8 に)。
+/// 本文の太さが字のインクの高さのように小さいとき、上限の端数で、1 画素太いだけのルビを外さないため。
+pub(crate) fn is_ruby_thickness_in_pixels(size: u32, body_size: u32) -> bool {
+    let (numerator, denominator) = RUBY_MAX_THICKNESS;
+    u64::from(size) * denominator <= u64::from(body_size) * numerator + (denominator - 1)
+}
+
 /// `child` が、`parent` のルビの位置と大きさにあるか。`lowest` は、子の太さの下限 (親の太さに対する
 /// 分数)。
 fn attaches(child: Rect, parent: Rect, direction: Direction, lowest: (u64, u64)) -> bool {
@@ -392,10 +408,12 @@ fn attaches(child: Rect, parent: Rect, direction: Direction, lowest: (u64, u64))
             u64::from(child.x).checked_sub(parent.right()),
         ),
     };
+    if !is_ruby_thickness(size, body_size) {
+        return false;
+    }
     let (size, body_size) = (u64::from(size), u64::from(body_size));
     if size < 3
         || size * lowest.1 < body_size * lowest.0
-        || size * 5 > body_size * 3
         || !gap.is_some_and(|v| v * 2 <= body_size)
     {
         return false;
@@ -441,6 +459,18 @@ mod tests {
             let ruby = ((4..12).contains(&y) || (32..40).contains(&y)) && (20..60).contains(&x);
             if body || ruby { 0 } else { 255 }
         })
+    }
+
+    #[test]
+    fn the_limit_on_ruby_thickness_is_rounded_up_to_whole_pixels() {
+        // 本文 12 の上限 3/5 は 7.2。切り上げた上限 8 までを、ルビの太さとする
+        assert!(!is_ruby_thickness(8, 12));
+        assert!(is_ruby_thickness_in_pixels(8, 12));
+        assert!(!is_ruby_thickness_in_pixels(9, 12));
+        // 割り切れるときは同じ
+        assert!(is_ruby_thickness_in_pixels(6, 10));
+        assert!(!is_ruby_thickness_in_pixels(7, 10));
+        assert!(!is_ruby_thickness_in_pixels(16, 16));
     }
 
     #[test]
