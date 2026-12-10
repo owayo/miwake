@@ -853,7 +853,8 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
     for candidate in &mut lines.candidates {
         if candidate.direction == crate::Direction::Vertical && candidate.normalized.is_none() {
             // 暗い単列はページ全体の反転を見送ることがある。Sauvola の暗い縁では
-            // 句点の形を取れないため、この場合は明るいインク自体の輪郭を見る。
+            // 句点の形を取れないため、この場合は明るいインク自体の輪郭を見る。縁は字の近くにしか
+            // 出ず、行を囲むとは限らないので、行ごとの分け直し (line_plane) には任せない。
             let marks = if ink == Ink::Rims {
                 light_ink.get_or_insert_with(|| {
                     gray.map(|v| if v > binarization.threshold { 0 } else { 255 })

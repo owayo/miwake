@@ -27,11 +27,11 @@ const REACH: u32 = 4;
 const TINT: f64 = 32.0;
 
 /// 検出の枠のまわりの窓の画素を、枠の中の明暗で分けた面。
-struct Local {
+pub(crate) struct Local {
     /// 窓 (ページの座標)。
     window: Rect,
     /// 窓の画素。0 がインク (地よりも、字の明るさに近い画素)、255 が地。
-    ink: Plane,
+    pub(crate) ink: Plane,
     /// 窓の画素。0 が、地でない画素、255 が地。インクのほかに、インクの縁のにじみ、インクより薄い字、
     /// 地をはさんで明暗が逆の字も 0 になる。
     marked: Plane,
@@ -51,7 +51,7 @@ impl Local {
     /// 地と見分けられない。
     ///
     /// 枠は 1 行とそのまわりの余白なので、縁の画素の多くは地になる。
-    fn new(gray: &Plane, frame: Rect, window: Rect) -> Option<Local> {
+    pub(crate) fn new(gray: &Plane, frame: Rect, window: Rect) -> Option<Local> {
         let xs = frame.x as usize..frame.right() as usize;
         let ys = frame.y as usize..frame.bottom() as usize;
         let histogram = gray.histogram(xs, ys);
