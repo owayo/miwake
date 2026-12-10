@@ -26,7 +26,7 @@ impl Binarization {
 }
 
 /// Otsu のしきい値。この値以下が暗い側。
-fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
+pub(crate) fn otsu_threshold(histogram: &[usize; 256], pixels: usize) -> u8 {
     let total = pixels as f64;
     let mut sum_total = 0.0;
     for (i, &count) in histogram.iter().enumerate() {

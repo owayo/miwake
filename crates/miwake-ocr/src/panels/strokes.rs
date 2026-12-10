@@ -339,6 +339,7 @@ mod tests {
             direction: Direction::Horizontal,
             ruby: Vec::new(),
             normalized: None,
+            unextended: None,
         };
         let mut groups = vec![vec![clipped]];
         let plane = Plane::from_vec(w, h, pixels);

@@ -185,7 +185,9 @@ pub struct LayoutInfo {
     pub trimmed: Vec<bool>,
     /// 色面からラベルを取り出した場合の親子の記録。分け直しが無いときは `None`。
     pub panel_refinement: Option<PanelRefinement>,
-    /// 認識する行。
+    /// 認識する行。学習済みの検出が行末の小さい字まで延ばした縦書きの行は、延ばした枠 (読みで
+    /// 確かめる前の枠)。確かめて延ばす前の枠に戻した行は、結果の行の矩形が、この枠より短い
+    /// ([`PreparedLine::unextended`]、[`LineTrace::extension`])。
     pub lines: Vec<Rect>,
 }
 
@@ -214,6 +216,28 @@ pub struct PreparedLine {
     pub inputs: Vec<Tensor>,
     /// 入力の中の、行の画像が占める幅 (右はモデルの埋め草)。
     pub content_width: usize,
+    /// 行末の小さい字まで延ばした縦書きの行の、延ばす前の行。延ばしていない行は `None`。
+    ///
+    /// 延ばした先が句読点かは、両方の入力を読んで確かめる。延ばした枠の読みが、延ばす前の枠の
+    /// 読みの行末に句読点を 1 字足したもの (延ばす前の枠が行末の字を切っていた行では、行末の記号
+    /// 1 字が句読点に替わったものも) なら、この行 ([`PreparedLine::rect`]) を採り、そうでなければ、
+    /// 延ばす前の行を採る (決まりは [`Extension`]、記録は [`LineTrace::extension`])。
+    pub unextended: Option<Unextended>,
+}
+
+/// 行末の小さい字まで延ばした行の、延ばす前の行と、そのモデルの入力。
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Unextended {
+    /// 延ばす前の行の矩形 (入力の画像の座標)。
+    pub rect: Rect,
+    /// モデルの入力 ([`PreparedLine::inputs`] と同じ並び)。
+    pub inputs: Vec<Tensor>,
+    /// 入力の中の、行の画像が占める幅 (右はモデルの埋め草)。
+    pub content_width: usize,
+    /// 延ばす前の矩形の下端が、行末の字を切っていたか。切っていれば、延ばす前の行の読みの行末の
+    /// 記号 1 字を、切れた字の読みとして扱う ([`Extension`])。
+    pub cut: bool,
 }
 
 /// 1 行の認識の記録。
@@ -235,6 +259,28 @@ pub struct LineTrace {
     /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ。領域を渡した記録では
     /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。
     pub line: TextLine,
+    /// 行末の小さい字まで延ばした行を、読みで確かめた記録。延ばしていない行は `None`。ほかの値
+    /// (`outputs` から `line` まで) は、採った側の行のもの。
+    pub extension: Option<Extension>,
+}
+
+/// 行末の小さい字まで延ばした縦書きの行を、読みで確かめた記録。
+///
+/// 画素からは、行末の句読点と、同じ大きさの印 (台詞送りの印、罫の端) を見分けられない。延ばした
+/// 枠と、延ばす前の枠の両方を読み、延ばした枠の読みが、延ばす前の枠の読みの行末に句読点
+/// (`｡` `､` `.` `,` `･` `·` `:` `;`。文字の幅をそろえた後の形) を 1 字足したものになるときだけ、
+/// 延ばした枠を採る。延ばす前の枠が行末の字を切っていた行 ([`Unextended::cut`]) では、延ばす前の
+/// 枠の読みの行末の記号 1 字 (切れた字の読み) が、句読点に替わるときも採る。本文の読みが変わる
+/// とき、読みが同じとき、本文が読めないときは、延ばす前の枠の行を採る。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Extension {
+    /// 延ばした枠の行の読み。
+    pub extended: TextLine,
+    /// 延ばす前の枠の行の読み。
+    pub unextended: TextLine,
+    /// 延ばした枠を採ったか。
+    pub kept: bool,
 }
 
 /// 1 つの出力の復号。

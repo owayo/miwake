@@ -43,6 +43,20 @@ pub(crate) struct Candidate {
     pub ruby: Vec<Rect>,
     /// ページのグレーではインクが分かれない行の、行ごとに作り直した入力面 (明るい地に暗い文字)。
     pub normalized: Option<Plane>,
+    /// 行末の小さい字まで延ばした縦書きの行の、延ばす前の行。延ばした先が句読点かを、読みで
+    /// 確かめるために残す (延ばした枠の読みが、延ばす前の枠の読みの行末に句読点を 1 字足したもので
+    /// なければ、延ばす前の行を返す)。
+    pub unextended: Option<Shorter>,
+}
+
+/// 延ばす前の行。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shorter {
+    pub rect: Rect,
+    /// 延ばす前の矩形から作った入力面 ([`Candidate::normalized`] と同じ作り方)。
+    pub normalized: Option<Plane>,
+    /// 延ばす前の矩形の下端が、行末の字を切っていたか (字の一部が、延ばす前の矩形の中にある)。
+    pub cut: bool,
 }
 
 impl Candidate {
@@ -53,6 +67,7 @@ impl Candidate {
             direction: Direction::Horizontal,
             ruby: Vec::new(),
             normalized: Some(input),
+            unextended: None,
         }
     }
 }
@@ -153,6 +168,7 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
             rect,
             direction,
             normalized: None,
+            unextended: None,
             ruby: if merged_strokes {
                 ruby.iter()
                     .flatten()
@@ -486,6 +502,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
                 direction: region.direction,
                 ruby: Vec::new(),
                 normalized: None,
+                unextended: None,
             })
             .collect(),
     }
