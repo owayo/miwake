@@ -8,6 +8,8 @@ use miwake_ops::components::{Connectivity, Labels, connected_components};
 use super::geometry::{is_label_sized, overlaps_half_of_smaller, page_rect};
 use super::input::{label_input, native_contrast_input};
 use super::planes::{BandPlanes, toward_white};
+use super::rows::{PanelInk, enclosure, page_ink};
+use super::{Mark, PanelLabels};
 use crate::layout::Candidate;
 use crate::plane::Plane;
 use crate::profile::{extent, runs};
@@ -16,15 +18,22 @@ use crate::profile::{extent, runs};
 const NATIVE_BACKGROUND_MAX: u8 = 48;
 
 /// 明るさの段ごとに、その段の画素の連結成分 (4 近傍) を面として、面ごとのラベルを 1 つのグループに
-/// して足す。先に見つかったラベルと、小さい方の面積の半分以上が重なるラベルは捨てる。
+/// して足す。先に見つかったラベルと、小さい方の面積の半分以上が重なるラベルは捨てる。`marks` には、
+/// グループと同じ並びで、ラベルごとの印を足す ([`neutral_labels`])。
 ///
 /// 明るさを段に丸めると、隣り合う面の色みが近くても、面ごとに分かれる。面が入る大きさの段だけを
 /// 調べる。暗い段 (4 未満) では明るい文字、明るい段では暗い文字を探す。
+///
+/// `inks` には、グループと同じ並びで、面のラベルにする前のインク ([`foreground`]) を足す。
 pub(super) fn collect(
     planes: &BandPlanes,
     band: Rect,
     groups: &mut Vec<Vec<Candidate>>,
+    marks: &mut Vec<Vec<Mark>>,
+    inks: &mut Vec<Option<PanelInk>>,
 ) -> Result<()> {
+    // 上下の段に分けたまとまりの番号。帯の中で一意にする
+    let mut stacks = 0;
     for (level, count) in planes.level_counts.into_iter().enumerate() {
         if count < 128 {
             continue;
@@ -39,11 +48,6 @@ pub(super) fn collect(
                 .collect(),
         );
         let surfaces = connected_components(&mask.to_image()?, Connectivity::Four)?;
-        let contrast = if level < 4 {
-            &planes.light
-        } else {
-            &planes.dark
-        };
         for (index, component) in surfaces.components().iter().enumerate() {
             let panel = component.bounds;
             if panel.height < 14
@@ -53,33 +57,58 @@ pub(super) fn collect(
             {
                 continue;
             }
-            let mut labels = neutral_labels(contrast, &surfaces, index as u32 + 1, panel, band)?;
-            labels.retain(|label| {
+            let (mut labels, ink) = neutral_labels(
+                planes,
+                level,
+                &surfaces,
+                index as u32 + 1,
+                panel,
+                band,
+                &mut stacks,
+            )?;
+            labels.retain(|(label, _)| {
                 !groups
                     .iter()
                     .flatten()
                     .any(|known| overlaps_half_of_smaller(&known.rect, &label.rect))
             });
             if !labels.is_empty() {
+                let (labels, label_marks) = labels.into_iter().unzip();
                 groups.push(labels);
+                marks.push(label_marks);
+                inks.push(Some(ink));
             }
         }
     }
     Ok(())
 }
 
-/// 面 `panel` (番号 `id` の成分の外接矩形) の上のラベル。面と同じ成分に囲まれた、面より値の大きい
-/// インクの行を探す。
+/// 明るさの段 `level` の面 `panel` (番号 `id` の成分の外接矩形) の上のラベルとその印、ラベルにする前の
+/// 面のインク。面と同じ成分に囲まれた、面より値の大きいインクの行を探す。暗い段 (4 未満) では明るい
+/// 字 (`planes.light`)、明るい段では暗い字 (`planes.dark`) を探す。
 ///
 /// ボタンやダイアログには、複数の行や、アイコンで区切られた別々の数字が入る。インクのある列を
 /// 大きな空きで塊に、塊を行に、行を字間より広い空きでまとまりに分けてから、ラベルにする。
+///
+/// 1 つのまとまりを上下の段に分けた段 ([`split_stacked`]。2 段以上がラベルになったもの) には、
+/// まとまりの番号を `stacks` から順に振る ([`Mark::stack`])。行のすぐ上か下の行に、行の列で、面の
+/// 成分に囲まれていないインク (面の端で切れた字、面の枠線、区切りの線) があれば、切れた印を付ける
+/// ([`Mark::clipped`])。
 fn neutral_labels(
-    contrast: &Plane,
+    planes: &BandPlanes,
+    level: usize,
     surfaces: &Labels,
     id: u32,
     panel: Rect,
     band: Rect,
-) -> Result<Vec<Candidate>> {
+    stacks: &mut usize,
+) -> Result<PanelLabels> {
+    let light_text = level < 4;
+    let contrast = if light_text {
+        &planes.light
+    } else {
+        &planes.dark
+    };
     let left = panel.x as usize;
     let top = panel.y as usize;
     let width = panel.width as usize;
@@ -87,6 +116,8 @@ fn neutral_labels(
     let (ink, bg) = foreground(contrast, surfaces, id, panel);
     // 薄いインクのほかに、強い線も要る。そうしないと、隣のべた塗りの面が大きな 1 字に見える
     let strong = toward_white(bg, 2);
+    // 面の成分に囲まれていない画素を、明るさだけでインクと見るしきい値 ([`foreground`] と同じ)
+    let faint = toward_white(bg, 3);
     let mut labels = Vec::new();
     for block in runs(1..width - 1, (height / 2).clamp(12, 32), |x| {
         ink.any_in_column(x, 1..height - 1)
@@ -99,39 +130,90 @@ fn neutral_labels(
             for group in runs(block.clone(), row.len().clamp(8, 24), |x| {
                 ink.any_in_column(x, row.clone())
             }) {
-                for (columns, rows) in split_stacked(&ink, group, row.clone()) {
-                    let Some((columns, rows)) = trim_ink(&ink, columns, rows) else {
-                        continue;
-                    };
-                    let xs = left + columns.start..left + columns.end;
-                    let ys = top + rows.start..top + rows.end;
-                    let has_strong_stroke = ys
-                        .clone()
-                        .any(|y| contrast.row(y)[xs.clone()].iter().any(|&v| v > strong));
-                    if !has_strong_stroke || !has_side_margins(surfaces, id, panel, &columns, &rows)
-                    {
-                        continue;
+                for part in split_stacked(&ink, group, row.clone()) {
+                    let first = labels.len();
+                    for (columns, rows) in part {
+                        let Some((columns, rows)) = trim_ink(&ink, columns, rows) else {
+                            continue;
+                        };
+                        let xs = left + columns.start..left + columns.end;
+                        let ys = top + rows.start..top + rows.end;
+                        let has_strong_stroke = ys
+                            .clone()
+                            .any(|y| contrast.row(y)[xs.clone()].iter().any(|&v| v > strong));
+                        if !has_strong_stroke
+                            || !has_side_margins(surfaces, id, panel, &columns, &rows)
+                        {
+                            continue;
+                        }
+                        let rect = page_rect(
+                            band,
+                            Rect::new(
+                                panel.x + columns.start as u32,
+                                panel.y + rows.start as u32,
+                                columns.len() as u32,
+                                rows.len() as u32,
+                            ),
+                        );
+                        // 行の上下の行は、面の中なら空 (インクの無い行で行を分けた)。明るい画素が
+                        // あれば、面の成分の外のインクに接している
+                        let crossed =
+                            |y: usize| contrast.row(y)[xs.clone()].iter().any(|&v| v > faint);
+                        let clipped = crossed(ys.start - 1) || crossed(ys.end);
+                        let input = if prefers_native_contrast(rows.len(), columns.len(), bg) {
+                            native_contrast_input(contrast, xs, ys, bg)
+                        } else {
+                            label_input(contrast, xs, ys, bg)?
+                        };
+                        labels.push((
+                            Candidate::label(rect, input),
+                            Mark {
+                                clipped,
+                                ..Mark::default()
+                            },
+                        ));
                     }
-                    let rect = page_rect(
-                        band,
-                        Rect::new(
-                            panel.x + columns.start as u32,
-                            panel.y + rows.start as u32,
-                            columns.len() as u32,
-                            rows.len() as u32,
-                        ),
-                    );
-                    let input = if prefers_native_contrast(rows.len(), columns.len(), bg) {
-                        native_contrast_input(contrast, xs, ys, bg)
-                    } else {
-                        label_input(contrast, xs, ys, bg)?
-                    };
-                    labels.push(Candidate::label(rect, input));
+                    if labels.len() - first >= 2 {
+                        for (_, mark) in &mut labels[first..] {
+                            mark.stack = Some(*stacks);
+                        }
+                        *stacks += 1;
+                    }
                 }
             }
         }
     }
-    Ok(labels)
+    // 面のインク (行の親子の判定に使う) は、面の地の内側 ([`enclosure`]) の画素のうち、ラベルと同じ
+    // しきい値のインクか、輝度でページの二値化に見える画素 ([`page_ink`]。色のついた印など)
+    let enclosed = enclosure(surfaces, id, panel);
+    let seen = page_ink(
+        width,
+        height,
+        |x, y| planes.luma.at(left + x, top + y),
+        &enclosed,
+        surface_mode(&planes.luma, surfaces, id, panel),
+        light_text,
+    );
+    let panel_ink = PanelInk::new(page_rect(band, panel), |x, y| {
+        enclosed(x, y) && (contrast.at(left + x, top + y) > faint || seen[y * width + x])
+    });
+    Ok((labels, panel_ink))
+}
+
+/// 面 `panel` (番号 `id` の成分の外接矩形) の、成分の画素の `plane` の値の最頻値 (同じ数なら高い方)。
+fn surface_mode(plane: &Plane, surfaces: &Labels, id: u32, panel: Rect) -> u8 {
+    let mut histogram = [0usize; 256];
+    for y in panel.y..panel.bottom() as u32 {
+        let row = &surfaces.row(y)[panel.x as usize..panel.right() as usize];
+        for (x, _) in row.iter().enumerate().filter(|&(_, &s)| s == id) {
+            histogram[usize::from(plane.at(panel.x as usize + x, y as usize))] += 1;
+        }
+    }
+    histogram
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, n)| n)
+        .map_or(0, |(v, _)| v as u8)
 }
 
 /// 面の中 (面の左上が原点) の画素ごとの、インクかどうか。
@@ -157,7 +239,8 @@ impl InkMask {
     }
 }
 
-/// まとまり `group` (行 `row` の中の列の範囲) を、上下 2 段の部分とその左右に分ける。
+/// まとまり `group` (行 `row` の中の列の範囲) を、上下 2 段の部分とその左右に分ける。部分ごとに、
+/// 列と行の範囲を返す (上下の段に分けた部分は段ごとに 1 つずつ、ほかの部分は 1 つ)。
 ///
 /// 大きな数字の隣の 2 段の単位は、数字と同じ行の帯に入るが、段の間に横の空きを持つ。字間より広い
 /// 空きで区切った部分のうち、どの行も高さ 4 以上・行の高さの 2/3 以下の 2 段以上に分かれる部分だけを
@@ -166,7 +249,7 @@ fn split_stacked(
     ink: &InkMask,
     group: Range<usize>,
     row: Range<usize>,
-) -> Vec<(Range<usize>, Range<usize>)> {
+) -> Vec<Vec<(Range<usize>, Range<usize>)>> {
     let mut out = Vec::new();
     let mut rest = group.start;
     for part in runs(group.clone(), (row.len() / 4).max(3), |x| {
@@ -185,13 +268,13 @@ fn split_stacked(
             continue;
         }
         if rest < part.start {
-            out.push((rest..part.start, row.clone()));
+            out.push(vec![(rest..part.start, row.clone())]);
         }
-        out.extend(stack.into_iter().map(|r| (part.clone(), r)));
+        out.push(stack.into_iter().map(|r| (part.clone(), r)).collect());
         rest = part.end;
     }
     if rest < group.end {
-        out.push((rest..group.end, row));
+        out.push(vec![(rest..group.end, row)]);
     }
     out
 }
@@ -300,14 +383,20 @@ mod tests {
         }
         let planes = BandPlanes {
             saturated: light.map(|_| 0),
+            luma: light.clone(),
             light,
             dark,
             level,
             level_counts,
         };
         let band = Rect::new(origin.0, origin.1, w as u32, h as u32);
+        let mut marks = known
+            .iter()
+            .map(|group| vec![Mark::default(); group.len()])
+            .collect();
+        let mut inks = known.iter().map(|_| None).collect();
         let mut groups = known;
-        collect(&planes, band, &mut groups).unwrap();
+        collect(&planes, band, &mut groups, &mut marks, &mut inks).unwrap();
         groups
     }
 
