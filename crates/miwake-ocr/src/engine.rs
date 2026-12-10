@@ -338,11 +338,13 @@ impl Engine {
     /// `lines[i]` は `regions[i]` を読んだもので、矩形と書字方向は渡したまま。何も読めなかった領域の
     /// 行は文字列が空になる。領域は重なっていてもよい。`regions` が空なら行も空。
     ///
-    /// 行の入力の作り方 (グレー、暗い背景の反転、切り出し、縮尺、読み方ごとの入力)、推論、復号、
-    /// 空白の復元、辞書、文字の幅は [`Engine::recognize`] と同じで、設定も同じに効く。その行の矩形と
-    /// 書字方向を渡せば、同じ入力を読む。違いは次のとおり。
+    /// 行の入力の作り方 (グレー、暗い背景の反転、切り出し、縦書きの行の字形と余白、縮尺、読み方ごとの
+    /// 入力)、推論、復号、空白の復元、辞書、文字の幅は [`Engine::recognize`] と同じで、設定も同じに
+    /// 効く。その行の矩形と書字方向を渡せば、同じ入力を読む。違いは次のとおり。
     ///
-    /// - 矩形はそのまま切り出す (インクに合わせて詰め直さない)。
+    /// - 矩形はそのまま切り出す (インクに合わせて詰め直さない)。縦書きの行は、検出した行と同じく、
+    ///   句読点とかっこを認識用の字形に直し、列の左右に地の色の余白を足す (矩形の外の画素は
+    ///   写さない)。
     /// - ルビは分けない ([`Options::ruby_separation`] は使わず、[`TextLine::ruby`] は空)。
     /// - 小書きの仮名の補正はしない。領域の位置は呼ぶ側が決めたもので、字の大きさを表さない。
     /// - 色面から取り出したラベルの行 ([`LineMethod::ColorPanels`](crate::diagnostics::LineMethod))
@@ -389,6 +391,7 @@ impl Engine {
         let variants = variants(page.gray, options.mode);
         let mask = self.decode_mask(options);
         let kana_page = kana::Page {
+            width: page.width,
             height: page.height,
             lines: source.detected_lines(page.lines.candidates.len()),
         };
@@ -522,6 +525,7 @@ impl Engine {
         let mask = self.decode_mask(options);
         let given = preparation.layout.method == LineMethod::Given;
         let kana_page = kana::Page {
+            width: preparation.width,
             height: preparation.height,
             lines: (!given).then_some(preparation.lines.len()),
         };
@@ -631,7 +635,7 @@ impl Engine {
         let text = spaces.after.clone();
         // 行の中心は、小書きに直さないときも記録する
         let corrected = free_text
-            .then(|| kana::correct_small_kana(&text, &line.rect, kana_page))
+            .then(|| kana::correct_small_kana(&text, &line.rect, line.direction, kana_page))
             .flatten();
         let small_kana = SmallKana {
             center: kana::line_center(&text, &line.rect, kana_page.height),
@@ -777,7 +781,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             } else {
                 &binary
             };
-            candidate.normalized = crate::vertical_marks::normalize(&gray, marks, candidate.rect);
+            candidate.normalized = crate::vertical_marks::line_plane(&gray, marks, candidate.rect);
         }
     }
     Ok(Page {
@@ -1960,6 +1964,73 @@ mod tests {
             .unwrap();
         let plain = line_input(&to_gray(&column), &rect, false, &engine.spec).unwrap();
         assert_eq!(sideways.lines[0].inputs[0], plain.tensor);
+    }
+
+    #[test]
+    fn a_vertical_line_is_read_with_side_margins_around_its_column() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        // 縦書きの列 (幅 18)。射影で見つけた列の矩形は、インクぎりぎりの幅になる
+        let column = Image::from_fn_u8(40, 120, Layout::Gray, |x, y, _| {
+            let ink = (11..29).contains(&x) && (2..19).contains(&(y % 20));
+            if ink { 15 } else { 245 }
+        })
+        .unwrap();
+        let page = engine.prepare(&column, &options).unwrap();
+        let line = &page.lines[0];
+        assert_eq!(line.direction, Direction::Vertical);
+        assert_eq!((line.rect.x, line.rect.width), (11, 18));
+        // 入力は、列の左右に幅の半分 (9 画素) の地の色を足した面から作る。このページでは、列の
+        // まわりが地の色なので、左右に 9 画素広い矩形の切り出しと同じになる。行の矩形は変わらない
+        let gray = to_gray(&column);
+        let wide = Rect::new(2, line.rect.y, 36, line.rect.height);
+        let padded = line_input(&gray, &wide, true, &engine.spec).unwrap();
+        assert_eq!(line.inputs[0], padded.tensor);
+        let tight = line_input(&gray, &line.rect, true, &engine.spec).unwrap();
+        assert_ne!(line.inputs[0], tight.tensor);
+        // 横書きの行には足さない
+        let row = Image::from_fn_u8(120, 40, Layout::Gray, |x, y, _| {
+            let ink = (11..29).contains(&y) && (2..19).contains(&(x % 20));
+            if ink { 15 } else { 245 }
+        })
+        .unwrap();
+        let page = engine.prepare(&row, &options).unwrap();
+        let line = &page.lines[0];
+        assert_eq!(line.direction, Direction::Horizontal);
+        let tight = line_input(&to_gray(&row), &line.rect, false, &engine.spec).unwrap();
+        assert_eq!(line.inputs[0], tight.tensor);
+    }
+
+    #[test]
+    fn a_projected_column_is_trimmed_to_its_ink_and_reads_the_same_as_a_region() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        // 縦書きの列 (幅 18)。上に 40 行、下に 90 行あまりの余白がある。最後の字は、升目の右上の句点
+        let column = Image::from_fn_u8(40, 240, Layout::Gray, |x, y, _| {
+            let (cell, row) = (y / 20, y % 20);
+            let ink = match cell {
+                2..=6 => (11..29).contains(&x) && (2..19).contains(&row),
+                7 => (24..28).contains(&x) && (2..6).contains(&row),
+                _ => false,
+            };
+            if ink { 15 } else { 245 }
+        })
+        .unwrap();
+        let page = engine.prepare(&column, &options).unwrap();
+        assert_eq!(page.lines.len(), 1);
+        let line = &page.lines[0];
+        assert_eq!(line.direction, Direction::Vertical);
+        // インク 42..146 の上下に、列の幅の 1/4 (4 画素) を残す
+        assert_eq!(line.rect, Rect::new(11, 38, 18, 112));
+        assert_eq!(page.layout.trimmed, [true]);
+        // 検出した矩形と向きを領域として渡すと、同じ入力になる (行末の句点の升目も、同じに補う)
+        let regions = [LineRegion::new(line.rect).direction(Direction::Vertical)];
+        let given = engine.prepare_lines(&column, &regions, &options).unwrap();
+        assert_eq!(given.lines[0].inputs, line.inputs);
+        // ページの高さの領域は、渡したまま (行の前後の余白ごと) 読むので、入力が変わる
+        let whole = [LineRegion::new(Rect::new(11, 0, 18, 240)).direction(Direction::Vertical)];
+        let given = engine.prepare_lines(&column, &whole, &options).unwrap();
+        assert_ne!(given.lines[0].inputs, line.inputs);
     }
 
     #[test]

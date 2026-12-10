@@ -22,7 +22,7 @@ use crate::result::{Direction, LineRegion};
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
 const VERTICAL_ASPECT: f32 = 1.5;
 /// 1 字しか入らない枠の縦横比の上限 (幅 ÷ 高さと、その逆)。
-const GLYPH_FRAME_ASPECT: f32 = 2.0;
+pub(crate) const GLYPH_FRAME_ASPECT: f32 = 2.0;
 /// 1 字の画をまとめるときに、インクが枠の高さに占める割合の下限。
 const GLYPH_INK_COVERAGE: f32 = 0.4;
 /// 枠の高さに対してこれ以下の高さのインクは、文字ではなく句読点などの記号。
@@ -137,12 +137,8 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
     let merged_strokes = after_merge != after_ruby;
     let after_tiny_mark = keep_frame_for_tiny_mark(after_merge.clone(), width, height);
     let tiny_mark_frame = after_tiny_mark != after_merge;
-    // 横書きの経路 (Mixed を含む) は、行の左右の余白を切り詰める
-    let lines = if vertical {
-        after_tiny_mark.clone()
-    } else {
-        trim_horizontal_margins(binary, after_tiny_mark.clone())
-    };
+    // 行の前後の余白 (横書きの経路 (Mixed を含む) は左右、縦書きは上下) を切り詰める
+    let lines = trim_line_ends(binary, after_tiny_mark.clone(), vertical);
     let trimmed = after_tiny_mark
         .iter()
         .zip(&lines)
@@ -745,39 +741,49 @@ fn keep_frame_for_tiny_mark(rects: Vec<Rect>, width: u32, height: u32) -> Vec<Re
     }
 }
 
-/// 横書きの行の左右の余白を切り詰める。射影の行はページの幅いっぱいなので、そのまま縮尺すると
-/// 短い行が入力の最大の幅に押し込まれる。
+/// 行の前後の余白 (横書きは左右、縦書きは上下) を切り詰める。射影の行はページの幅いっぱい、列は
+/// ページの高さいっぱいなので、そのまま縮尺すると、短い行が入力の最大の幅に押し込まれる。行の
+/// あとに長い余白が続く入力は、行末の句読点も読み落としやすい。
 ///
-/// インクの左右に行の高さの 1/4 (1 以上) を残し、捨てる幅が行の高さの 2 倍を超えるときだけ
-/// 切り詰める。1 字の枠 (行が 1 つで、ページの幅が高さの 2 倍以下) はそのまま。
-fn trim_horizontal_margins(binary: &Plane, mut rects: Vec<Rect>) -> Vec<Rect> {
-    let (height, width) = (binary.height, binary.width);
-    if rects.len() == 1 && width as f64 <= height as f64 * GLYPH_FRAME_ASPECT as f64 {
+/// インクの前後に行の太さ (横書きは高さ、縦書きは幅) の 1/4 (1 以上) を残し、捨てる長さが行の
+/// 太さの 2 倍を超えるときだけ切り詰める。1 字の枠 (行が 1 つで、ページの行の向きの長さが、
+/// もう一方の長さの 2 倍以下) はそのまま。
+fn trim_line_ends(binary: &Plane, mut rects: Vec<Rect>, vertical: bool) -> Vec<Rect> {
+    // 矩形の (行の向きの始まり, 行の向きの長さ, 行の太さ)
+    let along = |r: &Rect| {
+        if vertical {
+            (r.y, r.height, r.width)
+        } else {
+            (r.x, r.width, r.height)
+        }
+    };
+    let (_, length, thickness) = along(&binary.bounds());
+    if rects.len() == 1 && f64::from(length) <= f64::from(thickness) * f64::from(GLYPH_FRAME_ASPECT)
+    {
         return rects;
     }
     for rect in &mut rects {
         let Some(area) = rect.intersection(&binary.bounds()) else {
             continue;
         };
-        let (x0, x1) = (area.x as usize, area.right() as usize);
-        let mut left = x1;
-        let mut right = x0;
-        for y in area.y as usize..area.bottom() as usize {
-            let row = &binary.row(y)[x0..x1];
-            if let Some(first) = row.iter().position(|&v| v == 0) {
-                left = left.min(x0 + first);
-                let last = row.iter().rposition(|&v| v == 0).expect("found one");
-                right = right.max(x0 + last + 1);
-            }
+        let ink = ink_bounds(binary, area);
+        if ink.is_empty() {
+            continue;
         }
-        if left < right {
-            // 残す余白と、切り詰めるかどうかは、画像に収める前の行の高さで決める
-            let pad = (rect.height as usize / 4).max(1);
-            let left = left.saturating_sub(pad).max(x0);
-            let right = right.saturating_add(pad).min(x1);
-            if x1 - x0 - (right - left) > rect.height as usize * 2 {
-                rect.x = left as u32;
-                rect.width = (right - left) as u32;
+        let (start, length, _) = along(&area);
+        let (ink_start, ink_length, _) = along(&ink);
+        // 残す余白と、切り詰めるかどうかは、画像に収める前の行の太さで決める
+        let (_, _, thickness) = along(rect);
+        let pad = (thickness / 4).max(1);
+        let first = ink_start.saturating_sub(pad).max(start);
+        let last = (ink_start + ink_length)
+            .saturating_add(pad)
+            .min(start + length);
+        if length - (last - first) > thickness.saturating_mul(2) {
+            if vertical {
+                (rect.y, rect.height) = (first, last - first);
+            } else {
+                (rect.x, rect.width) = (first, last - first);
             }
         }
     }
@@ -1201,15 +1207,43 @@ mod tests {
         let p = binary(1200, 32, |x, y| {
             (8..20).contains(&y) && (12..100).contains(&x) && x % 20 < 9
         });
-        let trimmed = trim_horizontal_margins(&p, vec![Rect::new(0, 8, 1200, 12)]);
+        let trimmed = trim_line_ends(&p, vec![Rect::new(0, 8, 1200, 12)], false);
         // インク 20..89 の左右に 3 画素
         assert_eq!(trimmed, [Rect::new(17, 8, 75, 12)]);
         // 1 字の枠と、小さな記号の枠はそのまま
         let mut p = binary(80, 80, |_, _| false);
         p.data[65 * 80 + 40] = 0;
         for rect in [Rect::new(0, 60, 80, 8), Rect::new(0, 0, 80, 80)] {
-            assert_eq!(trim_horizontal_margins(&p, vec![rect]), [rect]);
+            assert_eq!(trim_line_ends(&p, vec![rect], false), [rect]);
         }
+    }
+
+    #[test]
+    fn vertical_margins_are_trimmed_with_context() {
+        // 縦書きの列は、上下を切り詰める (横書きの行の左右と同じ決まり)
+        let p = binary(32, 1200, |x, y| {
+            (8..20).contains(&x) && (12..100).contains(&y) && y % 20 < 9
+        });
+        let trimmed = trim_line_ends(&p, vec![Rect::new(8, 0, 12, 1200)], true);
+        // インク 20..89 の上下に 3 画素
+        assert_eq!(trimmed, [Rect::new(8, 17, 12, 75)]);
+        // 捨てる高さが列の幅の 2 倍 (24) 以下なら、そのまま
+        let short = Rect::new(8, 10, 12, 99);
+        assert_eq!(trim_line_ends(&p, vec![short], true), [short]);
+        let longer = Rect::new(8, 10, 12, 100);
+        assert_eq!(
+            trim_line_ends(&p, vec![longer], true),
+            [Rect::new(8, 17, 12, 75)]
+        );
+        // 1 字の枠と、インクの無い列はそのまま
+        let mut p = binary(80, 80, |_, _| false);
+        p.data[40 * 80 + 65] = 0;
+        for rect in [Rect::new(60, 0, 8, 80), Rect::new(0, 0, 80, 80)] {
+            assert_eq!(trim_line_ends(&p, vec![rect], true), [rect]);
+        }
+        let blank = binary(32, 1200, |_, _| false);
+        let column = Rect::new(8, 0, 12, 1200);
+        assert_eq!(trim_line_ends(&blank, vec![column], true), [column]);
     }
 
     #[test]
