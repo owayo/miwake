@@ -125,13 +125,12 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
         .map(|&r| ink_bounds(binary, r))
         .collect();
     // 明暗が逆の面の帯は、字の行ではないので、ルビの親にも子にもしない。見分けるのは、ページ全体の
-    // しきい値で二値化したページの、射影の行だけ (局所のしきい値の二値の画像 (Ink::Rims) で地が
+    // しきい値で二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地が
     // インクになるのは、面ではなく、明るい字のまわり)
+    let projected = matches!(method, LineMethod::Projection | LineMethod::Columns);
     let surfaces: Vec<_> = bounds
         .iter()
-        .map(|&b| {
-            method == LineMethod::Projection && ink == Ink::Strokes && is_filled_surface(binary, b)
-        })
+        .map(|&b| projected && ink == Ink::Strokes && is_filled_surface(binary, b, direction))
         .collect();
     let owners = parents_among_text_lines(&bounds, &surfaces, direction);
     let mut annotations = vec![Vec::new(); detected_rects.len()];
@@ -254,8 +253,8 @@ fn has_panel_band(bounds: &[Rect], surfaces: &[bool], lines: &[usize]) -> bool {
 
 /// 字の行どうしで、ルビの親子を決める。決まりは [`parents`] と同じ (親になれる行がちょうど 1 つで、
 /// その行がほかの行の子でない)。`surfaces[i]` が真の行 (明暗が逆の面の帯) は、親にも子にもしない。
-/// 帯をはさむ 2 行 ([`crosses_between`]) も、親子の候補にしない (帯を外すと、帯の上の行が、帯の
-/// 下の行のルビになれることがある)。添字は `bounds` の添字。
+/// 帯をはさむ 2 行 ([`crosses_between`]) も、親子の候補にしない (帯を外すと、帯の上の行 (縦書きは
+/// 右の列) が、帯の向こうの行のルビになれることがある)。添字は `bounds` の添字。
 fn parents_among_text_lines(
     bounds: &[Rect],
     surfaces: &[bool],
@@ -269,9 +268,9 @@ fn parents_among_text_lines(
     // [`parents`] に渡して確かめる (2 行の一方が他方の子になれるとき、他方は子になれない)
     let attaches = |child: usize, parent: usize| {
         parents(&[bounds[child], bounds[parent]], |_| direction)[0] == Some(1)
-            && !bands
-                .iter()
-                .any(|&band| crosses_between(bounds[band], bounds[child], bounds[parent]))
+            && !bands.iter().any(|&band| {
+                crosses_between(bounds[band], bounds[child], bounds[parent], direction)
+            })
     };
     let mut owners = vec![None; bounds.len()];
     for &child in &text {
@@ -288,52 +287,82 @@ fn parents_among_text_lines(
         .collect()
 }
 
-/// 横書きの帯 `band` が、子の行 `child` と、その下の親の行 `parent` の間を横切るか。帯が子の下端と
-/// 親の上端の間にあり、子と親の両方と左右に重なる。
-fn crosses_between(band: Rect, child: Rect, parent: Rect) -> bool {
-    let left = band.x.max(child.x).max(parent.x);
-    let right = band.right().min(child.right()).min(parent.right());
-    child.bottom() <= u64::from(band.y)
-        && band.bottom() <= u64::from(parent.y)
-        && u64::from(left) < right
+/// 帯 `band` が、子の行 `child` と親の行 `parent` の間を横切るか。横書きは子が親の上にあり、帯が子の
+/// 下端と親の上端の間で、子と親の両方と左右に重なる。縦書きは子 (ルビの側) が親の右にあり、帯が親の
+/// 右端と子の左端の間で、子と親の両方と上下に重なる。
+fn crosses_between(band: Rect, child: Rect, parent: Rect, direction: Direction) -> bool {
+    match direction {
+        Direction::Horizontal => {
+            let left = band.x.max(child.x).max(parent.x);
+            let right = band.right().min(child.right()).min(parent.right());
+            child.bottom() <= u64::from(band.y)
+                && band.bottom() <= u64::from(parent.y)
+                && u64::from(left) < right
+        }
+        Direction::Vertical => {
+            let top = band.y.max(child.y).max(parent.y);
+            let bottom = band.bottom().min(child.bottom()).min(parent.bottom());
+            parent.right() <= u64::from(band.x)
+                && band.right() <= u64::from(child.x)
+                && u64::from(top) < bottom
+        }
+    }
 }
 
-/// 射影の行のインクの範囲 `bounds` が、ページと明暗が逆の面 (明るいページの暗い面、暗いページの
-/// 明るい面) の帯か。
+/// 射影の行 (縦書きは列) のインクの範囲 `bounds` が、ページと明暗が逆の面 (明るいページの暗い面、
+/// 暗いページの明るい面) の帯か。`direction` は行の向き。
 ///
 /// ページ全体のしきい値の二値の画像では、明暗が逆の面は地の全体がインクになり、射影は面の全体を
-/// 1 つの行にする。帯の高さは字の行の高さではないので、ルビの大きさの比 ([`parents`]) が意味を
-/// 持たない。インクの割合が [`SURFACE_INK`] 以上で、上端と下端の [`SURFACE_EDGE_ROWS`] 本ずつの
-/// 走査線が、どれも幅の [`SURFACE_ROW_FILL`] 以上インク (面の地) の範囲を、面の帯とする。
+/// 1 つの行 (縦書きは列) にする。帯の太さ (横書きは高さ、縦書きは幅) は字の行の太さではないので、
+/// ルビの大きさの比 ([`parents`]) が意味を持たない。インクの割合が [`SURFACE_INK`] 以上で、太さの
+/// 両端 (横書きは上端と下端、縦書きは左端と右端) の [`SURFACE_EDGE_ROWS`] 本ずつの走査線 (縦書きは
+/// 画素の列) が、どれも行の長さの [`SURFACE_ROW_FILL`] 以上インク (面の地) の範囲を、面の帯とする。
 ///
-/// - 字の行は、上端と下端の走査線が字の一部しか通らない。太字の行も、字の間が空く。
+/// - 字の行は、両端の走査線が字の一部しか通らない。太字の行も、字の間が空く。
 /// - 下線を引いた行は、下端の側だけが続く。
-/// - 枠で囲んだ行や、上下に罫を引いた行は、上端と下端が続いても、インクの割合が低い。
-/// - 面は、上端の側の地、字の入る中、下端の側の地からなる。高さが [`SURFACE_EDGE_ROWS`] の 3 倍に
+/// - 枠で囲んだ行や、上下に罫を引いた行は、両端が続いても、インクの割合が低い。
+/// - 面は、両端の側の地と、その間の字の入る中からなる。太さが [`SURFACE_EDGE_ROWS`] の 3 倍に
 ///   満たない塗り (罫、1 字の離れた点) は、帯にしない。
-fn is_filled_surface(binary: &Plane, bounds: Rect) -> bool {
-    let (width, height) = (bounds.width as usize, bounds.height as usize);
-    if height < 3 * SURFACE_EDGE_ROWS {
+/// - 縦書きの字の列は、列の幅が字の幅でそろうので、左右の端の画素の列も多くの字が通る。字と字の間
+///   には、列の幅のどこにもインクの無い行があるので、どの行にもインクのある面の地と分かれる。
+fn is_filled_surface(binary: &Plane, bounds: Rect, direction: Direction) -> bool {
+    let vertical = direction == Direction::Vertical;
+    // 行の向きの長さと、それを横切る太さ
+    let (length, thickness) = if vertical {
+        (bounds.height as usize, bounds.width as usize)
+    } else {
+        (bounds.width as usize, bounds.height as usize)
+    };
+    if thickness < 3 * SURFACE_EDGE_ROWS {
         return false;
     }
     let xs = bounds.x as usize..bounds.right() as usize;
     let ys = bounds.y as usize..bounds.bottom() as usize;
-    let ink_in = |y: usize| {
-        binary.row(y)[xs.clone()]
-            .iter()
-            .filter(|&&v| v == 0)
-            .count()
+    if vertical && ys.clone().any(|y| !binary.row(y)[xs.clone()].contains(&0)) {
+        return false;
+    }
+    // 太さの向きの位置 `p` (横書きは走査線 y、縦書きは画素の列 x) にある、範囲の中のインクの数
+    let ink_at = |p: usize| {
+        if vertical {
+            ys.clone().filter(|&y| binary.at(p, y) == 0).count()
+        } else {
+            binary.row(p)[xs.clone()]
+                .iter()
+                .filter(|&&v| v == 0)
+                .count()
+        }
     };
+    let across = if vertical { xs.clone() } else { ys.clone() };
     let (fill, whole) = SURFACE_ROW_FILL;
-    let mut edges = ys
+    let mut edges = across
         .clone()
         .take(SURFACE_EDGE_ROWS)
-        .chain(ys.clone().rev().take(SURFACE_EDGE_ROWS));
-    if !edges.all(|y| ink_in(y) * whole >= width * fill) {
+        .chain(across.clone().rev().take(SURFACE_EDGE_ROWS));
+    if !edges.all(|p| ink_at(p) * whole >= length * fill) {
         return false;
     }
     let (share, whole) = SURFACE_INK;
-    ys.map(ink_in).sum::<usize>() * whole >= width * height * share
+    across.map(ink_at).sum::<usize>() * whole >= length * thickness * share
 }
 
 /// 連結成分のマスク。二値の画像の前景 (0) を 255、背景を 0 にする。
@@ -2230,6 +2259,142 @@ mod tests {
         }
     }
 
+    /// 横書きのページ `page` (幅 `width`・高さ `height`) を、行の上が右になるように回した縦書きの
+    /// ページ (幅 `height`・高さ `width`)。横書きの行は右から並ぶ列に、行の上のルビは列の右のルビになる。
+    fn turned(width: usize, height: usize, page: impl Fn(usize, usize) -> bool) -> Plane {
+        binary(height, width, |x, y| page(y, height - 1 - x))
+    }
+
+    /// 高さ `height` の横書きのページの矩形 `(x, y, 幅, 高さ)` の、[`turned`] で回したページでの位置。
+    fn turned_span(height: u32, (x, y, w, h): (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+        (height - y - h, x, h, w)
+    }
+
+    #[test]
+    fn a_column_just_right_of_a_panel_of_reverse_brightness_is_not_its_ruby() {
+        // 見出しの行と面を、縦書きに回したページ。面は、射影では 1 列 (帯) になり、すぐ右の見出しの列は、
+        // 帯に対してルビの大きさと位置の条件に合う。帯は字の列ではないので、見出しの列は帯のルビに
+        // ならず、ルビを分けるかによらず列に残る
+        for width in [32, 64] {
+            let height = 98 + width + 16;
+            let page = turned(400, height, |x, y| heading_above_a_panel(x, y, width));
+            let rows = [(0, 10, 400, 16), (0, 42, 400, 16), (0, 74, 400, 16)];
+            let detected: Vec<_> = rows
+                .into_iter()
+                .chain([(0, 98, 400, width as u32)])
+                .map(|r| turned_span(height as u32, r))
+                .collect();
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.method, LineMethod::Columns);
+                assert_eq!(spans(&lines.layout.detected), detected);
+                assert_eq!(spans(&lines.layout.after_ruby), detected, "{width}, {ruby}");
+                assert_eq!(lines.candidates.len(), 4);
+                assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_of_a_column_just_right_of_a_panel_goes_to_the_column() {
+        // 見出しの列 (幅 16) の右に 2 画素あけてルビの列 (幅 7)、見出しの列のすぐ左に明暗が逆の面
+        // (幅 48)。ルビは見出しの列に付き、面の列には付かない
+        let p = turned(400, 157, |x, y| {
+            let panel = (16..384).contains(&x)
+                && (93..141).contains(&y)
+                && !glyphs((x, y), (40, 109), 12, (16, 2));
+            glyphs((x, y), (24, 60), 3, (7, 1)) || glyphs((x, y), (20, 69), 7, (16, 2)) || panel
+        });
+        let on = detect_lines(&p, Ink::Strokes, true).unwrap();
+        assert_eq!(on.layout.method, LineMethod::Columns);
+        assert_eq!(on.candidates.len(), 2);
+        assert_eq!(
+            spans(&on.candidates[0].ruby),
+            [turned_span(157, (24, 60, 25, 7))]
+        );
+        assert!(on.candidates[1].ruby.is_empty());
+        let off = detect_lines(&p, Ink::Strokes, false).unwrap();
+        assert_eq!(off.candidates.len(), 2);
+    }
+
+    #[test]
+    fn a_column_right_of_a_panel_is_not_the_ruby_of_the_column_left_of_the_panel() {
+        // 右から、ページの 2 列 (幅 16)、幅 10 の短い見出しの列、18 × 160 の帯 (明暗が逆の面)、幅 47 の
+        // 題の列を並べたページ。見出しから題までは、上下の中央にそろえて 2 画素ずつあける。見出しの列は、
+        // 大きさと位置では帯と題のどちらのルビにもなれ、親が決まらないので列に残る。帯を親子の候補から
+        // 外しても、帯をはさむ題のルビにはしない
+        let p = turned(300, 150, |x, y| {
+            let page =
+                glyphs((x, y), (40, 4), 12, (16, 2)) || glyphs((x, y), (40, 28), 12, (16, 2));
+            let band = (70..230).contains(&x)
+                && (70..88).contains(&y)
+                && !glyphs((x, y), (90, 74), 10, (10, 1));
+            let heading = glyphs((x, y), (127, 58), 4, (10, 1));
+            page || heading || band || glyphs((x, y), (101, 90), 2, (48, 6))
+        });
+        let rows = [(0, 4, 300, 16), (0, 28, 300, 16), (0, 58, 300, 10)];
+        let detected: Vec<_> = rows
+            .into_iter()
+            .chain([(0, 70, 300, 18), (0, 90, 300, 47)])
+            .map(|r| turned_span(150, r))
+            .collect();
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(lines.layout.method, LineMethod::Columns);
+            assert_eq!(spans(&lines.layout.detected), detected);
+            assert_eq!(spans(&lines.layout.after_ruby), detected, "{ruby}");
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+    }
+
+    #[test]
+    fn ruby_stays_with_bold_side_lined_and_boxed_columns() {
+        // 太字 (画の太さ 5) の列、左に 3 画素の傍線を引いた列、3 画素の枠で囲んだ列の、右に 2 画素
+        // あけてルビの列 (幅 7)。太字の列は字と字の間が空き、傍線の列は左の側だけ続き、枠の列は
+        // インクの割合が低い。どれも面の帯ではないので、ルビは本文の列に付く
+        let p = turned(400, 170, |x, y| {
+            let ruby =
+                |top| glyphs((x, y), (56, top), 4, (7, 1)) || glyphs((x, y), (164, top), 3, (7, 1));
+            let bold = ruby(10) || glyphs((x, y), (20, 19), 14, (16, 5));
+            let side_lined = ruby(60)
+                || glyphs((x, y), (20, 69), 14, (16, 2))
+                || ((85..88).contains(&y) && (20..270).contains(&x));
+            let frame = (119..144).contains(&y)
+                && (14..292).contains(&x)
+                && !((122..141).contains(&y) && (17..289).contains(&x));
+            let boxed = ruby(110) || frame || glyphs((x, y), (20, 124), 14, (16, 2));
+            bold || side_lined || boxed
+        });
+        let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
+        assert_eq!(lines.layout.method, LineMethod::Columns);
+        assert_eq!(lines.layout.detected.len(), 6);
+        assert_eq!(lines.candidates.len(), 3);
+        for (line, top) in lines.candidates.iter().zip([10, 60, 110]) {
+            assert_eq!(spans(&line.ruby), [turned_span(170, (56, top, 133, 7))]);
+        }
+        let without = detect_lines(&p, Ink::Strokes, false).unwrap();
+        assert_eq!(without.candidates.len(), 3);
+    }
+
+    #[test]
+    fn a_column_of_filled_glyphs_is_not_a_panel_band() {
+        // 縦書きの列の左右の端の画素の列は、字の幅がそろうと、多くの字が通る。塗りの字 (14 × 14 を
+        // 16 画素ごと) の列は、端の画素の列が長さの 7/8 を通り、インクの割合も 3/5 を超えるが、字と字の
+        // 間にインクの無い行があるので、面の帯ではない。途切れない塗りは帯
+        let filled = binary(30, 200, |x, y| {
+            (8..22).contains(&x) && (20..180).contains(&y) && (y - 20) % 16 < 14
+        });
+        let bounds = ink_bounds(&filled, filled.bounds());
+        assert!(!is_filled_surface(&filled, bounds, Direction::Vertical));
+        let panel = binary(30, 200, |x, y| {
+            (8..22).contains(&x)
+                && (20..180).contains(&y)
+                && !((11..19).contains(&x) && (y - 20) % 16 < 8)
+        });
+        let bounds = ink_bounds(&panel, panel.bounds());
+        assert!(is_filled_surface(&panel, bounds, Direction::Vertical));
+    }
+
     #[test]
     fn a_surface_has_room_for_a_line_between_its_edges() {
         // 塗りは、上端と下端の 3 本ずつの地の間に、字の入る中があるときだけ面の帯 (高さ 9 以上)。
@@ -2239,7 +2404,19 @@ mod tests {
                 (5..35).contains(&x) && (2..2 + height).contains(&y)
             });
             let bounds = ink_bounds(&page, page.bounds());
-            assert_eq!(is_filled_surface(&page, bounds), height >= 9, "{height}");
+            assert_eq!(
+                is_filled_surface(&page, bounds, Direction::Horizontal),
+                height >= 9,
+                "{height}"
+            );
+            // 縦書きの列は、太さ (幅) で同じに決める
+            let column = binary(20, 40, |x, y| page.at(y, x) == 0);
+            let bounds = ink_bounds(&column, column.bounds());
+            assert_eq!(
+                is_filled_surface(&column, bounds, Direction::Vertical),
+                height >= 9,
+                "{height}"
+            );
         }
     }
 
