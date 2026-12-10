@@ -155,6 +155,13 @@ pub struct PanelRefinement {
     pub before: Vec<Rect>,
     /// 最終行 [`LayoutInfo::lines`] と同じ順の由来。
     pub origins: Vec<LineOrigin>,
+    /// ルビを記録したときの、最終行 [`LayoutInfo::lines`] と同じ順の本文の矩形とそのルビ。分けない
+    /// ときは `None`。
+    ///
+    /// 面から取り出したラベルのうち、同じ面のラベルの中で親が 1 つに決まったもの (ルビ) は、ルビを
+    /// 記録しないときも行から外し、記録するときは、その矩形を親の行のルビにする。そのまま残した行の
+    /// ルビは、分け直す前の記録 ([`LayoutInfo::ruby`]) のもの。
+    pub ruby: Option<Vec<RubySplit>>,
 }
 
 /// 行の検出の各段の矩形。`lines` は読み順。学習済み検出の `detected` は成分を見つけた順。

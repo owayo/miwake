@@ -17,6 +17,8 @@ pub(super) struct BandPlanes {
     pub(super) light: Plane,
     /// RGB の最大を 255 から引いた値。暗い文字ほど大きい。
     pub(super) dark: Plane,
+    /// 輝度 (ページの二値化と同じ `gray_q8`)。色のついた印も、地との輝度の差で見える。
+    pub(super) luma: Plane,
     /// 明るさを 32 刻みに丸めた段 (0〜8)。彩度のある画素は 255。
     pub(super) level: Vec<u8>,
     /// 段ごとの画素の数。彩度のある画素は数えない。
@@ -39,6 +41,7 @@ impl BandPlanes {
         let mut saturated = Vec::with_capacity(pixels);
         let mut light = Vec::with_capacity(pixels);
         let mut dark = Vec::with_capacity(pixels);
+        let mut luma_plane = Vec::with_capacity(pixels);
         let mut level = Vec::with_capacity(pixels);
         let mut level_counts = [0usize; 9];
         for row in view.rows() {
@@ -51,6 +54,7 @@ impl BandPlanes {
                 saturated.push(if is_saturated { 255 } else { 0 });
                 light.push(lo.saturating_add(white));
                 dark.push(255 - hi.saturating_add(white));
+                luma_plane.push(luma);
                 if is_saturated {
                     level.push(255);
                 } else {
@@ -65,6 +69,7 @@ impl BandPlanes {
             saturated: plane(saturated),
             light: plane(light),
             dark: plane(dark),
+            luma: plane(luma_plane),
             level,
             level_counts,
         })
@@ -106,6 +111,7 @@ mod tests {
         assert_eq!(planes.saturated.data, [0, 0, 0, 0, 0, 0, 255]);
         assert_eq!(planes.light.data, [15, 16, 47, 48, 240, 100, 100]);
         assert_eq!(planes.dark.data, [240, 239, 208, 207, 15, 108, 107]);
+        assert_eq!(planes.luma.data, [15, 16, 47, 48, 240, 127, 128]);
         // 段は (明るさ + 16) / 32 の切り捨て
         assert_eq!(planes.level, [0, 1, 1, 2, 8, 4, 255]);
         assert_eq!(planes.level_counts, [1, 2, 1, 0, 1, 0, 0, 0, 1]);
