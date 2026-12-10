@@ -1,5 +1,6 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
+mod merged;
 mod order;
 pub(crate) mod tail;
 
@@ -247,10 +248,14 @@ fn without_ruby(
 /// `colors` は、検出モデルに渡すのと同じ 8 bit の BGR の画像 ([`bgr_on_white`]。色の無いページは
 /// `None`)。
 ///
-/// 親が決まったルビの枠は行から外し、本文の枠からそのインクのかかる端を切る。縦書きの列の枠は、
+/// 親が決まったルビの枠は行から外し、本文の枠からそのインクのかかる端を切る。検出が本文と同じ枠に
+/// まとめたルビ (枠の中のルビの側の帯。[`ruby::measure`]) も、ルビの字を取り出せて、親がその枠の
+/// 本文だけに決まり、切ってもどこにも返らない画を落とさなければ、本文の枠から切り、ルビの字の
+/// インクの矩形をその行のルビにする ([`merged::cut`])。縦書きの列の枠は、ルビを切った後の枠から、
 /// 行末の小さい字 (どの検出の枠にも入らなかった句読点) まで延ばす ([`tail::find`])。新しく列の枠に
 /// 入る範囲に、ほかの枠 (延ばした後の枠を含む) が重なる列は、延ばさない。検出が枠を出した字は、
-/// その枠の行のままにする。延ばした列の候補には、延ばす前の枠 ([`Candidate::unextended`]) を付ける。
+/// その枠の行のままにする。延ばした列の候補には、延ばす前の枠 (ルビを切った後、延ばす前。
+/// [`Candidate::unextended`]) を付ける。
 fn arrange(
     bounds: &[Rect],
     gray: &Plane,
@@ -261,32 +266,24 @@ fn arrange(
     let dirs = order::directions(bounds);
     // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
     // インクの範囲を取り出して、古典検出と同じ親子判定をする。
-    let ink: Vec<_> = bounds
+    let measured: Vec<_> = bounds
         .iter()
         .zip(&dirs)
-        .map(|(&r, &d)| ruby::own_ink(binary, r, d))
+        .map(|(&r, &d)| ruby::measure(binary, r, d))
         .collect();
+    let ink: Vec<_> = measured.iter().map(|m| m.own).collect();
     let owners = ruby::parents(&ink, |i| dirs[i]);
+    let merged::Cut { mut rects, rubies } =
+        merged::cut(bounds, &dirs, &measured, &owners, gray, colors, binary);
     let mut annotations = vec![Vec::new(); bounds.len()];
     for (i, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
             annotations[parent].push(bounds[i]);
         }
     }
-    // 親が決まったルビのインクは、どの本文の枠にも残さない (上の行のルビの下端や、次の行の
-    // ルビの上端が、広げた枠にかかる)
-    let ruby_ink: Vec<_> = (0..bounds.len())
-        .filter(|&j| owners[j].is_some() && !ink[j].is_empty())
-        .map(|j| (dirs[j], ink[j]))
-        .collect();
-    let mut rects: Vec<_> = (0..bounds.len())
-        .map(|i| {
-            let ruby = ruby_ink
-                .iter()
-                .filter(|(direction, _)| *direction == dirs[i]);
-            without_ruby(bounds[i], ink[i], dirs[i], ruby.map(|&(_, r)| r))
-        })
-        .collect();
+    for (i, piece) in rubies.iter().enumerate() {
+        annotations[i].extend(*piece);
+    }
     // 縦書きの列の行末。形が縦長の枠だけを見る (近くの枠から向きを借りた短い枠は、列の根拠が弱い)。
     // ルビの枠は列ではない
     let tails: Vec<_> = (0..bounds.len())
@@ -369,6 +366,7 @@ fn arrange(
 mod tests {
     use super::*;
     use miwake_core::PixelFormat;
+    use std::ops::Range;
 
     /// 色の無いページの [`super::arrange`]。
     fn arrange(bounds: &[Rect], gray: &Plane, binary: &Plane, include_ruby: bool) -> Lines {
@@ -543,6 +541,581 @@ mod tests {
         let lines = arrange(&[ruby, whole], &page, &page, true);
         assert_eq!(lines.layout.lines, [Rect::new(8, 12, 104, 20)]);
         assert_eq!(lines.candidates[0].ruby, [ruby]);
+    }
+
+    /// 白い面に、インクの矩形 `(行, 列)` を描いたページ。
+    fn inked(width: usize, height: usize, ink: &[(Range<usize>, Range<usize>)]) -> Plane {
+        let mut page = Plane::from_vec(width, height, vec![255; width * height]);
+        for (rows, columns) in ink {
+            for y in rows.clone() {
+                page.data[y * width + columns.start..y * width + columns.end].fill(0);
+            }
+        }
+        page
+    }
+
+    /// 行 `rows` の、列 `columns` に並ぶ本文の字 (幅 14、間 2。最後の字は列の終わりまで) のインクの
+    /// 矩形 `(行, 列)`。
+    fn text(rows: Range<usize>, columns: Range<usize>) -> Vec<(Range<usize>, Range<usize>)> {
+        let end = columns.end;
+        columns
+            .step_by(16)
+            .map(|x| (rows.clone(), x..(x + 14).min(end)))
+            .collect()
+    }
+
+    /// 横書きの枠 `frames` を並べた結果の、行の枠と、行ごとのルビ。`vertical` なら、縦書きに回した
+    /// 配置 ([`turned`]) で並べる。期待する矩形 `expected` も同じ向きにして返す。
+    fn arranged(
+        page: &Plane,
+        frames: &[Rect],
+        expected: &[Rect],
+        vertical: bool,
+        include_ruby: bool,
+    ) -> (Vec<Rect>, Vec<Vec<Rect>>, Vec<Rect>) {
+        arranged_in(page, page, None, frames, expected, vertical, include_ruby)
+    }
+
+    /// [`arranged`] の、グレーの面 `gray` と二値の面 `binary` を別々に渡すもの。`color` があれば、
+    /// 横書きの配置の画素ごとの色 (B, G, R) から作った画像も渡す。
+    fn arranged_in(
+        gray: &Plane,
+        binary: &Plane,
+        color: Option<&dyn Fn(usize, usize) -> [u8; 3]>,
+        frames: &[Rect],
+        expected: &[Rect],
+        vertical: bool,
+        include_ruby: bool,
+    ) -> (Vec<Rect>, Vec<Vec<Rect>>, Vec<Rect>) {
+        let (turned_gray, turned_binary, frames, expected) = if vertical {
+            let (turned_gray, frames) = turned(gray, frames);
+            let turned_binary = turned(binary, &[]).0;
+            (turned_gray, turned_binary, frames, turned(gray, expected).1)
+        } else {
+            (
+                gray.clone(),
+                binary.clone(),
+                frames.to_vec(),
+                expected.to_vec(),
+            )
+        };
+        // 回した画像の画素 (x, y) は、横書きの配置の画素 (y, 高さ - 1 - x)
+        let image = color.map(|color| {
+            let (width, height) = (turned_gray.width as u32, turned_gray.height as u32);
+            Image::from_fn_u8(width, height, Layout::Bgr, |x, y, c| {
+                let (x, y) = (x as usize, y as usize);
+                let (x, y) = if vertical {
+                    (y, gray.height - 1 - x)
+                } else {
+                    (x, y)
+                };
+                color(x, y)[c]
+            })
+            .unwrap()
+        });
+        let lines = super::arrange(
+            &frames,
+            &turned_gray,
+            image.as_ref(),
+            &turned_binary,
+            include_ruby,
+        );
+        let ruby = lines.candidates.iter().map(|c| c.ruby.clone()).collect();
+        (lines.layout.lines, ruby, expected)
+    }
+
+    #[test]
+    fn a_ruby_in_the_frame_of_its_body_is_cut_and_returned_with_the_line() {
+        // 本文 (y 14..30) と、その上のルビ (y 4..12)。検出は、2 つを 1 つの枠にまとめている
+        let page = inked(
+            120,
+            40,
+            &[text(14..30, 10..110), vec![(4..12, 30..70)]].concat(),
+        );
+        let whole = Rect::new(8, 2, 104, 30);
+        // ルビの途中から始まる枠 (ルビの下の 2 行だけを含む)。ルビは、枠の外まで測る
+        let partial = Rect::new(8, 10, 104, 22);
+        let (cut, ruby) = (Rect::new(8, 12, 104, 20), Rect::new(30, 4, 40, 8));
+        for frame in [whole, partial] {
+            for vertical in [false, true] {
+                for flag in [false, true] {
+                    let (lines, found, expected) =
+                        arranged(&page, &[frame], &[cut, ruby], vertical, flag);
+                    // 本文の枠は、ルビのインクの終わりから。ルビを返さないときも、同じ枠
+                    assert_eq!(lines, [expected[0]], "{frame:?} {vertical}");
+                    let ruby = if flag { vec![expected[1]] } else { vec![] };
+                    assert_eq!(found, [ruby], "{frame:?} {vertical}");
+                }
+            }
+        }
+        // ページの端まで続くルビ (y 0..8)
+        let page = inked(
+            120,
+            40,
+            &[text(10..26, 10..110), vec![(0..8, 30..70)]].concat(),
+        );
+        let (frame, cut) = (Rect::new(8, 6, 104, 22), Rect::new(8, 8, 104, 20));
+        for vertical in [false, true] {
+            let ruby = Rect::new(30, 0, 40, 8);
+            let (lines, found, expected) = arranged(&page, &[frame], &[cut, ruby], vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_band_in_the_frame_of_its_body_that_is_not_ruby_stays_in_the_line() {
+        // 本文 (y 12..20、高さ 8) の上に離れた点の帯 (y 7..10、高さ 3)。i の点やウムラウト。独立した
+        // 枠ならルビの大きさ (本文の 1/5 以上) だが、同じ枠の中の帯は、本文の 2/5 に満たないので、
+        // 切らない
+        let dots = inked(
+            120,
+            28,
+            &[(12..20, 10..110), (7..10, 30..34), (7..10, 60..64)],
+        );
+        let frame = Rect::new(8, 4, 104, 20);
+        // 枠の上の端にかかる、上の行の本文 (y 0..12)。枠の外まで測ると、高さ 12 は本文 (16) の 3/5 を
+        // 越える
+        let lines = inked(120, 40, &[(14..30, 10..110), (0..12, 10..110)]);
+        let below = Rect::new(8, 10, 104, 22);
+        for (page, frame) in [(&dots, frame), (&lines, below)] {
+            for vertical in [false, true] {
+                let (lines, found, expected) = arranged(page, &[frame], &[frame], vertical, true);
+                assert_eq!(lines, expected, "{frame:?} {vertical}");
+                assert_eq!(found, [vec![]], "{frame:?} {vertical}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ruby_with_a_frame_of_its_own_is_not_returned_again_from_the_band() {
+        // 本文 (y 14..30) と、その上のルビ (y 4..12)。本文の枠はルビも囲み、ルビにも枠がある
+        let page = inked(
+            120,
+            40,
+            &[text(14..30, 10..110), vec![(4..12, 30..70)]].concat(),
+        );
+        let (body, ruby) = (Rect::new(8, 2, 104, 30), Rect::new(28, 2, 44, 12));
+        let cut = Rect::new(8, 12, 104, 20);
+        for vertical in [false, true] {
+            let frames = [ruby, body];
+            let (lines, found, expected) = arranged(&page, &frames, &[cut, ruby], vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+        // 2 つの本文の枠が同じルビを囲み、ルビの枠は親が決まらずに行として残る。帯からも、どちらの
+        // 本文にも付けない
+        let part = Rect::new(20, 2, 92, 30);
+        let lines = arrange(&[ruby, body, part], &page, &page, true);
+        let mut found = lines.layout.lines.clone();
+        found.sort_by_key(|r| (r.y, r.x));
+        assert_eq!(found, [body, part, ruby]);
+        assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        // ルビの枠が無くても同じ。2 つの枠の帯が同じルビを取り合うので、親が 1 つに決まらない。
+        // どちらの枠も切らない
+        for vertical in [false, true] {
+            let frames = [body, part];
+            let (mut lines, found, mut expected) =
+                arranged(&page, &frames, &frames, vertical, true);
+            lines.sort_by_key(|r| (r.y, r.x));
+            expected.sort_by_key(|r| (r.y, r.x));
+            assert_eq!(lines, expected, "{vertical}");
+            assert_eq!(found, [vec![], vec![]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_band_of_another_frame_does_not_cut_marks_that_are_not_ruby() {
+        // 左の枠の本文 (x 10..58) とルビ (x 30..60)。右の枠 (x 59 から、y 6 から) の本文
+        // (x 62..120) の上に、離れた画 (アクセント。x 100..104、y 7..11) がある。左のルビの右の端の
+        // 1 列が、右の枠の上の端にかかる
+        let ink = [
+            text(14..30, 10..58),
+            vec![(4..12, 30..60)],
+            text(14..30, 62..120),
+        ]
+        .concat();
+        let accent = (7..11, 100..104);
+        let (left, right) = (Rect::new(8, 2, 53, 30), Rect::new(59, 6, 63, 26));
+        let ruby = Rect::new(30, 4, 30, 8);
+        // 右の枠の上の端を、左のルビのインクの終わり (y 12) まで切ると、アクセントも切れる。右の
+        // 枠は切らない
+        let mut marked = ink.clone();
+        marked.push(accent);
+        let page = inked(130, 40, &marked);
+        for vertical in [false, true] {
+            let expected = [Rect::new(8, 12, 53, 20), right, ruby];
+            let (lines, found, expected) =
+                arranged(&page, &[left, right], &expected, vertical, true);
+            assert_eq!(lines, expected[..2], "{vertical}");
+            assert_eq!(found, [vec![expected[2]], vec![]], "{vertical}");
+        }
+        // アクセントが無ければ、右の枠からも、左のルビのかかる端を切る
+        let page = inked(130, 40, &ink);
+        for vertical in [false, true] {
+            let expected = [Rect::new(8, 12, 53, 20), Rect::new(59, 12, 63, 20), ruby];
+            let (lines, found, expected) =
+                arranged(&page, &[left, right], &expected, vertical, true);
+            assert_eq!(lines, expected[..2], "{vertical}");
+            assert_eq!(found, [vec![expected[2]], vec![]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_band_that_reaches_into_a_ruby_frame_is_not_returned_again() {
+        // ルビ (x 30..70) の上の画 (y 6..10) と下の画 (y 11..19)、本文 (y 20..40)。ルビの枠 (y 4..15) は
+        // 下の画の途中で終わるので、その行自身のインクは上の画だけで、それが本文に付く。本文の枠
+        // (y 12..42) の帯 (下の画) は、ルビの枠が返す矩形と同じインクを持つので、帯からは返さない
+        let page = inked(
+            120,
+            50,
+            &[
+                text(20..40, 10..110),
+                vec![(6..10, 30..70), (11..19, 30..70)],
+            ]
+            .concat(),
+        );
+        let (ruby, body) = (Rect::new(28, 4, 44, 11), Rect::new(8, 12, 104, 30));
+        for vertical in [false, true] {
+            let (lines, found, expected) =
+                arranged(&page, &[ruby, body], &[body, ruby], vertical, true);
+            // ルビの枠のインクは本文の枠にかからないので、本文の枠はそのまま
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn the_ruby_of_a_band_leaves_out_the_marks_over_the_next_line() {
+        // 左の枠 (x 8..74) の本文 (x 10..58) とルビ (x 30..60)。左の枠は、右の行の本文 (x 62..120) の
+        // 左の端と、その上のアクセント (x 69..73、y 7..11) も含む。アクセントは右の行の本文の上に
+        // あるので、左の帯のルビに入れない。右の枠 (x 59 から) は、左のルビで切るとアクセントが
+        // 切れるので、切らない
+        let ink = [
+            text(14..30, 10..58),
+            vec![(4..12, 30..60)],
+            text(14..30, 62..120),
+            vec![(7..11, 69..73)],
+        ]
+        .concat();
+        let page = inked(130, 40, &ink);
+        let (left, right) = (Rect::new(8, 2, 66, 30), Rect::new(59, 6, 63, 26));
+        let expected = [Rect::new(8, 12, 66, 20), right, Rect::new(30, 4, 30, 8)];
+        for vertical in [false, true] {
+            let (lines, found, expected) =
+                arranged(&page, &[left, right], &expected, vertical, true);
+            assert_eq!(lines, expected[..2], "{vertical}");
+            assert_eq!(found, [vec![expected[2]], vec![]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_band_is_not_taken_when_its_cut_would_drop_a_mark_beyond_it() {
+        // 本文 (y 14..30) の上のルビの帯 (y 5..12) と、その上に離れた画 (y 2..4)。帯で枠を切ると、
+        // 離れた画は、本文の枠にも、返すルビにも入らない。帯を採らず、枠を切らない
+        let ink = [text(14..30, 10..110), vec![(5..12, 30..70)]].concat();
+        let mut marked = ink.clone();
+        marked.push((2..4, 80..86));
+        let frame = Rect::new(8, 0, 104, 32);
+        for vertical in [false, true] {
+            let page = inked(120, 40, &marked);
+            let (lines, found, expected) = arranged(&page, &[frame], &[frame], vertical, true);
+            assert_eq!(lines, expected, "{vertical}");
+            assert_eq!(found, [vec![]], "{vertical}");
+            // 離れた画が無ければ、帯の終わりで切る
+            let page = inked(120, 40, &ink);
+            let expected = [Rect::new(8, 12, 104, 20), Rect::new(30, 5, 40, 7)];
+            let (lines, found, expected) = arranged(&page, &[frame], &expected, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_band_of_another_frame_does_not_cut_faint_or_colored_marks() {
+        // a_band_of_another_frame_does_not_cut_marks_that_are_not_ruby と同じ配置。右の行の本文の上の
+        // アクセント (x 100..104、y 7..11) は、ページの二値の画像では地になる薄い灰色 (160) か、
+        // グレーでは地と同じ明るさになる色 (灰色の地の緑)
+        let ink = [
+            text(14..30, 10..58),
+            vec![(4..12, 30..60)],
+            text(14..30, 62..120),
+        ]
+        .concat();
+        let binary = inked(130, 40, &ink);
+        let accent = |x: usize, y: usize| (100..104).contains(&x) && (7..11).contains(&y);
+        let (left, right) = (Rect::new(8, 2, 53, 30), Rect::new(59, 6, 63, 26));
+        let expected = [Rect::new(8, 12, 53, 20), right, Rect::new(30, 4, 30, 8)];
+        let check = |gray: &Plane, color: Option<&dyn Fn(usize, usize) -> [u8; 3]>| {
+            for vertical in [false, true] {
+                let (lines, found, expected) = arranged_in(
+                    gray,
+                    &binary,
+                    color,
+                    &[left, right],
+                    &expected,
+                    vertical,
+                    true,
+                );
+                assert_eq!(lines, expected[..2], "{vertical}");
+                assert_eq!(found, [vec![expected[2]], vec![]], "{vertical}");
+            }
+        };
+        // 白い地の薄い灰色
+        let mut faint = binary.clone();
+        for (at, v) in faint.data.iter_mut().enumerate() {
+            if accent(at % 130, at / 130) {
+                *v = 160;
+            }
+        }
+        check(&faint, None);
+        // 灰色の地 (149) の緑 (B 0・G 255・R 0)。グレーでは地と同じ 149
+        let paint = |x: usize, y: usize| {
+            if accent(x, y) {
+                [0, 255, 0]
+            } else if binary.at(x, y) == 0 {
+                [15; 3]
+            } else {
+                [149; 3]
+            }
+        };
+        let gray = binary.map(|v| if v == 0 { 15 } else { 149 });
+        check(&gray, Some(&paint));
+    }
+
+    #[test]
+    fn a_column_is_extended_from_the_frame_cut_by_its_merged_ruby() {
+        // 縦書きの列 (x 11..29。升目 20 の 4 字、y 12..89) と、その右に同じ枠にまとまったルビ
+        // (x 31..39、y 30..60)。次の升目の左下に、どの枠にも入らない句読点 (x 12..16、y 103..107)
+        let mut ink: Vec<_> = (0..4)
+            .map(|cell| (12 + 20 * cell..29 + 20 * cell, 11..29))
+            .collect();
+        ink.push((30..60, 31..39));
+        let mut marked = ink.clone();
+        marked.push((103..107, 12..16));
+        let frame = Rect::new(7, 8, 33, 85);
+        let (cut, ruby) = (Rect::new(7, 8, 24, 85), Rect::new(31, 30, 8, 30));
+        // 列の枠は、ルビの帯で x 31 まで切ってから、句読点の下まで延ばす。延ばす前の枠 (読みの
+        // 確かめに使う) も、ルビを切った後の枠
+        let page = inked(40, 120, &marked);
+        let lines = arrange(&[frame], &page, &page, true);
+        let line = &lines.candidates[0];
+        assert_eq!(line.rect, Rect::new(7, 8, 24, 103));
+        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.cut));
+        assert_eq!(shorter, Some((cut, false)));
+        assert_eq!(line.ruby, [ruby]);
+        // 句読点が無ければ延ばさない。そのときの枠は、延ばす前の枠と同じ (延ばす前の行の入力は、
+        // 延ばさないときの行の入力と同じ)
+        let page = inked(40, 120, &ink);
+        let lines = arrange(&[frame], &page, &page, true);
+        let line = &lines.candidates[0];
+        assert_eq!((line.rect, &line.unextended), (cut, &None));
+        assert_eq!(line.ruby, [ruby]);
+    }
+
+    #[test]
+    fn a_frame_whose_colors_cannot_be_told_is_not_cut_by_a_band() {
+        // 本文 (y 14..30) と、黒いルビの帯 (y 4..12)。本文が 3 色 (赤・緑・青) に分かれる (色を変えた
+        // 字が混じる) と、本文のインクの色が決まらず、色で地でない画素を確かめられない。帯を採らず、
+        // 枠を切らない
+        let page = inked(
+            120,
+            40,
+            &[text(14..30, 10..110), vec![(4..12, 30..70)]].concat(),
+        );
+        let frame = Rect::new(8, 2, 104, 30);
+        let check = |paint: &dyn Fn(usize, usize) -> [u8; 3], expected: &[Rect], ruby: bool| {
+            let gray = Plane::from_vec(
+                120,
+                40,
+                (0..40 * 120)
+                    .map(|at| {
+                        let [b, g, r] = paint(at % 120, at / 120);
+                        crate::gray::gray_q8(r, g, b)
+                    })
+                    .collect(),
+            );
+            let binary = gray.map(|v| if v < 128 { 0 } else { 255 });
+            assert_eq!(binary, page);
+            for vertical in [false, true] {
+                let (lines, found, expected) = arranged_in(
+                    &gray,
+                    &binary,
+                    Some(paint),
+                    &[frame],
+                    expected,
+                    vertical,
+                    true,
+                );
+                assert_eq!(lines, [expected[0]], "{vertical}");
+                let returned = if ruby { vec![expected[1]] } else { vec![] };
+                assert_eq!(found, [returned], "{vertical}");
+            }
+        };
+        let colored = |x: usize, y: usize| match (page.at(x, y), y, x) {
+            (255, _, _) => [255; 3],
+            (_, 0..14, _) => [0; 3],
+            (_, _, 0..43) => [0, 0, 200],
+            (_, _, 43..76) => [0, 120, 0],
+            _ => [200, 0, 0],
+        };
+        check(&colored, &[frame], false);
+        // 本文が 1 色なら、色のあるページでも帯を採る
+        let plain = |x: usize, y: usize| if page.at(x, y) == 0 { [0; 3] } else { [255; 3] };
+        let cut = [Rect::new(8, 12, 104, 20), Rect::new(30, 4, 40, 8)];
+        check(&plain, &cut, true);
+    }
+
+    #[test]
+    fn the_upper_part_of_the_glyphs_is_not_taken_as_ruby() {
+        // 横書きの「苗」1 字。上の艹 (x 20..34、y 10..15) と、1 画素あけて下の田 (x 21..33、y 16..26)。
+        // 艹は、太さ (5) が田 (10) の 1/2 で、長さ (14) が太さの 2 倍以上あるが、行のどの字にも同じ
+        // 高さのすき間がある (帯の無い所に、ルビの無い本文の字が無い) ので、ルビにしない。縦書きに回すと、
+        // 右の刂が分かれた字 (「判」)
+        let single = inked(60, 40, &[(10..15, 20..34), (16..26, 21..33)]);
+        // 2 字 (「花苗」、縦書きは「判別」)。上の部分どうしの間は、帯の太さより狭い
+        let pair = inked(
+            70,
+            40,
+            &[
+                (10..15, 10..26),
+                (16..26, 11..25),
+                (10..15, 30..46),
+                (16..26, 31..45),
+            ],
+        );
+        let frames = [Rect::new(14, 4, 26, 28), Rect::new(6, 4, 44, 28)];
+        for (page, frame) in [(&single, frames[0]), (&pair, frames[1])] {
+            for vertical in [false, true] {
+                // ルビを返さないときも、行の枠を切らない
+                for flag in [false, true] {
+                    let (lines, found, expected) =
+                        arranged(page, &[frame], &[frame], vertical, flag);
+                    assert_eq!(lines, expected, "{frame:?} {vertical} {flag}");
+                    assert_eq!(found, [vec![]], "{frame:?} {vertical} {flag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_with_a_mark_beside_its_ruby_is_not_taken() {
+        // 本文 (y 14..30) の上のルビ (x 20..60、y 4..12) と、同じ帯の離れた短くて細い画 (アクセント。
+        // x 90..94、y 8..11)。アクセントはルビの字にしないので、返すルビに入らず、帯で切ると本文から
+        // 落ちる。帯を採らず、枠を切らない
+        let frame = Rect::new(8, 2, 104, 30);
+        let page = inked(
+            120,
+            40,
+            &[
+                text(14..30, 10..110),
+                vec![(4..12, 20..60), (8..11, 90..94)],
+            ]
+            .concat(),
+        );
+        for vertical in [false, true] {
+            let (lines, found, expected) = arranged(&page, &[frame], &[frame], vertical, true);
+            assert_eq!(lines, expected, "{vertical}");
+            assert_eq!(found, [vec![]], "{vertical}");
+        }
+        // 1 字だけのルビ (x 80..88。太さは、ほかのルビと同じ 8) は、ルビの字。長い連なりと一緒に返す
+        let page = inked(
+            120,
+            40,
+            &[
+                text(14..30, 10..110),
+                vec![(4..12, 20..60), (4..12, 80..88)],
+            ]
+            .concat(),
+        );
+        let expected = [Rect::new(8, 12, 104, 20), Rect::new(20, 4, 68, 8)];
+        for vertical in [false, true] {
+            let (lines, found, expected) = arranged(&page, &[frame], &expected, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+        // 画の細い 1 字のルビ (x 80..88、二値のインクの太さ 2。細い書体の字の、薄い画が地になる) も、
+        // 長さが帯の太さ (8) あれば、ルビの字
+        let page = inked(
+            120,
+            40,
+            &[
+                text(14..30, 10..110),
+                vec![(4..12, 20..60), (8..10, 80..88)],
+            ]
+            .concat(),
+        );
+        for vertical in [false, true] {
+            let (lines, found, expected) = arranged(&page, &[frame], &expected, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+    }
+
+    #[test]
+    fn a_faint_stroke_joined_to_the_ruby_is_part_of_the_ruby() {
+        // 本文 (y 14..30) の上のルビの帯 (y 4..12)。ルビの字の上に、ページの二値の画像では地になる薄い
+        // 画 (グレー 160、x 30..33) がある
+        let ink = [text(14..30, 10..110), vec![(4..12, 30..70)]].concat();
+        let binary = inked(120, 40, &ink);
+        let shaded = |binary: &Plane, rows: Range<usize>| {
+            let mut gray = binary.clone();
+            for y in rows {
+                gray.data[y * binary.width + 30..y * binary.width + 33].fill(160);
+            }
+            gray
+        };
+        let frame = Rect::new(8, 0, 104, 32);
+        // 返すルビは、薄い画 (y 1..4) まで広げた矩形
+        let cut = [Rect::new(8, 12, 104, 20), Rect::new(30, 1, 40, 11)];
+        for vertical in [false, true] {
+            // ルビのインクにつながる薄い画 (y 1..4。字の細い画や、縁のにじみ) は、ルビの字の一部。
+            // 返すルビの矩形に入れて、帯を採る (どちらにも入らずに消えることは無い)
+            let gray = shaded(&binary, 1..4);
+            let (lines, found, expected) =
+                arranged_in(&gray, &binary, None, &[frame], &cut, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+            // ルビのインクから離れた薄い画 (y 0..2) は、別の画。帯を採らず、枠を切らない
+            let gray = shaded(&binary, 0..2);
+            let (lines, found, expected) =
+                arranged_in(&gray, &binary, None, &[frame], &[frame], vertical, true);
+            assert_eq!(lines, expected, "{vertical}");
+            assert_eq!(found, [vec![]], "{vertical}");
+            // 本文の側へつながる薄い画 (y 12。ルビの縁のにじみ) も、返すルビに入れる。枠を切る位置は、
+            // 二値のルビの端 (y 12) のまま (本文の枠を詰めない)
+            let gray = shaded(&binary, 12..13);
+            let near = [Rect::new(8, 12, 104, 20), Rect::new(30, 4, 40, 9)];
+            let (lines, found, expected) =
+                arranged_in(&gray, &binary, None, &[frame], &near, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+        }
+        // ルビ (y 14..22、太さ 8) のインクにつながる薄い画を広げるのは、太さの半分 (4 行) まで。y 10..14
+        // の 4 行は、返すルビに入れる。それを越えて続く薄い画 (y 9..14 の 5 行、y 2..14) は、ルビの矩形を
+        // 広げない。切ると落ちるので、帯を採らず、枠を切らない。枠 (y 0..64) の中心は本文 (y 24..40) に
+        // あり、ルビは帯になる
+        let tall = inked(
+            120,
+            64,
+            &[text(24..40, 10..110), vec![(14..22, 30..70)]].concat(),
+        );
+        let frame = Rect::new(8, 0, 104, 64);
+        let cut = [Rect::new(8, 22, 104, 42), Rect::new(30, 10, 40, 12)];
+        for vertical in [false, true] {
+            let gray = shaded(&tall, 10..14);
+            let (lines, found, expected) =
+                arranged_in(&gray, &tall, None, &[frame], &cut, vertical, true);
+            assert_eq!(lines, [expected[0]], "{vertical}");
+            assert_eq!(found, [vec![expected[1]]], "{vertical}");
+            for rows in [9..14, 2..14] {
+                let gray = shaded(&tall, rows.clone());
+                let (lines, found, expected) =
+                    arranged_in(&gray, &tall, None, &[frame], &[frame], vertical, true);
+                assert_eq!(lines, expected, "{rows:?} {vertical}");
+                assert_eq!(found, [vec![]], "{rows:?} {vertical}");
+            }
+        }
     }
 
     #[test]

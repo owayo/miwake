@@ -111,6 +111,12 @@ impl Local {
     fn local(&self, r: Rect) -> Rect {
         Rect::new(r.x - self.window.x, r.y - self.window.y, r.width, r.height)
     }
+
+    /// ページの座標の画素 `(x, y)` (窓の中) が、地でない画素 ([`Local::marked`]) か。
+    pub(super) fn marked_at(&self, x: usize, y: usize) -> bool {
+        let (left, top) = (self.window.x as usize, self.window.y as usize);
+        self.marked.at(x - left, y - top) == 0
+    }
 }
 
 /// 矩形 `area` の縁の画素の、値 `value(x, y)` ごとの数。
@@ -123,7 +129,7 @@ fn ring(area: Rect, value: impl Fn(usize, usize) -> u8) -> [usize; 256] {
 }
 
 /// 矩形 `area` の縁の画素 (1 つずつ)。
-fn border(area: Rect) -> impl Iterator<Item = (usize, usize)> {
+pub(super) fn border(area: Rect) -> impl Iterator<Item = (usize, usize)> {
     let (xs, ys) = (
         area.x as usize..area.right() as usize,
         area.y as usize..area.bottom() as usize,
@@ -169,7 +175,7 @@ fn percentile(
 ///
 /// 扱うのは、単色の字の列だけ。色を変えた字が混じる列では、少ないほうの色の字の画素が、色の
 /// 見積もりを動かす (その列でだけ通る色ができる) ので、色が決まらないものとして、列を延ばさない。
-struct Tint<'a> {
+pub(super) struct Tint<'a> {
     /// 検出モデルに渡すのと同じ、8 bit の BGR の画像。
     image: &'a Image,
     /// 地の色 (地の画素の、チャネルごとの中央値)。
@@ -193,7 +199,7 @@ impl<'a> Tint<'a> {
     ///   線分は、その色へ引き直す。
     /// - 引き直した線分から、下限以上に離れたインクの画素が、1/20 を越える列は、単色の字の列では
     ///   ない (色を変えた字、濃淡が線分から外れて散らばる字)。色が決まらない。
-    fn new(
+    pub(super) fn new(
         image: &'a Image,
         paper: &[(usize, usize)],
         inked: &[(usize, usize)],
@@ -276,7 +282,7 @@ impl<'a> Tint<'a> {
     }
 
     /// 画素 `(x, y)` の色が、地の色でも、本文のインクの色でも、その間の色でもないか。
-    fn differs(&self, x: usize, y: usize) -> bool {
+    pub(super) fn differs(&self, x: usize, y: usize) -> bool {
         self.away(self.color(x, y)) >= self.limit
     }
 }
