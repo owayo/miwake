@@ -43,6 +43,10 @@ const SURFACE_INK: (usize, usize) = (3, 5);
 const SURFACE_ROW_FILL: (usize, usize) = (4, 5);
 /// 面の帯の、上端の側と下端の側のそれぞれに続く、面の地の走査線の数の下限。
 const SURFACE_EDGE_ROWS: usize = 3;
+/// 1 字の離れた画をまとめないページの、面の帯の高さが、ほかの行の高さに対して持つ比の下限
+/// (分子, 分母)。見出しの下の面は、見出しの 2 倍ほどの高さから。大きい字の、太さの揃った横の画
+/// (「二」) どうしの差 (1 画素ほど) は、ここに届かない。
+const PANEL_OVER_LINES: (u64, u64) = (3, 2);
 
 /// 認識する行の候補。
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +166,11 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
         }
     }
 
-    let after_merge = if vertical {
+    // 明暗が逆の面の帯は 1 字の画ではないので、帯が主になるページ ([`has_panel_band`]) の行はまとめない
+    let kept: Vec<usize> = (0..detected_rects.len())
+        .filter(|&i| owners[i].is_none())
+        .collect();
+    let after_merge = if vertical || has_panel_band(&bounds, &surfaces, &kept) {
         after_ruby.clone()
     } else {
         merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary)
@@ -217,6 +225,30 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
             lines,
         },
         candidates,
+    })
+}
+
+/// 行 (`bounds` の添字 `lines`) のうちに、明暗が逆の面の帯 (`surfaces[i]` が真) で、横長 (幅が高さより
+/// 大きい) で、ほかのどの行よりも [`PANEL_OVER_LINES`] 倍以上高く、上に別の行があるものがあるか。
+///
+/// 見出しと、そのすぐ下の面の帯だけのページは、1 字の枠の形をしていても、1 字の離れた画ではない
+/// ([`merge_strokes_of_one_glyph`] でまとめない)。大きい字の太い画も、面の帯と同じ塗りの形になる
+/// ことがあるが、縦の画 (「!」) は横長ではなく、横の画 (「二」「三」) は同じ太さの画と並ぶので、
+/// ほかの行より際立って高い横長の帯にはならない。字の上の部分が塗りの帯に見える太い字 (角張った
+/// 「旦」の「日」) は、帯の上に行が無い。
+fn has_panel_band(bounds: &[Rect], surfaces: &[bool], lines: &[usize]) -> bool {
+    let (numerator, denominator) = PANEL_OVER_LINES;
+    let taller = |band: Rect, line: Rect| {
+        u64::from(band.height) * denominator >= u64::from(line.height) * numerator
+    };
+    lines.iter().any(|&i| {
+        let band = bounds[i];
+        surfaces[i]
+            && band.width > band.height
+            && lines.iter().all(|&j| j == i || taller(band, bounds[j]))
+            && lines
+                .iter()
+                .any(|&j| j != i && bounds[j].bottom() <= u64::from(band.y))
     })
 }
 
@@ -2227,6 +2259,75 @@ mod tests {
             [(0, 8, 400, 14), (0, 28, 400, 32)]
         );
         assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+    }
+
+    /// 幅 128 の小さいページの、見出し (y 8..24。16 px の字 3 つ) と、そのすぐ下 (8 画素あけた y 32
+    /// から) の高さ `height` の面の帯 (x 8..120。中に 16 px の字 4 つのインクの抜け) のインクか。
+    fn heading_and_panel(x: usize, y: usize, height: usize) -> bool {
+        let panel = (8..120).contains(&x)
+            && (32..32 + height).contains(&y)
+            && !glyphs((x, y), (16, 32 + (height - 16) / 2), 4, (16, 2));
+        glyphs((x, y), (8, 8), 3, (16, 2)) || panel
+    }
+
+    #[test]
+    fn a_heading_and_a_panel_band_on_a_small_page_are_not_strokes_of_one_glyph() {
+        // ページは 1 字の枠の形 (縦横の比が 2 以下) で、行は見出しと帯の 2 つ。帯は 1 字の画ではない
+        // ので、まとめない。まとめた矩形 (見出しの上端から帯の下端まで) が 64 に届かない (帯 32 で
+        // 56。1 行として読まれ、見出しと面の中の字が混ざる) ときも、届く (帯 48・64。面の中のラベルに
+        // 置き換わり、見出しが消える) ときも
+        for height in [32, 48, 64] {
+            let page = binary(128, 32 + height + 8, |x, y| heading_and_panel(x, y, height));
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert!(!lines.layout.merged_strokes, "{height}, {ruby}");
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(
+                    spans(&rects),
+                    [(4, 8, 60, 16), (0, 32, 128, height as u32)],
+                    "{height}, {ruby}"
+                );
+            }
+        }
+        // 帯を面の中のラベルに分け直しても、見出しは行に残る
+        let engine = crate::testutil::tiny_engine();
+        let image = Image::from_fn_u8(128, 104, miwake_core::Layout::Gray, |x, y, _| {
+            if heading_and_panel(x as usize, y as usize, 64) {
+                30
+            } else {
+                235
+            }
+        })
+        .unwrap();
+        let prep = engine.prepare(&image, &crate::Options::default()).unwrap();
+        assert!(!prep.layout.merged_strokes);
+        assert_eq!(prep.layout.lines[0], Rect::new(4, 8, 60, 16));
+    }
+
+    #[test]
+    fn filled_strokes_of_one_glyph_are_still_merged() {
+        // 大きい字の太い画も、面の帯と同じ塗りの形になる。「!」の縦の画は横長ではなく、「二」の横の
+        // 画は、ほぼ同じ太さ (1 画素の差) の画と並ぶので、1 字の離れた画としてまとめる
+        let exclamation = binary(64, 56, |x, y| {
+            (28..36).contains(&x) && ((6..34).contains(&y) || (40..48).contains(&y))
+        });
+        let two = binary(80, 64, |x, y| {
+            (10..70).contains(&x) && ((14..24).contains(&y) || (40..51).contains(&y))
+        });
+        // 角張った太い「旦」。上の「日」(36 × 28、画の太さ 5) は、塗りの割合が 6 割を超え、上端と下端が
+        // 埋まるので、面の帯と同じ形になる。帯の上に行が無いので、下の「一」とまとめる
+        let dawn = binary(64, 64, |x, y| {
+            let sun = (14..50).contains(&x)
+                && (12..40).contains(&y)
+                && (!(19..45).contains(&x) || !((17..24).contains(&y) || (29..35).contains(&y)));
+            sun || ((10..54).contains(&x) && (44..48).contains(&y))
+        });
+        for page in [exclamation, two, dawn] {
+            let lines = detect_lines(&page, Ink::Strokes, false).unwrap();
+            assert_eq!(lines.layout.after_ruby.len(), 2);
+            assert!(lines.layout.merged_strokes);
+            assert_eq!(lines.candidates.len(), 1);
+        }
     }
 
     #[test]
