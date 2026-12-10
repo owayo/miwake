@@ -840,7 +840,9 @@ fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> 
 /// 1 字の、離れた画 (う、こ、き) の行を 1 つにまとめる。
 ///
 /// 行が 2〜4 個で、文字の行が複数あるページではなく、ページが 1 字の枠 (縦横比が 1/2〜2) で、
-/// 行をまとめた高さがページの高さの 4 割以上なら、すべての行の外接矩形を 1 行にする。
+/// 行をまとめた高さがページの高さの 4 割以上なら、すべての行の外接矩形を 1 行にする。ただし、
+/// 上下に独立した字が積まれていれば ([`has_stacked_glyph_rows`]。短い語を 2 行積んだボタンなど)、
+/// 行のまま残す。
 fn merge_strokes_of_one_glyph(
     rects: Vec<Rect>,
     width: u32,
@@ -856,11 +858,135 @@ fn merge_strokes_of_one_glyph(
     let Some(bounds) = rects.iter().copied().reduce(union) else {
         return rects;
     };
-    if bounds.height as f32 / height as f32 >= GLYPH_INK_COVERAGE {
+    if bounds.height as f32 / height as f32 >= GLYPH_INK_COVERAGE
+        && !has_stacked_glyph_rows(binary, &rects)
+    {
         vec![bounds]
     } else {
         rects
     }
+}
+
+/// 行の帯の、実際のインク。
+#[derive(Clone, Copy, Debug)]
+struct BandInk {
+    /// インクの外接矩形。
+    bounds: Rect,
+    /// インクの画素の数。
+    pixels: usize,
+    /// 帯の高さと同じくらいの幅と高さを持つ塊 (字) の数。
+    glyphs: usize,
+}
+
+/// 幅 `width`・高さ `height` の外接矩形に `pixels` 画素のインクがある形が、画でできているか
+/// (インクが外接矩形の 3/4 以下)。インクの詰まった形は、字ではなく点 (∴ や ： の点)。
+fn is_stroked(pixels: usize, width: usize, height: usize) -> bool {
+    4 * pixels <= 3 * width * height
+}
+
+/// 行 `rect` の帯の、実際のインクと字の数 (射影の行はページの幅いっぱいなので、行の中のインクを
+/// 測る)。インクが無ければ `None`。
+///
+/// インクを、インクの無い列で塊に分け、幅が帯の高さの 0.45〜1.2 倍で、高さが帯の高さの 3/4 以上の、
+/// 画でできた ([`is_stroked`]) 塊を字と数える。幅の下限は Latin の細い字 (F) と、偏と旁が離れた
+/// 字の偏を、上限は 1 字の幅を見込む。字が触れて 1 つになった塊 (小さい字の語) は、細い画 1 本
+/// (帯の高さの 1/12、1 画素以上) 以下のインクの列で分け直し、分けた塊のうち 2 つ以上が字で、字が
+/// 塊の幅の 85% 以上を占めれば、その字を数える。
+fn band_ink(binary: &Plane, rect: Rect) -> Option<BandInk> {
+    let bounds = ink_bounds(binary, rect);
+    if bounds.is_empty() {
+        return None;
+    }
+    let height = bounds.height as usize;
+    let ys = bounds.y as usize..bounds.bottom() as usize;
+    let left = bounds.x as usize;
+    // インクの外接矩形の左端から数えた列ごとの、インクの画素の数
+    let counts: Vec<usize> = (left..bounds.right() as usize)
+        .map(|x| ys.clone().filter(|&y| binary.at(x, y) == 0).count())
+        .collect();
+    let is_glyph = |cols: &Range<usize>| {
+        let width = cols.len();
+        let ink_in = |y: usize| cols.clone().any(|i| binary.at(left + i, y) == 0);
+        let tall = extent(ys.clone(), ink_in).map_or(0, |r| r.len());
+        20 * width >= 9 * height
+            && 5 * width <= 6 * height
+            && 4 * tall >= 3 * height
+            && is_stroked(counts[cols.clone()].iter().sum(), width, tall)
+    };
+    let thin = (height / 12).max(1);
+    let mut glyphs = 0;
+    for block in runs(0..counts.len(), 0, |i| counts[i] > 0) {
+        if is_glyph(&block) {
+            glyphs += 1;
+        } else if 5 * block.len() > 6 * height {
+            let pieces: Vec<_> = runs(block.clone(), 0, |i| counts[i] > thin)
+                .filter(|piece| is_glyph(piece))
+                .collect();
+            let covered: usize = pieces.iter().map(|piece| piece.len()).sum();
+            if pieces.len() >= 2 && 20 * covered >= 17 * block.len() {
+                glyphs += pieces.len();
+            }
+        }
+    }
+    Some(BandInk {
+        bounds,
+        pixels: counts.iter().sum(),
+        glyphs,
+    })
+}
+
+/// 行の帯に、上下に独立した字が積まれているか (1 字の離れた画ではない)。
+///
+/// 上下に隣り合う 2 つの帯 (間の行にインクが無く、空きが高い方の帯の高さの 1/6 以上) が次の
+/// どちらかなら、字の行が積まれている。
+///
+/// - 高さの比が 3/4 以上で、一方の帯に字 ([`band_ink`]) が 2 つ以上、もう一方に 1 つ以上ある
+///   (短い語の 2 行)。
+/// - 帯が 2 つだけで、どちらの帯のインクも、幅が高さの 2/3〜3/2 (ほぼ正方形。横長の画ではない) の
+///   画でできた形 ([`is_stroked`]) で、高さの比が 2/3 以上、2 つの帯をまとめた外接矩形の高さが
+///   幅の 2 倍以上ある (1 字ずつの 2 行)。
+///
+/// 横画を積んだ字 (二、三、こ) の帯は字にならず、小さな画と大きな画 (う、ふ) は高さが合わない。
+/// 1 字の部分の間の空きは、ふつう行の間より狭く、間に細い画が残ることもある。ほぼ正方形の部分を
+/// 積んだ字 (昌) は、まとめた外接矩形が 1 字の形になる。同じ画素の並びで両方に読める形 (二と、
+/// 一 / 一) は、1 字にまとめる。
+fn has_stacked_glyph_rows(binary: &Plane, rects: &[Rect]) -> bool {
+    let mut bands: Vec<BandInk> = rects
+        .iter()
+        .filter_map(|&rect| band_ink(binary, rect))
+        .collect();
+    bands.sort_by_key(|band| band.bounds.y);
+    let two_bands = bands.len() == 2;
+    bands.windows(2).any(|pair| {
+        let (upper, lower) = (pair[0].bounds, pair[1].bounds);
+        let between = upper.bottom() as usize..lower.y as usize;
+        let taller = upper.height.max(lower.height);
+        let shorter = upper.height.min(lower.height);
+        if between.is_empty()
+            || 6 * between.len() < taller as usize
+            || between.clone().any(|y| binary.row(y).contains(&0))
+        {
+            return false;
+        }
+        let (most, least) = (
+            pair[0].glyphs.max(pair[1].glyphs),
+            pair[0].glyphs.min(pair[1].glyphs),
+        );
+        let words = 4 * shorter >= 3 * taller && most >= 2 && least >= 1;
+        let glyph = |band: &BandInk| {
+            let r = band.bounds;
+            3 * r.width >= 2 * r.height
+                && 2 * r.width <= 3 * r.height
+                && is_stroked(band.pixels, r.width as usize, r.height as usize)
+        };
+        let both = union(upper, lower);
+        let one_glyph_each = two_bands
+            && glyph(&pair[0])
+            && glyph(&pair[1])
+            && 3 * shorter >= 2 * taller
+            && both.height >= 2 * both.width;
+        words || one_glyph_each
+    })
 }
 
 /// 1 字の枠の中の 1 行が小さな記号 (高さが枠の 2 割以下) なら、行の高さを枠の高さにする。
@@ -1477,6 +1603,162 @@ mod tests {
         );
         let low = vec![Rect::new(0, 5, 40, 3), Rect::new(0, 10, 40, 3)];
         assert_eq!(merge_strokes_of_one_glyph(low.clone(), 40, 40, &p), low);
+    }
+
+    /// 升目 `(left, top, width, height)` に描いた田の形の字 (画の太さ 1) の画素か。
+    fn field(x: usize, y: usize, (left, top, width, height): (usize, usize, usize, usize)) -> bool {
+        let (dx, dy) = (x.wrapping_sub(left), y.wrapping_sub(top));
+        let stroke = |d: usize, side: usize| d == 0 || d == side - 1 || d == side / 2;
+        dx < width && dy < height && (stroke(dx, width) || stroke(dy, height))
+    }
+
+    /// 升目 `cells` に田の形の字を描いた、幅 `w`・高さ `h` の二値の画像。
+    fn fields(w: usize, h: usize, cells: &[(usize, usize, usize, usize)]) -> Plane {
+        binary(w, h, |x, y| cells.iter().any(|&cell| field(x, y, cell)))
+    }
+
+    #[test]
+    fn two_rows_of_words_in_a_glyph_frame_stay_two_lines() {
+        // 2 字の語と 3 字の語の 2 行 (字は 14 画素、行の送りは 24 画素)。下の行の 1 字目は、左右に
+        // 離れた偏 (幅 5) と旁 (幅 7) からなる。上の行は塊が 2 つなので、文字の行が複数ある
+        // ページにならない
+        let p = fields(
+            64,
+            56,
+            &[
+                (8, 8, 14, 14),
+                (24, 8, 14, 14),
+                (8, 32, 5, 14),
+                (15, 32, 7, 14),
+                (24, 32, 14, 14),
+                (40, 32, 14, 14),
+            ],
+        );
+        assert!(!has_multiple_text_rows(&p, |v| v == 0));
+        let rows = vec![Rect::new(0, 8, 64, 14), Rect::new(0, 32, 64, 14)];
+        assert_eq!(lines_by_projection(&p), rows);
+        assert_eq!(merge_strokes_of_one_glyph(rows.clone(), 64, 56, &p), rows);
+        let lines = detect_lines(&p, Ink::Strokes, false).unwrap();
+        assert_eq!(lines.layout.after_merge, rows);
+        assert!(!lines.layout.merged_strokes);
+        assert_eq!(lines.candidates.len(), 2);
+    }
+
+    #[test]
+    fn one_glyph_on_each_of_two_rows_stays_two_lines() {
+        // 1 字ずつの 2 行 (上 / 下)。どちらの帯も正方形の字で、上下に画が広がる
+        let p = fields(32, 56, &[(9, 8, 14, 14), (9, 32, 14, 14)]);
+        let rows = vec![Rect::new(0, 8, 32, 14), Rect::new(0, 32, 32, 14)];
+        assert_eq!(lines_by_projection(&p), rows);
+        assert_eq!(merge_strokes_of_one_glyph(rows.clone(), 32, 56, &p), rows);
+    }
+
+    #[test]
+    fn glyphs_touching_at_a_thin_stroke_are_counted_one_by_one() {
+        // 下の行の 3 字は、下端の 1 画素の横画で 1 つの塊につながる (小さい字の語)
+        let words = fields(
+            64,
+            56,
+            &[
+                (8, 8, 14, 14),
+                (24, 8, 14, 14),
+                (8, 32, 14, 14),
+                (24, 32, 14, 14),
+                (40, 32, 14, 14),
+            ],
+        );
+        let p = binary(64, 56, |x, y| {
+            words.at(x, y) == 0 || (y == 45 && (8..54).contains(&x))
+        });
+        let rows = vec![Rect::new(0, 8, 64, 14), Rect::new(0, 32, 64, 14)];
+        assert_eq!(band_ink(&p, rows[0]).map(|band| band.glyphs), Some(2));
+        assert_eq!(band_ink(&p, rows[1]).map(|band| band.glyphs), Some(3));
+        assert_eq!(merge_strokes_of_one_glyph(rows.clone(), 64, 56, &p), rows);
+    }
+
+    #[test]
+    fn dots_and_close_parts_of_one_glyph_are_still_merged() {
+        let merged = |p: &Plane| {
+            let rows = lines_by_projection(p);
+            assert_eq!(rows.len(), 2);
+            merge_strokes_of_one_glyph(rows, 40, 40, p).len() == 1
+        };
+        let dot = |x: usize, y: usize, left: usize, top: usize| {
+            (left..left + 4).contains(&x) && (top..top + 4).contains(&y)
+        };
+        // ∴ と ：。インクの詰まった点は字ではない
+        assert!(merged(&binary(40, 40, |x, y| {
+            dot(x, y, 18, 10) || dot(x, y, 10, 26) || dot(x, y, 26, 26)
+        })));
+        assert!(merged(&binary(40, 40, |x, y| {
+            dot(x, y, 18, 8) || dot(x, y, 18, 28)
+        })));
+        // 偏と旁の切れ目が同じ行にそろい、2 字 × 2 行に見える字。帯の間の空き (1 画素) が、
+        // 帯の高さの 1/6 に足りない
+        let close = [
+            (6, 6, 13, 13),
+            (21, 6, 13, 13),
+            (6, 20, 13, 13),
+            (21, 20, 13, 13),
+        ];
+        assert!(merged(&fields(40, 40, &close)));
+        // 帯の間が空いていても、その行に細い画が残るなら、1 字の部分 (細い画が無ければ、2 字 ×
+        // 2 行として分ける)
+        let apart = [
+            (6, 6, 13, 13),
+            (21, 6, 13, 13),
+            (6, 23, 13, 13),
+            (21, 23, 13, 13),
+        ];
+        let open = fields(40, 40, &apart);
+        assert!(!merged(&open));
+        assert!(merged(&binary(40, 40, |x, y| {
+            open.at(x, y) == 0 || (y == 21 && (10..30).contains(&x))
+        })));
+    }
+
+    #[test]
+    fn stacked_strokes_of_one_glyph_are_still_merged() {
+        let merged = |ink: &dyn Fn(usize, usize) -> bool| {
+            let p = binary(40, 40, ink);
+            let rows = lines_by_projection(&p);
+            assert!((2..=4).contains(&rows.len()), "{rows:?}");
+            merge_strokes_of_one_glyph(rows, 40, 40, &p).len() == 1
+        };
+        let bar = |x: usize, y: usize, xs: Range<usize>, ys: Range<usize>| {
+            xs.contains(&x) && ys.contains(&y)
+        };
+        // 二: 短い横画と長い横画
+        assert!(merged(
+            &|x, y| bar(x, y, 14..26, 10..12) || bar(x, y, 8..32, 28..30)
+        ));
+        // 三: 横画が 3 本
+        assert!(merged(&|x, y| {
+            bar(x, y, 13..27, 9..11) || bar(x, y, 11..29, 19..21) || bar(x, y, 8..32, 29..31)
+        }));
+        // こ: はねの付いた 2 本の横画
+        assert!(merged(&|x, y| {
+            bar(x, y, 12..28, 10..12)
+                || bar(x, y, 26..28, 12..14)
+                || bar(x, y, 10..30, 28..30)
+                || bar(x, y, 10..12, 26..28)
+        }));
+        // う: 上の短い画と、下の、ほぼ正方形の曲がった画
+        assert!(merged(&|x, y| {
+            bar(x, y, 16..24, 6..8)
+                || bar(x, y, 10..28, 12..14)
+                || bar(x, y, 26..28, 12..26)
+                || bar(x, y, 14..28, 24..26)
+                || bar(x, y, 14..16, 26..32)
+        }));
+        // き: 2 本の横画を縦の画が貫く上の部分と、下の曲がった画
+        assert!(merged(&|x, y| {
+            bar(x, y, 8..30, 6..8)
+                || bar(x, y, 10..28, 11..13)
+                || bar(x, y, 17..19, 4..20)
+                || bar(x, y, 12..26, 26..28)
+                || bar(x, y, 12..14, 24..26)
+        }));
     }
 
     #[test]
