@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
-use ruby::{ink_bounds, parents};
+use ruby::{can_attach, ink_bounds, is_ruby_thickness_in_pixels, parents};
 
 use crate::binarize::Ink;
 use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
@@ -124,15 +124,24 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
         .iter()
         .map(|&r| ink_bounds(binary, r))
         .collect();
-    // 明暗が逆の面の帯は、字の行ではないので、ルビの親にも子にもしない。見分けるのは、ページ全体の
-    // しきい値で二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地が
-    // インクになるのは、面ではなく、明るい字のまわり)
+    // 明暗が逆の面の帯は、字の行ではないので、ルビの親にも子にもしない。線だけの枠で囲まれた行の
+    // ルビは、枠の中の字に対してもルビの大きさであること。見分けるのは、ページ全体のしきい値で
+    // 二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地がインクに
+    // なるのは、面ではなく、明るい字のまわり)
     let projected = matches!(method, LineMethod::Projection | LineMethod::Columns);
-    let surfaces: Vec<_> = bounds
+    let shapes: Vec<_> = bounds
         .iter()
-        .map(|&b| projected && ink == Ink::Strokes && is_filled_surface(binary, b, direction))
+        .map(|&b| {
+            if !projected || ink != Ink::Strokes {
+                LineShape::Text
+            } else if is_filled_surface(binary, b, direction) {
+                LineShape::Surface
+            } else {
+                framed_content(binary, b, direction).map_or(LineShape::Text, LineShape::Framed)
+            }
+        })
         .collect();
-    let owners = parents_among_text_lines(&bounds, &surfaces, direction);
+    let owners = parents_among_text_lines(&bounds, &shapes, direction);
     let mut annotations = vec![Vec::new(); detected_rects.len()];
     for (i, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
@@ -169,7 +178,7 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
     let kept: Vec<usize> = (0..detected_rects.len())
         .filter(|&i| owners[i].is_none())
         .collect();
-    let after_merge = if vertical || has_panel_band(&bounds, &surfaces, &kept) {
+    let after_merge = if vertical || has_panel_band(&bounds, &shapes, &kept) {
         after_ruby.clone()
     } else {
         merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary)
@@ -227,22 +236,23 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
     })
 }
 
-/// 行 (`bounds` の添字 `lines`) のうちに、明暗が逆の面の帯 (`surfaces[i]` が真) で、横長 (幅が高さより
-/// 大きい) で、ほかのどの行よりも [`PANEL_OVER_LINES`] 倍以上高く、上に別の行があるものがあるか。
+/// 行 (`bounds` の添字 `lines`) のうちに、明暗が逆の面の帯 (`shapes[i]` が [`LineShape::Surface`]) で、
+/// 横長 (幅が高さより大きい) で、ほかのどの行よりも [`PANEL_OVER_LINES`] 倍以上高く、上に別の行がある
+/// ものがあるか。
 ///
 /// 見出しと、そのすぐ下の面の帯だけのページは、1 字の枠の形をしていても、1 字の離れた画ではない
 /// ([`merge_strokes_of_one_glyph`] でまとめない)。大きい字の太い画も、面の帯と同じ塗りの形になる
 /// ことがあるが、縦の画 (「!」) は横長ではなく、横の画 (「二」「三」) は同じ太さの画と並ぶので、
 /// ほかの行より際立って高い横長の帯にはならない。字の上の部分が塗りの帯に見える太い字 (角張った
 /// 「旦」の「日」) は、帯の上に行が無い。
-fn has_panel_band(bounds: &[Rect], surfaces: &[bool], lines: &[usize]) -> bool {
+fn has_panel_band(bounds: &[Rect], shapes: &[LineShape], lines: &[usize]) -> bool {
     let (numerator, denominator) = PANEL_OVER_LINES;
     let taller = |band: Rect, line: Rect| {
         u64::from(band.height) * denominator >= u64::from(line.height) * numerator
     };
     lines.iter().any(|&i| {
         let band = bounds[i];
-        surfaces[i]
+        shapes[i] == LineShape::Surface
             && band.width > band.height
             && lines.iter().all(|&j| j == i || taller(band, bounds[j]))
             && lines
@@ -251,26 +261,58 @@ fn has_panel_band(bounds: &[Rect], surfaces: &[bool], lines: &[usize]) -> bool {
     })
 }
 
+/// ルビの親子を決めるときの、行の形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LineShape {
+    /// 字の行。
+    Text,
+    /// 明暗が逆の面の帯 ([`is_filled_surface`])。ルビの親にも子にもしない。
+    Surface,
+    /// 線だけの枠で囲まれた行 ([`framed_content`])。値は、枠の線の内側のインクの範囲。
+    Framed(Rect),
+}
+
 /// 字の行どうしで、ルビの親子を決める。決まりは [`parents`] と同じ (親になれる行がちょうど 1 つで、
-/// その行がほかの行の子でない)。`surfaces[i]` が真の行 (明暗が逆の面の帯) は、親にも子にもしない。
-/// 帯をはさむ 2 行 ([`crosses_between`]) も、親子の候補にしない (帯を外すと、帯の上の行 (縦書きは
-/// 右の列) が、帯の向こうの行のルビになれることがある)。添字は `bounds` の添字。
+/// その行がほかの行の子でない)。
+///
+/// - 明暗が逆の面の帯 ([`LineShape::Surface`]) は、親にも子にもしない。帯をはさむ 2 行
+///   ([`crosses_between`]) も、親子の候補にしない (帯を外すと、帯の上の行 (縦書きは右の列) が、帯の
+///   向こうの行のルビになれることがある)。
+/// - 線だけの枠で囲まれた行 ([`LineShape::Framed`]) は、親の候補には今までどおり数え (大きさと位置は
+///   枠の行で測る)、親に決まった後で、子の太さが枠の中の字の太さに対してもルビの大きさ
+///   ([`is_ruby_thickness_in_pixels`]) であることを確かめる。合わなければ、子は本文に残す。枠の行の
+///   太さは、枠の線と中の余白を含むので、それだけでは、中の字と同じ大きさの枠のすぐ上の見出しも、
+///   ルビの大きさに見える。候補を数えるときに外すと、親が決まらずに本文に残っていた行が、ほかの行の
+///   ルビになることがある。
+///
+/// 添字は `bounds` の添字。
 fn parents_among_text_lines(
     bounds: &[Rect],
-    surfaces: &[bool],
+    shapes: &[LineShape],
     direction: Direction,
 ) -> Vec<Option<usize>> {
-    if !surfaces.contains(&true) {
+    if shapes.iter().all(|&shape| shape == LineShape::Text) {
         return parents(bounds, |_| direction);
     }
-    let (bands, text): (Vec<usize>, Vec<usize>) = (0..bounds.len()).partition(|&i| surfaces[i]);
-    // 子 `child` が親 `parent` のルビになれる形で、2 行の間を帯が横切らないか。形は 2 行だけを
-    // [`parents`] に渡して確かめる (2 行の一方が他方の子になれるとき、他方は子になれない)
+    let (bands, text): (Vec<usize>, Vec<usize>) =
+        (0..bounds.len()).partition(|&i| shapes[i] == LineShape::Surface);
+    let thickness = |r: Rect| match direction {
+        Direction::Horizontal => r.height,
+        Direction::Vertical => r.width,
+    };
+    // 子 `child` が親 `parent` のルビになれる形で、2 行の間を帯が横切らないか
     let attaches = |child: usize, parent: usize| {
-        parents(&[bounds[child], bounds[parent]], |_| direction)[0] == Some(1)
+        can_attach(bounds[child], bounds[parent], direction)
             && !bands.iter().any(|&band| {
                 crosses_between(bounds[band], bounds[child], bounds[parent], direction)
             })
+    };
+    // 親 `parent` が枠の行なら、子 `child` が、枠の中の字に対してもルビの大きさか
+    let fits_frame = |child: usize, parent: usize| match shapes[parent] {
+        LineShape::Framed(content) => {
+            is_ruby_thickness_in_pixels(thickness(bounds[child]), thickness(content))
+        }
+        _ => true,
     };
     let mut owners = vec![None; bounds.len()];
     for &child in &text {
@@ -279,12 +321,67 @@ fn parents_among_text_lines(
             .copied()
             .filter(|&parent| parent != child && attaches(child, parent));
         let first = candidates.next();
-        owners[child] = first.filter(|_| candidates.next().is_none());
+        owners[child] = first
+            .filter(|_| candidates.next().is_none())
+            .filter(|&parent| fits_frame(child, parent));
     }
     owners
         .iter()
         .map(|owner| owner.filter(|&parent| owners[parent].is_none()))
         .collect()
+}
+
+/// 行 (縦書きは列) のインクの範囲 `bounds` が、線だけの枠で囲まれた行なら、枠の線の内側のインクの範囲。
+///
+/// 枠は、上下の端の走査線と左右の端の画素の列が、どれも 1 つにつながったインクで、辺の長さの
+/// [`SURFACE_ROW_FILL`] 以上を通る範囲。線の太さは、端から続く、その形の走査線 (画素の列) の数。
+/// 行の向きに 1 字の枠より長い (長さが太さの [`GLYPH_FRAME_ASPECT`] 倍を超える) ものだけを枠とする。
+///
+/// - 1 字の中の囲み (「回」「国」) は、行の向きに長くない。
+/// - 囲みの字を並べた行 (「回回回」) は、上下の端の走査線が字の間で切れる。
+/// - 下線や、上下の罫だけの行は、左右の端の画素の列がつながらない。
+/// - 角の丸い枠 (台詞の枠) は、端の走査線と画素の列が丸みの分だけ短く、丸みが辺の長さの 1/10 を
+///   超えると届かない。
+/// - 枠の中にインクが無ければ、枠の行としない。
+fn framed_content(binary: &Plane, bounds: Rect, direction: Direction) -> Option<Rect> {
+    let (length, thickness) = match direction {
+        Direction::Horizontal => (bounds.width, bounds.height),
+        Direction::Vertical => (bounds.height, bounds.width),
+    };
+    if f64::from(length) <= f64::from(thickness) * f64::from(GLYPH_FRAME_ASPECT) {
+        return None;
+    }
+    let xs = bounds.x as usize..bounds.right() as usize;
+    let ys = bounds.y as usize..bounds.bottom() as usize;
+    let (fill, whole) = SURFACE_ROW_FILL;
+    // 1 つにつながったインクが、`range` の長さの 4/5 以上を通るか
+    let spans = |range: Range<usize>, ink: &dyn Fn(usize) -> bool| {
+        let longest = runs(range.clone(), 0, ink).map(|run| run.len()).max();
+        longest.unwrap_or(0) * whole >= range.len() * fill
+    };
+    let row_is_line = |y: usize| spans(xs.clone(), &|x| binary.at(x, y) == 0);
+    let column_is_line = |x: usize| spans(ys.clone(), &|y| binary.at(x, y) == 0);
+    let top = ys.clone().take_while(|&y| row_is_line(y)).count();
+    let bottom = ys.clone().rev().take_while(|&y| row_is_line(y)).count();
+    let left = xs.clone().take_while(|&x| column_is_line(x)).count();
+    let right = xs.clone().rev().take_while(|&x| column_is_line(x)).count();
+    if top == 0
+        || bottom == 0
+        || left == 0
+        || right == 0
+        || top + bottom >= ys.len()
+        || left + right >= xs.len()
+    {
+        return None;
+    }
+    let inside = Rect::new(
+        bounds.x + left as u32,
+        bounds.y + top as u32,
+        (xs.len() - left - right) as u32,
+        (ys.len() - top - bottom) as u32,
+    );
+    let content = ink_bounds(binary, inside);
+    (content.width > 0 && content.height > 0).then_some(content)
 }
 
 /// 帯 `band` が、子の行 `child` と親の行 `parent` の間を横切るか。横書きは子が親の上にあり、帯が子の
@@ -2393,6 +2490,218 @@ mod tests {
         });
         let bounds = ink_bounds(&panel, panel.bounds());
         assert!(is_filled_surface(&panel, bounds, Direction::Vertical));
+    }
+
+    /// ページの 2 行 (y 10・42)、見出し (y 74..90、x 20..144)、そのすぐ下 (8 画素あけた y 98 から) の
+    /// 高さ `height`・線の太さ `line` の枠 (x 16..384) のインクか。枠の中は地で、中の 1 行の字が上下の
+    /// 中央にある。
+    fn heading_above_a_frame(x: usize, y: usize, height: usize, line: usize) -> bool {
+        let page = glyphs((x, y), (20, 10), 12, (16, 2))
+            || glyphs((x, y), (20, 42), 9, (16, 2))
+            || glyphs((x, y), (20, 74), 7, (16, 2));
+        let inside =
+            (16 + line..384 - line).contains(&x) && (98 + line..98 + height - line).contains(&y);
+        let frame = (16..384).contains(&x) && (98..98 + height).contains(&y) && !inside;
+        page || frame || glyphs((x, y), (40, 98 + (height - 16) / 2), 12, (16, 2))
+    }
+
+    #[test]
+    fn a_line_just_above_a_frame_is_not_its_ruby() {
+        // 枠の線が 2 画素以上なら、射影は枠の全体を 1 行にし、見出しは、その行の高さ (枠の高さ) に
+        // 対して、ルビの大きさと位置の条件に合う。見出しは枠の中の字と同じ大きさで、ルビの大きさ
+        // ではないので、枠の行のルビにならず、ルビを分けるかによらず行に残る
+        for (height, line) in [(32, 2), (32, 3), (48, 2), (63, 3)] {
+            let page = binary(400, 98 + height + 16, |x, y| {
+                heading_above_a_frame(x, y, height, line)
+            });
+            let detected = [
+                (0, 10, 400, 16),
+                (0, 42, 400, 16),
+                (0, 74, 400, 16),
+                (0, 98, 400, height as u32),
+            ];
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.method, LineMethod::Projection);
+                assert_eq!(spans(&lines.layout.detected), detected, "{height}, {line}");
+                assert_eq!(
+                    spans(&lines.layout.after_ruby),
+                    detected,
+                    "{height}, {line}, {ruby}"
+                );
+                assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_just_above_a_frame_is_kept_when_the_frame_is_read_label_by_label() {
+        use crate::Options;
+        use crate::diagnostics::LineOrigin::{Kept, PanelLabel};
+        use miwake_core::Layout;
+
+        // 高さ 64 の枠の行は、枠の中のラベルに分け直す。見出しは、枠の行の前に、そのまま残る
+        let engine = crate::testutil::tiny_engine();
+        let image = Image::from_fn_u8(400, 98 + 64 + 16, Layout::Gray, |x, y, _| {
+            if heading_above_a_frame(x as usize, y as usize, 64, 3) {
+                30
+            } else {
+                235
+            }
+        })
+        .unwrap();
+        for ruby_separation in [false, true] {
+            let options = Options {
+                ruby_separation,
+                ..Options::default()
+            };
+            let prep = engine.prepare(&image, &options).unwrap();
+            assert_eq!(prep.layout.lines[2], Rect::new(16, 74, 132, 16));
+            assert!(prep.lines.iter().all(|line| line.ruby.is_empty()));
+            let refinement = prep.layout.panel_refinement.as_ref().unwrap();
+            let (kept, labels) = refinement.origins.split_at(3);
+            assert_eq!(kept, [Kept(0), Kept(1), Kept(2)]);
+            assert!(!labels.is_empty());
+            assert!(labels.iter().all(|&origin| origin == PanelLabel(3)));
+        }
+    }
+
+    #[test]
+    fn a_column_just_right_of_a_frame_is_not_its_ruby() {
+        // 見出しの行と枠を、縦書きに回したページ。すぐ右の見出しの列は、枠の中の字と同じ大きさなので、
+        // 枠の列のルビにならない
+        for (width, line) in [(32, 2), (48, 3)] {
+            let height = 98 + width + 16;
+            let page = turned(400, height, |x, y| heading_above_a_frame(x, y, width, line));
+            let rows = [(0, 10, 400, 16), (0, 42, 400, 16), (0, 74, 400, 16)];
+            let detected: Vec<_> = rows
+                .into_iter()
+                .chain([(0, 98, 400, width as u32)])
+                .map(|r| turned_span(height as u32, r))
+                .collect();
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.method, LineMethod::Columns);
+                assert_eq!(spans(&lines.layout.detected), detected, "{width}, {line}");
+                assert_eq!(
+                    spans(&lines.layout.after_ruby),
+                    detected,
+                    "{width}, {line}, {ruby}"
+                );
+                assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_just_outside_a_frame_stays_with_the_framed_line() {
+        // 本文の 1 行 (高さ 16) を、線の太さ `line`・中の余白 `pad` の枠で囲み、枠の 2 画素上にルビ
+        // (高さ 7)。ルビは枠の中の字に対してもルビの大きさなので、枠の行に付くかは今までどおり枠の
+        // 行の高さで決まる (余白 8 の枠は高さ 38 で、ルビは 1/5 に届かず付かない)
+        for (line, pad, attached) in [(2, 2, true), (3, 3, true), (3, 6, true), (3, 8, false)] {
+            let top = 20;
+            let body = top + line + pad;
+            let bottom = body + 16 + pad + line;
+            let p = binary(400, bottom + 20, |x, y| {
+                let inside = (14 + line..292 - line).contains(&x)
+                    && (top + line..bottom - line).contains(&y);
+                let frame = (14..292).contains(&x) && (top..bottom).contains(&y) && !inside;
+                let ruby = glyphs((x, y), (56, top - 9), 4, (7, 1))
+                    || glyphs((x, y), (164, top - 9), 3, (7, 1));
+                ruby || frame || glyphs((x, y), (20, body), 14, (16, 2))
+            });
+            let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
+            let ruby = Rect::new(56, top as u32 - 9, 133, 7);
+            let rubies: Vec<Rect> = lines
+                .candidates
+                .iter()
+                .flat_map(|c| c.ruby.clone())
+                .collect();
+            assert_eq!(rubies == [ruby], attached, "{line}, {pad}");
+        }
+    }
+
+    /// 線の太さ 2 の枠 (x 30..174、y `top`..`top + height`) と、枠の上下の中央の、大きさ `size` の字
+    /// 9 字 (x 40 から) のインクか。
+    fn framed_word(x: usize, y: usize, top: usize, height: usize, size: usize) -> bool {
+        let inside = (32..172).contains(&x) && (top + 2..top + height - 2).contains(&y);
+        let frame = (30..174).contains(&x) && (top..top + height).contains(&y) && !inside;
+        frame || glyphs((x, y), (40, top + (height - size) / 2), 9, (size, 1))
+    }
+
+    #[test]
+    fn a_small_line_with_two_possible_parents_stays_in_the_body_above_a_frame() {
+        // 上から、高さ 8 の小見出し、高さ 14 の行、高さ 36 の枠 (中の字 12・10) を、2 画素ずつあけて、
+        // 横の位置をそろえて置く。小見出しは、大きさと位置では 14 の行と枠のどちらのルビにもなれ、親が
+        // 決まらないので本文に残る。14 の行は枠の行が親に決まるが、枠の中の字より大きいのでルビに
+        // しない。中の字 10 (上限 6) の枠を親の候補から外すと、小見出しが 14 の行のルビになってしまう
+        for inner in [12, 10] {
+            let p = binary(240, 90, |x, y| {
+                glyphs((x, y), (40, 10), 10, (8, 1))
+                    || glyphs((x, y), (40, 20), 7, (14, 2))
+                    || framed_word(x, y, 36, 36, inner)
+            });
+            for ruby in [false, true] {
+                let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+                let detected = [(0, 10, 240, 8), (0, 20, 240, 14), (0, 36, 240, 36)];
+                assert_eq!(spans(&lines.layout.detected), detected);
+                assert_eq!(spans(&lines.layout.after_ruby), detected, "{inner}, {ruby}");
+                assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_one_pixel_over_the_limit_for_the_framed_text_stays_with_the_frame() {
+        // 高さ 24 の枠の中に高さ 12 の語、枠の 2 画素上に高さ 8 の読み。読みは、枠の中の字の 3/5
+        // (7.2) を端数の分だけ超えるが、上限を整数の画素に切り上げる (8) ので、枠の行のルビに付く
+        let p = binary(240, 70, |x, y| {
+            glyphs((x, y), (60, 20), 4, (8, 1)) || framed_word(x, y, 30, 24, 12)
+        });
+        let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
+        assert_eq!(lines.candidates.len(), 1);
+        assert_eq!(lines.candidates[0].ruby, [Rect::new(60, 20, 38, 8)]);
+    }
+
+    #[test]
+    fn a_frame_is_lines_around_a_line_of_text() {
+        // 線だけの枠 (線の太さ 2、中に字の行) は、枠の中の字の範囲を返す
+        let framed = binary(300, 40, |x, y| {
+            let inside = (12..288).contains(&x) && (6..34).contains(&y);
+            ((10..290).contains(&x) && (4..36).contains(&y) && !inside)
+                || glyphs((x, y), (20, 12), 10, (16, 2))
+        });
+        let bounds = ink_bounds(&framed, framed.bounds());
+        assert_eq!(
+            framed_content(&framed, bounds, Direction::Horizontal),
+            Some(Rect::new(20, 12, 178, 16))
+        );
+        // 1 字の中の囲み (「回」の形) は、行の向きに長くないので枠でない
+        let glyph = binary(60, 60, |x, y| {
+            let outer = (10..50).contains(&x) && (10..50).contains(&y);
+            let outer_inside = (14..46).contains(&x) && (14..46).contains(&y);
+            let inner = (22..38).contains(&x) && (22..38).contains(&y);
+            let inner_inside = (25..35).contains(&x) && (25..35).contains(&y);
+            (outer && !outer_inside) || (inner && !inner_inside)
+        });
+        let bounds = ink_bounds(&glyph, glyph.bounds());
+        assert_eq!(framed_content(&glyph, bounds, Direction::Horizontal), None);
+        // 囲みの字を並べた行は、上下の端の走査線が字の間で切れる。上下に罫を引いた行は、左右の端の
+        // 画素の列がつながらない
+        let boxes = binary(300, 40, |x, y| {
+            (10..290).contains(&x) && (8..32).contains(&y) && (x - 10) % 28 < 26 && {
+                let (cx, cy) = ((x - 10) % 28, y - 8);
+                !(3..23).contains(&cx) || !(3..21).contains(&cy)
+            }
+        });
+        let ruled = binary(300, 40, |x, y| {
+            ((10..290).contains(&x) && ((4..6).contains(&y) || (34..36).contains(&y)))
+                || glyphs((x, y), (20, 12), 10, (16, 2))
+        });
+        for page in [boxes, ruled] {
+            let bounds = ink_bounds(&page, page.bounds());
+            assert_eq!(framed_content(&page, bounds, Direction::Horizontal), None);
+        }
     }
 
     #[test]
