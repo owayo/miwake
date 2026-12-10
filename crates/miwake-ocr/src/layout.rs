@@ -14,7 +14,9 @@ use miwake_ops::components::{Connectivity, connected_components};
 use ruby::{can_attach, ink_bounds, is_ruby_thickness_in_pixels, parents};
 
 use crate::binarize::Ink;
-use crate::diagnostics::{LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit};
+use crate::diagnostics::{
+    EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
+};
 use crate::plane::Plane;
 use crate::profile::{
     column_counts, extent, fold, glyph_pitches, has_multiple_text_rows, runs, upper_median,
@@ -92,6 +94,44 @@ pub(crate) struct Lines {
     pub orientation: OrientationInfo,
     pub layout: LayoutInfo,
     pub candidates: Vec<Candidate>,
+    /// 行末の句読点だけを囲む枠の行と、その句読点まで延ばした縦書きの列の組 (番号は `candidates`
+    /// の添字。列の順)。句読点の行は、読みで確かめて結果から外すことがある ([`EndMark`])。
+    /// `candidates` を並べ替えたり減らしたりするときは、番号も合わせる ([`Lines::retain`])。
+    pub end_marks: Vec<EndMark>,
+}
+
+impl Lines {
+    /// 候補のうち `keep` が真のものだけを、順を保って残す。行末の句読点の組 ([`Lines::end_marks`])
+    /// は、両端の番号を残した候補の番号に振り直し、片方でも候補が消えた組は外す。
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Candidate) -> bool) {
+        let kept: Vec<bool> = self.candidates.iter().map(keep).collect();
+        // 元の番号ごとの、残した候補の中の番号
+        let mut next = 0;
+        let position: Vec<Option<usize>> = kept
+            .iter()
+            .map(|&kept| {
+                kept.then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let mut flags = kept.iter();
+        self.candidates
+            .retain(|_| *flags.next().expect("one flag per candidate"));
+        let moved = |i: usize| position.get(i).copied().flatten();
+        self.end_marks = self
+            .end_marks
+            .iter()
+            .filter_map(|pair| {
+                Some(EndMark {
+                    column: moved(pair.column)?,
+                    mark: moved(pair.mark)?,
+                    ..*pair
+                })
+            })
+            .collect();
+    }
 }
 
 /// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
@@ -259,6 +299,7 @@ fn detect_page_lines(
             lines,
         },
         candidates,
+        end_marks: Vec::new(),
     })
 }
 
@@ -1057,6 +1098,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
                 unextended: None,
             })
             .collect(),
+        end_marks: Vec::new(),
     }
 }
 
@@ -1514,6 +1556,31 @@ mod tests {
             .iter()
             .map(|r| (r.x, r.y, r.width, r.height))
             .collect()
+    }
+
+    #[test]
+    fn dropping_lines_renumbers_the_end_marks_and_removes_the_broken_ones() {
+        // x 0・20・40・60・80 の 5 行。組は (0, 1)、(2, 4)、(3, 4)
+        let regions: Vec<_> = (0..5)
+            .map(|k| LineRegion::new(Rect::new(20 * k, 0, 10, 10)))
+            .collect();
+        let blank = binary(100, 20, |_, _| false);
+        let ink = Rect::new(1, 2, 3, 4);
+        let pair = |column, mark| EndMark { column, mark, ink };
+        let mut lines = given_lines(&blank, &regions);
+        lines.end_marks = vec![pair(0, 1), pair(2, 4), pair(3, 4)];
+        // 何も落とさなければ、組はそのまま
+        lines.retain(|_| true);
+        assert_eq!(lines.end_marks, [pair(0, 1), pair(2, 4), pair(3, 4)]);
+        // x 20 と 60 の行を落とす。句読点の行が消えた (0, 1) と、列が消えた (3, 4) は外れ、(2, 4) は
+        // 残した行の番号 (1, 2) になる。行の順は変わらない
+        lines.retain(|c| ![20, 60].contains(&c.rect.x));
+        let xs: Vec<_> = lines.candidates.iter().map(|c| c.rect.x).collect();
+        assert_eq!(xs, [0, 40, 80]);
+        assert_eq!(lines.end_marks, [pair(1, 2)]);
+        // 全部を落とすと、組も無い
+        lines.retain(|_| false);
+        assert!(lines.candidates.is_empty() && lines.end_marks.is_empty());
     }
 
     #[test]

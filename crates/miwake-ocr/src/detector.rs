@@ -13,7 +13,7 @@ use miwake_nn::{Model, RunOptions, Symbol, Tensor};
 use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
-use crate::diagnostics::{DetectionInfo, LayoutInfo, LineMethod, RubySplit};
+use crate::diagnostics::{DetectionInfo, EndMark, LayoutInfo, LineMethod, RubySplit};
 use crate::layout::{Candidate, Lines, Shorter, orientation_of, ruby};
 use crate::plane::Plane;
 use crate::{Direction, Options};
@@ -262,10 +262,10 @@ fn without_ruby(
 /// まとめたルビ (枠の中のルビの側の帯。[`ruby::measure`]) も、ルビの字を取り出せて、親がその枠の
 /// 本文だけに決まり、切ってもどこにも返らない画を落とさなければ、本文の枠から切り、ルビの字の
 /// インクの矩形をその行のルビにする ([`merged::cut`])。縦書きの列の枠は、ルビを切った後の枠から、
-/// 行末の小さい字 (どの検出の枠にも入らなかった句読点) まで延ばす ([`tail::find`])。新しく列の枠に
-/// 入る範囲に、ほかの枠 (延ばした後の枠を含む) が重なる列は、延ばさない。検出が枠を出した字は、
-/// その枠の行のままにする。延ばした列の候補には、延ばす前の枠 (ルビを切った後、延ばす前。
-/// [`Candidate::unextended`]) を付ける。
+/// 行末の小さい字 (句読点) まで延ばす ([`tail::find`])。新しく列の枠に入る範囲に、ほかの枠 (延ばした
+/// 後の枠を含む) が重なる列は、延ばさない。ただし、重なる枠が、行末の字だけを囲む枠 1 つのときは
+/// 延ばし、その枠の行は、行のまま残して、列と組にする ([`EndMark`]。外すかは読みで決める)。延ばした
+/// 列の候補には、延ばす前の枠 (ルビを切った後、延ばす前。[`Candidate::unextended`]) を付ける。
 fn arrange(
     bounds: &[Rect],
     gray: &Plane,
@@ -336,12 +336,19 @@ fn arrange(
                 .flatten()
         })
         .collect();
-    // 列を延ばすのは、新しく枠に入る範囲に、ほかの枠が重ならないときだけ。ほかの枠は、検出の枠と、
-    // 列なら延ばした後の枠の、どちらも見る (延ばすと、重なりの画素が 2 つの枠に入る)。検出が枠を
-    // 出した字 (句読点だけを囲んだ枠も) は、その枠の行のままにする
+    // 列を延ばすのは、新しく枠に入る範囲に、ほかの枠が重ならないときと、重なる枠が行末の字だけを
+    // 囲む枠 1 つのとき。ほかの枠は、検出の枠と、列なら延ばした後の枠の、どちらも見る (延ばすと、
+    // 重なりの画素が 2 つの枠に入る)。枠の中身を見るのは、重なる枠が 1 つのときだけ
+    // 行末の字だけを囲む枠は、ルビの枠 (親子とも。帯から取り出したルビを持つ枠も親) でも、延長を
+    // 持つ枠でもなく、ほかの列の延長にも重ならない枠 (同じ枠を 2 つの組に入れない) で、行末の字を
+    // 含み、中の地でない画素が、どれも延ばした列の枠の中の、行末の字とそのにじみにあるもの
+    // ([`tail::Tail::holds_only_the_mark`])。
+    // その枠の行は、候補に残して列と組にする。列を延ばした読みで確かめて、外すかを決める
+    // ([`crate::Engine::recognize`])
     // 延ばした列には、延ばす前の枠も残す。延ばした先が句読点かは、画素からは決まらないので、
-    // 両方の枠を読んで確かめる ([`crate::Engine::recognize`])
+    // 両方の枠を読んで確かめる
     let mut shorter = vec![None; bounds.len()];
+    let mut pairs = Vec::new();
     for (i, tail) in tails.iter().enumerate() {
         let Some(tail) = tail else { continue };
         let reaches = |j: usize| {
@@ -349,14 +356,50 @@ fn arrange(
             let mut frames = [Some(bounds[j]), longer].into_iter().flatten();
             frames.any(|r| tail.reaches(r))
         };
-        if (0..bounds.len()).all(|j| j == i || !reaches(j)) {
-            let cut = u64::from(tail.mark().y) < rects[i].bottom();
-            shorter[i] = Some((rects[i], cut));
-            rects[i] = tail.frame;
-        }
+        let holds_the_mark = |j: usize| {
+            // ルビを持つ行を、句読点の枠として外さない
+            let ruby = owners[j].is_some() || owners.contains(&Some(j)) || rubies[j].is_some();
+            let shared = (0..bounds.len())
+                .filter(|&k| k != i)
+                .any(|k| tails[k].as_ref().is_some_and(|t| t.reaches(bounds[j])));
+            !ruby
+                && tails[j].is_none()
+                && !shared
+                && rects[j].contains(&tail.mark())
+                && tail.holds_only_the_mark(gray, colors, rects[j])
+        };
+        let reached: Vec<_> = (0..bounds.len())
+            .filter(|&j| j != i && reaches(j))
+            .collect();
+        let mark = match reached[..] {
+            [] => None,
+            [j] if holds_the_mark(j) => Some(j),
+            _ => continue,
+        };
+        let cut = u64::from(tail.mark().y) < rects[i].bottom();
+        shorter[i] = Some((rects[i], cut));
+        rects[i] = tail.frame;
+        pairs.extend(mark.map(|j| (i, j, tail.mark())));
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
-    let candidates: Vec<_> = order::reading_order(bounds, &dirs, &owners)
+    let order = order::reading_order(bounds, &dirs, &owners);
+    let mut position = vec![None; bounds.len()];
+    for (k, &i) in order.iter().enumerate() {
+        position[i] = Some(k);
+    }
+    // 組の列と句読点の行は、どちらもルビではないので、読む順に入っている
+    let mut end_marks: Vec<_> = pairs
+        .iter()
+        .filter_map(|&(i, j, ink)| {
+            Some(EndMark {
+                column: position[i]?,
+                mark: position[j]?,
+                ink,
+            })
+        })
+        .collect();
+    end_marks.sort_by_key(|pair| pair.column);
+    let candidates: Vec<_> = order
         .into_iter()
         .map(|i| Candidate {
             rect: rects[i],
@@ -403,6 +446,7 @@ fn arrange(
         orientation,
         layout,
         candidates,
+        end_marks,
     }
 }
 
@@ -1203,6 +1247,186 @@ mod tests {
             ),
             frame
         );
+    }
+
+    /// 幅 `width`・高さ 120 のページの、x `left`..`left + 18` に、高さ 20 の升目の大きい字を 4 つ積んだ
+    /// 列 (y 12..89) と、次の升目の左下の行末の字 (x `left + 1`..`left + 5`、y 103..107)。
+    fn stacked(width: usize, left: usize, paper: u8, ink: u8) -> Plane {
+        let mut page = Plane::from_vec(width, 120, vec![paper; width * 120]);
+        for cell in 0..4 {
+            paint(
+                &mut page,
+                left..left + 18,
+                12 + 20 * cell..29 + 20 * cell,
+                ink,
+            );
+        }
+        paint(&mut page, left + 1..left + 5, 103..107, ink);
+        page
+    }
+
+    /// ページの矩形 `(x の範囲, y の範囲)` を、値 `value` で塗る。
+    fn paint(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, value: u8) {
+        for y in ys {
+            page.data[y * page.width + xs.start..y * page.width + xs.end].fill(value);
+        }
+    }
+
+    /// 暗い画素をインクにした、ページの二値の画像。
+    fn binary_of(page: &Plane) -> Plane {
+        page.map(|v| if v < 128 { 0 } else { 255 })
+    }
+
+    /// 組の (列の枠、句読点の枠) の一覧。
+    fn pairs(lines: &Lines) -> Vec<(Rect, Rect)> {
+        let rect = |i: usize| lines.layout.lines[i];
+        let marks = lines.end_marks.iter();
+        marks
+            .map(|pair| (rect(pair.column), rect(pair.mark)))
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_that_holds_only_the_end_mark_is_paired_with_the_extended_column() {
+        // 列の枠 (y 8..93) と、行末の字だけを囲む枠。列は字の下まで延び (y 8..111)、字の枠の行は
+        // 候補に残って、列と組になる。読む順は列が先 (枠の並ぶ順は問わない)。暗い地のページも同じ
+        let (body, mark) = (Rect::new(7, 8, 26, 85), Rect::new(9, 100, 14, 10));
+        let extended = Rect::new(7, 8, 26, 103);
+        for (paper, ink) in [(245, 15), (20, 235)] {
+            let page = stacked(40, 11, paper, ink);
+            for frames in [[body, mark], [mark, body]] {
+                let lines = arrange(&frames, &page, &binary_of(&page), true);
+                assert_eq!(lines.layout.lines, [extended, mark], "{paper}");
+                // 組には、列に取り込んだ行末の字のインクの矩形も残す
+                let ink = Rect::new(12, 103, 4, 4);
+                let pair = EndMark {
+                    column: 0,
+                    mark: 1,
+                    ink,
+                };
+                assert_eq!(lines.end_marks, [pair]);
+                // 列は、延ばす前の枠を持つ。字の枠の行は、検出の枠のまま
+                let shorter = lines.candidates[0].unextended.as_ref();
+                assert_eq!(shorter.map(|s| (s.rect, s.cut)), Some((body, false)));
+                assert_eq!(lines.candidates[1].unextended, None);
+                assert_eq!(lines.layout.detected, frames);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_does_not_hold_the_whole_end_mark_is_not_paired() {
+        // 検出の枠が、行末の字 (x 12..16、y 103..107) の縁を切っている (字の一部だけを囲む) か、字に
+        // 重ならない。どちらも組にせず、延ばす範囲に重なるので、列も延ばさない
+        let page = stacked(40, 11, 245, 15);
+        let body = Rect::new(7, 8, 26, 85);
+        let frames = [
+            Rect::new(13, 101, 9, 5),
+            Rect::new(10, 105, 4, 4),
+            Rect::new(18, 100, 6, 10),
+        ];
+        for frame in frames {
+            let lines = arrange(&[body, frame], &page, &binary_of(&page), true);
+            let mut found = lines.layout.lines.clone();
+            found.sort_by_key(|r| (r.y, r.x));
+            assert_eq!(found, [body, frame], "{frame:?}");
+            assert!(lines.end_marks.is_empty());
+        }
+        // 字の全体を囲めば、組になる
+        let whole = Rect::new(10, 101, 12, 8);
+        let lines = arrange(&[body, whole], &page, &binary_of(&page), true);
+        assert_eq!(pairs(&lines), [(Rect::new(7, 8, 26, 103), whole)]);
+    }
+
+    #[test]
+    fn a_frame_with_more_than_the_end_mark_is_not_paired() {
+        // 幅 60 のページ。行末の字を囲み、右へ列の枠の外まで広い枠 (x 9..45)。その枠の、行末の字を
+        // 探す窓 (x 6..34) の外に、別の画 (x 38..41) がある。組にせず、列も延ばさない
+        let (body, wide) = (Rect::new(7, 8, 26, 85), Rect::new(9, 100, 36, 10));
+        let mut page = stacked(60, 11, 245, 15);
+        paint(&mut page, 38..41, 103..106, 15);
+        let lines = arrange(&[body, wide], &page, &binary_of(&page), true);
+        assert_eq!(lines.layout.lines, [body, wide]);
+        assert!(lines.end_marks.is_empty());
+        assert_eq!(lines.candidates[0].unextended, None);
+        // 別の画が無ければ、同じ枠でも組になる
+        let page = stacked(60, 11, 245, 15);
+        let lines = arrange(&[body, wide], &page, &binary_of(&page), true);
+        assert_eq!(pairs(&lines), [(Rect::new(7, 8, 26, 103), wide)]);
+    }
+
+    #[test]
+    fn a_column_is_not_paired_when_two_frames_reach_its_end() {
+        // 行末の字だけを囲む枠のほかに、余白だけが延ばす範囲に重なる枠がある
+        let page = stacked(40, 11, 245, 15);
+        let body = Rect::new(7, 8, 26, 85);
+        let (mark, blank) = (Rect::new(9, 100, 14, 10), Rect::new(24, 108, 14, 10));
+        let lines = arrange(&[body, mark, blank], &page, &binary_of(&page), true);
+        let mut found = lines.layout.lines.clone();
+        found.sort_by_key(|r| (r.y, r.x));
+        assert_eq!(found, [body, mark, blank]);
+        assert!(lines.end_marks.is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_another_column_reaches_is_not_paired() {
+        // 幅 80 のページの 2 つの列 (x 11..29 と 41..59)。左の列の行末の字だけを囲む枠が、右の列の
+        // 延ばす範囲 (x 37..63) にもかかる。同じ枠を 2 つの列が取り合うので、どちらも延ばさない
+        let mut page = stacked(80, 11, 245, 15);
+        let right = stacked(80, 41, 245, 15);
+        for (p, &v) in page.data.iter_mut().zip(&right.data) {
+            *p = (*p).min(v);
+        }
+        let (left_body, right_body) = (Rect::new(7, 8, 26, 85), Rect::new(37, 8, 26, 85));
+        let shared = Rect::new(9, 100, 31, 10);
+        let lines = arrange(
+            &[left_body, right_body, shared],
+            &page,
+            &binary_of(&page),
+            true,
+        );
+        let mut found = lines.layout.lines.clone();
+        found.sort_by_key(|r| (r.y, r.x));
+        assert_eq!(found, [left_body, right_body, shared]);
+        assert!(lines.end_marks.is_empty());
+        // 右の列が無ければ、左の列と組になる
+        let page = stacked(80, 11, 245, 15);
+        let lines = arrange(&[left_body, shared], &page, &binary_of(&page), true);
+        assert_eq!(pairs(&lines), [(Rect::new(7, 8, 26, 103), shared)]);
+    }
+
+    #[test]
+    fn ruby_frames_are_not_paired() {
+        // 幅 60 のページの列 (x 21..39) と、行末の字 (x 22..26、y 103..107) だけを囲む枠。ルビの
+        // 親子は二値の画像のインクで決まり、行末の字はグレーで探すので、二値の画像にだけ画を足して、
+        // 字の枠をルビの子や親にする
+        let page = stacked(60, 21, 245, 15);
+        let body = Rect::new(17, 8, 26, 85);
+        let extended = Rect::new(17, 8, 26, 103);
+        let mark = Rect::new(19, 100, 14, 10);
+        assert_eq!(
+            pairs(&arrange(&[body, mark], &page, &binary_of(&page), true)),
+            [(extended, mark)]
+        );
+        // 字の枠が、左の枠 (x 5..17。延ばす範囲には重ならない) のルビになる。字の枠は行ではないので、
+        // 組にせず、列も延ばさない
+        let mut binary = binary_of(&page);
+        paint(&mut binary, 7..17, 97..113, 0);
+        let parent = Rect::new(5, 95, 12, 20);
+        let lines = arrange(&[body, mark, parent], &page, &binary, true);
+        assert_eq!(lines.layout.lines, [body, parent]);
+        assert_eq!(lines.candidates[1].ruby, [mark]);
+        assert!(lines.end_marks.is_empty());
+        // 字の枠が、右の枠 (x 43..49。延ばす範囲には重ならない) のルビの親になる。組にすると、
+        // 字の枠の行と一緒にルビも外れるので、組にしない
+        let mut binary = binary_of(&page);
+        paint(&mut binary, 26..40, 103..107, 0);
+        paint(&mut binary, 43..47, 103..107, 0);
+        let (wide, ruby) = (Rect::new(19, 95, 23, 16), Rect::new(43, 98, 6, 14));
+        let lines = arrange(&[body, wide, ruby], &page, &binary, true);
+        assert_eq!(lines.layout.lines, [body, wide]);
+        assert_eq!(lines.candidates[1].ruby, [ruby]);
+        assert!(lines.end_marks.is_empty());
     }
 
     #[test]
