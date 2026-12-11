@@ -109,17 +109,15 @@ fn clear(plane: &mut Plane, rect: Rect, value: u8) {
 
 /// ページのインクを囲む枠の四辺。角まで途切れず塗られた辺だけを消し、字に接した画は残す。
 /// 格子の上下の辺を除くと、列間の縦罫も独立した長方形になる。
-fn outer_frame(bright: &Plane) -> Vec<Rect> {
+fn outer_frame(bright: &Plane) -> Option<(Rect, [Rect; 4])> {
     let outer = ink_bounds(bright, bright.bounds());
     if u64::from(outer.height) * 2 < bright.height as u64
         || u64::from(outer.width) * 2 < bright.width as u64
     {
-        return Vec::new();
+        return None;
     }
-    let Some(inner) = frame_interior(bright, outer) else {
-        return Vec::new();
-    };
-    let edges = vec![
+    let inner = frame_interior(bright, outer)?;
+    let edges = [
         Rect::new(outer.x, outer.y, outer.width, inner.y - outer.y),
         Rect::new(
             outer.x,
@@ -139,11 +137,77 @@ fn outer_frame(bright: &Plane) -> Vec<Rect> {
         (r.y as usize..r.bottom() as usize)
             .all(|y| !bright.row(y)[r.x as usize..r.right() as usize].contains(&255))
     };
-    if edges.iter().all(solid) {
-        edges
-    } else {
-        Vec::new()
+    edges.iter().all(solid).then_some((inner, edges))
+}
+
+/// 閉じた外枠で一本に見える複数の縦列。枠内に端から端まで通る独立した縦罫は
+/// 字の間隔に数えず、五段以上の字と複数の列が残るときに本文の範囲を返す。
+pub(super) fn columns_in_frame(binary: &Plane) -> Option<Vec<Rect>> {
+    let (inside, _) = outer_frame(binary)?;
+    let xs = inside.x as usize..inside.right() as usize;
+    let ys = inside.y as usize..inside.bottom() as usize;
+    let mut counts = vec![0f64; binary.width];
+    let mut rows = vec![0f64; binary.height];
+    for (y, row) in ys.clone().zip(&mut rows[ys.clone()]) {
+        for (&pixel, count) in binary.row(y)[xs.clone()]
+            .iter()
+            .zip(&mut counts[xs.clone()])
+        {
+            if pixel == 0 {
+                *count += 1.0;
+                *row += 1.0;
+            }
+        }
     }
+    let bands: Vec<_> = runs(xs.clone(), 0, |x| counts[x] > 0.0).collect();
+    for band in bands {
+        if ys.len() >= 5 * band.len() && band.clone().all(|x| counts[x] == ys.len() as f64) {
+            counts[band.clone()].fill(0.0);
+            for row in &mut rows[ys.clone()] {
+                *row -= band.len() as f64;
+            }
+        }
+    }
+    // 枠に接する字や、端まで届く図形を新しい列の境で切らない。
+    if rows[ys.start] != 0.0
+        || rows[ys.end - 1] != 0.0
+        || counts[xs.start] != 0.0
+        || counts[xs.end - 1] != 0.0
+        || !has_spaced_columns(&rows, &counts, 5)
+    {
+        return None;
+    }
+    let result: Vec<_> = super::column_runs(binary.width, binary.height, |x| counts[x] as usize)
+        .iter()
+        .filter_map(|c| c.intersection(&inside))
+        .collect();
+    // 同じ大きさの塗った升が並ぶ図も、字の外形と同じ間隔になる。
+    // 別々の二列で、字の大きさと、離れた画が二字分以上あることを確かめる。
+    let mut text = result
+        .iter()
+        .filter(|&&rect| has_glyph_strokes(binary, rect));
+    text.nth(1).is_some().then_some(result)
+}
+
+fn has_glyph_strokes(binary: &Plane, rect: Rect) -> bool {
+    let xs = rect.x as usize..rect.right() as usize;
+    let ys = rect.y as usize..rect.bottom() as usize;
+    let pixels = ys
+        .clone()
+        .flat_map(|y| binary.row(y)[xs.clone()].iter().copied())
+        .collect();
+    let strip = Plane::from_vec(xs.len(), ys.len(), pixels);
+    let ink = |y: usize| strip.row(y).contains(&0);
+    let separate_strokes = |y: usize| {
+        runs(0..strip.width, 0, |x| strip.at(x, y) == 0)
+            .nth(1)
+            .is_some()
+    };
+    super::is_glyph_column(&strip, Ink::Strokes, 0..strip.width, ink)
+        && runs(0..strip.height, 0, ink)
+            .filter(|band| band.clone().any(separate_strokes))
+            .nth(1)
+            .is_some()
 }
 
 pub(crate) fn recover(gray: &Plane, threshold: u8, ruby: bool, original: &mut Lines) -> Result<()> {
@@ -167,7 +231,7 @@ pub(crate) fn recover(gray: &Plane, threshold: u8, ruby: bool, original: &mut Li
         return Ok(());
     }
     let mut bright = gray.map(|v| if v > threshold { 0 } else { 255 });
-    let mut rects = outer_frame(&bright);
+    let mut rects = outer_frame(&bright).map_or_else(Vec::new, |(_, edges)| edges.to_vec());
     for &r in &rects {
         clear(&mut bright, r, 255);
     }
