@@ -427,12 +427,25 @@ pub(crate) fn parents(
     bounds: &[Rect],
     direction: impl Fn(usize) -> Direction,
 ) -> Vec<Option<usize>> {
+    parents_among(bounds, direction, |_, _| true)
+}
+
+/// [`parents`] の、親子になれる組を `together(子, 親)` が真の組に限るもの。`together` は、位置と
+/// 大きさがルビに合う組 ([`can_attach`]) にだけ聞く。
+pub(crate) fn parents_among(
+    bounds: &[Rect],
+    direction: impl Fn(usize) -> Direction,
+    together: impl Fn(usize, usize) -> bool,
+) -> Vec<Option<usize>> {
     let owners: Vec<_> = bounds
         .iter()
         .enumerate()
         .map(|(i, &child)| {
             let mut matches = bounds.iter().enumerate().filter(|&(j, &parent)| {
-                i != j && direction(i) == direction(j) && can_attach(child, parent, direction(i))
+                i != j
+                    && direction(i) == direction(j)
+                    && can_attach(child, parent, direction(i))
+                    && together(i, j)
             });
             let (parent, _) = matches.next()?;
             matches.next().is_none().then_some(parent)
