@@ -8,11 +8,11 @@ Python のパッケージ `miwake` (`import miwake as mw`) は、Rust のライ�
 - 実行時の依存は無い。NumPy と Pillow は、そのオブジェクトを渡したときだけ使う。
 - 型スタブ (`.pyi`) と docstring を同梱する。`py.typed` で型付きのパッケージと示す。
 
-PyPI にはまだ無い。リポジトリからビルドする (Rust が要る)。
-
 ```sh
-pip install ./bindings/python
+python -m pip install miwake
 ```
+
+ソースからビルドする場合は、Rust を用意し、リポジトリのルートで `python -m pip install ./bindings/python` を実行します。
 
 ## 使い方
 

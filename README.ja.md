@@ -42,7 +42,13 @@ GitHub Releases から、OS と CPU に合うアーカイブをダウンロー�
 | macOS Intel / Apple シリコン | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
 | Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
 
-Python では、同じリリースの環境に合う `.whl` をダウンロードし、`python -m pip install <wheelのファイル名>` でインストールします。通常版の CPython 3.11 以降に対応しています。Linux の wheel は Ubuntu 24.04 でビルドしており、互換性のある glibc 環境が必要です。
+| パッケージ | インストール |
+|---|---|
+| Python ライブラリ（通常版の CPython 3.11 以降） | `python -m pip install miwake` |
+| 日本語 OCR を含む Rust ライブラリ | `cargo add miwake --features ocr` |
+| コマンドラインツール | `cargo install miwake-cli --locked` |
+
+GitHub Release から各環境用の Python wheel も取得できます。Linux の wheel は glibc 環境用です。
 
 Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`（通常は `C:\Users\<ユーザー名>\AppData\Local\miwake\models`）です。ディレクトリがなければ作成し、同じリリースの `miwake-ocr-ja.mwk` をその中に保存してください。`miwake recognize` が自動で読み込みます。認識モデルだけを置いたディレクトリでは、行の検出に射影と連結成分を使います。学習済みの行検出まで含めた既定の組は、下のインストーラが置きます。[日本語 OCR モデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
 
@@ -136,6 +142,8 @@ cargo test --locked
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 
 **Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。認識用の medium は公式 ONNX と同じ版の設定から文字表を取り出し、変換後の MWK 全体の SHA-256 と ONNX Runtime の推論結果を照合します。Rust で認識と検出を試験し、リリースには認識用と行検出用を1つずつ添付します。既定の組 (`.github/model-inputs/OCR-DEFAULT-SET.txt`) は `OCR-DEFAULT-SET.txt` として配布します。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
+
+GitHub Release の公開後、同じ wheel を PyPI にアップロードし、タグの Rust クレートを依存順に crates.io に公開します。PyPI の公開元には `release.yml` の環境 `PyPI` を登録します。crates.io の初回公開では、対象を絞ったトークンを GitHub の環境 `crates-io` の Secret `CARGO_REGISTRY_TOKEN` に設定します。初回公開後は各クレートに同じワークフローと環境 `crates-io` を公開元として登録し、初回用 Secret を削除できます。公開が途中で止まった場合は、同じ Release の失敗したジョブを再実行できます。
 
 ## ライセンス
 

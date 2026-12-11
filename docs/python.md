@@ -8,11 +8,11 @@ Rust and in pipeline JSON; see the [operation reference](reference/operations.md
 - No runtime dependencies. NumPy and Pillow are used only when you pass their objects.
 - Type stubs (`.pyi`) and docstrings are included; `py.typed` marks the package as typed.
 
-The package is not on PyPI yet. Build it from the repository (needs Rust):
-
 ```sh
-pip install ./bindings/python
+python -m pip install miwake
 ```
+
+To build from a checkout, install Rust and run `python -m pip install ./bindings/python` at the repository root.
 
 ## Usage
 

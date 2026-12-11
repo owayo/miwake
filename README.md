@@ -36,7 +36,13 @@
 
 ## Installation
 
-Download the CLI archive for your system and extract the `miwake` executable. Each release also provides CPython 3.11+ ABI3 wheels for the same targets. Linux wheels are built on Ubuntu 24.04 and require a compatible glibc system. Install a downloaded wheel with `python -m pip install <wheel-filename>`. [GitHub Releases](https://github.com/owayo/miwake/releases/latest)
+| Package | Install |
+|---|---|
+| Python library (CPython 3.11+) | `python -m pip install miwake` |
+| Rust library with Japanese OCR | `cargo add miwake --features ocr` |
+| Command-line tool | `cargo install miwake-cli --locked` |
+
+Prebuilt CLI archives and Python wheels are also available for the platforms below. The Linux wheels require glibc. [GitHub Releases](https://github.com/owayo/miwake/releases/latest)
 
 | System | CLI archive |
 |---|---|
@@ -234,6 +240,8 @@ depend on miwake do not inherit the flag: copy the table into their own Cargo co
 build the same way.
 
 The **Release** workflow numbers builds by year and month in Japan time, starting each month at 100. It builds the CLI and wheels and downloads the recognition weights from a pinned upstream revision. The medium recognition recipe pins the official ONNX graph, character dictionary and SHA-256 of the converted MWK. The workflow checks the model against ONNX Runtime and tests recognition and detection in Rust. Each release ships one recognizer and one line detector. The default set (`.github/model-inputs/OCR-DEFAULT-SET.txt`) is published as `OCR-DEFAULT-SET.txt`. The distributed CLI and Python package run the MWK model in Rust. After all targets pass, the workflow pushes the version commit and tag and publishes the checked assets. Select `dry_run` to verify the assets before publication. Select `use_manifest_version` to tag an existing version commit. [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) · [Model format](docs/model-format.md)
+
+After the GitHub Release is public, the workflow uploads those wheels to PyPI and publishes the tagged crates to crates.io in dependency order. PyPI trusts the `PyPI` environment of `release.yml`. On crates.io, use a scoped `CARGO_REGISTRY_TOKEN` environment secret in `crates-io` for the first publication. Once the crates exist, configure their trusted publisher for the same workflow and the `crates-io` environment, then remove the bootstrap secret. Failed publish jobs can be rerun for the same release.
 
 ## License
 
