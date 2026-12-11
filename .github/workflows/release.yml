@@ -11,6 +11,13 @@ on:
         description: Build and verify all release assets without publishing
         type: boolean
         default: false
+      macos_runner:
+        description: Runner for both macOS targets (use Intel when ARM runners are unavailable)
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+        default: macos-latest
 
 permissions:
   contents: read
@@ -56,9 +63,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+          - os: ${{ inputs.macos_runner }}
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: ${{ inputs.macos_runner }}
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
