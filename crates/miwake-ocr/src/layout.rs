@@ -385,6 +385,13 @@ fn framed_content(binary: &Plane, bounds: Rect, direction: Direction) -> Option<
     if f64::from(length) <= f64::from(thickness) * f64::from(GLYPH_FRAME_ASPECT) {
         return None;
     }
+    let inside = frame_interior(binary, bounds)?;
+    let content = ink_bounds(binary, inside);
+    (content.width > 0 && content.height > 0).then_some(content)
+}
+
+/// 四辺それぞれに長く続くインクがあり、内側に余地がある枠の、線を含まない内側。
+fn frame_interior(binary: &Plane, bounds: Rect) -> Option<Rect> {
     let xs = bounds.x as usize..bounds.right() as usize;
     let ys = bounds.y as usize..bounds.bottom() as usize;
     let (fill, whole) = SURFACE_ROW_FILL;
@@ -408,14 +415,12 @@ fn framed_content(binary: &Plane, bounds: Rect, direction: Direction) -> Option<
     {
         return None;
     }
-    let inside = Rect::new(
+    Some(Rect::new(
         bounds.x + left as u32,
         bounds.y + top as u32,
         (xs.len() - left - right) as u32,
         (ys.len() - top - bottom) as u32,
-    );
-    let content = ink_bounds(binary, inside);
-    (content.width > 0 && content.height > 0).then_some(content)
+    ))
 }
 
 /// 帯 `band` が、子の行 `child` と親の行 `parent` の間を横切るか。横書きは子が親の上にあり、帯が子の
@@ -547,21 +552,22 @@ fn band_spacing(profile: &[f64], minimum: f64) -> Option<(usize, usize, usize)> 
 
 /// 字の間隔が詰まり、列の間に広い余白がある縦組み。縦横に同じ大きさの字が並ぶことを
 /// 確かめ、表の横長のセルや、横書きの段組みを列として読まないようにする。
-fn has_spaced_columns(rows: &[f64], columns: &[f64]) -> bool {
-    band_spacing(columns, column_ink_minimum(rows.len()) as f64)
-        .is_some_and(|(_, width, column_gap)| are_spaced_columns(rows, width, column_gap))
+fn has_spaced_columns(rows: &[f64], columns: &[f64], min_bands: usize) -> bool {
+    band_spacing(columns, column_ink_minimum(rows.len()) as f64).is_some_and(
+        |(_, width, column_gap)| are_spaced_columns(rows, width, column_gap, min_bands),
+    )
 }
 
 /// 列の帯の太さ `width` と列の間の空白 `column_gap` (どちらも中央値) と、行ごとの前景の数 `rows`
 /// から、字の間隔が詰まり、列の間に広い余白があるか ([`has_spaced_columns`] の決まり)。
-fn are_spaced_columns(rows: &[f64], width: usize, column_gap: usize) -> bool {
+fn are_spaced_columns(rows: &[f64], width: usize, column_gap: usize, min_bands: usize) -> bool {
     if width < 3 || column_gap * 2 < width {
         return false;
     }
     let Some((bands, height, glyph_gap)) = band_spacing(rows, 1.0) else {
         return false;
     };
-    bands >= 3
+    bands >= min_bands
         && height * 2 >= width
         && width * 2 >= height
         && column_gap >= 2 * glyph_gap
@@ -610,9 +616,85 @@ fn has_spaced_columns_beside_panels(binary: &Plane, rows: &[f64], columns: &[f64
         .map(|band| band.len())
         .collect();
     match (upper_median(&mut widths), upper_median(&mut gaps)) {
-        (Some(width), Some(column_gap)) => are_spaced_columns(&rows, width, column_gap),
+        (Some(width), Some(column_gap)) => are_spaced_columns(&rows, width, column_gap, 3),
         _ => false,
     }
+}
+
+/// 帯のインクが、縦に長く、隙間なく塗られた長方形なら、その上下の範囲。
+fn vertical_rule(
+    binary: &Plane,
+    xs: Range<usize>,
+    ys: Range<usize>,
+    columns: &[f64],
+) -> Option<Range<usize>> {
+    let height = columns[xs.start] as usize;
+    if height < 5 * xs.len() || !xs.clone().all(|x| columns[x] as usize == height) {
+        return None;
+    }
+    let span = extent(ys, |y| binary.at(xs.start, y) == 0)?;
+    (span.len() == height
+        && span
+            .clone()
+            .all(|y| binary.row(y)[xs.clone()].iter().all(|&v| v == 0)))
+    .then_some(span)
+}
+
+/// 列に沿う罫や枠を除いた射影で、縦組みの字の間隔を確かめる。短いセルの表を拾わないよう、
+/// 残った字の行の帯は 5 本以上必要。行の検出と認識に使う画像には線を残す。
+fn has_spaced_columns_beside_rules(binary: &Plane, rows: &[f64], columns: &[f64]) -> bool {
+    let mut text_rows = rows.to_vec();
+    let mut text_columns = columns.to_vec();
+    let mut removed = false;
+    let page_ink = extent(0..binary.width, |x| columns[x] > 0.0);
+    // 幅 1 px の枠の上下の辺も含めて帯を作る。枠を除いた後で再び帯を分けると、内側の縦罫も見つかる。
+    for xs in runs(0..binary.width, 0, |x| columns[x] > 0.0) {
+        // 塗りの縦線も四辺のそろった枠も、帯の両端に長く続くインクがある。普通の字の帯はここで除く。
+        let (fill, whole) = SURFACE_ROW_FILL;
+        let edge = columns[xs.start].min(columns[xs.end - 1]);
+        if columns[xs.clone()]
+            .iter()
+            .any(|&n| n * fill as f64 > edge * whole as f64)
+        {
+            continue;
+        }
+        let band = Rect::new(xs.start as u32, 0, xs.len() as u32, binary.height as u32);
+        let bounds = ink_bounds(binary, band);
+        // 1 字の囲みを枠にしない。複数の列を囲む外枠は、ページのインクの幅いっぱいに達する。
+        let may_frame = u64::from(bounds.height) > 2 * u64::from(bounds.width)
+            || page_ink.as_ref() == Some(&xs);
+        let inside = may_frame.then(|| frame_interior(binary, bounds)).flatten();
+        if let Some(inner) = inside {
+            for y in bounds.y as usize..bounds.bottom() as usize {
+                let keep = if (inner.y as usize..inner.bottom() as usize).contains(&y) {
+                    inner.x as usize..inner.right() as usize
+                } else {
+                    xs.end..xs.end
+                };
+                for x in (xs.start..keep.start).chain(keep.end..xs.end) {
+                    if binary.at(x, y) == 0 {
+                        text_rows[y] -= 1.0;
+                        text_columns[x] -= 1.0;
+                    }
+                }
+            }
+            removed = true;
+        }
+        let body = inside.unwrap_or(bounds);
+        let ys = body.y as usize..body.bottom() as usize;
+        let body_columns = body.x as usize..body.right() as usize;
+        let bands: Vec<_> = runs(body_columns, 0, |x| text_columns[x] > 0.0).collect();
+        for rule in bands {
+            if let Some(span) = vertical_rule(binary, rule.clone(), ys.clone(), &text_columns) {
+                for row in &mut text_rows[span] {
+                    *row -= rule.len() as f64;
+                }
+                text_columns[rule].fill(0.0);
+                removed = true;
+            }
+        }
+    }
+    removed && has_spaced_columns(&text_rows, &text_columns, 5)
 }
 
 /// 縦長のページに、ほぼ正方形の字が詰めて 1 列に並ぶか ([`is_glyph_column`])。
@@ -892,6 +974,7 @@ fn projections(binary: &Plane) -> (Vec<f64>, Vec<f64>, OrientationInfo) {
 ///   縦書きにする。
 /// - 縦長でないページは、ページ全体のしきい値で二値化したページ (`Ink::Strokes`) なら、明暗が逆の
 ///   面の列を除いた射影でも、字の間隔と列の間の余白を確かめる ([`has_spaced_columns_beside_panels`])。
+///   列に沿う縦罫や枠があるときは、その線を除いて字の間隔を確かめる ([`has_spaced_columns_beside_rules`])。
 ///   射影の鋭さとルビの列の組は、除く前の射影で確かめる。
 ///
 /// ほかは、射影の鋭さが縦書きでも横書きにする。
@@ -903,14 +986,15 @@ pub(crate) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     info.used = if (tall
         && (detected == Orientation::Vertical
             || has_single_glyph_column(binary, ink, &rows, &columns)))
-        || has_spaced_columns(&rows, &columns)
+        || has_spaced_columns(&rows, &columns, 3)
         || ((!tall || detected == Orientation::Mixed)
             && AnnotatedColumns::find(binary, &columns).is_some_and(|annotated| {
                 tall || annotated.is_ruby_beside_glyph_columns(binary, ink)
             }))
         || (!tall
             && ink == Ink::Strokes
-            && has_spaced_columns_beside_panels(binary, &rows, &columns))
+            && (has_spaced_columns_beside_panels(binary, &rows, &columns)
+                || has_spaced_columns_beside_rules(binary, &rows, &columns)))
     {
         Orientation::Vertical
     } else if detected == Orientation::Vertical {
@@ -1732,6 +1816,50 @@ mod tests {
             || glyph_column((x, y), (168, 16), 7)
             || glyph_column((x, y), (136, 16), 3)
             || panel
+    }
+
+    #[test]
+    fn rules_beside_vertical_columns_do_not_hide_the_glyph_spacing() {
+        for border in [false, true] {
+            let page = binary(200, 160, |x, y| {
+                let text = [40, 90, 140]
+                    .iter()
+                    .any(|&left| glyph_column((x, y), (left, 16), 7));
+                let divider = (70..72).contains(&x) && (8..152).contains(&y);
+                let frame = (24..170).contains(&x)
+                    && (6..154).contains(&y)
+                    && (!(26..168).contains(&x) || !(8..152).contains(&y));
+                text || divider || (border && frame)
+            });
+            let orientation = detect_orientation(&page, Ink::Strokes);
+            assert!(!orientation.looks_vertical);
+            assert_eq!(orientation.used, Orientation::Vertical);
+            assert_eq!(
+                detect_lines(&page, Ink::Strokes, false)
+                    .unwrap()
+                    .layout
+                    .method,
+                LineMethod::Columns
+            );
+            assert_ne!(
+                detect_orientation(&page, Ink::Rims).used,
+                Orientation::Vertical
+            );
+        }
+    }
+
+    #[test]
+    fn four_rows_of_single_character_table_cells_beside_a_rule_stay_horizontal() {
+        let page = binary(200, 160, |x, y| {
+            [40, 90, 140]
+                .iter()
+                .any(|&left| glyph_column((x, y), (left, 16), 4))
+                || ((70..72).contains(&x) && (8..96).contains(&y))
+        });
+        assert_ne!(
+            detect_orientation(&page, Ink::Strokes).used,
+            Orientation::Vertical
+        );
     }
 
     #[test]
