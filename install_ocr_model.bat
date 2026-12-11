@@ -20,6 +20,7 @@ powershell.exe -NoLogo -NoProfile -Command ^
   "function Get-Listed($file) { @($sums -match ('  ' + [regex]::Escape($file) + '$')).Count -gt 0 };" ^
   "function Get-Expected($file) { $pattern = '^([a-fA-F0-9]{64})  ' + [regex]::Escape($file) + '$'; $lines = @($sums -match $pattern); if ($lines.Count -ne 1) { throw ('Expected one checksum for ' + $file) }; [regex]::Match($lines[0], $pattern).Groups[1].Value };" ^
   "function Get-Asset($asset, $to) { curl.exe -fsSL --retry 3 --connect-timeout 20 --output $to ($base + '/' + $asset); if ($LASTEXITCODE) { throw ('Cannot download ' + $asset) } };" ^
+  "function Read-Marker($asset) { $want = Get-Expected $asset; $path = Join-Path $stage $asset; Get-Asset $asset $path; if ((Read-Checksum $path) -ne $want) { throw ('SHA-256 mismatch for ' + $asset) }; [IO.File]::ReadAllText($path).TrimEnd([char]13,[char]10) };" ^
   "function Get-Staged($asset, $name) { $want = Get-Expected $asset; $dest = Join-Path $dir $name;" ^
   "  if ([IO.File]::Exists($dest) -and (Read-Checksum $dest) -eq $want) { return };" ^
   "  if ([IO.Directory]::Exists($dest)) { throw ($dest + ' is a directory') };" ^
@@ -32,9 +33,10 @@ powershell.exe -NoLogo -NoProfile -Command ^
   "try {" ^
   "  $sums = @(curl.exe -fsSL --retry 3 --connect-timeout 20 ($base + '/SHA256SUMS')); if ($LASTEXITCODE) { throw 'Cannot download SHA256SUMS' };" ^
   "  $name = 'miwake-ocr-ja.mwk';" ^
-  "  switch ($env:MIWAKE_OCR_MODEL) { 'v5' { } 'v6' { $name = 'miwake-ocr-ja-v6.mwk' } default {" ^
-  "    if ($env:MIWAKE_OCR_MODEL -and $env:MIWAKE_OCR_MODEL -ne 'default') { throw 'MIWAKE_OCR_MODEL must be default, v5 or v6' };" ^
-  "    if (Get-Listed 'OCR-DEFAULT.txt') { $marker = Join-Path $stage 'OCR-DEFAULT.txt'; Get-Asset 'OCR-DEFAULT.txt' $marker; if ((Read-Checksum $marker) -ne (Get-Expected 'OCR-DEFAULT.txt')) { throw 'Invalid default model checksum' }; $name = [IO.File]::ReadAllText($marker).TrimEnd([char]13,[char]10) } } };" ^
+  "  $requested = $env:MIWAKE_OCR_MODEL; if (-not $requested) { $requested = 'default' };" ^
+  "  if ($requested -notin @('default','v5','v6')) { throw 'MIWAKE_OCR_MODEL must be default, v5 or v6' };" ^
+  "  if ($requested -ne 'default' -and (Get-Listed 'OCR-MODEL-FAMILY.txt')) { $family = Read-Marker 'OCR-MODEL-FAMILY.txt'; if ($requested -ne $family) { throw ('This release contains ' + $family + '. Select a release with ' + $requested + ' using MIWAKE_OCR_RELEASE_URL.') }; $requested = 'default' };" ^
+  "  switch ($requested) { 'v6' { $name = 'miwake-ocr-ja-v6.mwk' } 'default' { if (Get-Listed 'OCR-DEFAULT.txt') { $name = Read-Marker 'OCR-DEFAULT.txt' } } };" ^
   "  if ($name -cnotin @('miwake-ocr-ja.mwk','miwake-ocr-ja-v6.mwk')) { throw 'Unknown default OCR model' };" ^
   "  if (-not (Get-Listed $name)) { throw ('This release does not include ' + $name + '. Select a release that includes it with MIWAKE_OCR_RELEASE_URL.') };" ^
   "  $withDetector = Get-Listed $detector; $withSet = Get-Listed $setAsset;" ^

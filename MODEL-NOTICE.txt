@@ -1,4 +1,4 @@
-PP-OCRv6 medium recognition model (miwake-ocr-ja-v6.mwk)
+PP-OCRv6 medium recognition model (miwake-ocr-ja.mwk)
 
 PaddlePaddle publishes the PP-OCRv6 medium recognition graph, weights and
 character dictionary under the Apache License, Version 2.0. miwake converts the ONNX graph to MWK v2 with

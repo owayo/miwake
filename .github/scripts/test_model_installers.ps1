@@ -92,10 +92,13 @@ try {
     }
     $first = New-Release 'first' $withSet
     $next = $withSet.Clone()
-    $next.Remove('miwake-ocr-ja.mwk')
-    $next['miwake-ocr-ja-v6.mwk'] = 'recognition v6, next release'
+    $next.Remove('miwake-ocr-ja-v6.mwk')
+    $next['miwake-ocr-ja.mwk'] = 'recognition v6, next release'
+    $next['OCR-DEFAULT.txt'] = "miwake-ocr-ja.mwk`n"
+    $next['OCR-MODEL-FAMILY.txt'] = "v6`n"
     $next['miwake-det-db-small.mwk'] = 'detector, next release'
     $second = New-Release 'second' $next
+    $brokenFamily = New-Release 'broken family' $next @{ 'OCR-MODEL-FAMILY.txt' = "v5`n" }
     $broken = New-Release 'broken detector' $next @{ 'miwake-det-db-small.mwk' = 'another detector' }
     $withoutSet = $withSet.Clone()
     $withoutSet.Remove('OCR-DEFAULT-SET.txt')
@@ -127,6 +130,8 @@ try {
     $installed = Get-State $models
     if ((Invoke-Installer $second $models 'v5') -eq 0) { throw 'installed v5 from a release with only v6' }
     Assert-Equal (Get-State $models) $installed 'the files after selecting an unavailable recognizer'
+    if ((Invoke-Installer $brokenFamily $models 'v6') -eq 0) { throw 'accepted the wrong model family checksum' }
+    Assert-Equal (Get-State $models) $installed 'the files after a failed family check'
     if ((Invoke-Installer $broken $models) -eq 0) { throw 'a detector with another checksum was installed' }
     Assert-Equal (Get-State $models) $installed 'the files after a failed check'
     # So does a set that names files this installer does not install.
@@ -147,6 +152,9 @@ try {
     # The next release replaces all three, and leaves no other file behind.
     Assert-Equal (Invoke-Installer $second $models) 0 'install the next release'
     Assert-Content $models 'miwake-ocr-ja-current.mwk' 'recognition v6, next release'
+    $installed = Get-State $models
+    Assert-Equal (Invoke-Installer $second $models 'v6') 0 'select v6 under the stable name'
+    Assert-Equal (Get-State $models) $installed 'the files after selecting the installed recognizer'
     Assert-Content $models 'miwake-det-db-small.mwk' 'detector, next release'
     $all = (Get-State $models | ConvertFrom-Json).all
     Assert-Equal $all 'miwake-det-db-small.mwk,miwake-ocr-default.txt,miwake-ocr-ja-current.mwk,miwake-ocr-ja.mwk' 'the files of the directory'
