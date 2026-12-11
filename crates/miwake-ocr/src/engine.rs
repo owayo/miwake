@@ -848,7 +848,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             )? {
                 lines
             } else {
-                let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
+                let mut lines = layout::detect_lines(&binary, &gray, ink, options.ruby_separation)?;
                 crate::panels::refine(image, &gray, &inversion, &mut lines)?;
                 lines
             };

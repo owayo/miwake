@@ -1,0 +1,265 @@
+//! 本文の行と別に検出された罫線・下線・枠の辺を見分ける。
+
+use std::ops::Range;
+
+use super::{Direction, LineShape, Plane, Rect, can_attach, runs};
+
+/// 同じページの字の行と太さを比べ、何文字分も途切れずに続く線だけを除く。
+pub(super) fn mark(
+    plane: &Plane,
+    gray: &Plane,
+    bounds: &[Rect],
+    direction: Direction,
+    shapes: &mut [LineShape],
+) {
+    if bounds.len() < 2 {
+        return;
+    }
+    let mut bars = Vec::new();
+    let mut text = Vec::new();
+    for (i, (&rect, &shape)) in bounds.iter().zip(shapes.iter()).enumerate() {
+        let (along, across) = axes(rect, direction);
+        if along.len() > across.len().saturating_mul(5) && is_bar(plane, gray, rect, direction) {
+            bars.push(i);
+        } else if shape == LineShape::Text
+            && along.len() > across.len().saturating_mul(2)
+            && contains_word(plane, rect, direction)
+        {
+            text.push(rect);
+        }
+    }
+    if bars.is_empty() {
+        return;
+    }
+    // ルビになり得る行を字高の見本にしない。大小の字があれば、大きい字の横画を優先して残す。
+    text.retain(|&line| {
+        !bounds
+            .iter()
+            .any(|&parent| can_attach(line, parent, direction))
+    });
+    let Some(size) = text.iter().map(|&rect| axes(rect, direction).1.len()).max() else {
+        return;
+    };
+    for i in bars {
+        let (along, across) = axes(bounds[i], direction);
+        if across.len() <= size
+            && along.len() > size.saturating_mul(5)
+            && text.iter().any(|&line| {
+                let (word, band) = axes(line, direction);
+                let gap = band
+                    .start
+                    .saturating_sub(across.end)
+                    .max(across.start.saturating_sub(band.end));
+                let overlap = along
+                    .end
+                    .min(word.end)
+                    .saturating_sub(along.start.max(word.start));
+                // 罫線とみなすのは、その近くに同じ範囲を占める本文がある場合。遠い場所にある大きな
+                // 「一」や小さいラベルのそばにある単独の棒を、字高の比だけで除かない。
+                gap <= band.len().saturating_mul(2)
+                    && overlap.saturating_mul(2) >= along.len().max(word.len())
+            })
+        {
+            shapes[i] = LineShape::Rule;
+        }
+    }
+}
+
+/// 行に沿う範囲と、それを横切る範囲。
+fn axes(rect: Rect, direction: Direction) -> (Range<usize>, Range<usize>) {
+    let xs = rect.x as usize..rect.right() as usize;
+    let ys = rect.y as usize..rect.bottom() as usize;
+    match direction {
+        Direction::Horizontal => (xs, ys),
+        Direction::Vertical => (ys, xs),
+    }
+}
+
+/// 字間の空白に加え、そのどちらかに、太さの向きに分かれた画が必要。点列や破線にも隙間はあるが、
+/// その高さを本文の字高にすると、独立した「一」や長音符が数文字分の罫線に見える。
+fn contains_word(plane: &Plane, rect: Rect, direction: Direction) -> bool {
+    let (along, across) = axes(rect, direction);
+    let mut gap = false;
+    let mut strokes = false;
+    for i in along {
+        let mut ink = runs(across.clone(), 0, |p| match direction {
+            Direction::Horizontal => plane.at(i, p) == 0,
+            Direction::Vertical => plane.at(p, i) == 0,
+        });
+        if ink.next().is_none() {
+            gap = true;
+        } else if ink.next().is_some() {
+            strokes = true;
+        }
+        if gap && strokes {
+            return true;
+        }
+    }
+    false
+}
+
+/// 長手の両端を 1 画素ずつ除くと、インクがある走査線は端から端まで塗られ、一続きか。
+/// 二値化で面の地と文字がどちらもインクになった場合に備え、元のグレーも走査線ごとに一定かを確かめる。
+/// 枠の上辺・下辺には左右の辺の先が残る。中央に字の画が一部でも入れば、下線と一緒に本文に残す。
+fn is_bar(plane: &Plane, gray: &Plane, rect: Rect, direction: Direction) -> bool {
+    let (along, across) = axes(rect, direction);
+    let middle = along.start + 1..along.end - 1;
+    let mut band = None;
+    for pos in across {
+        let at = |p: &Plane, i| match direction {
+            Direction::Horizontal => p.at(i, pos),
+            Direction::Vertical => p.at(pos, i),
+        };
+        let first = at(plane, middle.start);
+        let shade = at(gray, middle.start);
+        if !middle
+            .clone()
+            .all(|i| at(plane, i) == first && at(gray, i) == shade)
+        {
+            return false;
+        }
+        if first == 0 {
+            if band.is_some_and(|previous| previous + 1 != pos) {
+                return false;
+            }
+            band = Some(pos);
+        }
+    }
+    band.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::plane;
+
+    #[test]
+    fn a_row_of_dots_does_not_give_the_text_size_for_a_separate_bar() {
+        for direction in [Direction::Horizontal, Direction::Vertical] {
+            let vertical = direction == Direction::Vertical;
+            let bounds = [Rect::new(4, 3, 14, 2), Rect::new(4, 13, 14, 2)];
+            let p = plane(100, 100, |x, y| {
+                let (x, y) = if vertical { (y, x) } else { (x, y) };
+                let mark = (4..18).contains(&x)
+                    && ((3..5).contains(&y) && (x - 4) % 6 < 2 || (13..15).contains(&y));
+                if mark { 0 } else { 255 }
+            });
+            let bounds = bounds.map(|r| {
+                if vertical {
+                    Rect::new(r.y, r.x, r.height, r.width)
+                } else {
+                    r
+                }
+            });
+            let mut shapes = [LineShape::Text; 2];
+            mark(&p, &p, &bounds, direction, &mut shapes);
+            assert_eq!(shapes[1], LineShape::Text);
+        }
+    }
+
+    #[test]
+    fn a_ruby_line_does_not_set_the_scale_for_a_dash_above_it() {
+        let bounds = [
+            Rect::new(12, 8, 24, 2),
+            Rect::new(12, 12, 16, 4),
+            Rect::new(12, 18, 24, 10),
+        ];
+        let p = plane(56, 48, |x, y| {
+            let dash = (12..36).contains(&x) && (8..10).contains(&y);
+            let ruby = (12..28).contains(&x)
+                && (x - 12) % 4 < 3
+                && (12..16).contains(&y)
+                && (y != 13 || (x - 12) % 4 == 0);
+            let glyph = (12..36).contains(&x)
+                && (18..28).contains(&y)
+                && (y == 18 || y == 27 || x == 12 || x == 35);
+            if dash || ruby || glyph { 0 } else { 255 }
+        });
+        assert!(contains_word(&p, bounds[1], Direction::Horizontal));
+        assert!(can_attach(bounds[1], bounds[2], Direction::Horizontal));
+        let mut shapes = [LineShape::Text; 3];
+        mark(&p, &p, &bounds, Direction::Horizontal, &mut shapes);
+        assert_eq!(shapes[0], LineShape::Text);
+    }
+
+    #[test]
+    fn a_stroke_with_shading_does_not_give_the_text_size_for_another_stroke() {
+        let binary = plane(64, 64, |x, y| {
+            if (20..44).contains(&x) && (21..23).contains(&y)
+                || (17..47).contains(&x) && (39..41).contains(&y)
+            {
+                0
+            } else {
+                255
+            }
+        });
+        let mut gray = binary.clone();
+        gray.data[21 * 64 + 22] = 50;
+        let bounds = [Rect::new(20, 21, 24, 2), Rect::new(17, 39, 30, 2)];
+        let mut shapes = [LineShape::Text; 2];
+        mark(&binary, &gray, &bounds, Direction::Horizontal, &mut shapes);
+        assert_eq!(shapes, [LineShape::Text; 2]);
+    }
+
+    #[test]
+    fn a_rule_requires_text_for_scale_and_unbroken_ink_in_both_directions() {
+        // 枠の 1 px の辺だけが付いた線、1 字の「一」、2 つに切れた破線、反転した地に穴のある帯、本文。
+        let bounds = [
+            Rect::new(6, 66, 96, 5),
+            Rect::new(6, 19, 13, 2),
+            Rect::new(6, 26, 96, 2),
+            Rect::new(6, 36, 96, 7),
+            Rect::new(6, 50, 96, 14),
+        ];
+        for direction in [Direction::Horizontal, Direction::Vertical] {
+            let vertical = direction == Direction::Vertical;
+            let (width, height) = if vertical { (77, 112) } else { (112, 77) };
+            let p = plane(width, height, |x, y| {
+                let (x, y) = if vertical { (y, x) } else { (x, y) };
+                let ink = (6..102).contains(&x)
+                    && ((66..71).contains(&y) && (y == 66 || x == 6 || x == 101)
+                        || (19..21).contains(&y) && x < 19
+                        || (26..28).contains(&y) && x != 30
+                        || (36..43).contains(&y) && !(x == 52 && y == 39)
+                        || (50..64).contains(&y)
+                            && (x - 6) % 16 < 12
+                            && (y != 58 || (x - 6) % 16 < 2));
+                if ink { 0 } else { 255 }
+            });
+            let bounds = bounds.map(|r| {
+                if vertical {
+                    Rect::new(r.y, r.x, r.height, r.width)
+                } else {
+                    r
+                }
+            });
+            let mut shapes = [
+                LineShape::Text,
+                LineShape::Text,
+                LineShape::Text,
+                LineShape::Surface,
+                LineShape::Text,
+            ];
+            // 棒しかないページは、その長さを 1 字と比べられない。
+            mark(&p, &p, &bounds[..2], direction, &mut shapes[..2]);
+            assert_eq!(&shapes[..2], &[LineShape::Text, LineShape::Text]);
+            // 面の中の文字が二値化で消えて塗りに見えても、グレーに画が残る。
+            let mut gray = p.clone();
+            let (x, y) = if vertical { (66, 48) } else { (48, 66) };
+            gray.data[y * gray.width + x] = 40;
+            mark(&p, &gray, &bounds, direction, &mut shapes);
+            assert_eq!(shapes[0], LineShape::Text);
+            mark(&p, &p, &bounds, direction, &mut shapes);
+            assert_eq!(
+                shapes,
+                [
+                    LineShape::Rule,
+                    LineShape::Text,
+                    LineShape::Text,
+                    LineShape::Surface,
+                    LineShape::Text
+                ]
+            );
+        }
+    }
+}

@@ -4,6 +4,7 @@
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
 pub(crate) mod ruby;
+mod rules;
 pub(crate) mod vertical_panels;
 
 use std::ops::Range;
@@ -94,13 +95,19 @@ pub(crate) struct Lines {
 }
 
 /// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
-pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> Result<Lines> {
-    detect_page_lines(binary, ink, ruby_separation, &[])
+pub(crate) fn detect_lines(
+    binary: &Plane,
+    gray: &Plane,
+    ink: Ink,
+    ruby_separation: bool,
+) -> Result<Lines> {
+    detect_page_lines(binary, gray, ink, ruby_separation, &[])
 }
 
 /// 面の中と外を別の極性で二値化したページでは、面の境をはさむ 2 列をルビの親子にしない。
 fn detect_page_lines(
     binary: &Plane,
+    gray: &Plane,
     ink: Ink,
     ruby_separation: bool,
     panels: &[Rect],
@@ -140,7 +147,7 @@ fn detect_page_lines(
     // 二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地がインクに
     // なるのは、面ではなく、明るい字のまわり)
     let projected = matches!(method, LineMethod::Projection | LineMethod::Columns);
-    let shapes: Vec<_> = bounds
+    let mut shapes: Vec<_> = bounds
         .iter()
         .map(|&b| {
             if !projected || ink != Ink::Strokes {
@@ -152,6 +159,9 @@ fn detect_page_lines(
             }
         })
         .collect();
+    if projected && ink == Ink::Strokes {
+        rules::mark(binary, gray, &bounds, direction, &mut shapes);
+    }
     let owners = parents_among_text_lines(&bounds, &shapes, direction, panels);
     let mut annotations = vec![Vec::new(); detected_rects.len()];
     for (i, owner) in owners.iter().enumerate() {
@@ -161,10 +171,11 @@ fn detect_page_lines(
     }
     let mut after_ruby = Vec::new();
     let mut ruby = ruby_separation.then(Vec::new);
-    for (i, &line) in detected_rects.iter().enumerate() {
-        if owners[i].is_some() {
-            continue;
-        }
+    let kept: Vec<usize> = (0..detected_rects.len())
+        .filter(|&i| owners[i].is_none() && shapes[i] != LineShape::Rule)
+        .collect();
+    for &i in &kept {
+        let line = detected_rects[i];
         if let Some(splits) = &mut ruby {
             let split = if annotations[i].is_empty() {
                 let ink = match &mut mask {
@@ -186,16 +197,19 @@ fn detect_page_lines(
     }
 
     // 明暗が逆の面の帯は 1 字の画ではないので、帯が主になるページ ([`has_panel_band`]) の行はまとめない
-    let kept: Vec<usize> = (0..detected_rects.len())
-        .filter(|&i| owners[i].is_none())
-        .collect();
-    let after_merge = if vertical || has_panel_band(&bounds, &shapes, &kept) {
+    let has_rules = shapes.contains(&LineShape::Rule);
+    let after_merge = if vertical || has_rules || has_panel_band(&bounds, &shapes, &kept) {
         after_ruby.clone()
     } else {
         merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary)
     };
     let merged_strokes = after_merge != after_ruby;
-    let after_tiny_mark = keep_frame_for_tiny_mark(after_merge.clone(), width, height);
+    // 線を含むページは 1 字の枠ではない。本文が 1 行だけ残っても、線まで含むページ全体へ広げない。
+    let after_tiny_mark = if has_rules {
+        after_merge.clone()
+    } else {
+        keep_frame_for_tiny_mark(after_merge.clone(), width, height)
+    };
     let tiny_mark_frame = after_tiny_mark != after_merge;
     // 行の前後の余白 (横書きの経路 (Mixed を含む) は左右、縦書きは上下) を切り詰める
     let lines = trim_line_ends(binary, after_tiny_mark.clone(), vertical);
@@ -278,6 +292,8 @@ fn has_panel_band(bounds: &[Rect], shapes: &[LineShape], lines: &[usize]) -> boo
 enum LineShape {
     /// 字の行。
     Text,
+    /// 本文から離れた罫線や枠の辺。認識候補から外す。
+    Rule,
     /// 明暗が逆の面の帯 ([`is_filled_surface`])。ルビの親にも子にもしない。
     Surface,
     /// 線だけの枠で囲まれた行 ([`framed_content`])。値は、枠の線の内側のインクの範囲。
@@ -309,7 +325,7 @@ fn parents_among_text_lines(
         return parents(bounds, |_| direction);
     }
     let (bands, text): (Vec<usize>, Vec<usize>) =
-        (0..bounds.len()).partition(|&i| shapes[i] == LineShape::Surface);
+        (0..bounds.len()).partition(|&i| matches!(shapes[i], LineShape::Surface | LineShape::Rule));
     let thickness = |r: Rect| match direction {
         Direction::Horizontal => r.height,
         Direction::Vertical => r.width,
@@ -1398,6 +1414,11 @@ mod tests {
     /// 255 の地に、`ink(x, y)` が真の画素を 0 にした二値の画像。
     fn binary(w: usize, h: usize, ink: impl Fn(usize, usize) -> bool) -> Plane {
         plane(w, h, |x, y| if ink(x, y) { 0 } else { 255 })
+    }
+
+    // 二値のページから直接作る試験では、グレーの原画像も同じ。
+    fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> Result<Lines> {
+        super::detect_lines(binary, binary, ink, ruby_separation)
     }
 
     fn mask(p: &Plane) -> Image {
@@ -2980,6 +3001,50 @@ mod tests {
             assert_eq!(lines.layout.after_ruby.len(), 2);
             assert!(lines.layout.merged_strokes);
             assert_eq!(lines.candidates.len(), 1);
+        }
+    }
+
+    #[test]
+    fn detached_rules_do_not_enter_recognition_or_join_the_remaining_words() {
+        // ほぼ正方形のページで、罫線を外したあと、残る 3 行を 1 字の離れた画としてまとめない。
+        let page = binary(160, 124, |x, y| {
+            let words = (12..146).contains(&x)
+                && (x - 12) % 16 < 12
+                && ((x - 12) % 16 < 2 || ![16, 62, 108].contains(&y))
+                && [(10..22), (56..68), (102..114)]
+                    .iter()
+                    .any(|r| r.contains(&y));
+            let rules = (8..152).contains(&x) && ((37..40).contains(&y) || (86..91).contains(&y));
+            words || rules
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+            assert_eq!(lines.layout.detected.len(), 5);
+            assert_eq!(lines.candidates.len(), 3);
+            assert!(!lines.layout.merged_strokes);
+            for (line, y) in lines.candidates.iter().zip([10, 56, 102]) {
+                assert_eq!((line.rect.y, line.rect.height), (y, 12));
+                assert!(line.ruby.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_rule_does_not_enlarge_the_remaining_word_to_the_page() {
+        let page = binary(160, 124, |x, y| {
+            let word = (12..146).contains(&x)
+                && (10..22).contains(&y)
+                && (x - 12) % 16 < 12
+                && (y != 16 || (x - 12) % 16 < 2);
+            word || (8..152).contains(&x) && (37..40).contains(&y)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+            assert_eq!(lines.layout.detected.len(), 2);
+            assert_eq!(lines.candidates.len(), 1);
+            let body = lines.candidates[0].rect;
+            assert_eq!((body.y, body.height), (10, 12));
+            assert_eq!(body.intersection(&Rect::new(8, 37, 144, 3)), None);
         }
     }
 
