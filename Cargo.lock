@@ -624,6 +624,7 @@ version = "26.12.105"
 dependencies = [
  "crc32fast",
  "daachorse",
+ "miwake-codec",
  "miwake-core",
  "miwake-nn",
  "miwake-ops",

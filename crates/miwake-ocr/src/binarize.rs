@@ -83,6 +83,10 @@ const INK_PIXELS: usize = 5;
 const FLAT_SPREAD: u8 = 2;
 /// 地より暗い字の画とみなす、画素のつながりの縦か横の広がり (画素) の下限。
 const INK_EXTENT: usize = 3;
+/// JPEG 輝度の DCT を計算する区画の一辺 (画素)。
+const JPEG_BLOCK: usize = 8;
+/// 明るい画と地の差のうち、地を下回るにじみに許す割合 (8 分の 1)。
+const HALO_RATIO: u32 = 8;
 /// 地より暗い字を探すときに、手間を減らすために数える区画の一辺。窓の半分より大きいので、
 /// まわりの 3 × 3 の区画が窓を含む。
 const TILE: usize = SAUVOLA_WINDOW / 2 + 1;
@@ -163,8 +167,9 @@ fn is_dark_background(
 /// - 明るい側の中央値が、暗い側の中央値より [`INK_CONTRAST`] 以上明るい (地のむらや丸めの誤差では
 ///   ない)。
 /// - 反転しないときに局所のしきい値が前景にする画に、その場所の地より暗い字が無く
-///   ([`has_darker_ink`])、明るい画素に囲まれた面 (枠の内側) の地より暗い字も無い
-///   ([`has_framed_ink`])。反転すると、そういう字は地と同じ側に移って消える。
+///   ([`darker_ink`])、明るい画素に囲まれた面 (枠の内側) の地より暗い字も無い
+///   ([`has_framed_ink`])。反転すると、そういう字は地と同じ側に移って消える。明るい画のまわりの
+///   JPEG のにじみは、字と見ない ([`is_halo`])。
 /// - 明るい画素の連結成分が字の画の形で、塗りの面の中に暗い字が無い ([`has_stroke_components`])。
 fn has_light_strokes(
     gray: &Plane,
@@ -185,9 +190,26 @@ fn has_light_strokes(
         return false;
     }
     let ground = ground_pixels(gray, threshold, xs.clone(), ys.clone());
-    !has_darker_ink(gray, &ground, sums)
-        && !has_framed_ink(gray, threshold, &ground, (xs.clone(), ys.clone()), sums)
-        && has_stroke_components(gray, threshold, light, (xs, ys), sums)
+    let ground_level = dark_median as u8;
+    let ringing_ground = match darker_ink(gray, threshold, ground_level, &ground, sums) {
+        DarkInk::None => None,
+        DarkInk::Ringing
+            if sums
+                .get_or_insert_with(|| WindowSums::new(gray))
+                .has_single_ground(threshold, ground_level) =>
+        {
+            Some(ground_level)
+        }
+        DarkInk::Ringing | DarkInk::Stroke => return false,
+    };
+    !has_framed_ink(
+        gray,
+        threshold,
+        ringing_ground,
+        &ground,
+        (xs.clone(), ys.clone()),
+        sums,
+    ) && has_stroke_components(gray, threshold, light, (xs, ys), sums)
 }
 
 /// 明るい画素に囲まれた暗い側の面 (枠や字の画の内側) のうち、明るさのそろった面に、その面の地より
@@ -203,7 +225,7 @@ fn has_light_strokes(
 /// 画素の 4 分の 1 以上、かつ [`INK_PIXELS`] 個以上が、局所のしきい値の前景になれば真。
 ///
 /// 小さいバッジの中の字 (窓に地の画素が足りない)、点で描いた字 (点がつながらない)、暗い地との差が
-/// 小さい字 ([`has_darker_ink`] の差の下限に届かない) も、反転しないときの局所のしきい値は前景に
+/// 小さい字 ([`darker_ink`] の差の下限に届かない) も、反転しないときの局所のしきい値は前景に
 /// 残すので、ここで見つける。局所のしきい値が切れ端しか残さない字 (塗りとの差が小さい字) は、
 /// 反転しないときにも読めないので、数えない。暗い地に明るい字のページで、字の画に囲まれた面
 /// (字の内側) にあるのは、地と同じ明るさの縁と、地より明るいにじみで、地より暗い画素は無い。
@@ -215,6 +237,7 @@ fn has_light_strokes(
 fn has_framed_ink(
     gray: &Plane,
     threshold: u8,
+    ringing_ground: Option<u8>,
     ground: &Plane,
     (xs, ys): (Range<usize>, Range<usize>),
     sums: &mut Option<WindowSums>,
@@ -295,7 +318,21 @@ fn has_framed_ink(
             .filter(|&v| near(v))
             .map(|v| histogram[usize::from(v)])
             .sum();
-        if flat * 4 < pixels * 3 {
+        // 圧縮のにじみに見える画があったときは、ページより明るい塗りの面も調べる。
+        // 塗りとページの地の中間より暗い画があれば、細い枠内の文字をにじみと区別できる。
+        let panel_contrast = ringing_ground.and_then(|level| {
+            let rise = fill.saturating_sub(level);
+            if rise < INK_CONTRAST as u8 {
+                return None;
+            }
+            let spread = rise / 4;
+            let near_fill: usize = histogram[usize::from(fill.saturating_sub(spread))
+                ..=usize::from(fill.saturating_add(spread))]
+                .iter()
+                .sum();
+            (near_fill * 4 >= pixels * 3).then_some(rise / 2)
+        });
+        if panel_contrast.is_none() && flat * 4 < pixels * 3 {
             continue;
         }
         // 明るい画素から離れた地の画素にも、そろった明るさが続くか
@@ -309,11 +346,15 @@ fn has_framed_ink(
                 }
             }
         }
-        if core == 0 || filled * 4 < core {
+        let contrast = if flat * 4 >= pixels * 3 && core != 0 && filled * 4 >= core {
+            FLAT_SPREAD
+        } else if let Some(contrast) = panel_contrast {
+            contrast
+        } else {
             continue;
-        }
-        // 地より FLAT_SPREAD を超えて暗い画素の 4 分の 1 (INK_PIXELS 個以上) が前景になるか
-        let darker: usize = histogram[..usize::from(fill.saturating_sub(FLAT_SPREAD))]
+        };
+        // 塗りより contrast を超えて暗い画素の 4 分の 1 (INK_PIXELS 個以上) が前景になるか
+        let darker: usize = histogram[..usize::from(fill.saturating_sub(contrast))]
             .iter()
             .sum();
         let needed = INK_PIXELS.max(darker.div_ceil(4));
@@ -325,7 +366,7 @@ fn has_framed_ink(
             let (y, a, b) = runs[i];
             for x in a..b {
                 let v = gray.at(x, y);
-                if v.saturating_add(FLAT_SPREAD) >= fill {
+                if v.saturating_add(contrast) >= fill {
                     continue;
                 }
                 let sums = sums.get_or_insert_with(|| WindowSums::new(gray));
@@ -341,21 +382,32 @@ fn has_framed_ink(
     false
 }
 
+/// 地より暗い画のつながり。JPEG のにじみだけで説明できる場合はページの地も調べる。
+enum DarkInk {
+    None,
+    Ringing,
+    Stroke,
+}
+
 /// 反転しないときに局所のしきい値 (Sauvola) が前景にする画に、その場所の地より暗い字があるか。
-/// `ground` は地の画素の明るさ ([`ground_pixels`])、`sums` は局所のしきい値の窓の和 (要るときに
-/// 作って残す)。
+/// `threshold` は Otsu のしきい値、`ground` は地の画素の明るさ ([`ground_pixels`])、`sums` は局所の
+/// しきい値の窓の和 (要るときに作って残す)。
 ///
 /// 地の画素は、Otsu の暗い側にあって、明るい画素から [`BLEED`] より離れた画素 ([`ground_pixels`])。
 /// 画素の、その場所の地は、局所のしきい値の窓の中の、地の画素の中央値 (2 つあれば明るい方)。地の
 /// 画素が [`GROUND_SAMPLES`] 個に満たない窓では、地を決めない。局所のしきい値の前景のうち、その
 /// 場所の地より [`DARKER_THAN_GROUND`] 以上暗い画素が、8 近傍で [`INK_PIXELS`] 個以上、縦か横に
-/// [`INK_EXTENT`] 画素以上つながれば真。
+/// [`INK_EXTENT`] 画素以上つながれば字と見る。ただし、つながりのどの画素も明るい画の JPEG のにじみの形
+/// ([`is_halo`]) なら、字と見ない。
 ///
 /// 暗い地に明るい字のページでは、局所のしきい値の前景は明るい画のまわりの地 (縁) で、その場所の
 /// 地と同じ明るさ。灰色の紙や、画面と明るさの違うボタンの中に暗い字があると、紙やボタンの中も字も
 /// Otsu の暗い側に入り、明るい側は枠線や飾りだけになるが、局所のしきい値は字を前景にする。中央値を
 /// 地にするので、地の中の少しの淡い画 (しきい値に届かない句読点など) には引かれない。字が小さく
 /// ても見逃さないように、画素の数ではなくつながりで見る。
+///
+/// JPEG では明るい画のある区画の中に、地より暗いにじみが生じる。地との差が小さい画素だけの
+/// つながり ([`is_halo`]) しか見つからなければ、字かにじみかはここでは決めない。
 ///
 /// 手間を減らすため、[`TILE`] 四方の区画ごとに地の画素の数と最も明るい値を数え、まわりの 3 × 3 の
 /// 区画 (窓を含む) で、地が決まらないか地より暗くなりようがない画素は外す。暗い地に明るい字の
@@ -364,10 +416,17 @@ fn has_framed_ink(
 /// 平均 × (1 + k (標準偏差 / 128 − 1)) で、画素の標準偏差は 127.5 を超えないので、前景はどれも窓の
 /// 平均より暗い。平均より一定以上暗いことを求めると、窓の中で字の画が多いとき、地との差が足りる字を
 /// 落とす)。
-fn has_darker_ink(gray: &Plane, ground: &Plane, sums: &mut Option<WindowSums>) -> bool {
+fn darker_ink(
+    gray: &Plane,
+    threshold: u8,
+    dark_median: u8,
+    ground: &Plane,
+    sums: &mut Option<WindowSums>,
+) -> DarkInk {
     let (w, h) = (gray.width, gray.height);
     let tw = w.div_ceil(TILE);
     let (darkest, samples, brightest) = tile_bounds(gray, ground);
+    let mut seen = DarkInk::None;
     // 地が決まり、区画の最も暗い画素なら地より暗くなりうる区画
     let tiles: Vec<usize> = (0..darkest.len())
         .filter(|&t| {
@@ -376,7 +435,7 @@ fn has_darker_ink(gray: &Plane, ground: &Plane, sums: &mut Option<WindowSums>) -
         })
         .collect();
     if tiles.is_empty() {
-        return false;
+        return DarkInk::None;
     }
     // 画素ごとの印。候補 (CANDIDATE)、候補のつながりをたどった (TRACED)、地より暗い (INK)・暗く
     // ない (PLAIN)、地より暗い画素のつながりをたどった (JOINED)
@@ -449,13 +508,37 @@ fn has_darker_ink(gray: &Plane, ground: &Plane, sums: &mut Option<WindowSums>) -
                     };
                     let (n, extent) = trace((x, y), (w, h), &mut marks, JOINED, joins, &mut inks);
                     if n >= INK_PIXELS && extent >= INK_EXTENT {
-                        return true;
+                        if !inks
+                            .iter()
+                            .all(|&(x, y)| is_halo(gray, threshold, dark_median, x, y))
+                        {
+                            return DarkInk::Stroke;
+                        }
+                        seen = DarkInk::Ringing;
                     }
                 }
             }
         }
     }
-    false
+    seen
+}
+
+/// 明るい画から JPEG の区画の端から端までの距離以内にあり、地からの落ち込みが画と地の差の
+/// 1/8 以下の画素。グレーへ変換した画の縁は輝度の区画と一致するとは限らない。
+fn is_halo(gray: &Plane, threshold: u8, ground: u8, x: usize, y: usize) -> bool {
+    let value = gray.at(x, y);
+    if value >= ground {
+        return false;
+    }
+    let reach = JPEG_BLOCK - 1;
+    let columns = x.saturating_sub(reach)..(x + reach + 1).min(gray.width);
+    let rows = y.saturating_sub(reach)..(y + reach + 1).min(gray.height);
+    let peak = rows
+        .flat_map(|row| gray.row(row)[columns.clone()].iter().copied())
+        .max()
+        .unwrap_or(0);
+    peak > threshold
+        && u32::from(ground - value) * HALO_RATIO <= u32::from(peak.saturating_sub(ground))
 }
 
 /// 画素 `start` (列、行) から、8 近傍のつながりをたどる。`(w, h)` は画像の幅と高さ。たどるのは、
@@ -926,6 +1009,40 @@ const _: () =
     assert!(SAUVOLA_WINDOW * SAUVOLA_WINDOW * (65025 + 510 * 255 + 65025) <= i32::MAX as usize);
 
 impl WindowSums {
+    /// 地が一様で、地より暗い画が JPEG のにじみだけなら、明るい画の近くで明暗は相殺される。
+    /// 8 × 8 の窓を全位置で調べ、平均が丸めの 1 階調を超えて地を下回れば、暗い画を守る。
+    /// 窓をずらすのは、同じ JPEG 区画にある明るい画と淡い暗文字を、独立して測るため。
+    /// 別の明るさで平らな暗側の窓があれば、ページ全体の地を基準にすることもできない。
+    fn has_single_ground(&self, threshold: u8, ground: u8) -> bool {
+        let (w, h) = (self.width.min(JPEG_BLOCK), self.height.min(JPEG_BLOCK));
+        let count = (w * h) as i32;
+        let lowest = i32::from(ground.saturating_sub(1)) * count;
+        let flat_above = (i32::from(ground) + i32::from(FLAT_SPREAD)) * count;
+        let dark_limit = i32::from(threshold) * count;
+        let stride = self.width + 1;
+        for y in 0..=self.height - h {
+            let (top, bottom) = (y * stride, (y + h) * stride);
+            for x in 0..=self.width - w {
+                let sum = |table: &[u32]| {
+                    area(
+                        (table[top + x], table[top + x + w]),
+                        (table[bottom + x], table[bottom + x + w]),
+                    )
+                };
+                let total = sum(&self.integral);
+                // 分散が 0 なら、窓の画素はすべて同じ明るさ。
+                if total < lowest
+                    || (total > flat_above
+                        && total <= dark_limit
+                        && total * total == count * sum(&self.integral_sq))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// `gray` の窓の和。
     fn new(gray: &Plane) -> WindowSums {
         let (h, w) = (gray.height, gray.width);
@@ -1595,6 +1712,180 @@ mod tests {
             assert_eq!(b.ink(), Ink::Strokes);
             let (_, light_binary, light_b) = binarize_page(&mut light);
             assert_eq!((&dark, &binary, b), (&light, &light_binary, light_b));
+        }
+    }
+
+    /// 製品と同じコーデックでグレーのページを JPEG にして読み戻す。
+    fn jpeg_page(page: &Plane, quality: u8) -> Plane {
+        use miwake_codec::{DecodeOptions, EncodeOptions, FileFormat, decode, encode};
+        let bytes = encode(
+            &page.to_image().unwrap(),
+            FileFormat::Jpeg,
+            &EncodeOptions {
+                quality: Some(quality),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decoded = decode(
+            &bytes,
+            &DecodeOptions {
+                gray: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Plane::from_vec(page.width, page.height, decoded.image.to_packed_vec())
+    }
+
+    #[test]
+    fn a_dark_column_in_a_jpeg_is_inverted_like_its_light_page() {
+        // 暗い地に明るい字を描いた列。JPEG で地より暗くなった画素を、別の字として数えない。
+        for art in COLUMNS {
+            let ink = strokes(art);
+            let (dark, _) = dark_and_light(&ink);
+            let mut dark = jpeg_page(&dark, 75);
+            let ringing = dark
+                .data
+                .iter()
+                .filter(|&&v| v.saturating_add(DARKER_THAN_GROUND) <= 24)
+                .count();
+            assert!(ringing >= 200, "{ringing}");
+            let mut light = dark.map(|v| 255 - v);
+            let (inversion, binary, b) = binarize_page(&mut dark);
+            assert!(inversion.inverted);
+            assert_eq!(b.ink(), Ink::Strokes);
+            let (_, light_binary, light_b) = binarize_page(&mut light);
+            assert_eq!((&dark, &binary, b), (&light, &light_binary, light_b));
+        }
+    }
+
+    #[test]
+    fn faint_dark_strokes_reduce_the_mean_of_a_jpeg_block() {
+        // 同じ明るい画と、そのそばの暗いにじみ。同じ区画に淡い暗画があると、窓をずらすとその平均が地を下回る。
+        let page = |letter| {
+            plane(16, 8, |x, y| match (x, y) {
+                (1, 1..=6) => 240,
+                (2, 1..=6) => 37,
+                (3..=7, 3..=4) if letter => 24,
+                _ => 40,
+            })
+        };
+        assert!(WindowSums::new(&page(false)).has_single_ground(120, 40));
+        assert!(!WindowSums::new(&page(true)).has_single_ground(120, 40));
+    }
+
+    #[test]
+    fn jpeg_ringing_on_a_small_badge_preserves_the_digit_inside() {
+        let original = plane(48, 48, |x, y| {
+            if (20..28).contains(&x) && (18..30).contains(&y) {
+                if x == 20 || x == 27 || y == 18 || y == 29 {
+                    return 235;
+                }
+                if (23..26).contains(&x)
+                    && (22..27).contains(&y)
+                    && SEVEN_3X5[y - 22].as_bytes()[x - 23] == b'#'
+                {
+                    return 24;
+                }
+                return 96;
+            }
+            24
+        });
+        let jpeg = jpeg_page(&original, 75);
+        let threshold = otsu_threshold(&jpeg.histogram(0..48, 0..48), jpeg.data.len());
+        let area = (20..28, 18..30);
+        let ground = ground_pixels(&jpeg, threshold, area.0.clone(), area.1.clone());
+        assert!(has_framed_ink(
+            &jpeg,
+            threshold,
+            Some(24),
+            &ground,
+            area,
+            &mut None
+        ));
+    }
+
+    #[test]
+    fn faint_short_marks_along_a_light_frame_keep_their_polarity() {
+        // 暗い画面 (40) に、明るい (240) 線の幅 2 の枠。枠の上の辺の内側から 0〜3 画素下に、地より
+        // 8・9・16 暗い短い横画 (10 × 2) と 3 × 5 の「7」。枠のすぐそばの、地との差の小さい画で、
+        // JPEG のにじみと同じ形をしているが、枠の内側の明るさのそろった面の上の字なので、反転せず、局所の
+        // しきい値の二値の画像のまま
+        let (w, h) = (96, 64);
+        for gap in 0..4 {
+            for depth in [8, 9, 16] {
+                let top = 10 + gap;
+                let mut marks: Vec<(usize, usize)> =
+                    (0..20).map(|i| (20 + i % 10, top + i / 10)).collect();
+                marks.extend(
+                    (0..15)
+                        .filter(|&i| SEVEN_3X5[i / 3].as_bytes()[i % 3] == b'#')
+                        .map(|i| (40 + i % 3, top + i / 3)),
+                );
+                let frame = |x: usize, y: usize| {
+                    (8..88).contains(&x)
+                        && (8..56).contains(&y)
+                        && !((10..86).contains(&x) && (10..54).contains(&y))
+                };
+                let gray = plane(w, h, |x, y| {
+                    if marks.contains(&(x, y)) {
+                        40 - depth
+                    } else if frame(x, y) {
+                        240
+                    } else {
+                        40
+                    }
+                });
+                let original = gray.clone();
+                let local = sauvola_reference(&original, SAUVOLA_WINDOW, SAUVOLA_K);
+                let mut gray = gray;
+                let (inversion, binary, _) = binarize_page(&mut gray);
+                let case = format!("gap {gap}, depth {depth}");
+                assert!(!inversion.inverted, "{case}");
+                assert_eq!((&gray, &binary), (&original, &local), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn dark_bars_beside_light_glyphs_keep_their_polarity() {
+        // 暗い地 (40) に明るい字 (240) の縦の 1 列 (幅 32) を、右に 24 画素広げたページ。それだけなら
+        // 反転する。字の右の余白に、(1) その行の字の画の右端との間を 2 画素あけた、地より 32 暗い短い
+        // 縦画 (2 × 10)、(2) その行の字の画の右端との間を 3 画素あけて右へ延びる、地より 16 暗い横画
+        // (6 × 2、字の画から 4〜9 画素)。(1) は明るい画のすぐそばだが、地との差が、画と地の差の 1/8 (25)
+        // より大きい。(2) は明るい画から 7 画素より遠くまでつながる。どちらも JPEG のにじみとは見ず、
+        // 反転しない
+        let ink = strokes(COLUMNS[0]);
+        let (w, h) = (ink[0].len() + 24, ink.len());
+        // 行 `rows` の字の画の右端
+        let right = |rows: std::ops::Range<usize>| {
+            rows.filter_map(|y| ink[y].iter().rposition(|&stroke| stroke))
+                .max()
+                .expect("字の画のある行")
+        };
+        let page = |bar: &[(usize, usize)], value: u8| {
+            plane(w, h, |x, y| {
+                if x < ink[0].len() && ink[y][x] {
+                    240
+                } else if bar.contains(&(x, y)) {
+                    value
+                } else {
+                    40
+                }
+            })
+        };
+        let mut plain = page(&[], 0);
+        assert!(binarize_page(&mut plain).0.inverted);
+        let x = right(42..52) + 3;
+        let short: Vec<(usize, usize)> = (0..20).map(|i| (x + i % 2, 42 + i / 2)).collect();
+        let x = right(63..65) + 4;
+        let long: Vec<(usize, usize)> = (0..12).map(|i| (x + i % 6, 63 + i / 6)).collect();
+        for (name, bar, value) in [("short", &short, 8), ("long", &long, 24)] {
+            let mut gray = page(bar, value);
+            let (inversion, binary, _) = binarize_page(&mut gray);
+            assert!(!inversion.inverted, "{name}");
+            assert!(bar.iter().all(|&(x, y)| binary.at(x, y) == 0), "{name}");
         }
     }
 
