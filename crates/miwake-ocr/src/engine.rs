@@ -1059,6 +1059,14 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             } else {
                 let mut lines = layout::detect_lines(&binary, &gray, ink, options.ruby_separation)?;
                 crate::panels::refine(image, &gray, &inversion, &mut lines)?;
+                if ink == Ink::Rims && !inversion.inverted {
+                    layout::ruled_columns::recover(
+                        &gray,
+                        inversion.threshold,
+                        options.ruby_separation,
+                        &mut lines,
+                    )?;
+                }
                 lines
             };
             (lines, Detection::Classic, None)

@@ -142,7 +142,7 @@ pub enum Orientation {
     Horizontal,
     /// 縦書き。
     Vertical,
-    /// どちらとも言えない (横書きとして読む)。
+    /// 横書きと縦書きが混在するか、射影では方向を決められない。
     Mixed,
 }
 
@@ -215,6 +215,16 @@ pub struct PanelRefinement {
     pub light_panels: Vec<Rect>,
 }
 
+/// 暗いページで縦書きの認識に用いた局所的な読み直し。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuledColumns {
+    /// 縦列用のグレーから外した縦罫と外枠の辺。元のページの二値は保持する。
+    pub rules: Vec<Rect>,
+    /// 明るい面の暗文字として元の入力を保持した横行。各矩形は最終行にも含まれる。
+    pub labels: Vec<Rect>,
+}
+
 /// 行の検出の各段の矩形。`lines` は読み順。学習済み検出の `detected` は成分を見つけた順。
 ///
 /// 領域を渡したとき ([`LineMethod::Given`]) は、`lines` が渡した領域の矩形 (渡した順) で、検出の
@@ -227,6 +237,9 @@ pub struct LayoutInfo {
     /// 縦書きの列の射影で、面の地をページの地と同じ側にそろえた矩形。空でなければ、列と
     /// そのルビは面の明暗をそろえてから二値化した画像で測る。前処理の二値画像はページ全体のもの。
     pub vertical_panels: Vec<Rect>,
+    /// 暗地の縦罫を外した後の列と元の横ラベルから最終行を得たときの記録。
+    /// この場合は検出から切り詰めまでは列の段階を表し、`lines` はラベルも含む読み順。
+    pub ruled_columns: Option<RuledColumns>,
     /// 検出した行。
     pub detected: Vec<Rect>,
     /// ルビを記録したときの、親となる本文の行ごとの矩形とそのルビ。分けないときは `None`。

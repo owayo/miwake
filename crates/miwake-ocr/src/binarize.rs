@@ -98,7 +98,7 @@ const STROKE_EXTENT: u32 = 6;
 /// 字の画の連結成分が埋める、外接矩形の割合の上限。明るい面や塗った図形は、これ以上を埋める。
 const STROKE_FILL: f64 = 0.65;
 /// 字の画の連結成分が埋める、凸包の割合の上限。傾いた面 (菱形・三角・円の板) も、これ以上を埋める。
-const STROKE_SOLIDITY: f64 = 0.75;
+pub(crate) const STROKE_SOLIDITY: f64 = 0.75;
 /// 明るい面とみなす塗りの厚さの下限 (画素)。読めるラベルを載せる面はラベルの字 (高さ 8〜10 画素以上)
 /// より厚く、字の画は字の高さの 5 分の 1 ほどより太くならない。成分の画素だけでできた、この一辺の正方形
 /// が入る明るい成分だけを、面の候補として見る ([`has_stroke_components`])。判定に使う画像の上の画素の
@@ -681,7 +681,12 @@ fn is_darker_than_ground(ground: &Plane, x: usize, y: usize, v: u8) -> bool {
 ///
 /// 明るい画のすぐまわりは、画と地の混ざった明るさ (にじみや光) で、地ではない。地に数えると、画の
 /// 詰まった字の中で地が明るく見え、字の間の地が「地より暗い」ことになる。
-fn ground_pixels(gray: &Plane, threshold: u8, xs: Range<usize>, ys: Range<usize>) -> Plane {
+pub(crate) fn ground_pixels(
+    gray: &Plane,
+    threshold: u8,
+    xs: Range<usize>,
+    ys: Range<usize>,
+) -> Plane {
     let mut ground = gray.map(|v| if v <= threshold { v } else { u8::MAX });
     let w = gray.width;
     let (left, right) = (xs.start.saturating_sub(BLEED), (xs.end + BLEED).min(w));
@@ -873,7 +878,7 @@ fn has_foreground(gray: &Plane, sums: &WindowSums, (xs, ys): (Range<usize>, Rang
 
 /// 行ごとの左右の端 `rows` (行、左端、右端の次) で表した画素の集まりの、凸包の面積。画素は 1 × 1 の
 /// 正方形と見て、その角を囲む。
-fn hull_area(rows: &[(u32, u32, u32)]) -> f64 {
+pub(crate) fn hull_area(rows: &[(u32, u32, u32)]) -> f64 {
     let mut points: Vec<(i64, i64)> = rows
         .iter()
         .flat_map(|&(y, left, right)| {
