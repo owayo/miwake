@@ -3,6 +3,7 @@
 mod columns;
 mod merged;
 mod order;
+mod polarity;
 pub(crate) mod tail;
 
 use std::path::{Path, PathBuf};
@@ -253,6 +254,10 @@ fn without_ruby(
 /// ([`columns::gather`])、以下は、まとめた後の枠で行を組む。診断の [`LayoutInfo::detected`] には、
 /// まとめる前の検出の枠を残す。
 ///
+/// 行自身のインクは、枠ごとの極性で測る ([`polarity`])。ページと明暗が逆の面にある行の枠は、枠の中の
+/// 明暗で分け直したインクで測り、ルビの親子は、同じ見方で測った枠の間でだけ決める。分け直したインクで
+/// 測った枠の組は、2 つの行の間に区切る画 (罫線、点線、下線) があれば、親子にしない。
+///
 /// 親が決まったルビの枠は行から外し、本文の枠からそのインクのかかる端を切る。検出が本文と同じ枠に
 /// まとめたルビ (枠の中のルビの側の帯。[`ruby::measure`]) も、ルビの字を取り出せて、親がその枠の
 /// 本文だけに決まり、切ってもどこにも返らない画を落とさなければ、本文の枠から切り、ルビの字の
@@ -280,16 +285,37 @@ fn arrange(
     let bounds = gathered.as_slice();
     let dirs = order::directions(bounds);
     // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
-    // インクの範囲を取り出して、古典検出と同じ親子判定をする。
-    let measured: Vec<_> = bounds
-        .iter()
-        .zip(&dirs)
-        .map(|(&r, &d)| ruby::measure(binary, r, d))
-        .collect();
-    let ink: Vec<_> = measured.iter().map(|m| m.own).collect();
-    let owners = ruby::parents(&ink, |i| dirs[i]);
+    // インクの範囲を取り出して、古典検出と同じ親子判定をする。インクは、枠ごとの極性で見る
+    // ([`polarity`])。ページと明暗が逆の面にある行の枠は、枠の中の明暗で分け直したインクで測る
+    let n = bounds.len();
+    let mut inks = polarity::Inks::new(gray, binary, bounds, &dirs);
+    let measure =
+        |inks: &polarity::Inks, k: usize| ruby::measure(inks.plane(binary, k), bounds[k], dirs[k]);
+    let mut measured: Vec<_> = (0..n).map(|k| measure(&inks, k)).collect();
+    let mut ink: Vec<_> = measured.iter().map(|m| m.own).collect();
+    let together = |inks: &polarity::Inks, ink: &[Rect], i: usize, j: usize| {
+        inks.together(gray, bounds, ink, &dirs, i, j)
+    };
+    let mut owners = ruby::parents_among(&ink, |i| dirs[i], |i, j| together(&inks, &ink, i, j));
+    // 親の候補の極性を借りた枠は、その親に付くときだけ、借りたインクで測る。付かない枠は、ページの
+    // 二値の画像で測り直す (戻すたびに 1 つ以上減るので、止まる)
+    loop {
+        let strays: Vec<usize> = (0..n)
+            .filter(|&k| inks.lender(k).is_some_and(|p| owners[k] != Some(p)))
+            .collect();
+        if strays.is_empty() {
+            break;
+        }
+        for k in strays {
+            inks.revert(k);
+            measured[k] = measure(&inks, k);
+            ink[k] = measured[k].own;
+        }
+        owners = ruby::parents_among(&ink, |i| dirs[i], |i, j| together(&inks, &ink, i, j));
+    }
+    let planes: Vec<&Plane> = (0..n).map(|k| inks.plane(binary, k)).collect();
     let merged::Cut { mut rects, rubies } =
-        merged::cut(bounds, &dirs, &measured, &owners, gray, colors, binary);
+        merged::cut(bounds, &dirs, &measured, &owners, gray, colors, &planes);
     let mut annotations = vec![Vec::new(); bounds.len()];
     for (i, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
@@ -1339,5 +1365,255 @@ mod tests {
         let lines = arrange(&frames, &page, &page, true);
         assert_eq!(lines.layout.lines, [body]);
         assert_eq!(lines.candidates[0].ruby, ruby);
+    }
+
+    /// 横 200・縦 120 のページの中の面 (y 20..110、x `left`..190) に、字 (`(行, 列, 縦画の幅)`。字ごとに、
+    /// 左右の端の縦画を描く) を描いたグレーの面と、ページの極性の二値の面 (面の地がインク、面の字は
+    /// インクでない)。`dark_panel` なら、明るいページ (250) の中の暗い面 (24) の明るい字 (240)。偽なら、
+    /// 暗いページ (24) の中の明るい面 (250) の暗い字 (20)。
+    fn paneled(
+        left: usize,
+        glyphs: &[(Range<usize>, Range<usize>, usize)],
+        dark_panel: bool,
+    ) -> (Plane, Plane) {
+        let (width, height) = (200, 120);
+        let (page, ground, ink) = if dark_panel {
+            (250, 24, 240)
+        } else {
+            (24, 250, 20)
+        };
+        let mut gray = Plane::from_vec(width, height, vec![page; width * height]);
+        let mut binary = Plane::from_vec(width, height, vec![255; width * height]);
+        for y in 20..110 {
+            gray.data[y * width + left..y * width + 190].fill(ground);
+            binary.data[y * width + left..y * width + 190].fill(0);
+        }
+        for (rows, columns, stroke) in glyphs {
+            for y in rows.clone() {
+                for x in columns.clone() {
+                    if x < columns.start + stroke || x >= columns.end - stroke {
+                        gray.data[y * width + x] = ink;
+                        binary.data[y * width + x] = 255;
+                    }
+                }
+            }
+        }
+        (gray, binary)
+    }
+
+    /// 本文 (y 64..80、x 30..172。字の幅 14、間 2、縦画の幅 3) と、そのルビ (y 52..60。字の幅 7、
+    /// 間 1、縦画の幅 1)。4 字のルビ (x 46..78) と、2 字のルビ (x 110..126)。
+    fn line_with_ruby() -> Vec<(Range<usize>, Range<usize>, usize)> {
+        let mut glyphs: Vec<_> = (30..174)
+            .step_by(16)
+            .map(|x| (64..80, x..x + 14, 3))
+            .collect();
+        glyphs.extend((46..78).step_by(8).map(|x| (52..60, x..x + 7, 1)));
+        glyphs.extend((110..126).step_by(8).map(|x| (52..60, x..x + 7, 1)));
+        glyphs
+    }
+
+    #[test]
+    fn a_ruby_in_a_panel_of_the_other_shade_is_attached_to_its_line() {
+        // 明暗が逆の面の中の、本文の枠と、2 つのルビの枠。4 字のルビの枠は、自分で極性を決める。2 字の
+        // ルビの枠 (長手が太さの 2 倍に届かない) は、位置から決まる親の候補 (本文の枠) の極性を借りる
+        let frames = [
+            Rect::new(26, 61, 152, 22),
+            Rect::new(43, 49, 38, 14),
+            Rect::new(107, 49, 22, 14),
+        ];
+        for dark_panel in [true, false] {
+            let (mut gray, binary) = paneled(10, &line_with_ruby(), dark_panel);
+            // 2 字のルビと本文の間の余白 (y 60..64) の 1 行に、字の端のにじみ (地から少し離れた明るさ)。
+            // 地でない画素だが、字の側には入らないので、面の地が続く余白とみなす
+            let blur = if dark_panel { 80 } else { 190 };
+            gray.data[62 * 200 + 110..62 * 200 + 126].fill(blur);
+            for vertical in [false, true] {
+                let (lines, found, expected) =
+                    arranged_in(&gray, &binary, None, &frames, &frames, vertical, true);
+                assert_eq!(lines, [expected[0]], "{dark_panel} {vertical}");
+                assert_eq!(found, [expected[1..].to_vec()], "{dark_panel} {vertical}");
+                // ルビを返さないときも、ルビの枠は本文から外す
+                let (lines, found, _) =
+                    arranged_in(&gray, &binary, None, &frames, &frames, vertical, false);
+                assert_eq!(lines, [expected[0]], "{dark_panel} {vertical}");
+                assert_eq!(found, [vec![]], "{dark_panel} {vertical}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ruby_cut_by_the_frame_of_its_line_in_a_panel_of_the_other_shade_is_taken_from_the_band() {
+        // 本文 (y 64..80) の上の 7 字のルビ (y 50..58、x 40..95) の下の 2 行を、本文の枠 (y 56 から) が
+        // 含む。帯のルビの字は、枠の外まで、本文の枠と同じ極性で測る
+        let mut glyphs: Vec<_> = (30..174)
+            .step_by(16)
+            .map(|x| (64..80, x..x + 14, 3))
+            .collect();
+        glyphs.extend((40..96).step_by(8).map(|x| (50..58, x..x + 7, 1)));
+        let frame = Rect::new(26, 56, 152, 28);
+        let expected = [Rect::new(26, 58, 152, 26), Rect::new(40, 50, 55, 8)];
+        for dark_panel in [true, false] {
+            let (gray, binary) = paneled(10, &glyphs, dark_panel);
+            for vertical in [false, true] {
+                let (lines, found, expected) =
+                    arranged_in(&gray, &binary, None, &[frame], &expected, vertical, true);
+                assert_eq!(lines, [expected[0]], "{dark_panel} {vertical}");
+                assert_eq!(found, [vec![expected[1]]], "{dark_panel} {vertical}");
+            }
+        }
+    }
+
+    #[test]
+    fn frames_across_the_edge_of_a_panel_are_neither_attached_nor_cut() {
+        // 面 (x 30 から) の左の端を、本文の枠 (x 26 から) がまたぐ。本文の枠は地が決まらず、ページの
+        // 二値の画像のまま測る。面の中のルビの枠は、測り方の違う本文の枠には付けず、本文の枠も切らない
+        let frames = [
+            Rect::new(26, 61, 152, 22),
+            Rect::new(43, 49, 38, 14),
+            Rect::new(107, 49, 22, 14),
+        ];
+        let mut sorted = frames.to_vec();
+        sorted.sort_by_key(|r| (r.y, r.x));
+        for dark_panel in [true, false] {
+            let (gray, binary) = paneled(30, &line_with_ruby(), dark_panel);
+            let (mut lines, found, _) =
+                arranged_in(&gray, &binary, None, &frames, &frames, false, true);
+            lines.sort_by_key(|r| (r.y, r.x));
+            assert_eq!(lines, sorted, "{dark_panel}");
+            assert!(found.iter().all(Vec::is_empty), "{dark_panel}");
+        }
+    }
+
+    #[test]
+    fn frames_on_a_page_without_panels_are_measured_on_the_page_ink() {
+        // ふつうのページの、ルビ付きの行、罫線 (幅 2) で囲んだ行、太い字に詰めた行。どの枠も、極性を
+        // 決め直さない (ページの二値の画像で測る。いまと同じ)
+        let mut ink = text(64..80, 30..174);
+        ink.extend([(52..60, 46..78), (52..60, 110..126)]);
+        ink.extend([
+            (84..86, 26..178),
+            (106..108, 26..178),
+            (84..108, 26..28),
+            (84..108, 176..178),
+        ]);
+        ink.extend(text(88..104, 30..174));
+        let page = inked(200, 120, &ink);
+        let frames = [
+            Rect::new(26, 61, 152, 22),
+            Rect::new(43, 49, 38, 14),
+            Rect::new(107, 49, 22, 14),
+            Rect::new(26, 84, 152, 24),
+            Rect::new(30, 88, 142, 16),
+        ];
+        let dirs = order::directions(&frames);
+        let inks = polarity::Inks::new(&page, &page, &frames, &dirs);
+        for k in 0..frames.len() {
+            assert!(std::ptr::eq(inks.plane(&page, k), &page), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_heading_ruled_off_from_its_value_in_a_panel_of_the_other_shade_stays_a_line() {
+        // 明暗が逆の面の中の、小見出し (字の高さ 10、y 40..50、x 60..106。枠の高さ 17) と、そのすぐ下の
+        // 大きな値 (字の高さ 20、y 58..78、x 30..172。枠の高さ 26)。字の間の縦の空き (8) の中ほど (y 54) を、
+        // 1 画素の罫線 (x 30..172) が区切る。見出しはルビの位置と大きさに合うが、間の罫線はルビでない
+        // 根拠なので、親子にせず、どちらも行に残す
+        let mut glyphs: Vec<_> = (60..106)
+            .step_by(12)
+            .map(|x| (40..50, x..x + 10, 2))
+            .collect();
+        glyphs.extend((30..174).step_by(16).map(|x| (58..78, x..x + 14, 3)));
+        let rule = (54..55, 30..172, 71);
+        let frames = [Rect::new(56, 37, 54, 17), Rect::new(26, 55, 152, 26)];
+        for dark_panel in [true, false] {
+            let ruled = [glyphs.clone(), vec![rule.clone()]].concat();
+            let (gray, binary) = paneled(10, &ruled, dark_panel);
+            for vertical in [false, true] {
+                for include_ruby in [true, false] {
+                    let (lines, found, expected) = arranged_in(
+                        &gray,
+                        &binary,
+                        None,
+                        &frames,
+                        &frames,
+                        vertical,
+                        include_ruby,
+                    );
+                    assert_eq!(lines, expected, "{dark_panel} {vertical} {include_ruby}");
+                    assert_eq!(
+                        found,
+                        [vec![], vec![]],
+                        "{dark_panel} {vertical} {include_ruby}"
+                    );
+                }
+            }
+            // 罫線が無ければ、見出しは値のルビの位置と大きさに合い、値に付く (面の地がページと同じ
+            // ページと同じ)
+            let (gray, binary) = paneled(10, &glyphs, dark_panel);
+            for vertical in [false, true] {
+                let (lines, found, expected) =
+                    arranged_in(&gray, &binary, None, &frames, &frames, vertical, true);
+                assert_eq!(lines, [expected[1]], "{dark_panel} {vertical}");
+                assert_eq!(found, [vec![expected[0]]], "{dark_panel} {vertical}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_frame_in_a_panel_of_the_other_shade_is_measured_in_its_own_window() {
+        // 暗い面 (24) の中の、白い本文 (240) と、薄い灰色のルビ (120)。本文の枠のしきい値では、ルビの画は
+        // 面の地になる。本文の枠の窓はルビの枠に重なるが、ルビの枠は自分の窓 (自分のしきい値) で測るので、
+        // 枠の順に依らず、ルビは本文に付く
+        let (width, height) = (200, 120);
+        let mut gray = Plane::from_vec(width, height, vec![250; width * height]);
+        let mut binary = Plane::from_vec(width, height, vec![255; width * height]);
+        let mut fill = |rows: Range<usize>, columns: Range<usize>, value: u8| {
+            for y in rows {
+                for x in columns.clone() {
+                    gray.data[y * width + x] = value;
+                    binary.data[y * width + x] = if value < 128 { 0 } else { 255 };
+                }
+            }
+        };
+        fill(20..110, 10..190, 24);
+        for x in (30..174).step_by(16) {
+            fill(64..80, x..x + 3, 240);
+            fill(64..80, x + 11..x + 14, 240);
+        }
+        for x in (46..78).step_by(8) {
+            fill(52..60, x..x + 1, 120);
+            fill(52..60, x + 6..x + 7, 120);
+        }
+        let (body, ruby) = (Rect::new(26, 61, 152, 22), Rect::new(43, 49, 38, 14));
+        for frames in [[body, ruby], [ruby, body]] {
+            let lines = arrange(&frames, &gray, &binary, true);
+            assert_eq!(lines.layout.lines, [body], "{frames:?}");
+            let found: Vec<_> = lines.candidates.iter().map(|c| c.ruby.clone()).collect();
+            assert_eq!(found, [vec![ruby]], "{frames:?}");
+        }
+    }
+
+    #[test]
+    fn the_ruby_of_a_band_at_the_head_of_a_line_in_a_panel_of_the_other_shade_stays_on_its_ink() {
+        // a_ruby_cut_by_the_frame_of_its_line_in_a_panel_of_the_other_shade_is_taken_from_the_band の
+        // ルビを、行頭の左 (x 28 から。枠は x 26 から) に寄せた形。帯の連なりは、長手にも帯の太さ (8)
+        // だけ枠の外まで探す。枠の外の面の地を、インクとしてつながない
+        let mut glyphs: Vec<_> = (30..174)
+            .step_by(16)
+            .map(|x| (64..80, x..x + 14, 3))
+            .collect();
+        glyphs.extend((28..84).step_by(8).map(|x| (50..58, x..x + 7, 1)));
+        let frame = Rect::new(26, 56, 152, 28);
+        let expected = [Rect::new(26, 58, 152, 26), Rect::new(28, 50, 55, 8)];
+        for dark_panel in [true, false] {
+            let (gray, binary) = paneled(10, &glyphs, dark_panel);
+            for vertical in [false, true] {
+                let (lines, found, expected) =
+                    arranged_in(&gray, &binary, None, &[frame], &expected, vertical, true);
+                assert_eq!(lines, [expected[0]], "{dark_panel} {vertical}");
+                assert_eq!(found, [vec![expected[1]]], "{dark_panel} {vertical}");
+            }
+        }
     }
 }

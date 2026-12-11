@@ -26,8 +26,10 @@ pub(super) struct Cut {
 }
 
 /// 検出の枠 `bounds` (向き `dirs`、[`ruby::measure`] で測った `measured`、ルビの子の枠の親 `owners`)
-/// を、ルビのかかる端で切る。`gray`・`colors`・`binary` は、ページのグレー、色 (8 bit の BGR。色の
-/// 無いページは `None`)、二値の画像。
+/// を、ルビのかかる端で切る。`gray`・`colors` は、ページのグレーと色 (8 bit の BGR。色の無いページは
+/// `None`)。`planes` は、枠ごとの字のインクの面 (0 がインク。ページの二値の画像か、ページと明暗が
+/// 逆の面にある行の枠では、枠の中の明暗で分け直したインク。[`super::polarity`])。枠ごとの処理
+/// (帯のルビ、落とす画の確かめ) は、その枠の面で見る。
 ///
 /// - 親が決まったルビの枠のインクは、どの本文の枠にも残さない (上の行のルビの下端や、次の行の
 ///   ルビの上端が、広げた枠にかかる)。基点と同じく、いつも切る。
@@ -54,15 +56,15 @@ pub(super) fn cut(
     owners: &[Option<usize>],
     gray: &Plane,
     colors: Option<&Image>,
-    binary: &Plane,
+    planes: &[&Plane],
 ) -> Cut {
     let n = bounds.len();
     let ink: Vec<Rect> = measured.iter().map(|m| m.own).collect();
     let child = |j: usize| owners[j].is_some();
-    // 矩形 a と b が、同じインクの画素を持つか
-    let share_ink = |a: &Rect, b: &Rect| {
+    // 枠 k の面で、矩形 a と b が、同じインクの画素を持つか
+    let share_ink = |k: usize, a: &Rect, b: &Rect| {
         let shared = a.intersection(b);
-        shared.is_some_and(|r| !ruby::ink_bounds(binary, r).is_empty())
+        shared.is_some_and(|r| !ruby::ink_bounds(planes[k], r).is_empty())
     };
     let found: Vec<Option<Rect>> = (0..n)
         .map(|i| {
@@ -78,12 +80,12 @@ pub(super) fn cut(
             let taken = |run: Rect| {
                 let span = ruby::along(run, direction);
                 let over = beside.iter().any(|other| ruby::overlaps(&span, other));
-                let held = (0..n)
-                    .filter(|&j| j != i)
-                    .any(|j| share_ink(&run, &ink[j]) || (child(j) && share_ink(&run, &bounds[j])));
+                let held = (0..n).filter(|&j| j != i).any(|j| {
+                    share_ink(i, &run, &ink[j]) || (child(j) && share_ink(i, &run, &bounds[j]))
+                });
                 over || held
             };
-            ruby::glyphs(binary, band, ink[i], direction, taken)
+            ruby::glyphs(planes[i], band, ink[i], direction, taken)
         })
         .collect();
     let rubies: Vec<Option<Rect>> = (0..n)
@@ -91,7 +93,7 @@ pub(super) fn cut(
             found[i].filter(|piece| {
                 (0..n).filter(|&j| j != i).all(|j| {
                     let rival = dirs[j] == dirs[i] && ruby::can_attach(*piece, ink[j], dirs[i]);
-                    let contested = found[j].is_some_and(|other| share_ink(piece, &other));
+                    let contested = found[j].is_some_and(|other| share_ink(i, piece, &other));
                     !rival && !contested
                 })
             })
@@ -117,7 +119,7 @@ pub(super) fn cut(
     let grounds: Vec<OnceCell<Ground>> = (0..n).map(|_| OnceCell::new()).collect();
     let ground = |k: usize| {
         let margin = 2 * size(k) + 2;
-        grounds[k].get_or_init(|| Ground::new(gray, colors, binary, bounds[k], ink[k], margin))
+        grounds[k].get_or_init(|| Ground::new(gray, colors, planes[k], bounds[k], ink[k], margin))
     };
     // 返す帯のルビは、そのインクにつながる地でない画まで広げる ([`widened`])。枠を切る位置は、広げる
     // 前のルビ (二値のインクの外接矩形) の端のまま (ルビの本文の側の縁のにじみで、本文の枠を詰めない)。
@@ -133,13 +135,13 @@ pub(super) fn cut(
         .map(|i| {
             let others = (0..n).filter(|&m| m != i).filter_map(|m| bands[m]);
             let walls: Vec<_> = walls.iter().copied().chain(others).collect();
-            let wide = |r| widened(binary, ground(i), r, ink[i], dirs[i], &walls);
+            let wide = |r| widened(planes[i], ground(i), r, ink[i], dirs[i], &walls);
             bands[i].map(wide)
         })
         .collect();
     // 枠 k を矩形 from から to に切ると、矩形 explained のどれにも入らない画を落とすか
     let drops = |k: usize, from: Rect, to: Rect, explained: &[Rect]| {
-        drops_marks(binary, ground(k), size(k) as usize, from, to, explained)
+        drops_marks(planes[k], ground(k), size(k) as usize, from, to, explained)
     };
     loop {
         // 子の枠のルビと、自分の帯のルビで切った枠
@@ -216,8 +218,8 @@ struct Ground<'a> {
 impl<'a> Ground<'a> {
     /// ページのグレー `gray` と色 `colors` の、枠 `frame` の地。窓は、枠のまわりに `margin` 画素ずつ
     /// 広げた範囲 (ページの中)。地の色は、枠の縁の画素のうち、明暗で地と決めたもの (行末の字の延長と
-    /// 同じ) から、本文のインクの色は、行自身のインクの範囲 `own` の、ページの二値の画像 `binary` の
-    /// インクから決める。
+    /// 同じ) から、本文のインクの色は、行自身のインクの範囲 `own` の、枠の字のインクの面 `binary`
+    /// (0 がインク。[`cut`] の `planes`) のインクから決める。
     fn new(
         gray: &Plane,
         colors: Option<&'a Image>,
@@ -270,11 +272,11 @@ fn holds(r: &Rect, x: u32, y: u32) -> bool {
 }
 
 /// 枠を矩形 `from` から `to` (`from` の中) に切ると、説明のつかない画を落とすか。`size` は、枠の
-/// 本文の太さ。
+/// 本文の太さ、`binary` は枠の字のインクの面 (0 がインク。[`cut`] の `planes`)。
 ///
 /// 落とす範囲の画が、ほかに返す矩形 `explained` のどれかの中にあれば、説明がつく。色のあるページで、
 /// 枠の地の色と本文のインクの色が決まらないときは、色を確かめられないので、落とすとみなす (切らない)。
-/// - ページの二値のインクは、1 画素でも説明が要る。
+/// - 字のインクの面のインク (ページの二値のインクか、分け直したインク) は、1 画素でも説明が要る。
 /// - 二値の画像で地になる、地でない画素 (枠の地 `ground` から、明暗か色が離れた画素。薄い字、地と
 ///   同じ明るさの色の字、字の縁のにじみや薄い画) は、矩形の縁のにじみ (太さの 1/16、1 画素以上) の
 ///   中も説明がつく。二値のインクにつながっていても、縁の外にあれば説明がつかない (帯のルビの字の
@@ -331,8 +333,8 @@ fn drops_marks(
 }
 
 /// 帯のルビ `ruby` (行自身のインク `own` の、向き `direction` のルビ) を、そのインクに、地でない画素
-/// (ページの二値のインクと、`ground` が地でないと見る画素) を斜めを含めて伝ってつながる画まで広げた
-/// 矩形。
+/// (枠の字のインクの面 `binary` のインクと、`ground` が地でないと見る画素) を斜めを含めて伝って
+/// つながる画まで広げた矩形。
 ///
 /// ルビの字の縁のにじみと、二値の画像では地になる薄い画を、返すルビに入れる (切って落とす画に
 /// しない)。広げるのは、ルビの太さの半分 (切り上げ) まで。それを越えて続く画 (地のむら、
