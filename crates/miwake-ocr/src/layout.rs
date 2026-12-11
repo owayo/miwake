@@ -163,7 +163,15 @@ fn detect_page_lines(
     // 横書きは射影を先に使い、行が見つからないときだけ連結成分を使う (連結成分は、上下に離れた画を
     // 持つ字 (ニ、三) を別の行に分けてしまう)
     let (method, mut detected_rects) = if vertical {
-        (LineMethod::Columns, columns(binary))
+        let mut rects = columns(binary);
+        if let [one] = rects.as_slice()
+            && u64::from(one.width) * 2 >= u64::from(width)
+            && ink == Ink::Strokes
+            && let Some(inner) = ruled_columns::columns_in_frame(binary)
+        {
+            rects = inner;
+        }
+        (LineMethod::Columns, rects)
     } else {
         let lines = lines_by_projection(binary);
         if lines.is_empty() {
@@ -2018,6 +2026,61 @@ mod tests {
             );
             assert!(prep.lines.windows(2).all(|p| p[0].rect.x > p[1].rect.x));
         }
+    }
+
+    #[test]
+    fn a_frame_and_its_dividers_leave_the_same_text_columns_as_the_unruled_page() {
+        let text = |x, y| {
+            [36, 82, 128]
+                .iter()
+                .any(|&left| glyph_column((x, y), (left, 16), 7))
+        };
+        let unruled = binary(190, 162, text);
+        for ruby in [false, true] {
+            let clean = detect_lines(&unruled, Ink::Strokes, ruby).unwrap();
+            assert_eq!(clean.candidates.len(), 3);
+            for grid in [false, true] {
+                let ruled = binary(190, 162, |x, y| {
+                    let frame = (16..168).contains(&x)
+                        && ((6..9).contains(&y) || (149..152).contains(&y))
+                        || (6..152).contains(&y)
+                            && ((16..19).contains(&x) || (165..168).contains(&x));
+                    let divider = grid && (9..149).contains(&y) && (65..68).contains(&x);
+                    text(x, y) || frame || divider
+                });
+                assert_eq!(columns(&ruled).len(), 1);
+                let got = detect_lines(&ruled, Ink::Strokes, ruby).unwrap();
+                assert_eq!(got.orientation.used, Orientation::Vertical);
+                let spans = |page: &Plane, lines: &Lines| {
+                    lines
+                        .candidates
+                        .iter()
+                        .map(|line| (ink_bounds(page, line.rect), line.direction, &line.ruby))
+                        .map(|(bounds, dir, ruby)| (bounds, dir, ruby.clone()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(spans(&ruled, &got), spans(&unruled, &clean));
+
+                let mut touching = ruled.clone();
+                touching.data[9 * 190 + 38..9 * 190 + 50].fill(0);
+                assert!(ruled_columns::columns_in_frame(&touching).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn regularly_spaced_solid_squares_inside_a_frame_are_not_text_columns() {
+        let page = binary(190, 162, |x, y| {
+            let frame = (16..168).contains(&x) && (y == 6 || y == 151)
+                || (6..152).contains(&y) && (x == 16 || x == 167);
+            let square = [36, 82, 128]
+                .iter()
+                .any(|&left| (left..left + 16).contains(&x))
+                && (16..141).contains(&y)
+                && (y - 16) % 18 < 16;
+            frame || square
+        });
+        assert!(ruled_columns::columns_in_frame(&page).is_none());
     }
 
     #[test]
