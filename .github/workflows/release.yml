@@ -11,6 +11,13 @@ on:
         description: Build and verify all release assets without publishing
         type: boolean
         default: false
+      macos_runner:
+        description: Runner for both macOS targets (use Intel when ARM runners are unavailable)
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+        default: macos-latest
 
 permissions:
   contents: read
@@ -56,9 +63,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+          - os: ${{ inputs.macos_runner }}
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: ${{ inputs.macos_runner }}
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -82,9 +89,7 @@ jobs:
           rustup target add "$TARGET"
           cargo build --locked --release -p miwake-cli --target "$TARGET" -v 2>&1 | tee "$RUNNER_TEMP/cli-build.log"
           mkdir dist
-          options=()
-          if [[ "$RUNNER_OS" == Linux ]]; then options+=(--compatibility linux); fi
-          maturin build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v "${options[@]}" 2>&1 | tee "$RUNNER_TEMP/wheel-build.log"
+          maturin build --release --locked --compatibility pypi --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v 2>&1 | tee "$RUNNER_TEMP/wheel-build.log"
       - name: Check the loop alignment flag of both builds
         run: |
           # .cargo/config.toml の rustflags は、RUSTFLAGS などの環境変数があると丸ごと使われないのに、ビルドは通る。
@@ -182,8 +187,25 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  check-crates:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust
+      - name: Build all publishable crates from their packaged sources
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 .github/scripts/release_version.py --apply "$VERSION"
+          cargo publish --locked --workspace --dry-run --allow-dirty
+
   release:
-    needs: [prepare, build, model]
+    needs: [prepare, build, model, check-crates]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -260,3 +282,65 @@ jobs:
           (cd dist && sha256sum -- * | awk '{print $2 "\tsha256:" $1}' | sort) > "$RUNNER_TEMP/local"
           diff -u "$RUNNER_TEMP/local" "$RUNNER_TEMP/remote"
           if [[ "$draft" == true ]]; then gh release edit "$tag" --draft=false --latest; fi
+
+  publish-python:
+    needs: [prepare, release]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment:
+      name: PyPI
+      url: https://pypi.org/project/miwake/${{ needs.prepare.outputs.version }}/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ needs.prepare.outputs.version }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: uv
+      - name: Publish the verified release wheels to PyPI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release download "v$VERSION" --pattern '*.whl' --pattern SHA256SUMS --dir dist
+          cd dist
+          wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
+          [[ ${#wheels[@]} == 5 ]]
+          sha256sum --check --strict --ignore-missing SHA256SUMS
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ "${wheels[@]}"
+
+  publish-rust:
+    needs: [prepare, release]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/miwake/${{ needs.prepare.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ needs.prepare.outputs.version }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust
+      - name: Check for a first-publication token
+        id: bootstrap
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -n "$TOKEN" ]]; then echo 'available=true' >> "$GITHUB_OUTPUT"; fi
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        if: steps.bootstrap.outputs.available != 'true'
+        id: auth
+      - name: Publish the tagged Rust workspace to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: python3 .github/scripts/publish_crates.py

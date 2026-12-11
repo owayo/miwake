@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "miwake"
-description = "Image processing and template matching in pure Rust, with OpenCV and ImageMagick compatible operations"
+description = "Image processing, template matching and Japanese OCR in Rust"
+readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 keywords = ["image-processing", "template-matching", "opencv", "imagemagick", "rust"]
