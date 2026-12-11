@@ -169,8 +169,8 @@ impl Engine {
     /// 指定したディレクトリの既定の組を読む。
     ///
     /// ディレクトリに組の設定 ([`DEFAULT_SET_FILE`](crate::DEFAULT_SET_FILE)) があれば、その認識
-    /// モデル・検出モデル・検出の倍率で開く。設定が無ければ、インストーラが選択した認識モデルか
-    /// 従来の認識モデルを、古典的な検出で開く (検出モデルのファイルがあっても使わない)。
+    /// モデル・検出モデル・検出の倍率で開く。設定が無ければ、`miwake-ocr-ja.mwk` を使い、
+    /// 射影と連結成分で行を検出する。
     ///
     /// 設定が読めない、設定の指すモデルが無い・壊れているときはエラー (ほかの組には切り替えない)。
     pub fn open_dir(directory: impl AsRef<Path>) -> Result<Engine> {
@@ -205,7 +205,7 @@ impl Engine {
         options.check_scale(detector.is_some())?;
         let engine = match &set {
             Some(set) => Engine::open(directory.join(&set.recognition)).map_err(named_by_set)?,
-            None => Engine::open(crate::model_path::installed_model(directory)?)?,
+            None => Engine::open(directory.join(DEFAULT_MODEL_FILE))?,
         };
         match detector {
             Some((file, factor, true)) => engine.with_detector(file, factor).map_err(named_by_set),

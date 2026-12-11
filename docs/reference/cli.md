@@ -486,7 +486,7 @@ A file that cannot be read is reported on standard error and the other files are
 
 `miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
 
-Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja-current.mwk`, with `miwake-ocr-ja.mwk` as the fallback, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.
+Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja.mwk`, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.
 
 | Option | Line detection |
 |---|---|

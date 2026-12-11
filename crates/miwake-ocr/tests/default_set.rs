@@ -15,7 +15,6 @@ const RECOGNITION: &[u8] = include_bytes!("../../miwake-nn/tests/data/tiny.mwk")
 const DETECTOR: &[u8] = include_bytes!("../../miwake-nn/tests/data/tiny-det.mwk");
 /// リリースが配る組。
 const RELEASED_SET: &str = include_str!("../../../.github/model-inputs/OCR-DEFAULT-SET.txt");
-const SELECTED_MODEL_FILE: &str = "miwake-ocr-ja-current.mwk";
 
 /// `files` を置いたモデルのディレクトリ。
 fn directory(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -29,7 +28,7 @@ fn directory(files: &[(&str, &[u8])]) -> tempfile::TempDir {
 /// リリースの組どおりに、認識モデル・検出モデル・設定を置いたディレクトリ。
 fn installed() -> tempfile::TempDir {
     directory(&[
-        (SELECTED_MODEL_FILE, RECOGNITION),
+        (DEFAULT_MODEL_FILE, RECOGNITION),
         (DEFAULT_DETECTOR_FILE, DETECTOR),
         (DEFAULT_SET_FILE, RELEASED_SET.as_bytes()),
     ])
@@ -81,7 +80,7 @@ fn set(lines: &str) -> Vec<u8> {
 #[test]
 fn a_directory_with_a_set_reads_pages_with_its_detector() {
     let dir = installed();
-    let recognition = dir.path().join(SELECTED_MODEL_FILE);
+    let recognition = dir.path().join(DEFAULT_MODEL_FILE);
     let detector = dir.path().join(DEFAULT_DETECTOR_FILE);
     let engine = Engine::open_dir(dir.path()).unwrap();
     assert_eq!(engine.model_path(), Some(recognition.as_path()));
@@ -119,14 +118,12 @@ fn a_directory_with_a_set_reads_pages_with_its_detector() {
 #[test]
 fn the_scale_and_the_explicit_choices_replace_those_of_the_set() {
     let dir = directory(&[
-        (SELECTED_MODEL_FILE, RECOGNITION),
+        (DEFAULT_MODEL_FILE, RECOGNITION),
         (DEFAULT_DETECTOR_FILE, DETECTOR),
         ("other-det.mwk", DETECTOR),
         (
             DEFAULT_SET_FILE,
-            &set(
-                "recognition = miwake-ocr-ja-current.mwk\ndetector = other-det.mwk\ndetector-scale = 2\n",
-            ),
+            &set("recognition = miwake-ocr-ja.mwk\ndetector = other-det.mwk\ndetector-scale = 2\n"),
         ),
     ]);
     let open = |options: EngineOptions| Engine::open_dir_with(dir.path(), &options).unwrap();
@@ -185,16 +182,14 @@ fn the_scale_and_the_explicit_choices_replace_those_of_the_set() {
 
 #[test]
 fn a_directory_without_a_set_keeps_classic_detection() {
-    // v26.12.105 のインストーラが作るディレクトリ: 選択した認識モデルと検出モデルがあり、組は無い
     let dir = directory(&[
-        (SELECTED_MODEL_FILE, RECOGNITION),
-        (DEFAULT_MODEL_FILE, b"not a model"),
+        (DEFAULT_MODEL_FILE, RECOGNITION),
         (DEFAULT_DETECTOR_FILE, DETECTOR),
     ]);
     let engine = Engine::open_dir(dir.path()).unwrap();
     assert_eq!(
         engine.model_path(),
-        Some(dir.path().join(SELECTED_MODEL_FILE).as_path())
+        Some(dir.path().join(DEFAULT_MODEL_FILE).as_path())
     );
     assert_eq!(engine.detector(), None);
     let lines = read(&engine, &page());
@@ -211,7 +206,7 @@ fn a_directory_without_a_set_keeps_classic_detection() {
     let (kind, _) = open_error(dir.path(), &EngineOptions::new().detector_scale(1.5));
     assert_eq!(kind, ErrorKind::InvalidArgument);
 
-    // 選択したモデルが無ければ従来の名前。壊れた検出モデルがあっても、読まないので開ける
+    // 無指定では壊れた検出モデルを読まない。明示すればエラーになる
     let dir = directory(&[
         (DEFAULT_MODEL_FILE, RECOGNITION),
         (DEFAULT_DETECTOR_FILE, b"not a model"),
@@ -231,17 +226,14 @@ fn a_set_that_cannot_be_followed_is_an_error() {
     let default = EngineOptions::new();
     let classic = EngineOptions::new().detector(DetectorChoice::Classic);
     let with = |lines: &str, extra: &[(&str, &[u8])]| {
-        let mut files: Vec<(&str, &[u8])> = vec![(SELECTED_MODEL_FILE, RECOGNITION)];
+        let mut files: Vec<(&str, &[u8])> = vec![(DEFAULT_MODEL_FILE, RECOGNITION)];
         files.extend_from_slice(extra);
         let dir = directory(&files);
         std::fs::write(dir.path().join(DEFAULT_SET_FILE), set(lines)).unwrap();
         dir
     };
     // 組が指す検出モデルが無い。古典的な検出に切り替えず、設定と検出モデルの場所を伝える
-    let dir = with(
-        "recognition = miwake-ocr-ja-current.mwk\ndetector = det.mwk\n",
-        &[],
-    );
+    let dir = with("recognition = miwake-ocr-ja.mwk\ndetector = det.mwk\n", &[]);
     let (kind, message) = open_error(dir.path(), &default);
     assert_eq!(kind, ErrorKind::Io);
     assert!(message.contains(DEFAULT_SET_FILE), "{message}");
@@ -251,7 +243,7 @@ fn a_set_that_cannot_be_followed_is_an_error() {
 
     // 組が指す検出モデルが、検出モデルではない
     let dir = with(
-        "recognition = miwake-ocr-ja-current.mwk\ndetector = det.mwk\n",
+        "recognition = miwake-ocr-ja.mwk\ndetector = det.mwk\n",
         &[("det.mwk", RECOGNITION)],
     );
     let (kind, message) = open_error(dir.path(), &default);
@@ -268,7 +260,7 @@ fn a_set_that_cannot_be_followed_is_an_error() {
 
     // 認識モデルは組のもの。選択したモデルの名前のファイルが壊れていても読まない
     let dir = directory(&[
-        (SELECTED_MODEL_FILE, b"not a model"),
+        (DEFAULT_MODEL_FILE, b"not a model"),
         ("rec.mwk", RECOGNITION),
         (DEFAULT_SET_FILE, &set("recognition = rec.mwk\n")),
     ]);
@@ -282,17 +274,17 @@ fn a_set_that_cannot_be_followed_is_an_error() {
     // 読めない設定と、新しい版の設定。どの選び方でも誤り
     for (text, expected) in [
         (
-            "format = 1\nrecognition = miwake-ocr-ja-current.mwk\ndetecotr = det.mwk\n",
+            "format = 1\nrecognition = miwake-ocr-ja.mwk\ndetecotr = det.mwk\n",
             ErrorKind::Decode,
         ),
         (
-            "format = 2\nrecognition = miwake-ocr-ja-current.mwk\n",
+            "format = 2\nrecognition = miwake-ocr-ja.mwk\n",
             ErrorKind::UnsupportedFormat,
         ),
         ("", ErrorKind::Decode),
     ] {
         let dir = directory(&[
-            (SELECTED_MODEL_FILE, RECOGNITION),
+            (DEFAULT_MODEL_FILE, RECOGNITION),
             (DEFAULT_SET_FILE, text.as_bytes()),
         ]);
         for options in [&default, &classic] {
@@ -306,7 +298,7 @@ fn a_set_that_cannot_be_followed_is_an_error() {
 #[test]
 fn one_model_opens_without_the_set_of_its_directory() {
     let dir = installed();
-    let recognition = dir.path().join(SELECTED_MODEL_FILE);
+    let recognition = dir.path().join(DEFAULT_MODEL_FILE);
     let detector = dir.path().join(DEFAULT_DETECTOR_FILE);
     // 認識モデルを 1 つ指定すると、同じディレクトリの組は読まない
     let engine = Engine::open(&recognition).unwrap();

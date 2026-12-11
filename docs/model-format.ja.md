@@ -19,7 +19,7 @@
 
 ### v2
 
-認識用の PP-OCRv6 medium（`miwake-ocr-ja.mwk`）と行検出用の PP-OCRv6 small（`miwake-det-db-small.mwk`）を1つずつ、この形式で配布する。v26.12.106 の認識モデルは PP-OCRv5（`miwake-ocr-ja.mwk`）。リリースの `OCR-DEFAULT.txt` に認識モデルの配布名、`OCR-MODEL-FAMILY.txt` に世代（`v6` など）を記録する。`OCR-DEFAULT-SET.txt` に既定の組 (認識モデル・行の検出モデル・検出の倍率) を記録する。インストーラは、組をモデルのディレクトリの `miwake-ocr-default.txt` に置く。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
+認識用の PP-OCRv6 medium（`miwake-ocr-ja.mwk`）と行検出用の PP-OCRv6 small（`miwake-det-db-small.mwk`）を1つずつ、この形式で配布する。`OCR-DEFAULT-SET.txt` に既定の組 (認識モデル・行の検出モデル・検出の倍率) を記録する。インストーラは、組をモデルのディレクトリの `miwake-ocr-default.txt` に置く。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
 
 ## 版
 

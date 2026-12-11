@@ -3,11 +3,7 @@
 use miwake_core::{Error, Result};
 use std::path::{Path, PathBuf};
 
-/// 従来のインストーラが配置する認識モデルのファイル名。
-///
-/// [`Engine::load_default`](crate::Engine::load_default) は、`MIWAKE_MODEL_DIR` のディレクトリ、または
-/// OS のユーザーデータディレクトリの下の `miwake/models` で、既定の組の設定も選択済みのモデルもなければ
-/// この名前を使う。
+/// 日本語認識モデルの配布名。組の設定が無いディレクトリを開くときにも使う。
 pub const DEFAULT_MODEL_FILE: &str = "miwake-ocr-ja.mwk";
 
 /// DB 行検出モデルの配布名。
@@ -20,7 +16,7 @@ pub const DEFAULT_DETECTOR_FILE: &str = "miwake-det-db-small.mwk";
 ///
 /// ```text
 /// format = 1
-/// recognition = miwake-ocr-ja-current.mwk
+/// recognition = miwake-ocr-ja.mwk
 /// detector = miwake-det-db-small.mwk
 /// detector-scale = 1
 /// ```
@@ -33,9 +29,6 @@ pub const DEFAULT_DETECTOR_FILE: &str = "miwake-det-db-small.mwk";
 /// ファイル名は、このディレクトリの中の名前だけ (区切りの `/`・`\`・`:` を含まない)。知らないキー、
 /// 同じキーの重複、値の誤りは、どれもエラーにする。
 pub const DEFAULT_SET_FILE: &str = "miwake-ocr-default.txt";
-
-/// インストーラが選択した認識モデルを置く名前。
-const SELECTED_MODEL_FILE: &str = "miwake-ocr-ja-current.mwk";
 
 /// モデルのディレクトリの既定の組。
 #[derive(Clone, Debug, PartialEq)]
@@ -168,16 +161,6 @@ fn file_name(number: usize, key: &str, value: &str) -> Result<String> {
     }
 }
 
-/// 既定の組の設定が無いディレクトリの認識モデル。インストーラが選択したモデルか、従来の名前。
-pub(crate) fn installed_model(dir: &Path) -> Result<PathBuf> {
-    let selected = dir.join(SELECTED_MODEL_FILE);
-    Ok(if selected.try_exists()? {
-        selected
-    } else {
-        dir.join(DEFAULT_MODEL_FILE)
-    })
-}
-
 /// モデルをインストールするディレクトリ。
 pub fn default_model_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") {
@@ -242,7 +225,7 @@ mod tests {
         let released = include_str!("../../../.github/model-inputs/OCR-DEFAULT-SET.txt");
         assert_eq!(
             DefaultSet::parse(released).unwrap(),
-            set(SELECTED_MODEL_FILE, Some((DEFAULT_DETECTOR_FILE, 1.0)))
+            set(DEFAULT_MODEL_FILE, Some((DEFAULT_DETECTOR_FILE, 1.0)))
         );
     }
 
