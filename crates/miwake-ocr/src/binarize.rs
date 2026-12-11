@@ -856,6 +856,11 @@ fn invert(gray: &mut Plane, histogram: &mut [usize; 256]) {
 
 /// 縁の画素の 4 分の 3 以上が、しきい値以下 (暗い側) か。
 fn has_dark_border(gray: &Plane, threshold: u8) -> bool {
+    border_is_dark(gray, threshold) == Some(true)
+}
+
+/// 縁の 3/4 以上がしきい値以下なら暗い地、3/4 以上がしきい値を超えれば明るい地。
+pub(crate) fn border_is_dark(gray: &Plane, threshold: u8) -> Option<bool> {
     let (h, w) = (gray.height, gray.width);
     let mut border = 0usize;
     let mut dark_border = 0usize;
@@ -875,11 +880,17 @@ fn has_dark_border(gray: &Plane, threshold: u8) -> bool {
             dark_border += usize::from(gray.at(w - 1, y) <= threshold);
         }
     }
-    (dark_border as f64) >= border as f64 * 0.75
+    if dark_border as f64 >= border as f64 * 0.75 {
+        Some(true)
+    } else if (border - dark_border) as f64 >= border as f64 * 0.75 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// しきい値以下を前景 (0)、それより明るい画素を背景 (255) にする。
-fn binarize_at(gray: &Plane, threshold: u8) -> Plane {
+pub(crate) fn binarize_at(gray: &Plane, threshold: u8) -> Plane {
     gray.map(|v| if v <= threshold { 0 } else { 255 })
 }
 

@@ -448,6 +448,12 @@ pub(crate) fn line_plane(gray: &Plane, binary: &Plane, rect: Rect) -> Option<Pla
     }
 }
 
+/// 面の明暗に合わせてグレーと二値を直した縦の列。そのままの画素が読める場合も、その面から切り出す。
+pub(crate) fn panel_column_input(gray: &Plane, binary: &Plane, rect: Rect) -> Plane {
+    line_plane_with(gray, binary, rect)
+        .unwrap_or_else(|| padded(gray, rect, Padding::default(), 255))
+}
+
 /// 字のインクを二値の面 `binary` (0 がインク) で見て作る、縦書きの行 `rect` の入力面
 /// ([`line_plane`])。
 fn line_plane_with(gray: &Plane, binary: &Plane, rect: Rect) -> Option<Plane> {

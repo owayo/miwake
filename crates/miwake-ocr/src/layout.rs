@@ -4,6 +4,7 @@
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
 pub(crate) mod ruby;
+pub(crate) mod vertical_panels;
 
 use std::ops::Range;
 
@@ -94,6 +95,16 @@ pub(crate) struct Lines {
 
 /// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
 pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> Result<Lines> {
+    detect_page_lines(binary, ink, ruby_separation, &[])
+}
+
+/// 面の中と外を別の極性で二値化したページでは、面の境をはさむ 2 列をルビの親子にしない。
+fn detect_page_lines(
+    binary: &Plane,
+    ink: Ink,
+    ruby_separation: bool,
+    panels: &[Rect],
+) -> Result<Lines> {
     let (width, height) = (binary.width as u32, binary.height as u32);
     let orientation = detect_orientation(binary, ink);
     let vertical = orientation.used == Orientation::Vertical;
@@ -141,7 +152,7 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
             }
         })
         .collect();
-    let owners = parents_among_text_lines(&bounds, &shapes, direction);
+    let owners = parents_among_text_lines(&bounds, &shapes, direction, panels);
     let mut annotations = vec![Vec::new(); detected_rects.len()];
     for (i, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
@@ -229,6 +240,7 @@ pub(crate) fn detect_lines(binary: &Plane, ink: Ink, ruby_separation: bool) -> R
             tiny_mark_frame,
             after_tiny_mark,
             trimmed,
+            vertical_panels: Vec::new(),
             panel_refinement: None,
             lines,
         },
@@ -285,13 +297,15 @@ enum LineShape {
 ///   ルビの大きさに見える。候補を数えるときに外すと、親が決まらずに本文に残っていた行が、ほかの行の
 ///   ルビになることがある。
 ///
+/// 極性をそろえた縦書きの面 (`panels`) の境を越える列は、親の候補を数える前に除く。
 /// 添字は `bounds` の添字。
 fn parents_among_text_lines(
     bounds: &[Rect],
     shapes: &[LineShape],
     direction: Direction,
+    panels: &[Rect],
 ) -> Vec<Option<usize>> {
-    if shapes.iter().all(|&shape| shape == LineShape::Text) {
+    if panels.is_empty() && shapes.iter().all(|&shape| shape == LineShape::Text) {
         return parents(bounds, |_| direction);
     }
     let (bands, text): (Vec<usize>, Vec<usize>) =
@@ -302,7 +316,11 @@ fn parents_among_text_lines(
     };
     // 子 `child` が親 `parent` のルビになれる形で、2 行の間を帯が横切らないか
     let attaches = |child: usize, parent: usize| {
+        let (a, b) = (bounds[child].x, bounds[parent].x);
         can_attach(bounds[child], bounds[parent], direction)
+            && !panels.iter().any(|p| {
+                (a < p.x) != (b < p.x) || (u64::from(a) < p.right()) != (u64::from(b) < p.right())
+            })
             && !bands.iter().any(|&band| {
                 crosses_between(bounds[band], bounds[child], bounds[parent], direction)
             })
@@ -925,6 +943,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
             tiny_mark_frame: false,
             after_tiny_mark: Vec::new(),
             trimmed: Vec::new(),
+            vertical_panels: Vec::new(),
             panel_refinement: None,
             lines: regions.iter().map(|region| region.rect).collect(),
         },

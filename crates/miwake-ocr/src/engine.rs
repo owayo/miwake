@@ -348,7 +348,8 @@ impl Engine {
     /// - ルビは分けない ([`Options::ruby_separation`] は使わず、[`TextLine::ruby`] は空)。
     /// - 小書きの仮名の補正はしない。領域の位置は呼ぶ側が決めたもので、字の大きさを表さない。
     /// - 色面から取り出したラベルの行 ([`LineMethod::ColorPanels`](crate::diagnostics::LineMethod))
-    ///   は、ページを読むときに作り直した面から読むので、矩形を渡しても同じ入力にはならない。
+    ///   と、明暗をそろえた面のある縦書きのページの列は、検出時に作り直したグレーから読むので、
+    ///   矩形を渡したときと入力が異なることがある。
     ///
     /// 空の矩形と、画像の外に出る矩形は [`Error::InvalidArgument`] (何番目の領域かを添える)。
     /// 中断と期限は [`Engine::recognize`] と同じ所で確かめる。
@@ -840,8 +841,17 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             (lines, Detection::Learned { scale: db.scale() }, detection)
         }
         LineSource::Detect(_) => {
-            let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
-            crate::panels::refine(image, &gray, &inversion, &mut lines)?;
+            let lines = if let Some(lines) = layout::vertical_panels::detect(
+                &gray,
+                binarization.threshold,
+                options.ruby_separation,
+            )? {
+                lines
+            } else {
+                let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
+                crate::panels::refine(image, &gray, &inversion, &mut lines)?;
+                lines
+            };
             (lines, Detection::Classic, None)
         }
     };
