@@ -92,6 +92,7 @@ try {
     }
     $first = New-Release 'first' $withSet
     $next = $withSet.Clone()
+    $next.Remove('miwake-ocr-ja.mwk')
     $next['miwake-ocr-ja-v6.mwk'] = 'recognition v6, next release'
     $next['miwake-det-db-small.mwk'] = 'detector, next release'
     $second = New-Release 'second' $next
@@ -124,6 +125,8 @@ try {
 
     # A file that fails its check stops the installation before anything is replaced.
     $installed = Get-State $models
+    if ((Invoke-Installer $second $models 'v5') -eq 0) { throw 'installed v5 from a release with only v6' }
+    Assert-Equal (Get-State $models) $installed 'the files after selecting an unavailable recognizer'
     if ((Invoke-Installer $broken $models) -eq 0) { throw 'a detector with another checksum was installed' }
     Assert-Equal (Get-State $models) $installed 'the files after a failed check'
     # So does a set that names files this installer does not install.

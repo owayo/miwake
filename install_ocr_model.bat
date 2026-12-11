@@ -36,6 +36,7 @@ powershell.exe -NoLogo -NoProfile -Command ^
   "    if ($env:MIWAKE_OCR_MODEL -and $env:MIWAKE_OCR_MODEL -ne 'default') { throw 'MIWAKE_OCR_MODEL must be default, v5 or v6' };" ^
   "    if (Get-Listed 'OCR-DEFAULT.txt') { $marker = Join-Path $stage 'OCR-DEFAULT.txt'; Get-Asset 'OCR-DEFAULT.txt' $marker; if ((Read-Checksum $marker) -ne (Get-Expected 'OCR-DEFAULT.txt')) { throw 'Invalid default model checksum' }; $name = [IO.File]::ReadAllText($marker).TrimEnd([char]13,[char]10) } } };" ^
   "  if ($name -cnotin @('miwake-ocr-ja.mwk','miwake-ocr-ja-v6.mwk')) { throw 'Unknown default OCR model' };" ^
+  "  if (-not (Get-Listed $name)) { throw ('This release does not include ' + $name + '. Select a release that includes it with MIWAKE_OCR_RELEASE_URL.') };" ^
   "  $withDetector = Get-Listed $detector; $withSet = Get-Listed $setAsset;" ^
   "  if ($withSet) {" ^
   "    $setSum = Get-Expected $setAsset; $newSet = Join-Path $stage ('new-' + $setFile); Get-Asset $setAsset $newSet;" ^
