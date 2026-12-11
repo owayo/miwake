@@ -431,7 +431,7 @@ impl Engine {
     ///
     /// 入力は [`Engine::recognize`] が同じ画像と設定で作るものと同じ。行の認識は
     /// [`Engine::trace_line`] で行う。色面から取り出したラベルの元の帯は、
-    /// `layout.panel_refinement.origins` の親番号で `before` を参照する。
+    /// `layout.panel_refinement.origins` の由来ごとに、元の行は `before`、見出しを読み直した面は `light_panels` を参照する。
     /// `layout.trimmed` は色面の分割前の、`after_tiny_mark` の各要素に対応する。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
         self.record(image, LineSource::Detect(self.detector.as_ref()), options)
@@ -841,7 +841,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
         }
         LineSource::Detect(_) => {
             let mut lines = layout::detect_lines(&binary, ink, options.ruby_separation)?;
-            crate::panels::refine(image, &mut lines)?;
+            crate::panels::refine(image, &gray, &inversion, &mut lines)?;
             (lines, Detection::Classic, None)
         }
     };

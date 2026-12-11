@@ -8,6 +8,7 @@
 
 mod color;
 mod geometry;
+mod ground;
 mod input;
 mod neutral;
 mod planes;
@@ -17,8 +18,10 @@ mod strokes;
 use miwake_core::{Image, Rect, Result};
 
 use crate::Direction;
-use crate::diagnostics::{LineMethod, LineOrigin, PanelRefinement, RubySplit};
+use crate::diagnostics::{Inversion, LineMethod, LineOrigin, PanelRefinement, RubySplit};
 use crate::layout::{Candidate, Lines, ruby};
+use crate::plane::Plane;
+use geometry::overlaps_half_of_smaller;
 use planes::BandPlanes;
 use rows::{PanelInk, ink_rows};
 
@@ -28,7 +31,63 @@ use rows::{PanelInk, ink_rows};
 /// ラベルのうちのルビ ([`detach_ruby`]) は行から外す。ページの行のルビを記録しているとき
 /// (`lines.layout.ruby` が `Some`。[`Options::ruby_separation`](crate::Options::ruby_separation)) は、
 /// その矩形を親の行のルビにして、最終の行の順の記録 ([`PanelRefinement::ruby`]) も残す。
-pub(crate) fn refine(image: &Image, lines: &mut Lines) -> Result<()> {
+///
+/// ページを反転しなかったとき (`inversion`。`gray` は二値化したグレー) は、暗いページの地の上の明るい
+/// 字の行を、明るい面の上で読み直す ([`place_ground_lines`])。
+pub(crate) fn refine(
+    image: &Image,
+    gray: &Plane,
+    inversion: &Inversion,
+    lines: &mut Lines,
+) -> Result<()> {
+    let include_ruby = lines.layout.ruby.is_some();
+    let mut origins: Vec<LineOrigin> = (0..lines.candidates.len()).map(LineOrigin::Kept).collect();
+    let mut changed = split_bands(image, lines, &mut origins, include_ruby)?;
+    let mut light_panels = Vec::new();
+    if !inversion.inverted {
+        changed |= place_ground_lines(
+            image,
+            gray,
+            inversion.threshold,
+            &mut lines.candidates,
+            &mut origins,
+            &mut light_panels,
+            include_ruby,
+        )?;
+    }
+    if changed {
+        let final_lines = lines.candidates.iter().map(|c| c.rect).collect();
+        let ruby = include_ruby.then(|| {
+            lines
+                .candidates
+                .iter()
+                .map(|c| RubySplit {
+                    body: c.rect,
+                    ruby: c.ruby.clone(),
+                })
+                .collect()
+        });
+        lines.layout.panel_refinement = Some(PanelRefinement {
+            method: lines.layout.method,
+            before: std::mem::replace(&mut lines.layout.lines, final_lines),
+            origins,
+            ruby,
+            light_panels,
+        });
+        lines.layout.method = LineMethod::ColorPanels;
+    }
+    Ok(())
+}
+
+/// 射影が大きな領域を 1 行にまとめた横書きの行 (高さ 64 以上、幅がページの幅の半分以上、ページの高さの
+/// 1/3 以上か幅が高さの 6 倍以上) を、その中のラベルに置き換える。`origins` は行と同じ並びの由来。
+/// 置き換えたら真。
+fn split_bands(
+    image: &Image,
+    lines: &mut Lines,
+    origins: &mut Vec<LineOrigin>,
+    include_ruby: bool,
+) -> Result<bool> {
     let merged = |c: &Candidate| {
         c.direction == Direction::Horizontal
             && c.rect.height >= 64
@@ -36,12 +95,11 @@ pub(crate) fn refine(image: &Image, lines: &mut Lines) -> Result<()> {
             && c.rect.width >= image.width().div_ceil(2)
     };
     if !lines.candidates.iter().any(merged) {
-        return Ok(());
+        return Ok(false);
     }
-    let include_ruby = lines.layout.ruby.is_some();
     let mut refined = Vec::new();
     let mut changed = false;
-    let mut origins = Vec::new();
+    origins.clear();
     for (parent, c) in std::mem::take(&mut lines.candidates)
         .into_iter()
         .enumerate()
@@ -61,27 +119,202 @@ pub(crate) fn refine(image: &Image, lines: &mut Lines) -> Result<()> {
         refined.push(c);
         origins.push(LineOrigin::Kept(parent));
     }
-    if changed {
-        let final_lines = refined.iter().map(|c| c.rect).collect();
-        let ruby = include_ruby.then(|| {
-            refined
-                .iter()
-                .map(|c| RubySplit {
-                    body: c.rect,
-                    ruby: c.ruby.clone(),
-                })
-                .collect()
-        });
-        lines.layout.panel_refinement = Some(PanelRefinement {
-            method: lines.layout.method,
-            before: std::mem::replace(&mut lines.layout.lines, final_lines),
-            origins,
-            ruby,
-        });
-        lines.layout.method = LineMethod::ColorPanels;
-    }
     lines.candidates = refined;
-    Ok(())
+    Ok(changed)
+}
+
+/// 反転しなかった暗いページで、明るい面の上のページの地から読んだ行 ([`ground::find`]) を、行の列に
+/// 入れる。`origins` は行と同じ並びの由来、`light_panels` には、行を入れた明るい面を足す。入れたら真。
+///
+/// 面の中の行は、今ある行 (面に収まる行) を使う。無ければ、面と面の上の範囲にまたがる行 (面と見出しを
+/// まとめた帯) を、面の中のラベル ([`labels_in_band`]) に置き換える。面の中の行を確保できない面は、
+/// 何も変えない。
+///
+/// 範囲の中に中心がある今の行のうち、読んだ行の左右の端 (行の高さの半分まで内側) までを覆い、上下が
+/// 半分以上重なる行は、同じ行を読めているので残し、読んだ行は足さない (読んだ行がルビの親なら、ルビを
+/// 付けるために置き換える)。読んだ行と、小さい方の半分以上が重なる今の行 (行の切れ端) と、半分以上が
+/// ルビの矩形に入る今の行は、外す。範囲の中の行は上から、面の中の行はその後に、今の順のまま並べる。
+fn place_ground_lines(
+    image: &Image,
+    gray: &Plane,
+    threshold: u8,
+    candidates: &mut Vec<Candidate>,
+    origins: &mut Vec<LineOrigin>,
+    light_panels: &mut Vec<Rect>,
+    include_ruby: bool,
+) -> Result<bool> {
+    let mut changed = false;
+    for found in ground::find(image, gray, threshold, include_ruby)? {
+        let (panel, range) = (found.panel, found.range);
+        // 面と、面の上の範囲の上下に収まるか
+        let spans = |r: &Rect| r.y + 2 >= range.y && r.bottom() <= panel.bottom() + 2;
+        let members: Vec<usize> = (0..candidates.len())
+            .filter(|&i| panel.contains(&candidates[i].rect))
+            .collect();
+        let bands: Vec<usize> = (0..candidates.len())
+            .filter(|&i| {
+                let r = candidates[i].rect;
+                r.intersection(&panel).is_some() && r.intersection(&range).is_some()
+            })
+            .collect();
+        // 小さいページでは帯が面の下端を越えて、ページ下部の余白まで広がる。読み直す範囲と面以外が
+        // 地だけなら面と地の行に分けられる。面の横や下の別の画も覆う帯は、その中の字を失わないよう残す。
+        if bands.iter().any(|&i| {
+            let r = candidates[i].rect;
+            let xs = r.x as usize..r.right() as usize;
+            let mut ys = r.y as usize..r.bottom() as usize;
+            ys.any(|y| {
+                if (range.y as usize..panel.y as usize).contains(&y) {
+                    return false;
+                }
+                let row = gray.row(y);
+                if (panel.y as usize..panel.bottom() as usize).contains(&y) {
+                    row[xs.start..xs.start.max(panel.x as usize)]
+                        .iter()
+                        .chain(&row[xs.end.min(panel.right() as usize)..xs.end])
+                        .any(|&v| v > threshold)
+                } else {
+                    row[xs.clone()].iter().any(|&v| v > threshold)
+                }
+            })
+        }) {
+            continue;
+        }
+        let region: Vec<usize> = (0..candidates.len())
+            .filter(|&i| {
+                let r = candidates[i].rect;
+                let (cx, cy) = (
+                    u64::from(r.x) + u64::from(r.width) / 2,
+                    u64::from(r.y) + u64::from(r.height) / 2,
+                );
+                !members.contains(&i)
+                    && !bands.contains(&i)
+                    && spans(&r)
+                    && (u64::from(range.x)..range.right()).contains(&cx)
+                    && (u64::from(range.y)..range.bottom()).contains(&cy)
+            })
+            .collect();
+        if bands
+            .iter()
+            .chain(&region)
+            .chain(&members)
+            .any(|&i| candidates[i].direction == Direction::Vertical)
+        {
+            continue;
+        }
+        let (added, mut removed) =
+            ground_line_changes(found.lines, &region, candidates, include_ruby);
+        if added.is_empty() {
+            continue;
+        }
+        // 面の中の行は、面に収まる今の行。無ければ面のラベルを読み、暗いラベルが無い面 (字の面でない
+        // もの) は何も変えない。面と範囲にまたがる帯は、読んだ行と面の中の行に置き換える
+        let labels = if members.is_empty() {
+            let labels = labels_in_band(image, panel, include_ruby)?;
+            if labels.is_empty() {
+                continue;
+            }
+            if bands.is_empty() { Vec::new() } else { labels }
+        } else {
+            Vec::new()
+        };
+        removed.extend(&bands);
+        removed.sort_unstable();
+        removed.dedup();
+        let parent = bands.first().map(|&i| origins[i]);
+        let k = light_panels.len();
+        light_panels.push(panel);
+        // 範囲の中の行と面の中の行を、今の列の、そのどれかがあった最初の位置に並べ直す
+        let mut region_items: Vec<(Candidate, LineOrigin)> = Vec::new();
+        let mut panel_items: Vec<(Candidate, LineOrigin)> = Vec::new();
+        let mut rest: Vec<(Candidate, LineOrigin)> = Vec::new();
+        let mut at = None;
+        for (i, (c, o)) in std::mem::take(candidates)
+            .into_iter()
+            .zip(std::mem::take(origins))
+            .enumerate()
+        {
+            let placed = removed.contains(&i) || members.contains(&i) || region.contains(&i);
+            if placed && at.is_none() {
+                at = Some(rest.len());
+            }
+            if removed.contains(&i) {
+                continue;
+            }
+            if members.contains(&i) {
+                panel_items.push((c, o));
+            } else if region.contains(&i) {
+                region_items.push((c, o));
+            } else {
+                rest.push((c, o));
+            }
+        }
+        region_items.extend(added.into_iter().map(|line| (line, LineOrigin::Ground(k))));
+        region_items.sort_by_key(|(c, _)| (c.rect.y, c.rect.x));
+        let label_origin = match parent {
+            Some(LineOrigin::Kept(i) | LineOrigin::PanelLabel(i)) => LineOrigin::PanelLabel(i),
+            _ => LineOrigin::Ground(k),
+        };
+        panel_items.extend(labels.into_iter().map(|label| (label, label_origin)));
+        // 範囲にも面にも今の行が無ければ、読んだ行より下にある最初の行の前に入れる
+        let top = region_items[0].0.rect.y;
+        let at = at.unwrap_or_else(|| {
+            rest.iter()
+                .position(|(c, _)| c.rect.y >= top)
+                .unwrap_or(rest.len())
+        });
+        let tail = rest.split_off(at);
+        for (c, o) in rest
+            .into_iter()
+            .chain(region_items)
+            .chain(panel_items)
+            .chain(tail)
+        {
+            candidates.push(c);
+            origins.push(o);
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// 読み直した行のうち、元の候補に加える行と、置き換える候補の添字。採用した行のルビだけを照合する。
+fn ground_line_changes(
+    lines: Vec<Candidate>,
+    region: &[usize],
+    candidates: &[Candidate],
+    include_ruby: bool,
+) -> (Vec<Candidate>, Vec<usize>) {
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    for mut line in lines {
+        // 同じ行: 読んだ行の左右の端から、行の高さの半分の内側までを覆い、上下が半分以上重なる。
+        // ルビの親の行は、ルビを付けるので、今の行と置き換える
+        let l = line.rect;
+        let slack = u64::from(l.height / 2);
+        let same_line = region.iter().any(|&i| {
+            let r = candidates[i].rect;
+            u64::from(r.x) <= u64::from(l.x) + slack
+                && r.right() + slack >= l.right()
+                && vertical_overlap(&r, &l) * 2 >= u64::from(l.height)
+        });
+        if same_line && line.ruby.is_empty() {
+            continue;
+        }
+        removed.extend(region.iter().copied().filter(|&i| {
+            let r = candidates[i].rect;
+            overlaps_half_of_smaller(&r, &line.rect)
+                || line.ruby.iter().any(|ruby| {
+                    r.intersection(ruby)
+                        .is_some_and(|o| o.area() * 2 >= r.area())
+                })
+        }));
+        if !include_ruby {
+            line.ruby.clear();
+        }
+        added.push(line);
+    }
+    (added, removed)
 }
 
 /// 1 つの面の、ラベルとその印、ラベルにする前の面のインク。
@@ -1213,6 +1446,195 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ruby
             );
+        }
+    }
+
+    /// 暗いページ (地 24、幅 480) の明るい面 (250。x 24..456・y 60..`60 + panel`) と、その上の、ページの
+    /// 地の上の明るい字 (240) の行 `heading` ((x の範囲, y の範囲) の並び)。面の中には、暗い字 (20) の
+    /// 2 つのラベル (x 48..96 と 120..216、面の高さの中央の 24 行)。ページの高さは、面の下に 24 を足す。
+    /// 字は縦線の列 (幅 4、間 2)。
+    fn dark_page_with_light_panel(heading: &[(Range<u32>, Range<u32>)], panel: u32) -> Image {
+        Image::from_fn_u8(480, 60 + panel + 24, Layout::Gray, |x, y, _| {
+            let bars = |xs: &Range<u32>, ys: &Range<u32>| {
+                xs.contains(&x) && ys.contains(&y) && (x - xs.start) % 6 < 4
+            };
+            if (24..456).contains(&x) && (60..60 + panel).contains(&y) {
+                let middle = 60 + panel / 2;
+                let text = middle - 12..middle + 12;
+                let ink = bars(&(48..96), &text) || bars(&(120..216), &text);
+                return if ink { 20 } else { 250 };
+            }
+            if heading.iter().any(|(xs, ys)| bars(xs, ys)) {
+                240
+            } else {
+                24
+            }
+        })
+        .unwrap()
+    }
+
+    /// [`dark_page_with_light_panel`] の面の中の 2 つのラベル (面の高さ `panel`)。
+    fn light_panel_labels(panel: u32) -> [Rect; 2] {
+        let top = 60 + panel / 2 - 12;
+        [Rect::new(48, top, 46, 24), Rect::new(120, top, 94, 24)]
+    }
+
+    #[test]
+    fn a_long_heading_on_a_dark_page_above_a_large_light_panel_is_read() {
+        use crate::diagnostics::BinarizeMethod;
+        use crate::diagnostics::LineOrigin::Ground;
+        let engine = tiny_engine();
+        // 面が大きく、暗い側が 6 割に届かないページ (全体のしきい値) と、面が低く、局所のしきい値になる
+        // ページ。どちらも反転されず、見出し (幅 238。平らな面のラベルの幅の制限 (高さの 8 倍) を超える)
+        // は、面の中のラベルへの置き換えで消えていた
+        let heading = [(24..262, 24..48)];
+        for (panel, method) in [(96, BinarizeMethod::Otsu), (48, BinarizeMethod::Sauvola)] {
+            let image = dark_page_with_light_panel(&heading, panel);
+            for ruby_separation in [false, true] {
+                let options = Options {
+                    ruby_separation,
+                    ..Options::default()
+                };
+                let prep = engine.prepare(&image, &options).unwrap();
+                assert!(!prep.inversion.inverted);
+                assert_eq!(prep.binarization.method, method);
+                let labels = light_panel_labels(panel);
+                assert_eq!(
+                    prep.lines.iter().map(|line| line.rect).collect::<Vec<_>>(),
+                    [Rect::new(18, 24, 250, 24), labels[0], labels[1]]
+                );
+                assert!(prep.lines.iter().all(|line| line.ruby.is_empty()));
+                let refinement = prep.layout.panel_refinement.as_ref().unwrap();
+                assert_eq!(refinement.light_panels, [Rect::new(24, 60, 432, panel)]);
+                assert_eq!(refinement.origins[0], Ground(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_can_extend_into_a_blank_margin_below_the_panel() {
+        let panel_height = 96;
+        for other_ink in [None, Some((60..68, 165..166)), Some((5..12, 90..92))] {
+            let mut page_lines = vec![(24..262, 24..48)];
+            let expected_split = other_ink.is_none();
+            page_lines.extend(other_ink);
+            let image = dark_page_with_light_panel(&page_lines, panel_height);
+            let gray = crate::gray::to_gray(&image);
+            let mut lines = vec![Candidate::label(image.bounds(), gray.clone())];
+            let mut origins = vec![LineOrigin::Kept(0)];
+            let mut panels = Vec::new();
+            let changed = place_ground_lines(
+                &image,
+                &gray,
+                136,
+                &mut lines,
+                &mut origins,
+                &mut panels,
+                false,
+            )
+            .unwrap();
+            assert_eq!(changed, expected_split);
+            let rects: Vec<_> = lines.iter().map(|c| c.rect).collect();
+            if !expected_split {
+                assert_eq!(rects, [image.bounds()]);
+            } else {
+                let labels = light_panel_labels(panel_height);
+                assert_eq!(rects, [Rect::new(18, 24, 250, 24), labels[0], labels[1]]);
+            }
+        }
+    }
+
+    #[test]
+    fn ground_headings_leave_vertical_candidates_in_place() {
+        let image = dark_page_with_light_panel(&[(24..262, 24..48)], 96);
+        let gray = crate::gray::to_gray(&image);
+        for rect in [
+            image.bounds(),
+            Rect::new(20, 16, 12, 32),
+            light_panel_labels(96)[0],
+        ] {
+            let mut column = Candidate::label(rect, gray.clone());
+            column.direction = Direction::Vertical;
+            let mut lines = vec![column];
+            let mut origins = vec![LineOrigin::Kept(0)];
+            let mut panels = Vec::new();
+            assert!(
+                !place_ground_lines(
+                    &image,
+                    &gray,
+                    136,
+                    &mut lines,
+                    &mut origins,
+                    &mut panels,
+                    false
+                )
+                .unwrap()
+            );
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].rect, rect);
+            assert_eq!(lines[0].direction, Direction::Vertical);
+        }
+    }
+
+    #[test]
+    fn ruby_on_the_dark_ground_above_a_light_panel_goes_to_its_line() {
+        let engine = tiny_engine();
+        // 見出し (y 36..56) の 4 画素上のルビ (高さ 8) を、ページの地の上で、ページの行と同じ決まりで外す
+        let heading = [(24..96, 36..56), (30..90, 24..32)];
+        let image = dark_page_with_light_panel(&heading, 96);
+        let separated = Options {
+            ruby_separation: true,
+            ..Options::default()
+        };
+        let plain = engine.prepare(&image, &Options::default()).unwrap();
+        let with_ruby = engine.prepare(&image, &separated).unwrap();
+        let labels = light_panel_labels(96);
+        for prep in [&plain, &with_ruby] {
+            assert!(!prep.inversion.inverted);
+            assert_eq!(
+                prep.lines.iter().map(|line| line.rect).collect::<Vec<_>>(),
+                [Rect::new(19, 36, 80, 20), labels[0], labels[1]]
+            );
+        }
+        assert!(plain.lines.iter().all(|line| line.ruby.is_empty()));
+        assert_eq!(with_ruby.lines[0].ruby, [Rect::new(30, 24, 58, 8)]);
+    }
+
+    #[test]
+    fn a_light_ground_page_and_a_black_frame_do_not_read_the_ground_above_a_panel() {
+        let engine = tiny_engine();
+        // 明るいページの暗い面 (縁が明るい) と、黒い枠の中の白い紙 (枠の上に明るい画が無い) は、ページの
+        // 地の行を読み直さない
+        let light_page = Image::from_fn_u8(480, 180, Layout::Gray, |x, y, _| {
+            let bars = |xs: Range<u32>, ys: Range<u32>| {
+                xs.contains(&x) && ys.contains(&y) && (x - xs.start) % 6 < 4
+            };
+            if (24..456).contains(&x) && (60..156).contains(&y) {
+                return if bars(48..96, 96..120) { 240 } else { 24 };
+            }
+            if bars(24..262, 24..48) { 20 } else { 250 }
+        })
+        .unwrap();
+        let framed = Image::from_fn_u8(480, 288, Layout::Gray, |x, y, _| {
+            let paper = (60..420).contains(&x) && (60..228).contains(&y);
+            let text = (84..322).contains(&x) && (84..108).contains(&y) && (x - 84) % 6 < 4;
+            if text {
+                20
+            } else if paper {
+                250
+            } else {
+                24
+            }
+        })
+        .unwrap();
+        for image in [light_page, framed] {
+            let prep = engine.prepare(&image, &Options::default()).unwrap();
+            let read_ground = prep
+                .layout
+                .panel_refinement
+                .as_ref()
+                .is_some_and(|r| !r.light_panels.is_empty());
+            assert!(!read_ground);
         }
     }
 }
