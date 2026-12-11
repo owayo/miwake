@@ -1857,11 +1857,11 @@ mod tests {
         let (image, gray) = tinted(&page, [149; 3], (35..38, 103..106), [0, 255, 0]);
         assert_eq!(gray, page);
         let (alone, wide) = (Rect::new(9, 100, 14, 10), Rect::new(9, 100, 31, 10));
-        let tail = find(&gray, Some(&image), frame_of(4)).unwrap();
+        let tail = find(&gray, Some(&image), frame_of(4), None).unwrap();
         assert!(tail.holds_only_the_mark(&gray, Some(&image), alone));
         assert!(!tail.holds_only_the_mark(&gray, Some(&image), wide));
         // 色を見ずに探した列は、色を見ずに確かめる
-        let plain = find(&gray, None, frame_of(4)).unwrap();
+        let plain = find(&gray, None, frame_of(4), None).unwrap();
         assert!(plain.holds_only_the_mark(&gray, None, wide));
         // 行末の字を探したときと、色を見るかどうかが違えば、確かめられない
         assert!(!plain.holds_only_the_mark(&gray, Some(&image), alone));

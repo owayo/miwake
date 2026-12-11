@@ -56,7 +56,7 @@ In a directory with the default set (`miwake-ocr-default.txt`), the lines of a p
 
 OCR can invert light text on a uniform dark background even when JPEG compression leaves shallow dark fringes around the strokes.
 
-To get the bounding boxes of furigana attached to each line, run `miwake recognize page.png --ruby --format json`. The learned detector can also attach furigana inside a dark panel on a light page or a light panel on a dark page.
+To get the bounding boxes of furigana attached to each line, run `miwake recognize page.png --ruby --format json`. The learned detector can also attach furigana inside a dark panel on a light page or a light panel on a dark page. When a vertical column and its final punctuation get separate boxes, the learned detector can join them if the outline and reading agree. Ambiguous symbols keep their own line.
 
 On vertical pages, classic detection can separate columns inside a dark panel on a light page or a light panel on a dark page.
 

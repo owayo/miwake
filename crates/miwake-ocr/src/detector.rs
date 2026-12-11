@@ -4,6 +4,7 @@ mod columns;
 mod merged;
 mod order;
 mod polarity;
+mod punctuation;
 pub(crate) mod tail;
 
 use std::path::{Path, PathBuf};
@@ -341,7 +342,7 @@ fn arrange(
     // 重なりの画素が 2 つの枠に入る)。枠の中身を見るのは、重なる枠が 1 つのときだけ
     // 行末の字だけを囲む枠は、ルビの枠 (親子とも。帯から取り出したルビを持つ枠も親) でも、延長を
     // 持つ枠でもなく、ほかの列の延長にも重ならない枠 (同じ枠を 2 つの組に入れない) で、行末の字を
-    // 含み、中の地でない画素が、どれも延ばした列の枠の中の、行末の字とそのにじみにあるもの
+    // 含む (輪郭で句読点を判別できる場合は過半を囲む) ことと、中の地でない画素が、どれも延ばした列の枠の中の、行末の字とそのにじみにあるもの
     // ([`tail::Tail::holds_only_the_mark`])。
     // その枠の行は、候補に残して列と組にする。列を延ばした読みで確かめて、外すかを決める
     // ([`crate::Engine::recognize`])
@@ -365,7 +366,6 @@ fn arrange(
             !ruby
                 && tails[j].is_none()
                 && !shared
-                && rects[j].contains(&tail.mark())
                 && tail.holds_only_the_mark(gray, colors, rects[j])
         };
         let reached: Vec<_> = (0..bounds.len())
@@ -373,13 +373,25 @@ fn arrange(
             .collect();
         let mark = match reached[..] {
             [] => None,
-            [j] if holds_the_mark(j) => Some(j),
+            [j] if holds_the_mark(j) => {
+                let ink = tail.mark();
+                let reading = punctuation::reading(gray, bounds[i], ink);
+                // 検出の枠が句読点の縁を切ることがある。輪郭が読み取れ、枠がその過半を
+                // 囲む場合も、ほかのインクが枠に入っていなければ同じ字の枠。
+                let most = rects[j]
+                    .intersection(&ink)
+                    .is_some_and(|r| r.area() > ink.area() / 2);
+                if !(rects[j].contains(&ink) || most && reading.is_some()) {
+                    continue;
+                }
+                Some((j, reading))
+            }
             _ => continue,
         };
         let cut = u64::from(tail.mark().y) < rects[i].bottom();
         shorter[i] = Some((rects[i], cut));
         rects[i] = tail.frame;
-        pairs.extend(mark.map(|j| (i, j, tail.mark())));
+        pairs.extend(mark.map(|(j, reading)| (i, j, tail.mark(), reading)));
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
     let order = order::reading_order(bounds, &dirs, &owners);
@@ -390,11 +402,12 @@ fn arrange(
     // 組の列と句読点の行は、どちらもルビではないので、読む順に入っている
     let mut end_marks: Vec<_> = pairs
         .iter()
-        .filter_map(|&(i, j, ink)| {
+        .filter_map(|&(i, j, ink, reading)| {
             Some(EndMark {
                 column: position[i]?,
                 mark: position[j]?,
                 ink,
+                reading,
             })
         })
         .collect();
@@ -1303,6 +1316,7 @@ mod tests {
                     column: 0,
                     mark: 1,
                     ink,
+                    reading: None,
                 };
                 assert_eq!(lines.end_marks, [pair]);
                 // 列は、延ばす前の枠を持つ。字の枠の行は、検出の枠のまま
@@ -1315,8 +1329,8 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_that_does_not_hold_the_whole_end_mark_is_not_paired() {
-        // 検出の枠が、行末の字 (x 12..16、y 103..107) の縁を切っている (字の一部だけを囲む) か、字に
+    fn a_partial_frame_needs_an_identifiable_mark() {
+        // 輪郭から句読点と判別できない島。検出の枠が、行末の字 (x 12..16、y 103..107) の縁を切るか、字に
         // 重ならない。どちらも組にせず、延ばす範囲に重なるので、列も延ばさない
         let page = stacked(40, 11, 245, 15);
         let body = Rect::new(7, 8, 26, 85);

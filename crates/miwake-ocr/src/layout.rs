@@ -1566,7 +1566,12 @@ mod tests {
             .collect();
         let blank = binary(100, 20, |_, _| false);
         let ink = Rect::new(1, 2, 3, 4);
-        let pair = |column, mark| EndMark { column, mark, ink };
+        let pair = |column, mark| EndMark {
+            column,
+            mark,
+            ink,
+            reading: None,
+        };
         let mut lines = given_lines(&blank, &regions);
         lines.end_marks = vec![pair(0, 1), pair(2, 4), pair(3, 4)];
         // 何も落とさなければ、組はそのまま
