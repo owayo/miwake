@@ -154,7 +154,7 @@ jobs:
           MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
         run: |
           set -euo pipefail
-          model=miwake-ocr-ja-v6.mwk
+          model=miwake-ocr-ja.mwk
           uv run --locked --group release --project tools/model-convert python .github/scripts/build_model.py \
             .github/model-inputs/pp-ocrv6-medium.json "$MIWAKE_MODEL_DIR/$model"
           MIWAKE_TEST_MODEL_FILE="$model" cargo test --release --locked -p miwake-nn --test real_model -- --ignored
@@ -174,7 +174,7 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          path: ${{ runner.temp }}/model/miwake-ocr-ja-v6.mwk
+          path: ${{ runner.temp }}/model/miwake-ocr-ja.mwk
           archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
@@ -208,15 +208,16 @@ jobs:
         working-directory: dist
         run: |
           cp ../MODEL-NOTICE.txt ../LICENSE-APACHE-2.0 .
+          printf 'v6\n' > OCR-MODEL-FAMILY.txt
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
             tar -tzf "miwake-$target.tar.gz" | grep -Fx miwake
           done
           unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
           wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
           recognition=$(cat OCR-DEFAULT.txt)
-          [[ "$recognition" == miwake-ocr-ja-v6.mwk ]]
+          [[ "$recognition" == miwake-ocr-ja.mwk ]]
           models=(*.mwk)
-          [[ ${#wheels[@]} == 5 && ${#models[@]} == 2 && -s "$recognition" && -s miwake-det-db-small.mwk && $(find . -maxdepth 1 -type f | wc -l) == 16 ]]
+          [[ ${#wheels[@]} == 5 && ${#models[@]} == 2 && -s "$recognition" && -s miwake-det-db-small.mwk && $(find . -maxdepth 1 -type f | wc -l) == 17 ]]
           digest=$(jq -er .mwk_sha256 ../.github/model-inputs/pp-ocrv6-medium.json)
           printf '%s  %s\n' "$digest" "$recognition" | sha256sum --check --strict
           # 既定の組が指す名前は、インストーラが置く名前 (選択した認識モデルと、配布する検出モデル)
@@ -251,7 +252,7 @@ jobs:
           tag="v$VERSION"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes \
-              --notes 'OCR models (MWK v2.0): `miwake-det-db-small.mwk` locates text lines (PP-OCRv6 small), and `miwake-ocr-ja-v6.mwk` reads them (PP-OCRv6 medium). The model installer installs both.'
+              --notes 'OCR models (MWK v2.0): `miwake-det-db-small.mwk` locates text lines (PP-OCRv6 small), and `miwake-ocr-ja.mwk` reads them (PP-OCRv6 medium). The model installer installs both.'
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [[ "$draft" == true ]]; then gh release upload "$tag" dist/* --clobber; fi

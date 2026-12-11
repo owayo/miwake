@@ -33,7 +33,7 @@ finish() {
         fi
         rm -f -- "$stage/new-$name" "$stage/old-$name" "$stage/placed-$name"
     done
-    rm -f -- "$stage/SHA256SUMS" "$stage/OCR-DEFAULT.txt"
+    rm -f -- "$stage/SHA256SUMS" "$stage/OCR-DEFAULT.txt" "$stage/OCR-MODEL-FAMILY.txt"
     rmdir -- "$stage"
     exit "$status"
 }
@@ -82,6 +82,13 @@ stage_file() {
     [ "$(checksum "$stage/new-$2")" = "$want" ] || fail "SHA-256 mismatch for $1"
 }
 
+read_marker() {
+    want=$(expected "$1") || return 1
+    fetch "$1" "$1" || return 1
+    [ "$(checksum "$stage/$1")" = "$want" ] || fail "SHA-256 mismatch for $1"
+    cat "$stage/$1"
+}
+
 # set_value KEY: the value of a key of the staged default set (empty when it has none).
 set_value() {
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$stage/new-$set_file" |
@@ -105,17 +112,20 @@ place() {
 fetch SHA256SUMS SHA256SUMS
 
 name=miwake-ocr-ja.mwk
-case "${MIWAKE_OCR_MODEL:-default}" in
+requested=${MIWAKE_OCR_MODEL:-default}
+case "$requested" in default|v5|v6) ;; *) fail 'MIWAKE_OCR_MODEL must be default, v5 or v6' ;; esac
+if [ "$requested" != default ] && listed OCR-MODEL-FAMILY.txt; then
+    family=$(read_marker OCR-MODEL-FAMILY.txt)
+    [ "$requested" = "$family" ] || fail "This release contains $family. Select a release with $requested using MIWAKE_OCR_RELEASE_URL."
+    requested=default
+fi
+case "$requested" in
     v5) ;;
     v6) name=miwake-ocr-ja-v6.mwk ;;
     default)
         if listed OCR-DEFAULT.txt; then
-            marker_sum=$(expected OCR-DEFAULT.txt)
-            fetch OCR-DEFAULT.txt OCR-DEFAULT.txt
-            [ "$(checksum "$stage/OCR-DEFAULT.txt")" = "$marker_sum" ] || fail 'Invalid default model checksum'
-            name=$(cat "$stage/OCR-DEFAULT.txt")
+            name=$(read_marker OCR-DEFAULT.txt)
         fi ;;
-    *) fail 'MIWAKE_OCR_MODEL must be default, v5 or v6' ;;
 esac
 case "$name" in miwake-ocr-ja.mwk|miwake-ocr-ja-v6.mwk) ;; *) fail 'Unknown default OCR model' ;; esac
 listed "$name" || fail "This release does not include $name. Select a release that includes it with MIWAKE_OCR_RELEASE_URL."
