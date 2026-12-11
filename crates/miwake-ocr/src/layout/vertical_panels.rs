@@ -128,7 +128,7 @@ pub(crate) fn detect(gray: &Plane, threshold: u8, ruby: bool) -> Result<Option<L
     if !has_panel_text {
         return Ok(None);
     }
-    let mut lines = detect_page_lines(&binary, Ink::Strokes, ruby, &panels)?;
+    let mut lines = detect_page_lines(&binary, &normalized, Ink::Strokes, ruby, &panels)?;
     if lines.orientation.used != Orientation::Vertical {
         return Ok(None);
     }
@@ -239,7 +239,7 @@ mod tests {
             if body || label { 0 } else { 255 }
         });
         let found = |panels: &[Rect]| {
-            detect_page_lines(&binary, Ink::Strokes, true, panels)
+            detect_page_lines(&binary, &binary, Ink::Strokes, true, panels)
                 .unwrap()
                 .candidates
         };

@@ -181,10 +181,17 @@ fn lines_in(
     let (page_w, page_h) = (gray.width, gray.height);
     let (left, top) = (range.x as usize, range.y as usize);
     let (w, h) = (range.width as usize, range.height as usize);
-    let light = |x: usize, y: usize| gray.at(left + x, top + y) > threshold;
-    let mut binary: Vec<u8> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .map(|(x, y)| if light(x, y) { 0 } else { 255 })
+    let local_gray = Plane::from_vec(
+        w,
+        h,
+        (top..top + h)
+            .flat_map(|y| gray.row(y)[left..left + w].iter().copied())
+            .collect(),
+    );
+    let mut binary: Vec<u8> = local_gray
+        .data
+        .iter()
+        .map(|&v| if v > threshold { 0 } else { 255 })
         .collect();
     // 塗りの面 (ボタンなど) は字の画ではないので、インクに数えない
     let ink = Plane::from_vec(w, h, binary.iter().map(|&v| 255 - v).collect());
@@ -201,7 +208,7 @@ fn lines_in(
     let shift = |r: &Rect| Rect::new(left as u32 + r.x, top as u32 + r.y, r.width, r.height);
     // ルビの親子は、ルビを記録しないときも決める (ルビを外した本文の行と、ルビの切れ端に読めている今の
     // 行を、ルビの有無で同じに扱うため)
-    let separated = detect_lines(&binary, Ink::Strokes, true)?;
+    let separated = detect_lines(&binary, &local_gray, Ink::Strokes, true)?;
     let mut read = GroundLines {
         panel: Rect::new(0, 0, 0, 0),
         range,
@@ -264,7 +271,7 @@ fn lines_in(
     let detected = if include_ruby {
         separated
     } else {
-        detect_lines(&binary, Ink::Strokes, false)?
+        detect_lines(&binary, &local_gray, Ink::Strokes, false)?
     };
     for candidate in detected.candidates {
         if !on_page_ground(&candidate) {
