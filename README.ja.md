@@ -50,6 +50,8 @@ Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`
 
 既定の組 (`miwake-ocr-default.txt`) があるディレクトリでは、ページの行を学習済みモデル (`miwake-det-db-small.mwk`、入力の倍率 1) で検出します。CLI の無指定と `--model-dir`、Rust の `Engine::load_default()` と `Engine::open_dir()`、Python の `OcrEngine()` が、同じ組を読みます。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、射影と連結成分で検出します。`--no-detector`（Python は `OcrEngine(detector=False)`）を付けると、ページも射影と連結成分で検出します。暗いページに幅の広い明るい面があるときは、この検出で面の上にある明るい文字の行も探します。検出モデルのファイルを指定するには `--detector=FILE` または `OcrEngine(detector=path)` を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。`--format json` の出力には、読み込んだモデル (`models`) と、その画像で使った検出の方式と倍率 (`pages[0].detection`) が入ります。
 
+一様に暗い背景に明るい字がある JPEG は、圧縮で字の周りに浅い暗いにじみが出た場合も、明暗を反転して読めます。
+
 各行に付いたルビの座標は `miwake recognize page.png --ruby --format json` で取得できます。学習した検出では、明るいページの中の暗いパネルや、暗いページの中の明るいパネルでも、ルビを本文の行に付けられます。
 
 古典的な検出では、縦書きのページに明暗が逆の面があるとき、その面の中の本文も列ごとに読めます。
