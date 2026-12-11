@@ -56,6 +56,8 @@ In a directory with the default set (`miwake-ocr-default.txt`), the lines of a p
 
 To get the bounding boxes of furigana attached to each line, run `miwake recognize page.png --ruby --format json`. The learned detector can also attach furigana inside a dark panel on a light page or a light panel on a dark page.
 
+On vertical pages, classic detection can separate columns inside a dark panel on a light page or a light panel on a dark page.
+
 A directory without the set uses projection and connected components even when it has a detector file. Directories made by the installers up to v26.12.105 are like this, so updating the engine alone changes nothing until the installer runs again. When the set names a model that is missing or broken, miwake reports an error and does not switch to another set.
 
 The learned detector takes more time and memory than projection and connected components. On 23 screens, most of them 1,280×720, the median time per screen went from 0.26 s to 0.79 s and the peak working set from 97 MiB to 259 MiB (Ryzen 7 5700X, 4 threads, PP-OCRv6 small).
