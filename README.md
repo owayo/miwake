@@ -54,6 +54,8 @@ The current release uses PP-OCRv5. The installer follows the model selected for 
 
 In a directory with the default set (`miwake-ocr-default.txt`), the lines of a page are found by the learned detector (`miwake-det-db-small.mwk`, input scale 1). The CLI without detector options or with `--model-dir`, `Engine::load_default()` and `Engine::open_dir()` in Rust, and `OcrEngine()` in Python read the same set. Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components. Pass `--no-detector` (`OcrEngine(detector=False)` in Python) to use them for pages as well. On a dark page with a wide light panel, this detector also looks for lines of light text above the panel. Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).
 
+OCR can invert light text on a uniform dark background even when JPEG compression leaves shallow dark fringes around the strokes.
+
 To get the bounding boxes of furigana attached to each line, run `miwake recognize page.png --ruby --format json`. The learned detector can also attach furigana inside a dark panel on a light page or a light panel on a dark page.
 
 On vertical pages, classic detection can separate columns inside a dark panel on a light page or a light panel on a dark page.
