@@ -27,7 +27,7 @@ fn page() -> Image {
 fn installed(name: &str) -> Dir {
     let (dir, _) = with_input(name);
     dir.image("page.png", &page());
-    dir.file("miwake-ocr-ja-current.mwk", RECOGNITION);
+    dir.file("miwake-ocr-ja.mwk", RECOGNITION);
     dir.file("miwake-det-db-small.mwk", DETECTOR);
     dir.file("miwake-ocr-default.txt", RELEASED_SET);
     dir
@@ -86,7 +86,7 @@ fn the_default_set_of_the_model_directory_selects_the_detector() {
     let models = &default["models"];
     assert_eq!(
         file_name(&models["recognition"]["path"]),
-        "miwake-ocr-ja-current.mwk"
+        "miwake-ocr-ja.mwk"
     );
     assert_eq!(
         file_name(&models["detector"]["path"]),
@@ -146,7 +146,6 @@ fn the_default_set_of_the_model_directory_selects_the_detector() {
 
 #[test]
 fn a_directory_without_a_set_reads_as_before() {
-    // v26.12.105 のインストーラが作るディレクトリ: 検出モデルはあるが、組の設定は無い
     let dir = installed("recognize_no_set");
     std::fs::remove_file(dir.path("miwake-ocr-default.txt")).unwrap();
     let default = read(&dir, &["page.png"]);
@@ -550,35 +549,12 @@ fn without_a_set_the_detector_is_opt_in_and_validates_the_model_kind() {
 }
 
 #[test]
-fn model_directory_prefers_the_installed_selection_and_reads_legacy_directories() {
-    let (dir, _) = with_input("recognize_selection");
-    let run = || {
-        dir.run(&[
-            "recognize",
-            "in.png",
-            "--model-dir",
-            ".",
-            "--format",
-            "json",
-        ])
-    };
-    std::fs::write(dir.path("miwake-ocr-ja.mwk"), RECOGNITION).unwrap();
-    run().success();
-    std::fs::write(
-        dir.path("miwake-ocr-ja-current.mwk"),
-        b"invalid selected model",
-    )
-    .unwrap();
-    let error = run().error_json();
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("miwake-ocr-ja-current.mwk")
-    );
-    std::fs::write(dir.path("miwake-ocr-ja-current.mwk"), RECOGNITION).unwrap();
-    std::fs::write(dir.path("miwake-ocr-ja.mwk"), b"invalid legacy model").unwrap();
-    run().success();
+fn an_existing_v6_installation_uses_the_filename_in_its_set() {
+    let (dir, _) = with_input("recognize_installed_v6");
+    dir.file("miwake-ocr-ja-current.mwk", RECOGNITION);
+    dir.file("miwake-det-db-small.mwk", DETECTOR);
+    dir.file("miwake-ocr-default.txt", "format = 1\nrecognition = miwake-ocr-ja-current.mwk\ndetector = miwake-det-db-small.mwk\ndetector-scale = 1\n");
+    read(&dir, &["in.png"]);
 }
 
 #[test]

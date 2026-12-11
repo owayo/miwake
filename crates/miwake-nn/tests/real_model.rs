@@ -15,16 +15,12 @@ use common::{bits, container, options};
 use miwake_core::Parallelism;
 use miwake_nn::{Model, Path, RunOptions, Tensor};
 
-fn model_file() -> std::ffi::OsString {
-    std::env::var_os("MIWAKE_TEST_MODEL_FILE").unwrap_or_else(|| "miwake-ocr-ja.mwk".into())
-}
-
 fn load() -> Option<Model> {
     let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") else {
         eprintln!("MIWAKE_MODEL_DIR is not set; skipping");
         return None;
     };
-    let path = std::path::Path::new(&dir).join(model_file());
+    let path = std::path::Path::new(&dir).join("miwake-ocr-ja.mwk");
     let started = Instant::now();
     let model = Model::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     eprintln!("loaded in {:?}", started.elapsed());
@@ -50,17 +46,9 @@ fn the_recognition_model_matches_its_golden_records() {
     let classes = &rec.classes;
     assert_eq!(classes.blank(), 0);
     assert_eq!(classes.label(0), None);
-    match classes.len() {
-        18385 => {
-            assert_eq!(classes.label(1), Some("\u{3000}"));
-            assert_eq!(classes.label(17747), Some("\u{1f1ef}\u{1f1f5}"));
-        }
-        18710 => {
-            assert_eq!(classes.label(1), Some("!"));
-            assert_eq!(classes.label(2731), Some("入"));
-        }
-        size => panic!("unexpected release class table size {size}"),
-    }
+    assert_eq!(classes.len(), 18710);
+    assert_eq!(classes.label(1), Some("!"));
+    assert_eq!(classes.label(2731), Some("入"));
     assert_eq!(classes.label(classes.len() - 1), Some(" "));
 }
 
@@ -95,7 +83,7 @@ fn release_weights_match_expanded_weights_bit_for_bit() {
     let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") else {
         return;
     };
-    let file = std::fs::read(std::path::Path::new(&dir).join(model_file())).unwrap();
+    let file = std::fs::read(std::path::Path::new(&dir).join("miwake-ocr-ja.mwk")).unwrap();
     let (mut meta, weights) = container::split(&file);
     let new = Model::from_bytes(file).unwrap();
     let mut expanded = Vec::new();

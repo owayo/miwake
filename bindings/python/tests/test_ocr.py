@@ -93,7 +93,7 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         The directory with the recognition model, the detector model and the default set.
 
     """
-    (tmp_path / "miwake-ocr-ja-current.mwk").write_bytes(MODEL.read_bytes())
+    (tmp_path / "miwake-ocr-ja.mwk").write_bytes(MODEL.read_bytes())
     (tmp_path / "miwake-det-db-small.mwk").write_bytes(DETECTOR.read_bytes())
     (tmp_path / "miwake-ocr-default.txt").write_bytes(RELEASED_SET.read_bytes())
     monkeypatch.setenv("MIWAKE_MODEL_DIR", str(tmp_path))
@@ -102,7 +102,7 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_the_default_set_selects_the_detector(installed: Path) -> None:
     """With no arguments the engine follows the set of the model directory."""
-    recognition = str(installed / "miwake-ocr-ja-current.mwk")
+    recognition = str(installed / "miwake-ocr-ja.mwk")
     detector = str(installed / "miwake-det-db-small.mwk")
     page = block_page(6, 200)
     engine = mw.OcrEngine()

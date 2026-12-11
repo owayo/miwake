@@ -3,7 +3,6 @@
 # and detector scale) into the model directory.
 #
 #   MIWAKE_MODEL_DIR        model directory (default: ~/Library/Application Support/miwake/models)
-#   MIWAKE_OCR_MODEL        recognition model: default, v5 or v6
 #   MIWAKE_OCR_RELEASE_URL  where the release files are (default: the latest release)
 #
 # Everything is downloaded and checked against SHA256SUMS before a file of the directory is
@@ -12,7 +11,7 @@ set -eu
 
 base=${MIWAKE_OCR_RELEASE_URL:-https://github.com/owayo/miwake/releases/latest/download}
 dir=${MIWAKE_MODEL_DIR-"$HOME/Library/Application Support/miwake/models"}
-selected=miwake-ocr-ja-current.mwk
+recognition=miwake-ocr-ja.mwk
 detector=miwake-det-db-small.mwk
 set_asset=OCR-DEFAULT-SET.txt
 set_file=miwake-ocr-default.txt
@@ -22,7 +21,7 @@ stage=$(mktemp -d "$dir/.miwake-install.XXXXXX")
 
 finish() {
     status=$?
-    for name in "$selected" "$detector" "$set_file"; do
+    for name in "$recognition" "$detector" "$set_file"; do
         if [ "$status" -ne 0 ]; then
             # Put the previous file back, or remove the file that did not exist before.
             if [ -e "$stage/old-$name" ]; then
@@ -33,7 +32,7 @@ finish() {
         fi
         rm -f -- "$stage/new-$name" "$stage/old-$name" "$stage/placed-$name"
     done
-    rm -f -- "$stage/SHA256SUMS" "$stage/OCR-DEFAULT.txt" "$stage/OCR-MODEL-FAMILY.txt"
+    rm -f -- "$stage/SHA256SUMS"
     rmdir -- "$stage"
     exit "$status"
 }
@@ -48,11 +47,6 @@ fail() {
 # fetch ASSET FILE: download a release file into the staging directory.
 fetch() {
     curl -fsSL --retry 3 --connect-timeout 20 -o "$stage/$2" "$base/$1"
-}
-
-# listed ASSET: whether SHA256SUMS names the release file.
-listed() {
-    awk -v name="$1" '$2 == name { found=1 } END { exit !found }' "$stage/SHA256SUMS"
 }
 
 expected() {
@@ -82,16 +76,9 @@ stage_file() {
     [ "$(checksum "$stage/new-$2")" = "$want" ] || fail "SHA-256 mismatch for $1"
 }
 
-read_marker() {
-    want=$(expected "$1") || return 1
-    fetch "$1" "$1" || return 1
-    [ "$(checksum "$stage/$1")" = "$want" ] || fail "SHA-256 mismatch for $1"
-    cat "$stage/$1"
-}
-
 # set_value KEY: the value of a key of the staged default set (empty when it has none).
 set_value() {
-    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$stage/new-$set_file" |
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$config" |
         tr -d '\r' | sed 's/[[:space:]]*$//'
 }
 
@@ -111,60 +98,15 @@ place() {
 
 fetch SHA256SUMS SHA256SUMS
 
-name=miwake-ocr-ja.mwk
-requested=${MIWAKE_OCR_MODEL:-default}
-case "$requested" in default|v5|v6) ;; *) fail 'MIWAKE_OCR_MODEL must be default, v5 or v6' ;; esac
-if [ "$requested" != default ] && listed OCR-MODEL-FAMILY.txt; then
-    family=$(read_marker OCR-MODEL-FAMILY.txt)
-    [ "$requested" = "$family" ] || fail "This release contains $family. Select a release with $requested using MIWAKE_OCR_RELEASE_URL."
-    requested=default
+stage_file "$set_asset" "$set_file"
+config="$dir/$set_file"
+if [ -f "$stage/new-$set_file" ]; then config="$stage/new-$set_file"; fi
+if [ "$(set_value recognition)" != "$recognition" ] || [ "$(set_value detector)" != "$detector" ]; then
+    fail 'This installer requires a release with miwake-ocr-ja.mwk and miwake-det-db-small.mwk in its default set.'
 fi
-case "$requested" in
-    v5) ;;
-    v6) name=miwake-ocr-ja-v6.mwk ;;
-    default)
-        if listed OCR-DEFAULT.txt; then
-            name=$(read_marker OCR-DEFAULT.txt)
-        fi ;;
-esac
-case "$name" in miwake-ocr-ja.mwk|miwake-ocr-ja-v6.mwk) ;; *) fail 'Unknown default OCR model' ;; esac
-listed "$name" || fail "This release does not include $name. Select a release that includes it with MIWAKE_OCR_RELEASE_URL."
+stage_file "$recognition" "$recognition"
+stage_file "$detector" "$detector"
 
-# The default set names the files as this installer installs them. A set that names other files
-# belongs to a newer installer.
-with_detector=0
-if listed "$detector"; then with_detector=1; fi
-with_set=0
-if listed "$set_asset"; then
-    with_set=1
-    set_sum=$(expected "$set_asset")
-    fetch "$set_asset" "new-$set_file"
-    [ "$(checksum "$stage/new-$set_file")" = "$set_sum" ] || fail "SHA-256 mismatch for $set_asset"
-    set_recognition=$(set_value recognition)
-    set_detector=$(set_value detector)
-    if [ "$set_recognition" != "$selected" ] || { [ -n "$set_detector" ] && [ "$set_detector" != "$detector" ]; }; then
-        fail 'This installer cannot install the default OCR set of this release. Get the current installer.'
-    fi
-    if [ -n "$set_detector" ] && [ "$with_detector" -eq 0 ]; then
-        fail "The default OCR set of this release names $detector, but the release does not have it"
-    fi
-    [ ! -d "$dir/$set_file" ] || fail "$dir/$set_file is a directory"
-    if [ -f "$dir/$set_file" ] && [ "$(checksum "$dir/$set_file")" = "$set_sum" ]; then
-        rm -f -- "$stage/new-$set_file"
-    fi
-elif [ -e "$dir/$set_file" ]; then
-    fail "$dir has a default OCR set ($set_file), but this release has none. Install into another directory (MIWAKE_MODEL_DIR), or remove $set_file first."
-fi
-
-stage_file "$name" "$selected"
-if [ "$with_detector" -eq 1 ]; then
-    stage_file "$detector" "$detector"
-fi
-
-place "$selected"
-if [ "$with_detector" -eq 1 ]; then
-    place "$detector"
-fi
-if [ "$with_set" -eq 1 ]; then
-    place "$set_file"
-fi
+place "$recognition"
+place "$detector"
+place "$set_file"

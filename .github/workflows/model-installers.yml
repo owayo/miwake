@@ -29,26 +29,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install fixed releases with and without a default set
+      - name: Install and update the release model set
         shell: pwsh
         run: ./.github/scripts/test_model_installers.ps1
-      - name: Install the selected model and reuse the verified download
-        shell: pwsh
-        env:
-          MIWAKE_MODEL_DIR: ${{ runner.temp }}/model installation
-        run: |
-          $legacy = Join-Path $env:MIWAKE_MODEL_DIR 'miwake-ocr-ja.mwk'
-          $model = Join-Path $env:MIWAKE_MODEL_DIR 'miwake-ocr-ja-current.mwk'
-          New-Item -ItemType Directory -Path $env:MIWAKE_MODEL_DIR | Out-Null
-          [IO.File]::WriteAllText($legacy, 'legacy model')
-          [IO.File]::WriteAllText($model, 'old selection')
-          foreach ($attempt in 1..2) {
-            if ($IsWindows) { cmd /c install_ocr_model.bat } else { sh ./install_ocr_model.sh }
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            if ([IO.File]::ReadAllText($legacy) -ne 'legacy model') { throw 'Replaced the legacy model' }
-            $time = [IO.File]::GetLastWriteTimeUtc($model)
-            if ($attempt -eq 1) {
-              if ((Get-Item -LiteralPath $model).Length -le 64) { throw 'Missing model payload' }
-              $installed = $time
-            } elseif ($time -ne $installed) { throw 'Reinstalled a matching model' }
-          }
