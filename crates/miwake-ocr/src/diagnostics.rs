@@ -178,6 +178,9 @@ pub struct PanelRefinement {
 pub struct LayoutInfo {
     /// 行の検出の方法。
     pub method: LineMethod,
+    /// 縦書きの列の射影で、面の地をページの地と同じ側にそろえた矩形。空でなければ、列と
+    /// そのルビは面の明暗をそろえてから二値化した画像で測る。前処理の二値画像はページ全体のもの。
+    pub vertical_panels: Vec<Rect>,
     /// 検出した行。
     pub detected: Vec<Rect>,
     /// ルビを記録したときの、親となる本文の行ごとの矩形とそのルビ。分けないときは `None`。
