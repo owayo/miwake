@@ -27,7 +27,6 @@ jobs:
       actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      model_revision: ${{ steps.version.outputs.model_revision }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,9 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           USE_MANIFEST_VERSION: ${{ inputs.use_manifest_version }}
-          MODEL_REVISION: ${{ vars.MODEL_INPUTS_REVISION }}
         run: |
-          [[ "$MODEL_REVISION" =~ ^[a-f0-9]{40}$ ]]
           created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           if [[ "$USE_MANIFEST_VERSION" == true ]]; then
             version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
@@ -47,7 +44,6 @@ jobs:
             version=$(python3 .github/scripts/release_version.py --next-at "$created")
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "model_revision=$MODEL_REVISION" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -153,62 +149,19 @@ jobs:
       - uses: ./.github/actions/setup-mise
         with:
           tools: rust python uv
-      - name: Check out model recipe and character dictionary
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.MODEL_INPUTS_REPOSITORY }}
-          ref: ${{ needs.prepare.outputs.model_revision }}
-          ssh-key: ${{ secrets.MODEL_INPUTS_READ_KEY }}
-          path: model-inputs
-          persist-credentials: false
-          sparse-checkout: |
-            /release/source.json
-            /release/dict.txt
-          sparse-checkout-cone-mode: false
-      - name: Read pinned classifier revision
-        id: classifier
-        run: |
-          revision=$(jq -r 'if .adapter then .adapter.revision else "" end' model-inputs/release/source.json)
-          [[ -z "$revision" || "$revision" =~ ^[a-f0-9]{40}$ ]]
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        if: steps.classifier.outputs.revision != ''
-        with:
-          repository: ${{ secrets.MODEL_ADAPTER_REPOSITORY }}
-          ref: ${{ steps.classifier.outputs.revision }}
-          ssh-key: ${{ secrets.MODEL_ADAPTER_READ_KEY }}
-          path: model-adapter
-          persist-credentials: false
-          sparse-checkout: /classifier.zst
-          sparse-checkout-cone-mode: false
-      - name: Build the recognition models and check the selected default
+      - name: Build and verify PP-OCRv6 medium recognition
         env:
           MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
-          ADAPTER_REVISION: ${{ steps.classifier.outputs.revision }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$MIWAKE_MODEL_DIR"
-          legacy=miwake-ocr-ja.mwk
-          small=miwake-ocr-ja-v6.mwk
-          build=(uv run --locked --group release --project tools/model-convert python .github/scripts/build_model.py)
-          if [[ -n "$ADAPTER_REVISION" ]]; then
-            "${build[@]}" model-inputs/release "$MIWAKE_MODEL_DIR/$legacy" model-adapter/classifier.zst
-            "${build[@]}" .github/model-inputs/pp-ocrv6-small.json "$MIWAKE_MODEL_DIR/$small"
-            preferred=$legacy
-          else
-            "${build[@]}" model-inputs/release "$MIWAKE_MODEL_DIR/$small"
-            gh release download v26.12.104 --pattern "$legacy" --dir "$MIWAKE_MODEL_DIR"
-            echo "7409f7770908af2f14b2f689717c874e64176869fd9aadd8639f5876ec77384a  $MIWAKE_MODEL_DIR/$legacy" | sha256sum --check --strict
-            preferred=$small
-          fi
-          printf '%s\n' "$preferred" > "$MIWAKE_MODEL_DIR/OCR-DEFAULT.txt"
+          model=miwake-ocr-ja-v6.mwk
+          uv run --locked --group release --project tools/model-convert python .github/scripts/build_model.py \
+            .github/model-inputs/pp-ocrv6-medium.json "$MIWAKE_MODEL_DIR/$model"
+          MIWAKE_TEST_MODEL_FILE="$model" cargo test --release --locked -p miwake-nn --test real_model -- --ignored
+          printf '%s\n' "$model" > "$MIWAKE_MODEL_DIR/OCR-DEFAULT.txt"
           # 既定の組 (認識モデル・検出モデル・検出の倍率)。インストーラが、モデルのディレクトリにそのまま置く
           cp .github/model-inputs/OCR-DEFAULT-SET.txt "$MIWAKE_MODEL_DIR/OCR-DEFAULT-SET.txt"
-          for model in "$legacy" "$small"; do
-            MIWAKE_TEST_MODEL_FILE="$model" cargo test --release --locked -p miwake-nn --test real_model -- --ignored
-          done
-      - name: Build and verify the optional DB line detector
+      - name: Build and verify the DB line detector
         env:
           MIWAKE_TEST_DETECTOR: ${{ runner.temp }}/model/miwake-det-db-small.mwk
         run: |
@@ -220,12 +173,6 @@ jobs:
           archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/model/miwake-ocr-ja.mwk
-          archive: false
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: steps.classifier.outputs.revision == ''
         with:
           path: ${{ runner.temp }}/model/miwake-ocr-ja-v6.mwk
           archive: false
@@ -266,12 +213,12 @@ jobs:
           done
           unzip -Z1 miwake-x86_64-pc-windows-msvc.zip | grep -Fx miwake.exe
           wheels=(miwake-"${VERSION}"-cp311-abi3-*.whl)
-          case "$(cat OCR-DEFAULT.txt)" in
-            miwake-ocr-ja.mwk) expected=16; [[ ! -e miwake-ocr-ja-v6.mwk ]] ;;
-            miwake-ocr-ja-v6.mwk) expected=17; [[ -s miwake-ocr-ja-v6.mwk ]] ;;
-            *) exit 1 ;;
-          esac
-          [[ ${#wheels[@]} == 5 && -s miwake-ocr-ja.mwk && -s miwake-det-db-small.mwk && $(find . -maxdepth 1 -type f | wc -l) == "$expected" ]]
+          recognition=$(cat OCR-DEFAULT.txt)
+          [[ "$recognition" == miwake-ocr-ja-v6.mwk ]]
+          models=(*.mwk)
+          [[ ${#wheels[@]} == 5 && ${#models[@]} == 2 && -s "$recognition" && -s miwake-det-db-small.mwk && $(find . -maxdepth 1 -type f | wc -l) == 16 ]]
+          digest=$(jq -er .mwk_sha256 ../.github/model-inputs/pp-ocrv6-medium.json)
+          printf '%s  %s\n' "$digest" "$recognition" | sha256sum --check --strict
           # 既定の組が指す名前は、インストーラが置く名前 (選択した認識モデルと、配布する検出モデル)
           grep -Fxq 'recognition = miwake-ocr-ja-current.mwk' OCR-DEFAULT-SET.txt
           grep -Fxq 'detector = miwake-det-db-small.mwk' OCR-DEFAULT-SET.txt
@@ -303,7 +250,8 @@ jobs:
         run: |
           tag="v$VERSION"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+            gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes \
+              --notes 'OCR models (MWK v2.0): `miwake-det-db-small.mwk` locates text lines (PP-OCRv6 small), and `miwake-ocr-ja-v6.mwk` reads them (PP-OCRv6 medium). The model installer installs both.'
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [[ "$draft" == true ]]; then gh release upload "$tag" dist/* --clobber; fi

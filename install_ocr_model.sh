@@ -118,6 +118,7 @@ case "${MIWAKE_OCR_MODEL:-default}" in
     *) fail 'MIWAKE_OCR_MODEL must be default, v5 or v6' ;;
 esac
 case "$name" in miwake-ocr-ja.mwk|miwake-ocr-ja-v6.mwk) ;; *) fail 'Unknown default OCR model' ;; esac
+listed "$name" || fail "This release does not include $name. Select a release that includes it with MIWAKE_OCR_RELEASE_URL."
 
 # The default set names the files as this installer installs them. A set that names other files
 # belongs to a newer installer.
