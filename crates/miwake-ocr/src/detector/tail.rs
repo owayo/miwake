@@ -295,6 +295,17 @@ pub(super) struct Tail {
     mark: Rect,
     /// 新しく枠に入る範囲 (ページの座標)。検出の枠の下端から、延ばした枠の下端まで。
     grown: Rect,
+    /// 延ばす前の枠 (ページの中に切った検出の枠)。地と字の明るさは、この枠の画素で決める
+    /// ([`Local::new`])。
+    column: Rect,
+    /// 行末の字を探した窓 (ページの座標)。
+    window: Rect,
+    /// 窓の画素ごとの、行末の字のインクとその縁のにじみ (インクの画素から、にじみの幅の中の画素)
+    /// に入るかどうか。
+    around: Vec<bool>,
+    /// 色で確かめた列の、地の色・本文のインクの色・線分から離れていると数える下限 ([`Tint`])。
+    /// 色の無いページは `None`。
+    shades: Option<([f64; 3], [f64; 3], f64)>,
 }
 
 impl Tail {
@@ -313,6 +324,64 @@ impl Tail {
     /// 明るさの色の字のように、画素の明るさからは地と見分けられない字もある)。
     pub(super) fn reaches(&self, other: Rect) -> bool {
         other.intersection(&self.grown).is_some()
+    }
+
+    /// 枠 `other` (ページの座標) の中の、地でない画素が、どれも、延ばした枠 ([`Tail::frame`]) の中の、
+    /// 行末の字のインクとその縁のにじみ (インクの画素から、にじみの幅の中の画素) にあるか。枠が
+    /// ページの外なら偽。
+    ///
+    /// 検出が行末の字に別の枠を出したとき、その枠の行が、この列に入る字のほかに何も持たないかを
+    /// 確かめる。枠にしか入っていない画 (別の字、別の印、離れた数画素の点、本文の字の画) が 1 つでも
+    /// あれば偽。
+    ///
+    /// 地でない画素は、[`find`] と同じに見分ける。明暗は、延ばす前の枠の画素で決めた地と字の明るさで
+    /// 分け ([`Local`])、色のあるページ (`colors`。[`find`] に渡したのと同じ画像) では、色が地とも
+    /// 本文のインクとも違う画素も数える ([`Tint`])。枠 `other` の画素は、[`find`] が見た窓の外に
+    /// あっても、地とはみなさずに見分ける。
+    pub(super) fn holds_only_the_mark(
+        &self,
+        gray: &Plane,
+        colors: Option<&Image>,
+        other: Rect,
+    ) -> bool {
+        let Some(area) = other.intersection(&gray.bounds()) else {
+            return false;
+        };
+        let Some(local) = Local::new(gray, self.column, area) else {
+            return false;
+        };
+        let tint = match (colors, self.shades) {
+            (Some(image), Some((ground, ink, limit))) => Some(Tint {
+                image,
+                ground,
+                ink,
+                limit,
+            }),
+            (None, None) => None,
+            // 色を見たかどうかが、行末の字を探したときと違う
+            _ => return false,
+        };
+        let (left, top) = (area.x as usize, area.y as usize);
+        (0..area.height as usize).all(|dy| {
+            (0..area.width as usize).all(|dx| {
+                let (x, y) = (left + dx, top + dy);
+                let tinted = tint.as_ref().is_some_and(|tint| tint.differs(x, y));
+                let ground = local.marked.at(dx, dy) != 0 && !tinted;
+                ground || self.takes(x, y)
+            })
+        })
+    }
+
+    /// ページの画素 `(x, y)` が、延ばした枠の中の、行末の字のインクとその縁のにじみにあるか。
+    fn takes(&self, x: usize, y: usize) -> bool {
+        let inside = |r: Rect| {
+            (r.x as usize..r.right() as usize).contains(&x)
+                && (r.y as usize..r.bottom() as usize).contains(&y)
+        };
+        let (window, width) = (self.window, self.window.width as usize);
+        inside(self.frame)
+            && inside(window)
+            && self.around[(y - window.y as usize) * width + x - window.x as usize]
     }
 }
 
@@ -592,6 +661,9 @@ pub(super) fn find(
         frame.width,
         extended.height - frame.height,
     );
+    // 検出が行末の字に別の枠を出したときに、その枠の中身を確かめるために、字のインクとにじみと、
+    // 地と字の見分け方を残す ([`Tail::holds_only_the_mark`])
+    let shades = tint.map(|tint| (tint.ground, tint.ink, tint.limit));
     Some(Tail {
         frame: extended,
         mark: Rect::new(
@@ -601,6 +673,10 @@ pub(super) fn find(
             mark.rows.len() as u32,
         ),
         grown,
+        column: frame,
+        window,
+        around: by_mark,
+        shades,
     })
 }
 
@@ -1695,21 +1771,101 @@ mod tests {
         for (paper, ink) in [(245, 15), (20, 235)] {
             let page = column(&[Full, Full, Full, Full, Low], paper, ink);
             assert_eq!(lines_of(&[body], &page), [extended], "{paper}");
-            // 検出が行末の字に枠を出していれば、その字は、その枠の行のまま。列は延ばさない
-            // (句読点だけの枠と、上の端が本文の最後の字にかかる枠。枠の並ぶ順は問わない)
-            for mark in [Rect::new(9, 100, 14, 10), Rect::new(9, 80, 14, 30)] {
-                assert_eq!(sorted_lines_of(&[body, mark], &page), [body, mark]);
-                assert_eq!(sorted_lines_of(&[mark, body], &page), [body, mark]);
-            }
         }
         // 検出の枠が行末の字まで届いている列は、そのまま
         let page = column(&[Full, Full, Full, Full, Low], 245, 15);
         assert_eq!(lines_of(&[frame_of(5)], &page), [frame_of(5)]);
-        // 枠の下端が途中で切った句読点。その句読点を囲む枠があれば、延ばさない
+        // 枠の下端が途中で切った句読点
+        let page = column(&[Full, Full, Full, Full, High], 245, 15);
+        assert_eq!(
+            lines_of(&[Rect::new(7, 8, 26, 86)], &page),
+            [Rect::new(7, 8, 26, 92)]
+        );
+    }
+
+    #[test]
+    fn a_column_is_extended_to_a_mark_in_a_frame_that_holds_nothing_else() {
+        let (body, extended) = (frame_of(4), Rect::new(7, 8, 26, 103));
+        for (paper, ink) in [(245, 15), (20, 235)] {
+            let page = column(&[Full, Full, Full, Full, Low], paper, ink);
+            // 検出が行末の字だけを囲む枠を出していれば、列を延ばし、その枠の行も残す (外すかは読みで
+            // 決める)。上の端が本文の最後の字にかかる枠は、字のほかの画を持つので、その枠の行のまま。
+            // 列は延ばさない。枠の並ぶ順は問わない
+            let (alone, deep) = (Rect::new(9, 100, 14, 10), Rect::new(9, 80, 14, 30));
+            for frames in [[body, alone], [alone, body]] {
+                assert_eq!(
+                    sorted_lines_of(&frames, &page),
+                    [extended, alone],
+                    "{paper}"
+                );
+            }
+            for frames in [[body, deep], [deep, body]] {
+                assert_eq!(sorted_lines_of(&frames, &page), [body, deep], "{paper}");
+            }
+        }
+        // 枠の下端が途中で切った句読点。その句読点だけを囲む枠があっても、同じに延ばす
         let page = column(&[Full, Full, Full, Full, High], 245, 15);
         let (cut, mark) = (Rect::new(7, 8, 26, 86), Rect::new(22, 90, 8, 8));
-        assert_eq!(lines_of(&[cut], &page), [Rect::new(7, 8, 26, 92)]);
-        assert_eq!(sorted_lines_of(&[cut, mark], &page), [cut, mark]);
+        assert_eq!(
+            sorted_lines_of(&[cut, mark], &page),
+            [Rect::new(7, 8, 26, 92), mark]
+        );
+    }
+
+    #[test]
+    fn a_frame_holds_only_the_mark_when_nothing_else_in_it_differs_from_the_ground() {
+        let alone = Rect::new(9, 100, 14, 10);
+        for (paper, ink) in [(245, 15), (20, 235)] {
+            // 行末の字 (x 12..16、y 103..107) だけを囲む枠と、字にぴったりの枠
+            let page = column(&[Full, Full, Full, Full, Low], paper, ink);
+            let tail = find_gray(&page, frame_of(4)).unwrap();
+            assert!(tail.holds_only_the_mark(&page, None, alone), "{paper}");
+            assert!(tail.holds_only_the_mark(&page, None, tail.mark()));
+            // 本文の最後の字の画 (y 72..89) にかかる枠
+            let deep = Rect::new(9, 80, 14, 30);
+            assert!(!tail.holds_only_the_mark(&page, None, deep));
+        }
+        let page = column(&[Full, Full, Full, Full, Low], 245, 15);
+        let holds = |page: &Plane, frame: Rect| {
+            let tail = find_gray(page, frame_of(4)).unwrap();
+            tail.holds_only_the_mark(page, None, frame)
+        };
+        // 延ばした枠 (y 8..111) の下にはみ出す、次の升目の字
+        let two = column(&[Full, Full, Full, Full, Low, Low], 245, 15);
+        assert!(!holds(&two, Rect::new(9, 100, 14, 30)));
+        // 字の縁のにじみ (1 画素) の外の、薄い点 1 つ (列は延びる)。インクではないが、地でもない
+        let mut speck = page.clone();
+        paint(&mut speck, 19..20, 101..102, 170);
+        assert!(!holds(&speck, alone));
+        // にじみの中の薄い画素は、字の縁
+        let mut soft = page.clone();
+        paint(&mut soft, 16..17, 103..107, 170);
+        assert!(holds(&soft, alone));
+        // 行末の字を探した窓 (x 6..34) の外の画。窓の外へ広がる枠の画素も、地とはみなさずに見る
+        let mut wide = page.clone();
+        paint(&mut wide, 35..38, 103..106, 15);
+        assert!(holds(&wide, Rect::new(9, 100, 25, 10)));
+        assert!(!holds(&wide, Rect::new(9, 100, 31, 10)));
+        // ページの外の枠
+        assert!(!holds(&page, Rect::new(40, 100, 10, 10)));
+    }
+
+    #[test]
+    fn the_frame_of_a_mark_is_checked_in_color_when_the_column_was() {
+        // 灰色の地 (149) の列。列の窓 (x 6..34) の外の、緑の線 (x 35..38)。グレーでは地と同じ 149
+        let page = column(&[Full, Full, Full, Full, Low], 149, 15);
+        let (image, gray) = tinted(&page, [149; 3], (35..38, 103..106), [0, 255, 0]);
+        assert_eq!(gray, page);
+        let (alone, wide) = (Rect::new(9, 100, 14, 10), Rect::new(9, 100, 31, 10));
+        let tail = find(&gray, Some(&image), frame_of(4), None).unwrap();
+        assert!(tail.holds_only_the_mark(&gray, Some(&image), alone));
+        assert!(!tail.holds_only_the_mark(&gray, Some(&image), wide));
+        // 色を見ずに探した列は、色を見ずに確かめる
+        let plain = find(&gray, None, frame_of(4), None).unwrap();
+        assert!(plain.holds_only_the_mark(&gray, None, wide));
+        // 行末の字を探したときと、色を見るかどうかが違えば、確かめられない
+        assert!(!plain.holds_only_the_mark(&gray, Some(&image), alone));
+        assert!(!tail.holds_only_the_mark(&gray, None, alone));
     }
 
     #[test]

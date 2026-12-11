@@ -11,8 +11,8 @@ use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
-    Binarization, DecodeTrace, Decoded, Extension, Inversion, LineMethod, LineTrace, Preparation,
-    PreparedLine, SmallKana, Spaces, Unextended, Vote,
+    Binarization, DecodeTrace, Decoded, EndMark, Extension, Inversion, LineMethod, LineTrace,
+    Preparation, PreparedLine, SmallKana, Spaces, Unextended, Vote,
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
@@ -325,6 +325,11 @@ impl Engine {
     /// 画像はどの形式でもよい (グレーにし、透明な部分は白い背景に合成して読む)。切り出したビューを渡せば、
     /// その範囲だけを読み、矩形はビューの左上を原点にする。文字が見つからなければ行は空。
     ///
+    /// 学習した検出が、縦書きの列の行末の句読点に、列とは別の枠を出したときは、枠の中が句読点だけ
+    /// なら、列を句読点まで延ばして読み、読みで確かめて、句読点の枠の行を返さないことがある
+    /// ([`EndMark`])。そのとき、行の数は、同じ画像と設定の [`Engine::prepare`] の行の数より少ない
+    /// (行の対応は [`Engine::result_lines`])。
+    ///
     /// 設定の誤りは [`Error::InvalidArgument`]。中断と期限は、入口、前処理の後、行ごとの認識の前と
     /// モデルの実行の中、結果を返す前に確かめ、[`Error::Cancelled`] か [`Error::TimeLimit`] を返す
     /// (途中までの結果は返さない)。
@@ -396,8 +401,12 @@ impl Engine {
             height: page.height,
             lines: source.detected_lines(page.lines.candidates.len()),
         };
+        let end_marks = page.lines.end_marks;
         let mut candidates = page.lines.candidates.into_iter();
+        // 行末の句読点の行と列の組があるページだけ、全部の行を読んだ後に組を決めるので、行の記録を
+        // 残す。ほかのページは、行の結果だけを集める
         let mut lines = Vec::with_capacity(candidates.len());
+        let mut traces = Vec::new();
         // 行の入力とモデルの出力を抱える数を抑えるために、行を LINES_IN_FLIGHT 個ずつ取り出して、
         // 入力を作るところから読む
         loop {
@@ -412,13 +421,31 @@ impl Engine {
                 |_, candidate| {
                     execution.check()?;
                     let line = self.prepare_line(&variants, candidate, options.mode)?;
-                    Ok(self
-                        .read_line(&line, kana_page, options, mask.as_deref(), false)?
-                        .line)
+                    self.read_line(&line, kana_page, options, mask.as_deref(), false)
                 },
             )?;
-            lines.extend(read);
+            if end_marks.is_empty() {
+                lines.extend(read.into_iter().map(|trace| trace.line));
+            } else {
+                traces.extend(read);
+            }
         }
+        if !end_marks.is_empty() {
+            lines = settle_marks(&traces, &end_marks, |pair, column| {
+                let gray = &variants[0];
+                self.confirm_full_stop(
+                    pair.ink,
+                    column,
+                    gray.bounds(),
+                    |x, y| gray.at(x as usize, y as usize),
+                    options,
+                )
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        }
+        // 中断と期限は、行を決め終えてから、結果を返す前に確かめる
         execution.check()?;
         Ok(OcrResult {
             width: page.width,
@@ -434,6 +461,11 @@ impl Engine {
     /// [`Engine::trace_line`] で行う。色面から取り出したラベルの元の帯は、
     /// `layout.panel_refinement.origins` の由来ごとに、元の行は `before`、見出しを読み直した面は `light_panels` を参照する。
     /// `layout.trimmed` は色面の分割前の、`after_tiny_mark` の各要素に対応する。
+    ///
+    /// 行 (`lines`) は、読みで確かめる前の候補。行末の句読点だけを囲む枠の行は、その句読点まで
+    /// 延ばした列と組にして残す (`end_marks`。[`EndMark`])。[`Engine::recognize`] は、読みで
+    /// 確かめてその行を外すことがあるので、`recognize` の行の数は、`lines` の数より少なくなりうる。
+    /// 行の対応は [`Engine::result_lines`] で決める。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
         self.record(image, LineSource::Detect(self.detector.as_ref()), options)
     }
@@ -500,6 +532,7 @@ impl Engine {
             orientation: page.lines.orientation,
             layout: page.lines.layout,
             lines,
+            end_marks: page.lines.end_marks,
         })
     }
 
@@ -507,8 +540,13 @@ impl Engine {
     /// (診断のため)。
     ///
     /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ (領域を渡した記録では、
-    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。`index` が範囲外なら
-    /// [`Error::InvalidArgument`]。
+    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。ただし、行末の句読点の
+    /// 行と列の組 ([`Preparation::end_marks`]) の行は、ページの単位で決まる。句読点の行の記録は、
+    /// その枠を単独で読んだもの (列は読み直さない)。列の行の記録は、延ばした枠と延ばす前の枠を
+    /// 読んで延長を確かめたもの ([`LineTrace::extension`])。`recognize` の行にするには、全部の行の
+    /// 記録を [`Engine::result_lines`] に渡す。
+    ///
+    /// `index` が範囲外なら [`Error::InvalidArgument`]。
     pub fn trace_line(
         &self,
         preparation: &Preparation,
@@ -530,7 +568,103 @@ impl Engine {
             height: preparation.height,
             lines: (!given).then_some(preparation.lines.len()),
         };
-        self.read_line(line, kana_page, options, mask.as_deref(), true)
+        let mut trace = self.read_line(line, kana_page, options, mask.as_deref(), true)?;
+        if preparation
+            .end_marks
+            .iter()
+            .any(|p| p.column == index && p.reading == Some('｡'))
+        {
+            trace.ring_options = Some(Box::new(options.clone()));
+        }
+        Ok(trace)
+    }
+
+    /// [`Engine::prepare`] の記録 `preparation` と、その全部の行を [`Engine::trace_line`] で読んだ
+    /// 記録 `traces` (行の順) から、[`Engine::recognize`] が返す行を決める (診断のため)。
+    ///
+    /// 結果の `i` 番目は、`preparation.lines[i]` の行の結果。行末の句読点だけを囲む枠の行を、読みで
+    /// 確かめて外したときは `None` で、その組の列は延ばした枠の行 (`traces[i].line`)。外さなかった
+    /// 組の列は、延ばす前の枠の行 ([`Extension::unextended`])、句読点の行は `traces[i].line` (決まりは
+    /// [`EndMark`])。組に入らない行は `traces[i].line`。`None` を除いて順に並べると、同じ画像と
+    /// 設定の [`Engine::recognize`] の行と同じ。領域を渡した記録 ([`Engine::prepare_lines`]) には
+    /// 組が無いので、どの行も `traces[i].line`。
+    ///
+    /// `traces` の数が `preparation.lines` の数と違えば [`Error::InvalidArgument`]。
+    /// 輪の単独の読みと列の読みが違うときの再認識にも、列を読んだときの設定・中断・期限が効く。
+    pub fn result_lines(
+        &self,
+        preparation: &Preparation,
+        traces: &[LineTrace],
+    ) -> Result<Vec<Option<TextLine>>> {
+        if traces.len() != preparation.lines.len() {
+            return Err(Error::invalid(format!(
+                "{} traces were given for {} lines",
+                traces.len(),
+                preparation.lines.len()
+            )));
+        }
+        settle_marks(traces, &preparation.end_marks, |pair, column| {
+            let Some(options) = traces[pair.column].ring_options.as_deref() else {
+                return Ok(false);
+            };
+            let gray = preparation
+                .inverted_gray
+                .as_ref()
+                .unwrap_or(&preparation.gray);
+            self.confirm_full_stop(
+                pair.ink,
+                column,
+                gray.bounds(),
+                |x, y| gray.row(y)[x as usize],
+                options,
+            )
+        })
+    }
+
+    /// 輪だけを列幅の升目に置き、横書き・縦書きのいずれで読んでも句点になるかを確かめる。
+    /// 単独枠が度記号や英数字にも読める場合に、列の文脈を与えずに得る読み。
+    fn confirm_full_stop(
+        &self,
+        ink: Rect,
+        column: Rect,
+        bounds: Rect,
+        at: impl Fn(u32, u32) -> u8,
+        options: &Options,
+    ) -> Result<bool> {
+        if options.allowed_chars.is_some() || !bounds.contains(&ink) || !bounds.contains(&column) {
+            return Ok(false);
+        }
+        let size = column.width;
+        let bottom = ink.bottom() + (u64::from(size) + 5) / 10;
+        if size == 0 || bottom < u64::from(size) || bottom > bounds.bottom() {
+            return Ok(false);
+        }
+        let top = (bottom - u64::from(size)) as u32;
+        let cell = Rect::new(column.x, top, size, size);
+        if !cell.contains(&ink) {
+            return Ok(false);
+        }
+        let ground = at(cell.x, cell.y);
+        let image = Image::from_fn_u8(size, size, miwake_core::Layout::Gray, |dx, dy, _| {
+            let (x, y) = (cell.x + dx, cell.y + dy);
+            // 裾の中間調を一画素残し、同じ升目に近づいた本文などは写さない。
+            let near = x.saturating_add(1) >= ink.x
+                && u64::from(x) <= ink.right()
+                && y.saturating_add(1) >= ink.y
+                && u64::from(y) <= ink.bottom();
+            let value = if near { at(x, y) } else { ground };
+            if ground < 128 { 255 - value } else { value }
+        })?;
+        let regions = [Direction::Horizontal, Direction::Vertical]
+            .map(|direction| LineRegion::new(image.bounds()).direction(direction));
+        let prep = self.prepare_lines(&image, &regions, options)?;
+        for i in 0..2 {
+            let trace = self.trace_line(&prep, i, options)?;
+            if trace.line.text != "｡" || crate::width::normalize(&trace.spaces.after) != "｡" {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
@@ -698,25 +832,100 @@ impl Engine {
             small_kana,
             line: result,
             extension: None,
+            ring_options: None,
         })
     }
 }
 
 /// 行末の小さい字まで延ばした行の読み `extended` と、延ばす前の行の読み `unextended` から、返す側を
 /// 選ぶ。延ばした先に増えた字が句読点なら、延ばした側 ([`adds_an_end_mark`])。`cut` は、延ばす前の
-/// 枠が行末の字を切っていたか。確かめの記録 ([`LineTrace::extension`]) を付ける。
+/// 枠が行末の字を切っていたか。確かめの記録 ([`LineTrace::extension`]) を付ける。辞書を当てる前の
+/// 読みで、延ばす前の枠の読みを変えずに句読点が 1 字増えたか (`cut` でも、行末の記号の置き換えを
+/// 許さない) も残す (句読点だけを囲む枠の行を外すかに使う。[`settle_marks`])。
 fn settle(extended: LineTrace, unextended: LineTrace, cut: bool) -> LineTrace {
     let kept = adds_an_end_mark(&extended.line.text, &unextended.line.text, cut);
+    // 辞書を当てる前の読み (空白を戻した後の文字列の幅をそろえたもの)
+    let read = |trace: &LineTrace| crate::width::normalize(&trace.spaces.after);
+    let raw = read(&extended);
+    let mark_appended_before_dictionary = adds_an_end_mark(&raw, &read(&unextended), false);
+    let raw_end_mark = raw.chars().next_back();
     let extension = Some(Extension {
         extended: extended.line.clone(),
         unextended: unextended.line.clone(),
         kept,
+        mark_appended_before_dictionary,
+        raw_end_mark,
     });
     let chosen = if kept { extended } else { unextended };
     LineTrace {
         extension,
         ..chosen
     }
+}
+
+/// 行ごとの読み `traces` (行の順) と、行末の句読点だけを囲む枠の行と列の組 `end_marks` から、結果の
+/// 行を決める。`i` 番目は `traces[i]` の行の結果で、外した句読点の行は `None`。
+///
+/// 句読点の行を外すのは、列の延長を採り、句読点の枠の読みが 1 字以下のときだけ ([`takes_the_mark`])。
+/// 外さないときは、列を延ばす前の枠の行に戻す (延ばした列の読みにも、句読点の行の読みにも、同じ
+/// 字が出ないようにする)。組の番号が行の外を指すとき、列に延長の記録が無いときは、何も変えない。
+fn settle_marks(
+    traces: &[LineTrace],
+    end_marks: &[EndMark],
+    mut confirm_ring: impl FnMut(&EndMark, Rect) -> Result<bool>,
+) -> Result<Vec<Option<TextLine>>> {
+    let mut lines: Vec<_> = traces
+        .iter()
+        .map(|trace| Some(trace.line.clone()))
+        .collect();
+    for pair in end_marks {
+        let (Some(column), Some(mark)) = (traces.get(pair.column), traces.get(pair.mark)) else {
+            continue;
+        };
+        let Some(extension) = &column.extension else {
+            continue;
+        };
+        if takes_the_mark(extension, mark, pair.reading)
+            && (pair.reading != Some('｡')
+                || (mark.line.text == "｡" && crate::width::normalize(&mark.spaces.after) == "｡")
+                || confirm_ring(pair, extension.unextended.bbox)?)
+        {
+            lines[pair.mark] = None;
+        } else {
+            lines[pair.column] = Some(extension.unextended.clone());
+        }
+    }
+    Ok(lines)
+}
+
+/// 延長を確かめた列の記録 `extension` と、句読点だけを囲む枠を単独で読んだ記録 `mark` から、句読点の
+/// 枠の行を外すか。
+///
+/// 列の延長を採り ([`Extension::kept`])、辞書を当てた後の読みでも前の読み
+/// ([`Extension::mark_appended_before_dictionary`]) でも、延ばす前の枠の読みを変えずに延長が句読点を
+/// 1 字足し (辞書の書き換えや、切れた字の読みの置き換えで決まりが成り立った読みで、別の行を消さない)、
+/// 句読点の枠の読みが、辞書を当てた後も前も、空か 1 字のとき。2 字以上の読みは、別の文字列の行。
+/// 小さい文字が句読点と同じ位置にあっても、輪郭から判別できないときは元の 2 行を保つ。
+fn takes_the_mark(extension: &Extension, mark: &LineTrace, reading: Option<char>) -> bool {
+    let single = |text: &str| text.chars().nth(1).is_none();
+    let before = crate::width::normalize(&mark.spaces.after);
+    let Some(last) = extension.extended.text.chars().next_back() else {
+        return false;
+    };
+    let agrees = if reading == Some('.') {
+        matches!(last, '.' | '･' | '·')
+            && mark.line.text.chars().eq([last])
+            && before.chars().eq([last])
+    } else {
+        reading == Some(last)
+    };
+    extension.kept
+        && extension.mark_appended_before_dictionary
+        && extension.raw_end_mark == Some(last)
+        && adds_an_end_mark(&extension.extended.text, &extension.unextended.text, false)
+        && agrees
+        && single(&mark.line.text)
+        && single(&before)
 }
 
 /// 延ばした枠の読み `extended` が、延ばす前の枠の読み `unextended` の行末に、句読点を 1 字足した
@@ -855,10 +1064,9 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             (lines, Detection::Classic, None)
         }
     };
-    // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)
-    lines
-        .candidates
-        .retain(|c| c.rect.intersection(&gray.bounds()).is_some());
+    // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)。行末の句読点の組の番号は、
+    // 残した行の番号に振り直す
+    lines.retain(|c| c.rect.intersection(&gray.bounds()).is_some());
     let mut light_ink = None;
     for candidate in &mut lines.candidates {
         if candidate.direction == crate::Direction::Vertical && candidate.normalized.is_none() {
@@ -1088,7 +1296,7 @@ mod tests {
         let prep = engine.prepare(image, options).unwrap();
         let result = engine.recognize(image, options).unwrap();
         assert_eq!(result.lines.len(), prep.lines.len());
-        (0..prep.lines.len())
+        let traces: Vec<_> = (0..prep.lines.len())
             .map(|i| {
                 let trace = engine.trace_line(&prep, i, options).unwrap();
                 assert_eq!(trace.line, result.lines[i]);
@@ -1096,7 +1304,14 @@ mod tests {
                 assert_eq!(trace.line.confidence, trace.voted.confidence);
                 trace
             })
-            .collect()
+            .collect();
+        // 組の無いページでは、記録から決めた結果の行は、どれも記録の行
+        let lines = engine.result_lines(&prep, &traces).unwrap();
+        assert_eq!(
+            lines,
+            result.lines.into_iter().map(Some).collect::<Vec<_>>()
+        );
+        traces
     }
 
     fn texts(traces: &[LineTrace]) -> Vec<&str> {
@@ -1181,6 +1396,164 @@ mod tests {
         assert_eq!((cut.line.text.as_str(), cut.line.bbox), ("あa｡", long));
         let whole = settle(read("あa｡", long), read("あa…", short), false);
         assert_eq!((whole.line.text.as_str(), whole.line.bbox), ("あa…", short));
+    }
+
+    #[test]
+    fn the_extension_also_records_whether_the_readings_before_the_dictionary_append_an_end_mark() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        let prep = engine.prepare(&two_lines(), &options).unwrap();
+        // 辞書を当てた後の文字列 `text` と、当てる前の文字列 `before` を読んだ記録
+        let read = |text: &str, before: &str| {
+            let mut trace = engine.trace_line(&prep, 0, &options).unwrap();
+            trace.line.text = text.into();
+            trace.spaces.after = before.into();
+            trace
+        };
+        let flags = |extended: LineTrace, unextended: LineTrace, cut: bool| {
+            let extension = settle(extended, unextended, cut).extension.unwrap();
+            (extension.kept, extension.mark_appended_before_dictionary)
+        };
+        // どちらの読みでも、句読点が 1 字増える。辞書を当てる前の読みは、幅をそろえて比べる
+        let both = flags(read("あa｡", "あa。"), read("あa", "あa"), false);
+        assert_eq!(both, (true, true));
+        // 辞書の書き換えで、句読点が増えた読みになった (当てる前は、句読点でない字が増えた)
+        let rewritten = flags(read("あa｡", "あao"), read("あa", "あa"), false);
+        assert_eq!(rewritten, (true, false));
+        // 辞書を当てる前だけ、句読点が増える
+        let undone = flags(read("あa▼", "あa｡"), read("あa", "あa"), false);
+        assert_eq!(undone, (false, true));
+        // 枠が行末の字を切っていた列で、切れた字の読み (「…」) が句読点に替わった。延長は採るが、
+        // 句読点を足しただけの読みではない。足しただけなら、切っていた列でも数える
+        let replaced = flags(read("あa｡", "あa｡"), read("あa…", "あa…"), true);
+        assert_eq!(replaced, (true, false));
+        let appended = flags(read("あa｡", "あa｡"), read("あa", "あa"), true);
+        assert_eq!(appended, (true, true));
+    }
+
+    #[test]
+    fn a_mark_line_is_dropped_only_when_the_column_reads_it_as_one_end_mark() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        let mut prep = engine.prepare(&two_lines(), &options).unwrap();
+        // 1 行目を、2 行目の枠の字 (島は 4 x 4) まで延ばした列とし、2 行目と組にする
+        let (long, mark_rect) = (prep.lines[0].rect, prep.lines[1].rect);
+        prep.end_marks = vec![EndMark {
+            column: 0,
+            mark: 1,
+            ink: Rect::new(mark_rect.x, mark_rect.y, 4, 4),
+            reading: Some('｡'),
+        }];
+        let short = Rect::new(long.x, long.y, long.width - 1, long.height);
+        // 行 `index` の読みを、辞書を当てた後の文字列 `text` と、当てる前の文字列 `before` にした記録
+        let read = |index: usize, text: &str, before: &str| {
+            let mut trace = engine.trace_line(&prep, index, &options).unwrap();
+            trace.line.text = text.into();
+            trace.spaces.after = before.into();
+            trace
+        };
+        // 延ばした枠と延ばす前の枠の、(辞書を当てた後、前) の読みから、延長を確かめた列の記録
+        let column = |extended: [&str; 2], unextended: [&str; 2]| {
+            let mut shorter = read(0, unextended[0], unextended[1]);
+            shorter.line.bbox = short;
+            settle(read(0, extended[0], extended[1]), shorter, false)
+        };
+        let lines = |column: &LineTrace, mark: &LineTrace| -> Vec<Option<(String, Rect)>> {
+            let found = engine.result_lines(&prep, &[column.clone(), mark.clone()]);
+            let found = found.unwrap().into_iter();
+            found.map(|l| l.map(|l| (l.text, l.bbox))).collect()
+        };
+        let line = |text: &str, rect: Rect| Some((text.to_string(), rect));
+        // 延長を採り、句読点の枠を単独で読んだ文字列が 1 字 (句点の読み違いの「o」「0」も) か空なら、
+        // 句読点の行を外し、列は延ばした枠の行
+        let confirmed = column(["あa｡", "あa。"], ["あa", "あa"]);
+        for mark in ["o", "0", "｡", ""] {
+            let found = lines(&confirmed, &read(1, mark, mark));
+            let expected = if mark == "｡" {
+                [line("あa｡", long), None]
+            } else {
+                [line("あa", short), line(mark, mark_rect)]
+            };
+            assert_eq!(found, expected, "{mark}");
+        }
+        // 輪を単独で「o」と読んだときは、本文に依らない升目の読みも句点なら採る。
+        let ambiguous = [confirmed.clone(), read(1, "o", "o")];
+        for verified in [true, false] {
+            let mut checked = 0;
+            let found = settle_marks(&ambiguous, &prep.end_marks, |_, _| {
+                checked += 1;
+                Ok(verified)
+            })
+            .unwrap();
+            assert_eq!(checked, 1);
+            assert_eq!(found[1].is_none(), verified);
+        }
+        // どちらの枠でも最初から句点を読めたときと、単独枠が語を含むときには読み直さない。
+        for (mark, merged) in [("｡", true), ("oo", false)] {
+            let traces = [confirmed.clone(), read(1, mark, mark)];
+            let found =
+                settle_marks(&traces, &prep.end_marks, |_, _| panic!("unused cell")).unwrap();
+            assert_eq!(found[1].is_none(), merged);
+        }
+        // 小さな点は、単独でも本文の末尾でも、辞書の前後を通して同じ点と読めたときだけまとめる。
+        let dots = column(["あa.", "あa."], ["あa", "あa"]);
+        for (text, before, keep) in [(".", ".", true), ("･", "･", false), (".", "o", false)] {
+            assert_eq!(
+                takes_the_mark(
+                    dots.extension.as_ref().unwrap(),
+                    &read(1, text, before),
+                    Some('.')
+                ),
+                keep
+            );
+        }
+        assert!(!takes_the_mark(
+            confirmed.extension.as_ref().unwrap(),
+            &read(1, "o", "o"),
+            None
+        ));
+        // 句読点の枠の読みが 2 字以上なら、別の文字列の行。列は延ばす前の枠の行に戻す (同じ字が
+        // 2 度出ない)。辞書を当てた後だけ 1 字になる読みも同じ
+        for (text, before) in [("oo", "oo"), ("o", "o.")] {
+            let found = lines(&confirmed, &read(1, text, before));
+            assert_eq!(
+                found,
+                [line("あa", short), line(text, mark_rect)],
+                "{before}"
+            );
+        }
+        // 延長を採らなかった列 (増えた字が句読点でない) も、2 行のまま
+        let refused = column(["あa▼", "あa▼"], ["あa", "あa"]);
+        let found = lines(&refused, &read(1, "o", "o"));
+        assert_eq!(found, [line("あa", short), line("o", mark_rect)]);
+        let changed_mark = column(["あa｡", "あa、"], ["あa", "あa"]);
+        let found = lines(&changed_mark, &read(1, "｡", "｡"));
+        assert_eq!(found, [line("あa", short), line("｡", mark_rect)]);
+        // 辞書の書き換えで延長を採った列 (辞書を当てる前の読みでは、句読点でない字が増えた) も同じ
+        let rewritten = column(["あa｡", "あao"], ["あa", "あa"]);
+        assert!(rewritten.extension.as_ref().unwrap().kept);
+        let found = lines(&rewritten, &read(1, "o", "o"));
+        assert_eq!(found, [line("あa", short), line("o", mark_rect)]);
+        // 延ばす前の枠が字を切っていて、切れた字の読み (「…」) が句読点に替わった列も同じ。列だけを
+        // 延ばすなら採る読みだが、別の行を外すには、延ばす前の読みが本文そのものであること
+        let mut shorter = read(0, "あa…", "あa…");
+        shorter.line.bbox = short;
+        let replaced = settle(read(0, "あa｡", "あa｡"), shorter, true);
+        assert!(replaced.extension.as_ref().unwrap().kept);
+        let found = lines(&replaced, &read(1, "o", "o"));
+        assert_eq!(found, [line("あa…", short), line("o", mark_rect)]);
+        // 辞書を当てる前は「あa…」に句点を足した読み (「あa…。」) で、辞書を当てた後は、切れた字の
+        // 読みが句点に替わった読み (「あa｡」)。辞書を当てた後の読みでも、足しただけであること
+        let mut shorter = read(0, "あa…", "あa…");
+        shorter.line.bbox = short;
+        let rewritten = settle(read(0, "あa｡", "あa…。"), shorter, true);
+        let extension = rewritten.extension.as_ref().unwrap();
+        assert!(extension.kept && extension.mark_appended_before_dictionary);
+        let found = lines(&rewritten, &read(1, "o", "o"));
+        assert_eq!(found, [line("あa…", short), line("o", mark_rect)]);
+        // 記録の数が行の数と違う
+        let error = engine.result_lines(&prep, &[confirmed]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
     }
 
     #[test]

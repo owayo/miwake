@@ -36,8 +36,54 @@ pub struct Preparation {
     pub orientation: OrientationInfo,
     /// 行の検出の各段の矩形。
     pub layout: LayoutInfo,
-    /// 認識する行 (読む順)。
+    /// 認識する行 (読む順)。読みで確かめる前の行で、行末の句読点だけを囲む枠の行
+    /// ([`Preparation::end_marks`]) も含む。
     pub lines: Vec<PreparedLine>,
+    /// 行末の句読点だけを囲む枠の行と、その句読点まで延ばした縦書きの列の組 (列の順)。組の無い
+    /// ページ (古典的な検出と、渡した領域では、いつも) は空。
+    ///
+    /// 組の句読点の行は、読みで確かめて、結果から外すことがある。そのとき、
+    /// [`Engine::recognize`](crate::Engine::recognize) の行は `lines` より少ない。行ごとの対応は
+    /// [`Engine::result_lines`](crate::Engine::result_lines) が返す。
+    pub end_marks: Vec<EndMark>,
+}
+
+/// 行末の句読点だけを囲む枠の行と、その句読点まで延ばした縦書きの列の組。番号は
+/// [`Preparation::lines`] の添字。
+///
+/// 学習した検出は、縦書きの列の行末の句読点に、本文の列とは別の枠を出すことがある (句読点は 1 字
+/// だけの別の行になり、「。」を「o」「0」と読む)。列の延長 ([`PreparedLine::unextended`]) に重なる
+/// 枠がこの枠 1 つだけで、枠が行末の字の全体 (または、輪郭で判別できる字の過半) を囲み、枠の中の地でない画素が、どれも延ばした列の
+/// 枠の中の行末の字とその縁のにじみなら、列を延ばし、句読点の枠の行は、行のまま残して、列と組に
+/// する。ルビの枠 (親子とも)、それ自身も行末まで延ばす列の枠、ほかの列の延長にも重なる枠は、組に
+/// しない。
+///
+/// 次の全部が成り立つときだけ、句読点の枠の行を結果から外し、列は延ばした枠の行にする。
+///
+/// - 列の延長を採った ([`Extension::kept`])。
+/// - 辞書を当てた後の読み ([`Extension::extended`] と [`Extension::unextended`]) でも、当てる前の
+///   読み ([`Extension::mark_appended_before_dictionary`]) でも、延ばす前の枠の読みを変えずに、延長が
+///   句読点を 1 字足した (延ばす前の枠が字を切っていた列でも、行末の記号が句読点に替わった読みは
+///   数えない)。
+/// - 句読点の枠を単独で読んだ文字列が、辞書を当てた後も前も、空か 1 字 (「o」「0」などの 1 字は、
+///   句読点の読み違いとして扱う)。2 字以上なら、別の文字列の行。
+/// - 行末の字の輪郭と列の読みが一致する。中心の閉じた和文句点の輪、払う向きの分かる
+///   読点かコンマ、小さな点を区別する。点は、単独の読みも同じ記号のときだけまとめる。
+///
+/// 成り立たなければ、列は延ばす前の枠の行にし ([`Extension::unextended`])、句読点の枠の行も返す
+/// (列と句読点の行の両方に、同じ字が出ないようにする)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndMark {
+    /// 句読点まで延ばした列の行の番号。
+    pub column: usize,
+    /// 句読点だけを囲む枠の行の番号。
+    pub mark: usize,
+    /// 列に取り込んだ行末の字のインクの外接矩形 (入力の画像の座標)。インクは、列の枠の画素で決めた
+    /// 地と字の明るさで分けた画素。
+    pub ink: Rect,
+    /// インクの輪郭から識別できた句読点。読みと一致したときに列に取り込む。
+    pub(crate) reading: Option<char>,
 }
 
 /// DB 行検出の診断。確率は行優先の [高さ, 幅]。
@@ -202,7 +248,8 @@ pub struct LayoutInfo {
     pub panel_refinement: Option<PanelRefinement>,
     /// 認識する行。学習済みの検出が行末の小さい字まで延ばした縦書きの行は、延ばした枠 (読みで
     /// 確かめる前の枠)。確かめて延ばす前の枠に戻した行は、結果の行の矩形が、この枠より短い
-    /// ([`PreparedLine::unextended`]、[`LineTrace::extension`])。
+    /// ([`PreparedLine::unextended`]、[`LineTrace::extension`])。行末の句読点だけを囲む枠の行
+    /// ([`Preparation::end_marks`]) も、読みで確かめて外す前の行として含む。
     pub lines: Vec<Rect>,
 }
 
@@ -237,6 +284,9 @@ pub struct PreparedLine {
     /// 読みの行末に句読点を 1 字足したもの (延ばす前の枠が行末の字を切っていた行では、行末の記号
     /// 1 字が句読点に替わったものも) なら、この行 ([`PreparedLine::rect`]) を採り、そうでなければ、
     /// 延ばす前の行を採る (決まりは [`Extension`]、記録は [`LineTrace::extension`])。
+    ///
+    /// 延ばした先の字を、検出が句読点だけを囲む別の枠に入れていた列は、その枠の行と組になる
+    /// ([`EndMark`])。組の列は、句読点の枠の行と合わせて、ページの単位で決まる。
     pub unextended: Option<Unextended>,
 }
 
@@ -272,11 +322,16 @@ pub struct LineTrace {
     /// 小書きの仮名の補正。
     pub small_kana: SmallKana,
     /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ。領域を渡した記録では
-    /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。
+    /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。行末の句読点の行と
+    /// 列の組 ([`EndMark`]) の行は、この行だけでは決まらない。句読点の行は、その枠を単独で読んだ
+    /// もの。列の行は、延長を確かめたもの。結果から外すか、延ばす前の枠の行に戻すかは、ページの
+    /// 単位で決まる ([`Engine::result_lines`](crate::Engine::result_lines))。
     pub line: TextLine,
     /// 行末の小さい字まで延ばした行を、読みで確かめた記録。延ばしていない行は `None`。ほかの値
     /// (`outputs` から `line` まで) は、採った側の行のもの。
     pub extension: Option<Extension>,
+    /// 単独枠と列の読みが食い違った輪を、同じ設定で独立に確かめる。
+    pub(crate) ring_options: Option<Box<crate::Options>>,
 }
 
 /// 行末の小さい字まで延ばした縦書きの行を、読みで確かめた記録。
@@ -287,6 +342,11 @@ pub struct LineTrace {
 /// 延ばした枠を採る。延ばす前の枠が行末の字を切っていた行 ([`Unextended::cut`]) では、延ばす前の
 /// 枠の読みの行末の記号 1 字 (切れた字の読み) が、句読点に替わるときも採る。本文の読みが変わる
 /// とき、読みが同じとき、本文が読めないときは、延ばす前の枠の行を採る。
+///
+/// 比べる読みは、小書きの仮名の補正と辞書を当てて、文字の幅をそろえた後のもの (結果の行の文字列)。
+/// 辞書を当てる前の読みで、延ばす前の枠の読みを変えずに句読点が 1 字増えたかを、
+/// [`Extension::mark_appended_before_dictionary`] に残す (句読点だけを囲む枠の行を外すのは、両方が
+/// 成り立つときだけ。[`EndMark`])。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Extension {
@@ -296,6 +356,13 @@ pub struct Extension {
     pub unextended: TextLine,
     /// 延ばした枠を採ったか。
     pub kept: bool,
+    /// 辞書を当てる前の読み (どちらの枠も、空白を戻した後の文字列 ([`Spaces::after`]) の幅を
+    /// そろえたもの) で、延ばした枠の読みが、延ばす前の枠の読みに句読点を 1 字足しただけのものか。
+    /// [`Extension::kept`] と違い、延ばす前の枠が行末の字を切っていても、その読みの行末の記号が
+    /// 句読点に替わったものは数えない (延ばす前の枠の読みが、本文そのものであること)。
+    pub mark_appended_before_dictionary: bool,
+    /// 生の読みが句読点を足したとき、その字 (幅をそろえた後)。
+    pub(crate) raw_end_mark: Option<char>,
 }
 
 /// 1 つの出力の復号。
