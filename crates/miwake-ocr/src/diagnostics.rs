@@ -135,14 +135,17 @@ pub enum LineMethod {
     Given,
 }
 
-/// 色面による分割前の行を指す。番号は [`PanelRefinement::before`] の添字。
+/// 最終行を得た元の行か面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LineOrigin {
-    /// そのまま認識に渡した行。
+    /// そのまま認識に渡した行 ([`PanelRefinement::before`] の添字)。
     Kept(usize),
-    /// この親の色面から取り出したラベル。
+    /// この親の色面から取り出したラベル ([`PanelRefinement::before`] の添字)。
     PanelLabel(usize),
+    /// 反転しなかった暗いページの、この明るい面 ([`PanelRefinement::light_panels`] の添字) の上の、
+    /// ページの地から読み直した行。
+    Ground(usize),
 }
 
 /// 色面による分割直前と、認識に渡す行との対応。
@@ -162,6 +165,8 @@ pub struct PanelRefinement {
     /// 記録しないときも行から外し、記録するときは、その矩形を親の行のルビにする。そのまま残した行の
     /// ルビは、分け直す前の記録 ([`LayoutInfo::ruby`]) のもの。
     pub ruby: Option<Vec<RubySplit>>,
+    /// 反転しなかった暗いページで、上のページの地の行を読み直した明るい面 ([`LineOrigin::Ground`])。
+    pub light_panels: Vec<Rect>,
 }
 
 /// 行の検出の各段の矩形。`lines` は読み順。学習済み検出の `detected` は成分を見つけた順。
