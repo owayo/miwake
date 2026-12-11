@@ -4,6 +4,7 @@
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
 pub(crate) mod ruby;
+pub(crate) mod ruled_columns;
 mod rules;
 pub(crate) mod vertical_panels;
 
@@ -161,7 +162,7 @@ fn detect_page_lines(
 
     // 横書きは射影を先に使い、行が見つからないときだけ連結成分を使う (連結成分は、上下に離れた画を
     // 持つ字 (ニ、三) を別の行に分けてしまう)
-    let (method, detected_rects) = if vertical {
+    let (method, mut detected_rects) = if vertical {
         (LineMethod::Columns, columns(binary))
     } else {
         let lines = lines_by_projection(binary);
@@ -178,10 +179,18 @@ fn detect_page_lines(
     } else {
         Direction::Horizontal
     };
-    let bounds: Vec<_> = detected_rects
+    let mut bounds: Vec<_> = detected_rects
         .iter()
         .map(|&r| ink_bounds(binary, r))
         .collect();
+    if vertical && ink == Ink::Strokes {
+        for (column, bounds) in detected_rects.iter_mut().zip(&mut bounds) {
+            if let Some(interior) = inside_column_frame(binary, *column, *bounds) {
+                *column = interior;
+                *bounds = ink_bounds(binary, interior);
+            }
+        }
+    }
     // 明暗が逆の面の帯は、字の行ではないので、ルビの親にも子にもしない。線だけの枠で囲まれた行の
     // ルビは、枠の中の字に対してもルビの大きさであること。見分けるのは、ページ全体のしきい値で
     // 二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地がインクに
@@ -295,6 +304,7 @@ fn detect_page_lines(
             after_tiny_mark,
             trimmed,
             vertical_panels: Vec::new(),
+            ruled_columns: None,
             panel_refinement: None,
             lines,
         },
@@ -660,6 +670,56 @@ fn has_spaced_columns_beside_panels(binary: &Plane, rows: &[f64], columns: &[f64
         (Some(width), Some(column_gap)) => are_spaced_columns(&rows, width, column_gap, 3),
         _ => false,
     }
+}
+
+/// 薄い枠の左右の辺が列射影の幅に届かず、中央の列に上下の辺だけが入る場合。
+/// 本文の左右に延びる二辺と、それを結ぶ縦の辺を確かめてから、枠の内側に認識範囲を収める。
+fn inside_column_frame(binary: &Plane, column: Rect, bounds: Rect) -> Option<Rect> {
+    if bounds.width != column.width || u64::from(bounds.height) <= 2 * u64::from(bounds.width) {
+        return None;
+    }
+    let xs = column.x as usize..column.right() as usize;
+    let top = binary.row(bounds.y as usize);
+    if xs.start == 0
+        || xs.end == binary.width
+        || top[xs.start - 1] != 0
+        || top[xs.end] != 0
+        || top[xs.clone()].contains(&255)
+    {
+        return None;
+    }
+    let bottom = binary.row(bounds.bottom() as usize - 1);
+    if bottom[xs.clone()].contains(&255) {
+        return None;
+    }
+    let left = top[..xs.start]
+        .iter()
+        .rposition(|&v| v != 0)
+        .map_or(0, |x| x + 1);
+    let right = xs.end + top[xs.end..].iter().take_while(|&&v| v == 0).count();
+    if bottom[left..right].contains(&255)
+        || (bounds.y as usize..bounds.bottom() as usize)
+            .any(|y| binary.at(left, y) != 0 || binary.at(right - 1, y) != 0)
+    {
+        return None;
+    }
+    let frame = Rect::new(left as u32, bounds.y, (right - left) as u32, bounds.height);
+    let inside = frame_interior(binary, frame)?;
+    // 上下で枠とみなした全走査線が左右の辺を結ぶこと。上下端に接した本文の横画を枠の厚みに含めない。
+    if (bounds.y..inside.y)
+        .chain(inside.bottom() as u32..bounds.bottom() as u32)
+        .any(|y| binary.row(y as usize)[left..right].contains(&255))
+    {
+        return None;
+    }
+    if inside.x >= column.x || inside.right() <= column.right() {
+        return None;
+    }
+    let result = Rect::new(column.x, inside.y, column.width, inside.height);
+    // 枠から少なくとも一行離れた本文だけを対象にする。枠に接した横画は切り落とさない。
+    let ys = result.y as usize..result.bottom() as usize;
+    let blank = |y: usize| !binary.row(y)[xs.clone()].contains(&0);
+    (blank(ys.start) && blank(ys.end - 1)).then_some(result)
 }
 
 /// 帯のインクが、縦に長く、隙間なく塗られた長方形なら、その上下の範囲。
@@ -1085,6 +1145,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
             after_tiny_mark: Vec::new(),
             trimmed: Vec::new(),
             vertical_panels: Vec::new(),
+            ruled_columns: None,
             panel_refinement: None,
             lines: regions.iter().map(|region| region.rect).collect(),
         },
@@ -1877,6 +1938,143 @@ mod tests {
     /// 字ごとに、左端と右端を 0〜2 画素ずらす。
     fn glyph_column((x, y): (usize, usize), (left, top): (usize, usize), count: usize) -> bool {
         glyphs((y, x), (top, left), count, (16, 2))
+    }
+
+    #[test]
+    fn caps_of_a_thin_box_stay_out_of_the_column_but_text_bars_stay_inside() {
+        for (closed, touching) in [(true, false), (false, false), (true, true)] {
+            let img = binary(85, 160, |x, y| {
+                let frame = (12..62).contains(&x) && (y == 8 || y == 148)
+                    || (x == 12 || x == 61) && (8..149).contains(&y) && (closed || y != 30);
+                let text = (26..46).contains(&x) && [21, 59, 95, 136].contains(&y);
+                frame || text || (touching && y == 9 && (15..59).contains(&x))
+            });
+            let col = Rect::new(26, 0, 20, 160);
+            let clipped = inside_column_frame(&img, col, ink_bounds(&img, col));
+            if closed && !touching {
+                let inner = clipped.unwrap();
+                assert_eq!(inner.y, 9);
+                assert_eq!(inner.bottom(), 148);
+                assert_eq!(ink_bounds(&img, inner), Rect::new(26, 21, 20, 116));
+            } else {
+                assert!(clipped.is_none());
+            }
+        }
+    }
+
+    fn ruled_dark_page(badge: Option<Rect>) -> Plane {
+        plane(200, 160, |x, y| {
+            if let Some(r) = badge
+                && r.x as usize <= x
+                && x < r.right() as usize
+                && r.y as usize <= y
+                && y < r.bottom() as usize
+            {
+                return if x == r.x as usize + 3 && (r.y as usize + 2..r.y as usize + 7).contains(&y)
+                {
+                    32
+                } else {
+                    236
+                };
+            }
+            // この升目は本文一字の代わりに独立したラベルが載る。
+            if badge.is_some() && (89..109).contains(&x) && (51..69).contains(&y) {
+                return 32;
+            }
+            let text = [40, 90, 140]
+                .iter()
+                .any(|&left| glyph_column((x, y), (left, 16), 7));
+            let rule = [30, 80, 130]
+                .iter()
+                .any(|&left| (left..left + 7).contains(&x))
+                && (10..148).contains(&y);
+            if text || rule { 236 } else { 32 }
+        })
+    }
+
+    #[test]
+    fn dark_ruled_columns_have_local_inputs_and_keep_the_page_polarity() {
+        let page = ruled_dark_page(None);
+        let input = page.to_image().unwrap();
+        let engine = crate::testutil::tiny_engine();
+        for ruby_separation in [false, true] {
+            let prep = engine
+                .prepare(
+                    &input,
+                    &crate::Options {
+                        ruby_separation,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!prep.inversion.inverted && prep.inverted_gray.is_none());
+            assert_eq!(prep.orientation.used, Orientation::Vertical);
+            assert_eq!(prep.layout.ruled_columns.as_ref().unwrap().rules.len(), 3);
+            assert_eq!(prep.lines.len(), 3);
+            assert!(
+                prep.lines
+                    .iter()
+                    .all(|l| l.direction == Direction::Vertical)
+            );
+            assert!(prep.lines.windows(2).all(|p| p[0].rect.x > p[1].rect.x));
+        }
+    }
+
+    #[test]
+    fn a_dark_grid_with_a_solid_frame_recovers_its_columns() {
+        let gray = ruled_dark_page(None);
+        let framed = plane(200, 160, |x, y| {
+            let in_outer = (20..174).contains(&x) && (4..154).contains(&y);
+            let in_inner = (26..168).contains(&x) && (10..148).contains(&y);
+            if in_outer && !in_inner {
+                236
+            } else {
+                gray.at(x, y)
+            }
+        });
+        let engine = crate::testutil::tiny_engine();
+        let prep = engine
+            .prepare(&framed.to_image().unwrap(), &Default::default())
+            .unwrap();
+        assert!(!prep.inversion.inverted);
+        assert_eq!(prep.orientation.used, Orientation::Vertical);
+        assert_eq!(prep.layout.ruled_columns.unwrap().rules.len(), 7);
+        assert_eq!(prep.lines.len(), 3);
+    }
+
+    #[test]
+    fn a_small_badge_retains_its_original_input_in_the_ruled_columns() {
+        let badge = Rect::new(95, 52, 7, 9);
+        let gray = ruled_dark_page(Some(badge));
+        let (inversion, binary, how) = crate::binarize::binarize_page(&mut gray.clone());
+        let label = Candidate::label(
+            badge,
+            plane(11, 13, |x, y| if x == 4 && y > 2 { 0 } else { 255 }),
+        );
+        for ruby in [false, true] {
+            let mut initial = super::detect_lines(&binary, &gray, how.ink(), ruby).unwrap();
+            initial.candidates = vec![label.clone()];
+            ruled_columns::recover(&gray, inversion.threshold, ruby, &mut initial).unwrap();
+            assert_eq!(initial.orientation.used, Orientation::Mixed);
+            assert_eq!(
+                initial.layout.ruled_columns.as_ref().unwrap().labels,
+                [badge]
+            );
+            assert!(initial.candidates.contains(&label));
+            assert_eq!(
+                initial.layout.lines,
+                initial
+                    .candidates
+                    .iter()
+                    .map(|c| c.rect)
+                    .collect::<Vec<_>>()
+            );
+            let mut overlaps = super::detect_lines(&binary, &gray, how.ink(), ruby).unwrap();
+            let second = Candidate::label(Rect::new(100, 56, 7, 9), plane(7, 9, |_, _| 63));
+            overlaps.candidates = vec![label.clone(), second.clone()];
+            ruled_columns::recover(&gray, inversion.threshold, ruby, &mut overlaps).unwrap();
+            assert_eq!(overlaps.candidates, [label.clone(), second]);
+        }
     }
 
     /// 縦長でない縦書きのページ (幅 240・高さ 200)。右から、ページの列 2 本 (x 200・168)、見出しの列

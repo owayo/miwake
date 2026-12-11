@@ -452,6 +452,7 @@ fn arrange(
         after_tiny_mark: Vec::new(),
         trimmed: Vec::new(),
         vertical_panels: Vec::new(),
+        ruled_columns: None,
         panel_refinement: None,
         lines,
     };
