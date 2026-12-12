@@ -87,7 +87,7 @@ python -m miwake models install
 
 ### 日本語 OCR
 
-2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が文字の行を見つけ、PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を文字列に変換します。23画面605行に正解の行位置を指定した評価では、認識の文字誤り率は medium が 1.58%、small が 2.11% でした。[評価結果](https://github.com/owayo/miwake/issues/56)・[モデル形式](docs/model-format.ja.md)
+2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が行を検出し、漢字の分類層を追加学習した PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を読みます。23画面605行で正解の行位置を指定し、文字幅をそろえて空白を除くと、文字誤り率は追加学習前の 1.56% から 1.50% に下がりました。[評価条件と結果](docs/model-format-design.ja.md#pp-ocrv6-medium-の追加学習)・[モデル形式](docs/model-format.ja.md)
 
 既定の組 (`miwake-ocr-default.txt`) があるディレクトリでは、ページの行を学習済みモデル (`miwake-det-db-small.mwk`、入力の倍率 1) で検出します。CLI の無指定と `--model-dir`、Rust の `Engine::load_default()` と `Engine::open_dir()`、Python の `OcrEngine()` が、同じ組を読みます。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、射影と連結成分で検出します。`--no-detector`（Python は `OcrEngine(detector=False)`）を付けると、ページも射影と連結成分で検出します。暗いページに幅の広い明るい面があるときは、この検出で面の上にある明るい文字の行も探します。縦長でない画像でも、この検出で縦罫に沿った縦書きを判別できます。枠の中に本文が複数列あり、罫線が文字から離れているときは、各列を右から左に順に返します。検出モデルのファイルを指定するには `--detector=FILE` または `OcrEngine(detector=path)` を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。`--format json` の出力には、読み込んだモデル (`models`) と、その画像で使った検出の方式と倍率 (`pages[0].detection`) が入ります。
 
@@ -181,7 +181,7 @@ python -m unittest discover -s .github/scripts/tests
 
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 
-**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。認識用の medium は公式 ONNX と同じ版の設定から文字表を取り出し、変換後の MWK 全体の SHA-256 と ONNX Runtime の推論結果を照合します。Rust で認識と検出を試験し、リリースには認識用と行検出用を1つずつ添付します。既定の組 (`.github/model-inputs/OCR-DEFAULT-SET.txt`) は `OCR-DEFAULT-SET.txt` として配布します。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
+**Release** ワークフローを main から実行すると、日本時間の年月と 100 から始まる月内連番で版を決めます。CLI と wheel をビルドし、固定した上流ファイルの SHA-256 を照合します。認識用の medium は、公式 ONNX に特定のコミットで固定した漢字分類層の差分を適用し、公式 ONNX と同じ版の設定から文字表を取り出します。差分、復元した ONNX、変換後の重みと MWK 全体の SHA-256 を照合し、ONNX Runtime で推論結果を検証します。Rust で認識と検出を試験し、リリースには認識用と行検出用を1つずつ添付します。既定の組 (`.github/model-inputs/OCR-DEFAULT-SET.txt`) は `OCR-DEFAULT-SET.txt` として配布します。配布版の CLI と Python パッケージは、この MWK モデルを Rust で実行します。全配布物が揃うと、版の更新とタグを push して Release を公開します。`dry_run` ではビルド・照合・チェックサム作成までを試せます。`use_manifest_version` を選ぶと、版を更新済みのコミットに直接タグを付けます。[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) · [モデル形式](docs/model-format.ja.md)
 
 GitHub Release の公開後、同じ wheel を PyPI にアップロードし、タグの Rust クレートを依存順に crates.io に公開します。PyPI の公開元には `release.yml` の環境 `PyPI` を登録します。crates.io の初回公開では、対象を絞ったトークンを GitHub の環境 `crates-io` の Secret `CARGO_REGISTRY_TOKEN` に設定します。初回公開後は各クレートに同じワークフローと環境 `crates-io` を公開元として登録し、初回用 Secret を削除できます。公開が途中で止まった場合は、同じ Release の失敗したジョブを再実行できます。
 

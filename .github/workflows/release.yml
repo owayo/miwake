@@ -154,14 +154,29 @@ jobs:
       - uses: ./.github/actions/setup-mise
         with:
           tools: rust python uv
-      - name: Build and verify PP-OCRv6 medium recognition
+      - name: Read the pinned classifier revision
+        id: classifier
+        run: |
+          revision=$(jq -er '.adapter.revision | select(test("^[0-9a-f]{40}$"))' .github/model-inputs/pp-ocrv6-medium.json)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.MODEL_ADAPTER_REPOSITORY }}
+          ref: ${{ steps.classifier.outputs.revision }}
+          ssh-key: ${{ secrets.MODEL_ADAPTER_READ_KEY }}
+          path: model-adapter
+          persist-credentials: false
+          sparse-checkout: /classifier.zst
+          sparse-checkout-cone-mode: false
+      - name: Build and verify fine-tuned PP-OCRv6 medium recognition
         env:
           MIWAKE_MODEL_DIR: ${{ runner.temp }}/model
         run: |
           set -euo pipefail
           model=miwake-ocr-ja.mwk
           uv run --locked --group release --project tools/model-convert python .github/scripts/build_model.py \
-            .github/model-inputs/pp-ocrv6-medium.json "$MIWAKE_MODEL_DIR/$model"
+            .github/model-inputs/pp-ocrv6-medium.json "$MIWAKE_MODEL_DIR/$model" \
+            --classifier model-adapter/classifier.zst
           cargo test --release --locked -p miwake-nn --test real_model -- --ignored
           # 既定の組 (認識モデル・検出モデル・検出の倍率)。インストーラが、モデルのディレクトリにそのまま置く
           cp .github/model-inputs/OCR-DEFAULT-SET.txt "$MIWAKE_MODEL_DIR/OCR-DEFAULT-SET.txt"
@@ -274,7 +289,7 @@ jobs:
           tag="v$VERSION"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes \
-              --notes 'OCR models (MWK v2.0): `miwake-det-db-small.mwk` locates text lines (PP-OCRv6 small), and `miwake-ocr-ja.mwk` reads them (PP-OCRv6 medium). Use the model installer from this release to install both files under these names.'
+              --notes 'The PP-OCRv6 medium recognizer (`miwake-ocr-ja.mwk`) includes a CTC classifier fine-tuned for Japanese kanji. Line detection still uses PP-OCRv6 small (`miwake-det-db-small.mwk`). Run `miwake models install` to update both MWK v2.0 files.'
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [[ "$draft" == true ]]; then gh release upload "$tag" dist/* --clobber; fi

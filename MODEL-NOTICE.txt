@@ -1,9 +1,13 @@
 PP-OCRv6 medium recognition model (miwake-ocr-ja.mwk)
 
-PaddlePaddle publishes the PP-OCRv6 medium recognition graph, weights and
-character dictionary under the Apache License, Version 2.0. miwake converts the ONNX graph to MWK v2 with
-float16 weights. The class table
-comes from PostProcess.character_dict in inference.yml at the same revision.
+PaddlePaddle publishes the base graph, weights and character dictionary
+under the Apache License, Version 2.0. miwake fine-tuned only the kanji
+columns of the CTC classifier using Japanese character and text-line
+images. The feature extractor, neck, blank, other columns and all biases
+are unchanged in the trained ONNX. miwake converts the model to MWK v2
+with float16 weights. The class table comes from PostProcess.character_dict
+in inference.yml at the base revision. The MWK provenance records the
+base and fine-tuned ONNX digests and the classifier patch digest.
 
 Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx
 Revision: 50c7eacafc52fa7bcf4194e8cd08e46f8558504b
