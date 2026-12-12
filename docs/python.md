@@ -51,17 +51,19 @@ The default `auto` metric uses the largest channel difference for templates with
 
 ### Small-template results
 
-On 76 screenshots across 13 collections, we searched 96×96 RGB regions for square templates of 1, 2, 4, 8 and 16 pixels per side. Counts below are correct results. OpenCV 4.14.0 used a threshold of 0.8 for normalized correlation and a maximum per-channel RMS difference of 12.75 for squared differences.
+We searched 96×96 RGB regions from 77 screenshots across 13 collections for square templates 1, 2, 4, 8 or 16 pixels across. The table shows correct results by case. OpenCV 4.14.0 and 5.1.0 had the same counts in every category.
 
-| Case | Cases | miwake auto | OpenCV normalized correlation | OpenCV squared difference |
+| Case | Cases | miwake 26.12.112 `auto` | OpenCV normalized correlation | OpenCV squared difference |
 |---|---:|---:|---:|---:|
-| Unique location in the source frame | 620 | 620 | 575 | 620 |
-| Repeated identical patches, any exact location accepted | 534 | 534 | 219 | 534 |
-| Same appearance in another frame | 66 | 66 | 62 | 66 |
-| Changed appearance in another frame | 17 | 12 | 13 | 13 |
-| Correct rejection after shifting brightness and checking that no patch met the channel tolerance | 183 | 183 | 0 | 177 |
+| Unique location in the source frame | 633 | 633 | 588 | 633 |
+| Repeated identical patches, any exact location accepted | 521 | 521 | 229 | 521 |
+| Same appearance in another frame | 72 | 72 | 67 | 72 |
+| Changed appearance in another frame | 19 | 15 | 13 | 16 |
+| Correct rejection after a brightness shift | 182 | 182 | 0 | 178 |
 
-For cross-frame cases, pixels around the template independently identified a unique location. On Windows x64 with one thread per library, median time for miwake was 0.296 ms for the best position and 0.327 ms for the full score map. OpenCV map generation plus extremum selection took 0.307 ms for correlation and 0.335 ms for squared differences. Timings exclude loading and cropping.
+For cross-frame cases, pixels outside the template identified a unique location. For rejection cases, we shifted each channel by +50 or −50 and verified that no location differed by at most 12 in every channel of every pixel.
+
+miwake's `auto` accepted a maximum channel difference of 12. OpenCV's `TM_CCOEFF_NORMED` required a correlation of at least 0.8. For `TM_SQDIFF` we required an RMS difference of at most 12.75 across all pixels and channels. [Time per search by version](../README.en.md#small-template-accuracy-and-speed) · [Earlier measurements including full score maps](https://github.com/owayo/miwake/blob/v26.12.112/docs/python.md#small-template-results)
 
 ## Images and operations
 
