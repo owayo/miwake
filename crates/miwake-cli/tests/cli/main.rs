@@ -7,6 +7,7 @@ mod convert;
 mod errors;
 mod find;
 mod info;
+mod models;
 mod recognize;
 
 use std::io::Write as _;

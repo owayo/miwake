@@ -42,6 +42,43 @@
 | Rust library with Japanese OCR | `cargo add miwake --features ocr` |
 | Command-line tool | `cargo install miwake-cli --locked` |
 
+### Download and install the OCR models
+
+**OCR requires a separate model download.** The Rust crates, Python package and CLI ship without the weights. Skip this step for image processing and template matching.
+
+For Rust, install the CLI matching your library version and run the installer once.
+
+```sh
+cargo install miwake-cli --locked
+miwake models install
+```
+
+For Python, run the installer in the environment where you installed `miwake`.
+
+```sh
+python -m miwake models install
+```
+
+Either command downloads the recognition model, line detector and settings from the matching [GitHub Release](https://github.com/owayo/miwake/releases). It checks `SHA256SUMS` and skips files that already match. Rust's `miwake::ocr::Engine::load_default()`, Python's `miwake.OcrEngine()` and `miwake recognize` share the installed files and work offline.
+
+| System | Default model directory |
+|---|---|
+| Windows | `%LOCALAPPDATA%\miwake\models` |
+| macOS | `~/Library/Application Support/miwake/models` |
+| Linux | `$XDG_DATA_HOME/miwake/models` or `~/.local/share/miwake/models` if unset |
+
+To use another directory, set `MIWAKE_MODEL_DIR` for both installation and OCR. Use `--model-dir DIR` to override it for a single command.
+
+**Manual installation.** Create the directory above. Download these three files from the [release matching your version](https://github.com/owayo/miwake/releases), verify them against its `SHA256SUMS` and save them together. Rename only the settings file.
+
+| Release asset | Save as |
+|---|---|
+| `miwake-ocr-ja.mwk` | `miwake-ocr-ja.mwk` |
+| `miwake-det-db-small.mwk` | `miwake-det-db-small.mwk` |
+| `OCR-DEFAULT-SET.txt` | `miwake-ocr-default.txt` |
+
+### Prebuilt packages
+
 Prebuilt CLI archives and Python wheels are also available for the platforms below. The Linux wheels require glibc. [GitHub Releases](https://github.com/owayo/miwake/releases/latest)
 
 | System | CLI archive |
@@ -50,13 +87,13 @@ Prebuilt CLI archives and Python wheels are also available for the platforms bel
 | macOS Intel / Apple silicon | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
 | Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
 
-On Windows, the default OCR model directory is `%LOCALAPPDATA%\miwake\models` (usually `C:\Users\<username>\AppData\Local\miwake\models`). Create the directory if needed and save `miwake-ocr-ja.mwk` from the same release there. The CLI then finds the model automatically. A directory that has only a recognition model finds lines by projection and connected components. The installer below adds the default set, which includes the learned line detector. [Download the Japanese OCR model](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [Checksums](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
+### Japanese OCR
 
 ```sh
 miwake recognize page.png --format json
 ```
 
-The installer downloads two MWK v2.0 models. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads each line. Use the installer from the same release. It installs both files under their release names and saves their settings in `miwake-ocr-default.txt`. On 605 annotated lines from 23 screens, the medium recognizer had a 1.58% character error rate with the supplied line rectangles. The small recognizer scored 2.11% on the same lines. [Evaluation](https://github.com/owayo/miwake/issues/56) [Model format](docs/model-format.md)
+The two models use MWK v2.0. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads each line. On 605 annotated lines from 23 screens, the medium recognizer had a 1.58% character error rate with the supplied line rectangles. The small recognizer scored 2.11% on the same lines. [Evaluation](https://github.com/owayo/miwake/issues/56) [Model format](docs/model-format.md)
 
 In a directory with the default set (`miwake-ocr-default.txt`), the lines of a page are found by the learned detector (`miwake-det-db-small.mwk`, input scale 1). The CLI without detector options or with `--model-dir`, `Engine::load_default()` and `Engine::open_dir()` in Rust, and `OcrEngine()` in Python read the same set. Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components. Pass `--no-detector` (`OcrEngine(detector=False)` in Python) to use them for pages as well. On a dark page with a wide light panel, this detector also looks for lines of light text above the panel. On wide pages this detector can recognize vertical text beside rules. When a frame encloses multiple columns and its lines are separated from the text, it returns the columns individually from right to left. Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).
 
@@ -70,9 +107,7 @@ A directory without the set uses projection and connected components even when i
 
 The learned detector takes more time and memory than projection and connected components. On 23 screens, most of them 1,280×720, the median time per screen went from 0.26 s to 0.79 s and the peak working set from 97 MiB to 259 MiB (Ryzen 7 5700X, 4 threads, PP-OCRv6 small).
 
-To use another directory, set `MIWAKE_MODEL_DIR` or pass `--model-dir` for a single command.
-
-The model installer downloads the recognition model, the detector and the default set of the latest release. It verifies every SHA-256 before it replaces a file of the model directory. On Windows, run [install_ocr_model.bat](install_ocr_model.bat). On macOS, run `sh install_ocr_model.sh` from the checkout. The macOS default is `~/Library/Application Support/miwake/models`. Both installers honor `MIWAKE_MODEL_DIR`. Set `MIWAKE_OCR_RELEASE_URL` to the asset URL of a release (`https://github.com/owayo/miwake/releases/download/<tag>`) to install that release instead of the latest. [macOS installer](install_ocr_model.sh)
+The standalone [Windows](https://github.com/owayo/miwake/blob/main/install_ocr_model.bat) and [macOS](https://github.com/owayo/miwake/blob/main/install_ocr_model.sh) scripts use the latest release by default. To choose a specific release for the scripts or `models install`, set `MIWAKE_OCR_RELEASE_URL` to `https://github.com/owayo/miwake/releases/download/<tag>`.
 
 ## Usage
 
@@ -206,6 +241,7 @@ which writes the inputs of those regions.
 |---|---|---|
 | `codec` | yes | Reading and writing files (`open`, `decode`, `save`, `encode`) |
 | `ocr` | no | Text recognition using a local .mwk model |
+| `model-install` | no | Enables `ocr` and `miwake::ocr::install_models(None)` for explicit downloads from Rust |
 | `match` | yes | Template matching (`find`, `find_all`, `score_map`) |
 | `json` | yes | Pipeline JSON (`Pipeline::from_json`, `Pipeline::to_json`) |
 

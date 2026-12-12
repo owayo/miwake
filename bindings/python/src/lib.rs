@@ -41,6 +41,7 @@ fn _miwake(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ocr::PyLineRegion>()?;
     errors::register(m)?;
     ops::register(m)?;
+    m.add_function(wrap_pyfunction!(ocr::install_models, m)?)?;
     m.add_function(wrap_pyfunction!(image::image_from_state, m)?)?;
     m.add_function(wrap_pyfunction!(compat::match_template, m)?)?;
     m.add_function(wrap_pyfunction!(compat::min_max_loc, m)?)?;

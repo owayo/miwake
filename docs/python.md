@@ -144,6 +144,14 @@ the offset of an `roi` passed to `find` or `find_all`.
 
 ## Text recognition
 
+The wheel ships without OCR models. Run this once in the same Python environment to download the matching models and install them where `OcrEngine()` looks for them.
+
+```sh
+python -m miwake models install
+```
+
+Set `MIWAKE_MODEL_DIR` for both commands and Python programs to use another directory. The installer also accepts `--model-dir DIR` for a single installation. [Manual installation and default paths](../README.md#download-and-install-the-ocr-models)
+
 Load the models once and reuse them for multiple images. With no path, `OcrEngine()` reads the default set that the installer placed in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`: the recognition model, the line detector and its scale. A directory without the set file (`miwake-ocr-default.txt`) loads its recognition model alone and finds lines by projection and connected components.
 
 ```python

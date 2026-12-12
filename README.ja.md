@@ -34,7 +34,50 @@
 
 ## インストール
 
-GitHub Releases から、OS と CPU に合うアーカイブをダウンロードして展開します。中の `miwake`（Windows は `miwake.exe`）をパスの通ったディレクトリに置くと、ターミナルから使えます。[GitHub Releases](https://github.com/owayo/miwake/releases/latest)
+| パッケージ | インストール |
+|---|---|
+| Python ライブラリ（通常版の CPython 3.11 以降） | `python -m pip install miwake` |
+| 日本語 OCR を含む Rust ライブラリ | `cargo add miwake --features ocr` |
+| コマンドラインツール | `cargo install miwake-cli --locked` |
+
+### OCR モデルのダウンロードと配置
+
+**OCR を使う場合は、モデルを別途ダウンロードしてください。** Rust のクレート、Python パッケージ、CLI にモデルは含まれていません。画像処理とテンプレートマッチングだけなら、この手順は不要です。
+
+Rust では、ライブラリと同じ版の CLI を入れ、モデルを一度インストールします。
+
+```sh
+cargo install miwake-cli --locked
+miwake models install
+```
+
+Python では、`miwake` を入れた環境で次のコマンドを実行します。CLI を別途入れる必要はありません。
+
+```sh
+python -m miwake models install
+```
+
+どちらのコマンドも、インストールした版に対応する [GitHub Release](https://github.com/owayo/miwake/releases) から認識モデル、行検出モデル、設定を取得します。`SHA256SUMS` と照合し、一致するファイルは再取得しません。Rust の `miwake::ocr::Engine::load_default()`、Python の `miwake.OcrEngine()`、CLI の `miwake recognize` は同じファイルを使い、オフラインで動作します。
+
+| OS | 既定の配置先 |
+|---|---|
+| Windows | `%LOCALAPPDATA%\miwake\models` |
+| macOS | `~/Library/Application Support/miwake/models` |
+| Linux | `$XDG_DATA_HOME/miwake/models`（未設定なら `~/.local/share/miwake/models`） |
+
+配置先を変える場合は、インストール時と OCR 実行時の両方で `MIWAKE_MODEL_DIR` を設定します。コマンドごとに `--model-dir DIR` で指定することもできます。
+
+**手動で配置する場合**は、上のディレクトリを作成し、[対応するリリース](https://github.com/owayo/miwake/releases) から次の 3 ファイルをダウンロードします。`SHA256SUMS` と照合し、設定ファイルだけ名前を変えて、同じディレクトリに保存してください。
+
+| 配布ファイル | 保存名 |
+|---|---|
+| `miwake-ocr-ja.mwk` | `miwake-ocr-ja.mwk` |
+| `miwake-det-db-small.mwk` | `miwake-det-db-small.mwk` |
+| `OCR-DEFAULT-SET.txt` | `miwake-ocr-default.txt` |
+
+### ビルド済みパッケージ
+
+[GitHub Releases](https://github.com/owayo/miwake/releases/latest) から、OS と CPU に合うアーカイブをダウンロードして展開します。中の `miwake`（Windows は `miwake.exe`）をパスの通ったディレクトリに置くと、ターミナルから使えます。各環境用の Python wheel も取得できます。Linux の wheel は glibc 環境用です。
 
 | 環境 | CLI のアーカイブ |
 |---|---|
@@ -42,17 +85,9 @@ GitHub Releases から、OS と CPU に合うアーカイブをダウンロー�
 | macOS Intel / Apple シリコン | `miwake-{x86_64,aarch64}-apple-darwin.tar.gz` |
 | Windows x64 | `miwake-x86_64-pc-windows-msvc.zip` |
 
-| パッケージ | インストール |
-|---|---|
-| Python ライブラリ（通常版の CPython 3.11 以降） | `python -m pip install miwake` |
-| 日本語 OCR を含む Rust ライブラリ | `cargo add miwake --features ocr` |
-| コマンドラインツール | `cargo install miwake-cli --locked` |
+### 日本語 OCR
 
-GitHub Release から各環境用の Python wheel も取得できます。Linux の wheel は glibc 環境用です。
-
-Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`（通常は `C:\Users\<ユーザー名>\AppData\Local\miwake\models`）です。ディレクトリがなければ作成し、同じリリースの `miwake-ocr-ja.mwk` をその中に保存してください。`miwake recognize` が自動で読み込みます。認識モデルだけを置いたディレクトリでは、行の検出に射影と連結成分を使います。学習済みの行検出まで含めた既定の組は、下のインストーラが置きます。[日本語 OCR モデルをダウンロード](https://github.com/owayo/miwake/releases/latest/download/miwake-ocr-ja.mwk) · [SHA256SUMS](https://github.com/owayo/miwake/releases/latest/download/SHA256SUMS)
-
-インストーラは MWK v2.0 のモデルを2つ取得します。PP-OCRv6 small（`miwake-det-db-small.mwk`）が文字の行を見つけ、PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を文字列に変換します。同じリリースのインストーラを使ってください。両方のファイルを配布名のまま保存し、組の設定を `miwake-ocr-default.txt` に置きます。23画面605行に正解の行位置を指定した評価では、認識の文字誤り率は medium が 1.58%、small が 2.11% でした。[評価結果](https://github.com/owayo/miwake/issues/56)・[モデル形式](docs/model-format.ja.md)
+2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が文字の行を見つけ、PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を文字列に変換します。23画面605行に正解の行位置を指定した評価では、認識の文字誤り率は medium が 1.58%、small が 2.11% でした。[評価結果](https://github.com/owayo/miwake/issues/56)・[モデル形式](docs/model-format.ja.md)
 
 既定の組 (`miwake-ocr-default.txt`) があるディレクトリでは、ページの行を学習済みモデル (`miwake-det-db-small.mwk`、入力の倍率 1) で検出します。CLI の無指定と `--model-dir`、Rust の `Engine::load_default()` と `Engine::open_dir()`、Python の `OcrEngine()` が、同じ組を読みます。短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、射影と連結成分で検出します。`--no-detector`（Python は `OcrEngine(detector=False)`）を付けると、ページも射影と連結成分で検出します。暗いページに幅の広い明るい面があるときは、この検出で面の上にある明るい文字の行も探します。縦長でない画像でも、この検出で縦罫に沿った縦書きを判別できます。枠の中に本文が複数列あり、罫線が文字から離れているときは、各列を右から左に順に返します。検出モデルのファイルを指定するには `--detector=FILE` または `OcrEngine(detector=path)` を使います。学習済み検出の入力は元の解像度を32の倍数に丸め、最大1920×1088に収めます。小さな文字には `--detector-scale 1.5` を指定できます。`--format json` の出力には、読み込んだモデル (`models`) と、その画像で使った検出の方式と倍率 (`pages[0].detection`) が入ります。
 
@@ -66,9 +101,7 @@ Windows の OCR モデルの既定の配置先は `%LOCALAPPDATA%\miwake\models`
 
 学習済みの検出は、射影と連結成分より時間とメモリを使います。1,280×720 が中心の画面 23 枚では、1 枚あたりの時間の中央値が 0.26 秒から 0.79 秒に、最大のワーキングセットが 97 MiB から 259 MiB になりました (Ryzen 7 5700X、4 スレッド、PP-OCRv6 small)。
 
-別のディレクトリを使う場合は、環境変数 `MIWAKE_MODEL_DIR` に設定するか、実行時に `--model-dir` で指定します。
-
-Windows は [install_ocr_model.bat](install_ocr_model.bat)、macOS はリポジトリ直下で `sh install_ocr_model.sh` を実行すると、最新リリースの認識モデル・検出モデル・既定の組をダウンロードします。すべての SHA-256 を照合してから、モデルのディレクトリのファイルを置き換えます。macOS の既定の配置先は `~/Library/Application Support/miwake/models` です。どちらも `MIWAKE_MODEL_DIR` が設定されていれば、そのディレクトリを使います。`MIWAKE_OCR_RELEASE_URL` にリリースの配布物の URL (`https://github.com/owayo/miwake/releases/download/<タグ>`) を設定すると、最新版の代わりにその版を入れます。[macOS 用スクリプト](install_ocr_model.sh)
+従来の [Windows 用スクリプト](install_ocr_model.bat) と [macOS 用スクリプト](install_ocr_model.sh) は、既定で最新リリースを取得します。スクリプトや `models install` で特定の版を指定する場合は、`MIWAKE_OCR_RELEASE_URL` に `https://github.com/owayo/miwake/releases/download/<タグ>` を設定してください。
 
 ## 使い方
 
@@ -127,6 +160,7 @@ fn main() -> miwake::Result<()> {
 | `match` | 有効 | テンプレート照合、スコアマップ |
 | `json` | 有効 | パイプラインの JSON への保存と読み込み |
 | `ocr` | 無効 | ローカルのモデルによる文字認識。CLI と Python では有効 |
+| `model-install` | 無効 | `ocr` に加え、Rust から `miwake::ocr::install_models(None)` でモデルを取得・配置 |
 
 ## 開発
 

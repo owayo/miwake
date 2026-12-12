@@ -20,6 +20,7 @@ match = ["dep:miwake-match"]
 json = ["dep:serde", "dep:serde_json"]
 
 ocr = ["dep:miwake-ocr"]
+model-install = ["ocr", "miwake-ocr/model-install"]
 
 [dependencies]
 miwake-ocr = { workspace = true, optional = true }

@@ -1884,6 +1884,7 @@ class InternalError(Error, RuntimeError):
     """A bug in miwake. A Rust panic is reported as this error too."""
 
 #@FUNCTIONS@
+def _install_models(model_dir: _StrPath | None) -> str: ...
 def _image_from_state(
     width: int,
     height: int,

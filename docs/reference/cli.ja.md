@@ -10,6 +10,7 @@
 |---|---|
 | [`miwake convert INPUT OUTPUT [OPTIONS]`](#convert) | 操作をオプションの順に当てて、画像を書き出す。 |
 | [`miwake find IMAGE TEMPLATE [OPTIONS]`](#find) | 画像からテンプレートを探す。 |
+| [`miwake models install`](#models-install) | OCR モデルをダウンロードして配置する。 |
 | [`miwake recognize IMAGE`](#recognize) | 画像の文字を認識する。 |
 | [`miwake info FILE...`](#info) | 画像ファイルの形式、大きさ、チャネルの並びを表示する。 |
 
@@ -481,6 +482,16 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 | `icc` | ICC プロファイルを持つかどうか。 |
 
 読めないファイルは標準エラーに書き、残りのファイルは続けて表示する。そのときの終了コードは 2。`--json` のときは、エラーにファイル名を添える: `{"error":{"kind":"decode","path":"bad.png","message":"..."}}`。
+
+## models install
+
+`miwake models install [--model-dir DIR]`
+
+この版の miwake に対応する GitHub Release から、認識モデル、行検出モデル、既定の設定をダウンロードする。3 ファイルとも `SHA256SUMS` と照合してから置き換える。一致するファイルは再取得しない。
+
+配置先は `recognize` と同じく、`--model-dir DIR`、`MIWAKE_MODEL_DIR`、ユーザーデータディレクトリ下の `miwake/models` の順で決まる。`--json` のときは配置先を `model_dir` に出力する。
+
+ミラーを使う場合は、配布ファイルと `SHA256SUMS` を置いたディレクトリの HTTPS またはローカルの `file:///` URL を `MIWAKE_OCR_RELEASE_URL` に指定する。
 
 ## recognize
 

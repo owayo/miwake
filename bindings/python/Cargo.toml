@@ -13,7 +13,7 @@ name = "_miwake"
 crate-type = ["cdylib"]
 
 [dependencies]
-miwake = { workspace = true, features = ["ocr"] }
+miwake = { workspace = true, features = ["model-install"] }
 # 外のバッファをコピーせずに包む ForeignBuffer (facade は出していない)
 miwake-core.workspace = true
 # abi3-py311: 3.11 以降の通常のビルドに 1 つの wheel で対応する (free-threaded のビルドでは

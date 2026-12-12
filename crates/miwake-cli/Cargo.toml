@@ -1,6 +1,7 @@
 [package]
 name = "miwake-cli"
 description = "Command line interface for miwake"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +14,15 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-miwake = { workspace = true, features = ["ocr"] }
+miwake = { workspace = true, features = ["model-install"] }
 miwake-core.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

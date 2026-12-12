@@ -1,8 +1,11 @@
 """Recognition through the Python extension."""
 
 import copy
+import hashlib
 import pickle
 import re
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -65,6 +68,41 @@ def block_page(rows: int, width: int) -> mw.Image:
     return mw.Image.from_buffer(pixels)
 
 
+def test_models_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wheel installs both models and the settings used by OcrEngine()."""
+    release = tmp_path / "release files"
+    release.mkdir()
+    sums = []
+    for name, source in [
+        ("miwake-ocr-ja.mwk", MODEL),
+        ("miwake-det-db-small.mwk", DETECTOR),
+        ("OCR-DEFAULT-SET.txt", RELEASED_SET),
+    ]:
+        data = source.read_bytes()
+        (release / name).write_bytes(data)
+        sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+    (release / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+    models = tmp_path / "models"
+    monkeypatch.setenv("MIWAKE_OCR_RELEASE_URL", release.as_uri())
+    monkeypatch.setenv("MIWAKE_MODEL_DIR", str(models))
+    command = [sys.executable, "-m", "miwake", "models", "install"]
+    subprocess.run(command, check=True)
+    engine = mw.OcrEngine()
+    assert engine.model_path == str(models / "miwake-ocr-ja.mwk")
+    assert engine.detector_path == str(models / "miwake-det-db-small.mwk")
+    assert engine.detector_scale == 1
+
+    (release / "miwake-ocr-ja.mwk").write_bytes(b"corrupt")
+    other = tmp_path / "other models"
+    failed = subprocess.run(
+        [*command, "--model-dir", str(other)], capture_output=True, check=False
+    )
+    assert failed.returncode == 2
+    assert b"SHA-256 mismatch" in failed.stderr
+    assert b"Traceback" not in failed.stderr
+    assert not list(other.iterdir())
+
+
 def test_ocr_model_paths_and_shared_engine(tmp_path: Path, monkeypatch) -> None:
     """Explicit and default model loading recognize the same page."""
     (tmp_path / "miwake-ocr-ja.mwk").write_bytes(MODEL.read_bytes())
@@ -90,7 +128,7 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Model directory as the installer leaves it, selected by MIWAKE_MODEL_DIR.
 
     Returns:
-        The directory with the recognition model, the detector model and the default set.
+        The directory containing both models and the default set.
 
     """
     (tmp_path / "miwake-ocr-ja.mwk").write_bytes(MODEL.read_bytes())

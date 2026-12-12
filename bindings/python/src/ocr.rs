@@ -15,6 +15,15 @@ use miwake::ocr::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyTuple};
 
+/// Python の `-m miwake models install` から、CLI と同じ配置処理を呼ぶ。
+#[pyfunction(name = "_install_models")]
+pub(crate) fn install_models(py: Python<'_>, model_dir: Option<PathBuf>) -> PyResult<String> {
+    run::compute(py, move || {
+        miwake::ocr::install_models(model_dir.as_deref())
+    })
+    .map(|path| path.display().to_string())
+}
+
 /// 書字方向の名前 (`"horizontal"` か `"vertical"`)。
 fn direction(py: Python<'_>, v: &Bound<'_, PyAny>, name: &str) -> PyResult<Direction> {
     Direction::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e))

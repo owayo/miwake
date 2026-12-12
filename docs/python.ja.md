@@ -143,6 +143,14 @@ NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレー
 
 ## 文字認識
 
+wheel に OCR モデルは含まれていません。次のコマンドを同じ Python 環境で一度実行すると、パッケージの版に合うモデルをダウンロードし、`OcrEngine()` が読み込む場所に配置します。
+
+```sh
+python -m miwake models install
+```
+
+配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](../README.ja.md#ocr-モデルのダウンロードと配置)
+
 モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から、インストーラが置いた既定の組 (認識モデル・行の検出モデル・検出の倍率) を読む。組の設定 (`miwake-ocr-default.txt`) が無いディレクトリでは、認識モデルだけを読み、行は射影と連結成分で検出する。
 
 ```python

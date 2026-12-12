@@ -1,5 +1,5 @@
 //! コマンド `miwake`。画像の変換 (`convert`)、テンプレートの探索 (`find`)、画像ファイルの情報
-//! (`info`)、画像の文字の認識 (`recognize`)。
+//! (`info`)、画像の文字の認識 (`recognize`)、OCR モデルの配置 (`models install`)。
 //!
 //! 使い方は `docs/reference/cli.md` にある。`convert` の操作のオプションと `find` の設定は、
 //! `cargo xtask codegen` が操作の宣言から生成した表 (`generated/options.rs`) から作る。
@@ -8,6 +8,7 @@ mod convert;
 mod find;
 mod info;
 mod input;
+mod models;
 mod ocr_json;
 #[path = "generated/options.rs"]
 mod options;
@@ -27,7 +28,7 @@ pub(crate) fn command() -> Command {
         // 使い方の文は、実行ファイルの名前 (`miwake.exe`) によらず `miwake` と書く
         .bin_name("miwake")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Image processing and template matching")
+        .about("Image processing, template matching and Japanese OCR")
         .after_help(concat!(
             "Reference: ",
             env!("CARGO_PKG_REPOSITORY"),
@@ -46,6 +47,7 @@ pub(crate) fn command() -> Command {
         .subcommand(convert::command())
         .subcommand(find::command())
         .subcommand(info::command())
+        .subcommand(models::command())
         .subcommand(recognize::command())
 }
 
@@ -102,6 +104,7 @@ fn run(args: Vec<OsString>, json: bool) -> ExitCode {
         "convert" => convert::run(sub, json),
         "find" => find::run(sub, json),
         "info" => info::run(sub, json),
+        "models" => models::run(sub, json),
         "recognize" => recognize::run(sub, json),
         other => unreachable!("unknown subcommand {other}"),
     };

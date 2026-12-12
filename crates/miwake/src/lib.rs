@@ -48,6 +48,7 @@
 //! - `codec` (既定): ファイルの読み書き ([`open`]、[`decode`]、`save`、`encode`)。
 //! - `match` (既定): テンプレートマッチング (`find`、`find_all`、`score_map`)。
 //! - `ocr`: 文字認識のエンジン (`miwake::ocr::Engine`)。
+//! - `model-install`: OCR とモデルのインストール (`miwake::ocr::install_models`)。
 //! - `json` (既定): Pipeline の JSON ([`Pipeline::from_json`]、[`Pipeline::to_json`])。
 
 #[cfg(test)]

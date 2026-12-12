@@ -63,9 +63,12 @@ serde = { version = "1.0.229", features = ["derive"] }
 # 読むことがある。クレートごとに指定すると、一緒にビルドするクレートで読み方が変わるので、ここで
 # 有効にして、どのクレートも同じ読み方にする (モデルのメタデータ、保存したレシピ)
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+url = "2.5.9"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.15"
 

@@ -1,5 +1,5 @@
 //! コマンドのリファレンス (`docs/reference/cli.md`、`cli.ja.md`)。宣言から作る節 (操作の
-//! オプションの値の決まり、convert、find) と、手で書く節 (共通の決まり、info、recognize、
+//! オプションの値の決まり、convert、find) と、手で書く節 (共通の決まり、info、models、recognize、
 //! エラー)。
 
 use std::fmt::Write as _;
@@ -54,6 +54,12 @@ impl Cli {
                 "find",
                 "Find a template in an image.",
                 "画像からテンプレートを探す。",
+            ),
+            (
+                "miwake models install",
+                "models-install",
+                "Download and install the OCR models.",
+                "OCR モデルをダウンロードして配置する。",
             ),
             (
                 "miwake recognize IMAGE",
@@ -170,6 +176,7 @@ impl Cli {
         self.convert_section(&mut out, lang, ops_doc);
         self.find_section(&mut out, lang, ops_doc);
         info_section(&mut out, lang);
+        models_section(&mut out, lang);
         recognize_section(&mut out, lang);
         errors_section(&mut out, lang);
 
@@ -695,6 +702,29 @@ fn info_section(out: &mut String, lang: Lang) {
         )
     )
     .unwrap();
+}
+
+/// models install の節。
+fn models_section(out: &mut String, lang: Lang) {
+    let t = |en, ja| lang.text(en, ja);
+    writeln!(out, "## models install\n").unwrap();
+    writeln!(out, "`miwake models install [--model-dir DIR]`\n").unwrap();
+    for text in [
+        t(
+            "Download the recognition model, line detector and default settings from the GitHub Release matching this version of miwake. The installer verifies all three files against `SHA256SUMS` before replacing any files. It skips files that already match.",
+            "この版の miwake に対応する GitHub Release から、認識モデル、行検出モデル、既定の設定をダウンロードする。3 ファイルとも `SHA256SUMS` と照合してから置き換える。一致するファイルは再取得しない。",
+        ),
+        t(
+            "The destination follows the same rules as `recognize`. Use `--model-dir DIR`, set `MIWAKE_MODEL_DIR` or accept the default `miwake/models` under the user data directory. The command prints the directory as `model_dir` with `--json`.",
+            "配置先は `recognize` と同じく、`--model-dir DIR`、`MIWAKE_MODEL_DIR`、ユーザーデータディレクトリ下の `miwake/models` の順で決まる。`--json` のときは配置先を `model_dir` に出力する。",
+        ),
+        t(
+            "To install from a mirror, set `MIWAKE_OCR_RELEASE_URL` to the HTTPS or local `file:///` URL of the directory containing the release assets and `SHA256SUMS`.",
+            "ミラーを使う場合は、配布ファイルと `SHA256SUMS` を置いたディレクトリの HTTPS またはローカルの `file:///` URL を `MIWAKE_OCR_RELEASE_URL` に指定する。",
+        ),
+    ] {
+        writeln!(out, "{text}\n").unwrap();
+    }
 }
 
 /// recognize の節。

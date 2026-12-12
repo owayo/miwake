@@ -100,6 +100,8 @@ mod dictionary;
 mod engine;
 mod gray;
 mod input;
+#[cfg(feature = "model-install")]
+mod install;
 mod kana;
 mod layout;
 mod model_path;
@@ -115,6 +117,8 @@ mod width;
 
 pub use dictionary::Dictionary;
 pub use engine::{DetectorChoice, Engine, EngineOptions};
+#[cfg(feature = "model-install")]
+pub use install::install_models;
 pub use model_path::{
     DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, default_model_dir,
 };

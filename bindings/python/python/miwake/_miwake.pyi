@@ -1860,6 +1860,7 @@ def merge(planes: Sequence[Image], layout: _Layout) -> Image:
         The new image.
     """
 
+def _install_models(model_dir: _StrPath | None) -> str: ...
 def _image_from_state(
     width: int,
     height: int,
