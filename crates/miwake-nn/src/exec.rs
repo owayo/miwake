@@ -220,12 +220,10 @@ impl<'a> Step<'a> {
                 Ok(out)
             }
             Op::Concat { axis } => {
-                let mut out = self.output();
                 let parts = (0..self.node.inputs.len())
                     .map(|slot| self.arg(regs, expanded, slot))
                     .collect::<Result<Vec<_>>>()?;
-                layout::concat(&parts, *axis, &mut out, out_shape);
-                Ok(out)
+                Ok(layout::concat(&parts, *axis, out_shape))
             }
             Op::Slice {
                 axis, start, step, ..

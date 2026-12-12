@@ -625,10 +625,12 @@ def test_ctrl_c_interrupts_reading_regions(
 ) -> None:
     """KeyboardInterrupt stops the reading of given regions on the main thread."""
     engine = mw.OcrEngine(MODEL)
-    # seconds of work in accurate mode, so the interrupt surely comes during it
-    image = block_page(100, 4000)
-    regions = [mw.LineRegion((0, 10 + row * 18, 4000, 8)) for row in range(100)]
+    # Keep the tiny model busy past the first signal poll in release builds.
+    rows = 400
+    image = block_page(rows, 4000)
+    regions = [mw.LineRegion((0, 10 + row * 18, 4000, 8)) for row in range(rows)]
     ctrl_c(lambda: engine.recognize_lines(image, regions, mode="accurate"))
+    assert engine.recognize_lines(image, regions[:1]).lines
 
 
 def test_ctrl_c_interrupts_recognition(
@@ -636,9 +638,9 @@ def test_ctrl_c_interrupts_recognition(
 ) -> None:
     """KeyboardInterrupt stops recognition on the main thread."""
     engine = mw.OcrEngine(MODEL)
-    # seconds of work in accurate mode, so the interrupt surely comes during it
-    image = block_page(100, 4000)
+    image = block_page(400, 4000)
     ctrl_c(lambda: engine.recognize(image, mode="accurate"))
+    assert engine.recognize(block_page(1, 100)).lines
 
 
 def test_ctrl_c_leaves_recognition_in_other_threads_alone(

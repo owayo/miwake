@@ -83,6 +83,22 @@ At these sizes, miwake's `auto` uses the maximum absolute channel difference. No
 
 </details>
 
+<details>
+<summary>CPU performance before and after optimization</summary>
+
+We tested thread reuse, early rejection of template candidates and smaller convolution buffers together. We alternated between release builds of the [baseline](https://github.com/owayo/miwake/commit/8a329dc001e99a6dc0fb95194480690aa3d430bf) and the optimized code, calling the Python API on identical inputs. The last column shows the reduction in median latency.
+
+| Operation | Inputs | Before | After | Reduction |
+|---|---:|---:|---:|---:|
+| Full-screen line detection and recognition | 23 screens | 1,355.1 ms | 1,235.4 ms | 8.8% |
+| Recognition of cropped lines | 605 lines | 35.47 ms | 32.80 ms | 7.5% |
+| Full-screen matching (normalized correlation) | 128 cases | 4.218 ms | 3.929 ms | 6.9% |
+| Small-template matching (maximum color difference) | 1,427 cases | 0.2504 ms | 0.0300 ms | 88.0% |
+
+Both builds returned the same OCR text, boxes, directions and confidence scores, and the same match coordinates, scores and no-match decisions on every input. We used the same hardware, thread counts and repetitions as above. We regenerated the small-template inputs using the same procedure, so some differ from those in the OpenCV comparison.
+
+</details>
+
 ## Installation
 
 | Package | Install |

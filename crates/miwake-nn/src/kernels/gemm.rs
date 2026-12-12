@@ -56,6 +56,10 @@ impl Matrix<'_> {
             Self::Float(v) => (&v[rows.start * stride + pc..], stride),
             Self::Half(v) => {
                 scratch.resize(rows.len() * kc, 0.0);
+                if stride == kc {
+                    widen::slice(&v[rows.start * stride..rows.end * stride], scratch, kernel);
+                    return (scratch, kc);
+                }
                 for (row, dst) in rows.zip(scratch.chunks_exact_mut(kc)) {
                     let start = row * stride + pc;
                     widen::slice(&v[start..start + kc], dst, kernel);
@@ -164,13 +168,14 @@ impl Im2col<'_> {
 
     /// 列 `[j0, j0 + cols)` を `dst` (k 行 × `NR` 列) に並べる。
     fn pack(&self, k: usize, j0: usize, cols: usize, dst: &mut [f32]) {
-        // 水平ストライド 1 の帯が画像の 1 行に収まるときは、窓の各行から連続した NR 要素を読める。
+        // 帯が画像の 1 行に収まるときは、窓の各行の境界をまとめて確かめられる。
         let ox = j0 % self.ow;
+        let sx = self.stride[1];
         if cols == NR
-            && self.stride[1] == 1
+            && matches!(sx, 1 | 2)
             && self.ow - ox >= NR
-            && let Some(x) = ox.checked_sub(self.pad[1])
-            && self.w.saturating_sub(x) >= self.kw + (NR - 1)
+            && let Some(x) = (ox * sx).checked_sub(self.pad[1])
+            && self.w.saturating_sub(x) >= self.kw + (NR - 1) * sx
             && self.h != 0
         {
             let top = j0 / self.ow * self.stride[0];
@@ -188,7 +193,13 @@ impl Im2col<'_> {
                     }
                     let start = y * self.w + x;
                     for (kx, row) in taps.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-                        row.copy_from_slice(&plane[start + kx..start + kx + NR]);
+                        let src = &plane[start + kx..];
+                        if sx == 1 {
+                            row.copy_from_slice(&src[..NR]);
+                        } else {
+                            let src = &src[..2 * NR - 1];
+                            *row = std::array::from_fn(|i| src[2 * i]);
+                        }
                     }
                 }
             }
@@ -226,8 +237,13 @@ impl Rhs<'_> {
         match self {
             Rhs::Dense(b) => {
                 for (kk, row) in dst.as_chunks_mut::<NR>().0.iter_mut().take(k).enumerate() {
-                    row[..cols].copy_from_slice(&b[kk * n + j0..kk * n + j0 + cols]);
-                    row[cols..].fill(0.0);
+                    let src = &b[kk * n + j0..];
+                    if cols == NR {
+                        row.copy_from_slice(&src[..NR]);
+                    } else {
+                        row[..cols].copy_from_slice(&src[..cols]);
+                        row[cols..].fill(0.0);
+                    }
                 }
             }
             Rhs::Packed(_) => unreachable!("already packed"),
@@ -344,7 +360,16 @@ fn fast(
         Rhs::Dense(_) if g.m <= PACK_ROWS => g.n / NR,
         _ => 0,
     };
-    let mut packed = vec![0.0f32; (strips - packed_from) * g.k * NR];
+    let (mc, mut nc) = partition(g.m, strips, parallelism);
+    // 行を分割しないときは、各帯を使うタスクは 1 つだけ。入力全体を展開せず、
+    // タスクごとに約 128 KiB (最低 1 帯) まで並べ直してすぐに積を計算する。
+    let local = g.m <= mc && packed_from == 0;
+    if local {
+        const LOCAL_FLOATS: usize = 128 * 1024 / size_of::<f32>();
+        nc = nc.min((LOCAL_FLOATS / NR / g.k).max(1));
+    }
+    let shared_strips = if local { 0 } else { strips - packed_from };
+    let mut packed = vec![0.0f32; shared_strips * g.k * NR];
     let pack = |s: usize, dst: &mut [f32]| {
         let j0 = (packed_from + s) * NR;
         g.b.pack(g.k, g.n, j0, NR.min(g.n - j0), dst);
@@ -354,16 +379,6 @@ fn fast(
         execution.check()?;
     }
     parallel::for_each_chunk_mut(parallelism, &mut packed, g.k * NR, pack);
-    // 帯 s の k 行目からの区間と、行の間隔
-    let strip = |s: usize, pc: usize| -> (&[f32], usize) {
-        match g.b {
-            Rhs::Packed(b) => (&b[(s * g.k + pc) * NR..], NR),
-            Rhs::Dense(b) if s < packed_from => (&b[pc * g.n + s * NR..], g.n),
-            _ => (&packed[((s - packed_from) * g.k + pc) * NR..], NR),
-        }
-    };
-
-    let (mc, nc) = partition(g.m, strips, parallelism);
     let col_tasks = strips.div_ceil(nc);
     let tasks = g.m.div_ceil(mc) * col_tasks;
     let out = SharedOut::new(c);
@@ -371,6 +386,16 @@ fn fast(
         execution.check()?;
         let (i0, s0) = (t / col_tasks * mc, t % col_tasks * nc);
         let (i1, s1) = ((i0 + mc).min(g.m), (s0 + nc).min(strips));
+        let mut buf;
+        let (bands, first) = if local {
+            buf = vec![0.0; (s1 - s0) * g.k * NR];
+            for (s, dst) in (s0..s1).zip(buf.chunks_exact_mut(g.k * NR)) {
+                pack(s, dst);
+            }
+            (buf.as_slice(), s0)
+        } else {
+            (packed.as_slice(), packed_from)
+        };
         let mut scratch = Vec::new();
         let mut pc = 0;
         while pc < g.k {
@@ -391,7 +416,11 @@ fn fast(
                 },
             );
             for s in s0..s1 {
-                let (b, ldb) = strip(s, pc);
+                let (b, ldb) = match g.b {
+                    Rhs::Packed(b) => (&b[(s * g.k + pc) * NR..], NR),
+                    Rhs::Dense(b) if s < packed_from => (&b[pc * g.n + s * NR..], g.n),
+                    _ => (&bands[((s - first) * g.k + pc) * NR..], NR),
+                };
                 let (j, cols) = (s * NR, NR.min(g.n - s * NR));
                 let mut i = i0;
                 while i < i1 {
@@ -469,7 +498,11 @@ fn tile<const R: usize>(
         } else {
             // SAFETY: 行 i + r の [j, j + cols) はこのタスクの区画の中にあり、ほかのタスクは触らない。
             let c = unsafe { out.slice((i + r) * g.n + j, cols) };
-            row[..cols].copy_from_slice(c);
+            if cols == NR {
+                row.copy_from_slice(c);
+            } else {
+                row[..cols].copy_from_slice(c);
+            }
         }
     }
     match isa {
@@ -480,8 +513,14 @@ fn tile<const R: usize>(
     for (r, row) in acc.iter().enumerate() {
         // SAFETY: 同上。
         let c = unsafe { out.slice((i + r) * g.n + j, cols) };
-        for (o, &v) in c.iter_mut().zip(row) {
-            *o = if span.last { g.finish(v) } else { v };
+        if span.last && g.relu {
+            for (o, &v) in c.iter_mut().zip(row) {
+                *o = relu(v);
+            }
+        } else if cols == NR {
+            c.copy_from_slice(row);
+        } else {
+            c.copy_from_slice(&row[..cols]);
         }
     }
 }
@@ -666,6 +705,7 @@ mod tests {
             (13, 25, 120),
             (16, 40, 300),
             (17, 40, 300),
+            (20, 151, 513),
             (33, 257, 7),
             (70, 300, 64),
             (37, 13, 600),

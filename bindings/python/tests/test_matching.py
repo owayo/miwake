@@ -526,6 +526,9 @@ def test_ctrl_c_interrupts_a_long_search() -> None:
     finally:
         timer.cancel()
     assert time.monotonic() - start < 30
+    # A cancelled job must leave the pool usable and its token behind.
+    hit = template.find(template)
+    assert hit is not None and (hit.x, hit.y, hit.score) == (0, 0, 1.0)
 
 
 @pytest.fixture(scope="module")

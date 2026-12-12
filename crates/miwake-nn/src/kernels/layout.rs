@@ -51,24 +51,18 @@ pub(crate) fn transpose(
     });
 }
 
-/// `axis` で連結する。
-pub(crate) fn concat(
-    parts: &[(&[f32], &[usize])],
-    axis: usize,
-    out: &mut [f32],
-    out_shape: &[usize],
-) {
+/// `axis` で連結する。出力の先頭から順に書き込み、大きな画像のゼロ初期化を省く。
+pub(crate) fn concat(parts: &[(&[f32], &[usize])], axis: usize, out_shape: &[usize]) -> Vec<f32> {
     let outer: usize = out_shape[..axis].iter().product();
     let inner: usize = out_shape[axis + 1..].iter().product();
-    let row = out_shape[axis] * inner;
-    let mut at = 0;
-    for &(data, shape) in parts {
-        let len = shape[axis] * inner;
-        for o in 0..outer {
-            out[o * row + at..o * row + at + len].copy_from_slice(&data[o * len..(o + 1) * len]);
+    let mut out = Vec::with_capacity(outer * out_shape[axis] * inner);
+    for o in 0..outer {
+        for &(data, shape) in parts {
+            let len = shape[axis] * inner;
+            out.extend_from_slice(&data[o * len..(o + 1) * len]);
         }
-        at += len;
     }
+    out
 }
 
 /// `axis` の `start, start + step, ...` を切り出す (個数は出力の形)。
@@ -120,8 +114,7 @@ mod tests {
         // [2, 1, 2] と [2, 2, 2] を軸 1 で → [2, 3, 2]
         let a = [0.0f32, 1.0, 2.0, 3.0];
         let b = [10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0];
-        let mut c = vec![0.0; 12];
-        concat(&[(&a, &[2, 1, 2]), (&b, &[2, 2, 2])], 1, &mut c, &[2, 3, 2]);
+        let c = concat(&[(&a, &[2, 1, 2]), (&b, &[2, 2, 2])], 1, &[2, 3, 2]);
         assert_eq!(c, [0., 1., 10., 11., 12., 13., 2., 3., 14., 15., 16., 17.]);
         // [2, 3, 4] の軸 2 を 1, 3 で → [2, 3, 2]
         let mut s = vec![0.0; 12];

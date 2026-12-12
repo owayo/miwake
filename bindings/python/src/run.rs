@@ -6,6 +6,7 @@
 //! シグナルを受けるのはメインスレッドだけなので、ほかのスレッドからの呼び出しはそのまま計算する。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 use miwake::Cancel;
@@ -44,37 +45,37 @@ where
         // シグナルを受けるのはメインスレッドだけなので、この合図は立たない
         return compute(py, move || f(cancel));
     }
-    std::thread::scope(|s| {
-        let waiter = std::thread::current();
-        let worker = s.spawn({
-            let cancel = cancel.clone();
-            move || {
-                let outcome = catch_unwind(AssertUnwindSafe(move || f(cancel)));
-                waiter.unpark();
-                outcome
-            }
+    // 呼び出し側は Python のメインスレッドに残し、計算だけを既存のプールに渡す。
+    // 通知と結果を一緒に送るので、ワーカーの終了を別に確認する必要はない。
+    miwake_core::parallel::pool().in_place_scope(|scope| {
+        let (send, mut recv) = sync_channel(1);
+        let token = cancel.clone();
+        scope.spawn(move |_| {
+            let outcome = catch_unwind(AssertUnwindSafe(move || f(token)));
+            let _ = send.send(outcome);
         });
         loop {
-            let finished = py.detach(|| {
-                if !worker.is_finished() {
-                    std::thread::park_timeout(POLL);
+            let receiver = &mut recv;
+            match py.detach(move || receiver.recv_timeout(POLL)) {
+                Ok(outcome) => {
+                    // 最後の待ちの間に来たシグナルも、結果より先に扱う。
+                    py.check_signals()?;
+                    return finish(py, outcome);
                 }
-                worker.is_finished()
-            });
-            if finished {
-                break;
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "miwake worker exited without a result",
+                    ));
+                }
             }
             if let Err(interrupt) = py.check_signals() {
                 cancel.cancel();
-                // 計算は次の区切り (探索のストリップ、OCR の行など) で止まる。結果は捨てる
-                let _ = py.detach(|| worker.join());
+                // 借りた画像を解放する前に、GIL を離して計算の停止を待つ。
+                let _ = py.detach(move || recv.recv());
                 return Err(interrupt);
             }
         }
-        let outcome = py.detach(|| worker.join()).unwrap_or_else(Err);
-        // 最後の待ちの間に来たシグナルも、結果より先に扱う (ハンドラの例外をそのまま返す)
-        py.check_signals()?;
-        finish(py, outcome)
     })
 }
 

@@ -78,14 +78,14 @@ def ctrl_c() -> Callable[[Callable[[], object]], None]:
     """Ctrl-C during a long call on the main thread.
 
     Returns:
-        A function that makes a call, simulates Ctrl-C 0.3 seconds later, and checks
+        A function that makes a call, simulates Ctrl-C 25 ms later, and checks
         that the call raises KeyboardInterrupt within 30 seconds. Give it a call that
         takes much longer, so the interrupt surely comes during the call.
 
     """
 
     def press(call: Callable[[], object]) -> None:
-        timer = threading.Timer(0.3, _thread.interrupt_main)
+        timer = threading.Timer(0.025, _thread.interrupt_main)
         start = time.monotonic()
         timer.start()
         try:

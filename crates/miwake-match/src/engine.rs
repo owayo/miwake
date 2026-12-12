@@ -1,7 +1,7 @@
 //! 探索の本体。出力の位置をタイルに分け、並列に処理する。
 //!
 //! どの経路も、スコアは [`crate::score`] の関数で出し、採否は同じ規則で決める。
-//! 枝刈りで捨てるのは、上界のキーが暫定の最良 (またはしきい値) を下回る位置だけ。
+//! 上界のキーが暫定の最良 (またはしきい値) を下回る位置と、同点でも順位が後ろの位置を省く。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
 use miwake_core::simd::SimdLevel;
@@ -743,6 +743,55 @@ fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]
     }
 }
 
+/// 5 画素以上のマスクなしの 8 ビット画像で、最大の要素差が最も小さい位置を探す。
+/// 各行を左から右に走査するため、タイル内では同点の候補を省ける。
+fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -> Result<TileOut> {
+    let Tile { xs, ys, tw, th, .. } = t;
+    let prep = job.prep;
+    let mut counts = Counts {
+        positions: (tw * th) as u64,
+        simd: Some(SimdLevel::Scalar),
+        ..Counts::default()
+    };
+    let mut best_limit = u64::MAX;
+    let mut shared = f64::NEG_INFINITY;
+    'rows: for y in ys..ys + th {
+        job.check()?;
+        // 他のタイルとは同点でも勝てるため、共有の下限は等号を含める。
+        let key = bar.load();
+        if key > shared {
+            let Some(limit) = difference_limit(Metric::Pixel, &prep.ts, key) else {
+                break;
+            };
+            best_limit = best_limit.min(limit);
+            shared = key;
+        }
+        // 両端の要素を先に調べ、残った窓だけを厳密に評価する。
+        let row = job.img.row(y as u32);
+        let last = job.img.row((y + prep.h - 1) as u32);
+        let end = prep.row_len() - 1;
+        let tail = prep.t8[prep.t8.len() - 1];
+        for x in xs..xs + tw {
+            let start = x * prep.cpp;
+            if u64::from(row[start].abs_diff(prep.t8[0])) > best_limit
+                || u64::from(last[start + end].abs_diff(tail)) > best_limit
+            {
+                continue;
+            }
+            if let Some(diff) = max_diff_win::<u8>(job, start, y, best_limit) {
+                counts.evaluated += 1;
+                sink.put(x, y, pixel_score(diff, 255));
+                if diff == 0 {
+                    break 'rows;
+                }
+                best_limit = diff - 1;
+            }
+        }
+    }
+    counts.pruned = counts.positions - counts.evaluated;
+    Ok(sink.finish(t, counts))
+}
+
 fn tile_int<S: Elem>(
     job: &Job,
     bar: &AtomicKey,
@@ -783,12 +832,15 @@ fn tile_int<S: Elem>(
     let mut kth = f64::NEG_INFINITY;
     let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
-    let dense_pixels = job.route == Route::Direct
+    let plain_pixels = job.route == Route::Direct
         && job.metric == Metric::Pixel
         && prep.sample == SampleType::U8
         && prep.bmask.is_none()
-        && matches!(prep.cpp, 1 | 3)
-        && (job.mode == Mode::Map || prep.w * prep.h <= 4);
+        && matches!(prep.cpp, 1 | 3);
+    if plain_pixels && job.mode == Mode::Best && prep.w * prep.h > 4 {
+        return best_pixels_u8(job, bar, t, sink);
+    }
+    let dense_pixels = plain_pixels && (job.mode == Mode::Map || prep.w * prep.h <= 4);
     for yy in 0..th {
         let y = ys + yy;
         job.check()?;
@@ -801,10 +853,21 @@ fn tile_int<S: Elem>(
             } else {
                 pixel_row_u8::<3>(job, xs, y, errors);
             }
-            for (xx, &diff) in errors.iter().enumerate() {
-                sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
-            }
             counts.evaluated += tw as u64;
+            if job.mode == Mode::Best {
+                // 最小の差を持つ左端の位置だけでよい。完全一致なら残りの行も省ける。
+                let diff = *errors.iter().min().unwrap();
+                let xx = errors.iter().position(|&v| v == diff).unwrap();
+                sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+                if diff == 0 {
+                    counts.pruned = counts.positions - counts.evaluated;
+                    break;
+                }
+            } else {
+                for (xx, &diff) in errors.iter().enumerate() {
+                    sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+                }
+            }
             continue;
         }
         if need_sums {

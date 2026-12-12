@@ -773,6 +773,54 @@ fn multiple_tiles() {
     }
 }
 
+#[test]
+fn pixel_best_keeps_the_first_tie_across_tiles_and_includes_the_threshold() {
+    for layout in [Layout::Gray, Layout::Rgb] {
+        for side in [2, 5] {
+            let template = Image::from_fn_u8(side, side, layout, |_, _, _| 90).unwrap();
+            for delta in [0u8, 12] {
+                let img = Image::from_fn_u8(530, 24, layout, |x, y, _| {
+                    // 左のタイルには 1 行遅れて同点の候補がある。
+                    if (x >= 270 && y >= 2) || (x < 16 && y >= 3) {
+                        90 + delta
+                    } else {
+                        200
+                    }
+                })
+                .unwrap();
+                let score = 1.0 - f64::from(delta) / 255.0;
+                for threshold in [
+                    Threshold::Off,
+                    Threshold::Value(score),
+                    Threshold::Value(1.0),
+                ] {
+                    let opts = MatchOptions {
+                        metric: Metric::Pixel,
+                        path: Path::Direct,
+                        threshold,
+                        ..MatchOptions::default()
+                    };
+                    let (hit, report) = find_with_report(&img, &template, &opts).unwrap();
+                    let reference = find(
+                        &img,
+                        &template,
+                        &MatchOptions {
+                            path: Path::Reference,
+                            ..opts
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(hit, reference);
+                    assert_eq!(report.evaluated + report.pruned, report.positions);
+                    if let Some(hit) = hit {
+                        assert_eq!((hit.x, hit.y, hit.score), (270, 2, score));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 同じスコアの一致が多数あるとき、どの経路も最初の位置 (y → x) を返し、同じ件数を返す
 /// (枝刈りの 2 段目・3 段目の同点の扱い)。
 #[test]
