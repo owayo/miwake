@@ -6,8 +6,9 @@
 # profile と components を明示する。未指定だと rustup の既定の profile 次第で入るものが変わる。
 # x86_64-pc-windows-gnu は、Windows の Ruby (RubyInstaller、mingw-ucrt) 向けの拡張を作るために要る
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"], targets = ["x86_64-pc-windows-gnu"] }
+# tools/model-convert の requires-python は ==3.14.*。CI も同じ Python で変換器を試験する。
 python = "3.14.10"
-uv = "0.13.12"
+uv = "0.13.13"
 # Python 拡張のビルドと開発用のインストール (maturin develop) に使う
 maturin = "1.16.0"
 ruby = "4.0.10"
