@@ -82,9 +82,31 @@ pub fn stats(img: &Image) -> Result<Vec<ChannelStats>> {
     })
 }
 
-/// 整数の画像のヒストグラム。値ごとの度数を `bins` 個のビンにまとめ直す。
+/// 整数の画像のヒストグラム。値の種類とビンの数が同じなら、度数をそのまま返す。
 fn int_histogram<T: IntSample>(img: &Image, bins: usize) -> Vec<Vec<u64>> {
-    rebin(value_counts::<T>(img), T::MAX as u64, bins)
+    let levels = T::MAX as usize + 1;
+    if bins == levels {
+        return value_counts::<T>(img);
+    }
+
+    // 最大値だけは割った結果が bins になるので、最後のビンに含める。
+    let bin = |v: usize| ((v as u64 * bins as u64 / T::MAX as u64) as usize).min(bins - 1);
+    if T::MAX == u16::MAX as u32 && bins < levels {
+        // 少数のビンにまとめるときも、行の束ごとに 65536 階調分を確保すると負担が大きい。
+        return count_bins::<T>(img, bins, |v| Some(bin(v.get() as usize)));
+    }
+
+    // u8 の度数表は小さい。階調数よりビンが多い場合も、画素ごとの割り算を避ける。
+    value_counts::<T>(img)
+        .into_iter()
+        .map(|counts| {
+            let mut out = vec![0u64; bins];
+            for (v, count) in counts.into_iter().enumerate() {
+                out[bin(v)] += count;
+            }
+            out
+        })
+        .collect()
 }
 
 /// 整数の画像の統計。値ごとの度数から計算し、最大値で割って正規化する。
@@ -107,30 +129,31 @@ fn count_bins<T: Sample>(
     bin: impl Fn(T) -> Option<usize> + Sync + Send,
 ) -> Vec<Vec<u64>> {
     let n = img.channels();
-    let flat = fold_rows(
+    fold_rows(
         img,
-        || vec![0u64; n * size],
+        || (0..n).map(|_| vec![0u64; size]).collect::<Vec<_>>(),
         |acc, rows| {
             for y in rows {
                 let row: &[T] = pixel::cast(img.row(y));
                 for p in row.chunks_exact(n) {
-                    for (c, &v) in p.iter().enumerate() {
+                    for (counts, &v) in acc.iter_mut().zip(p) {
                         if let Some(b) = bin(v) {
-                            acc[c * size + b] += 1;
+                            counts[b] += 1;
                         }
                     }
                 }
             }
         },
         add_counts,
-    );
-    flat.chunks_exact(size).map(<[u64]>::to_vec).collect()
+    )
 }
 
-/// 度数の列を足し合わせる。
-fn add_counts(mut a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
-    for (x, y) in a.iter_mut().zip(b) {
-        *x += y;
+/// チャネルごとに度数の列を足し合わせる。
+fn add_counts(mut a: Vec<Vec<u64>>, b: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    for (left, right) in a.iter_mut().zip(b) {
+        for (x, y) in left.iter_mut().zip(right) {
+            *x += y;
+        }
     }
     a
 }
@@ -159,7 +182,8 @@ fn fold_rows<A: Send>(
                 step(&mut acc, band_rows(b, rows, h));
                 acc
             })
-            .reduce(&init, &merge)
+            .reduce_with(merge)
+            .unwrap_or_else(init)
     })
 }
 
@@ -182,21 +206,6 @@ fn map_bands<A: Send>(img: &Image, f: impl Fn(Range<u32>) -> A + Sync + Send) ->
 /// `b` 番目の束の行の範囲。
 fn band_rows(b: u32, rows: u32, height: u32) -> Range<u32> {
     b.saturating_mul(rows)..b.saturating_add(1).saturating_mul(rows).min(height)
-}
-
-/// 値ごとの度数を、`bins` 個のビンにまとめ直す。
-fn rebin(counts: Vec<Vec<u64>>, max: u64, bins: usize) -> Vec<Vec<u64>> {
-    counts
-        .into_iter()
-        .map(|c| {
-            let mut out = vec![0u64; bins];
-            for (v, &k) in c.iter().enumerate() {
-                let b = ((v as u64 * bins as u64) / max).min(bins as u64 - 1) as usize;
-                out[b] += k;
-            }
-            out
-        })
-        .collect()
 }
 
 /// `f32` の画像のヒストグラム。範囲外の値 (±∞ を含む) は端のビンに寄せ、NaN は数えない。
@@ -411,6 +420,36 @@ mod tests {
             [-0.5, 0.0, 0.49, 0.5, 1.0, 2.0, f32::NAN][x as usize]
         });
         assert_eq!(histogram(&f, 2).unwrap().counts, vec![vec![3, 3]]);
+    }
+
+    #[test]
+    fn u16_histogram_matches_bin_boundaries_on_a_strided_view() {
+        // 全階調のほか、同じ値が重なるチャネルでも、端の値や割り切れない境界を確かめる。
+        let img = testutil::from_fn::<u16>(256, 256, Layout::GrayA, |x, y, c| {
+            if c == 0 {
+                (y * 256 + x) as u16
+            } else {
+                [0, 1, 255, 256, 257, 32767, 32768, 65534, 65535][(x % 9) as usize]
+            }
+        });
+        let view = testutil::strided(&img);
+        for bins in [1, 17, 256, 257, 65535, 65536, 65537, MAX_BINS] {
+            let h = histogram(&view, bins).unwrap();
+            assert_eq!(h.bins, bins);
+            for c in 0..2 {
+                let mut expected = vec![0u64; bins];
+                for y in 0..img.height() {
+                    for &v in img.row_u16(y).iter().skip(c).step_by(2) {
+                        let scaled = f64::from(v) * bins as f64 / f64::from(u16::MAX);
+                        expected[(scaled.floor() as usize).min(bins - 1)] += 1;
+                    }
+                }
+                assert_eq!(h.counts[c].len(), bins);
+                for (b, count) in expected.into_iter().enumerate() {
+                    assert_eq!(h.counts[c][b], count, "bins={bins}, channel={c}, bin={b}");
+                }
+            }
+        }
     }
 
     /// `f32` の値のビンの番号の基準。`floor(v × bins)` を 0〜`bins - 1` に収める。NaN は数えない。
