@@ -4,9 +4,9 @@ Python のパッケージ `miwake` (`import miwake as mw`) は、Rust のライ�
 [PyO3](https://pyo3.rs) で包んだもの。操作の名前、引数、既定値は Rust と Pipeline の JSON と同じで、
 [操作のリファレンス](reference/operations.ja.md) にある。[English](python.md)
 
-- CPython 3.11 以降。`abi3` のビルド 1 つで、それ以降のどの版でも動く。
-- 実行時の依存は無い。NumPy と Pillow は、そのオブジェクトを渡したときだけ使う。
-- 型スタブ (`.pyi`) と docstring を同梱する。`py.typed` で型付きのパッケージと示す。
+CPython 3.11 以降は、同じ `abi3` ビルドを使える。実行時に必須の依存はなく、NumPy と Pillow は各ライブラリのオブジェクトを渡したときだけ使う。
+
+パッケージには型スタブ (`.pyi`) と docstring を同梱し、型情報があることを `py.typed` で示す。
 
 ```sh
 python -m pip install miwake
@@ -78,15 +78,17 @@ out.save("out.png")
 | `relabel(layout)`、`with_color_space(...)`、`with_premultiplied(...)`、`with_icc_profile(...)` | 同じ画素に別の印を付けた画像 |
 | `save(path)`、`encode(format)` | ファイルか、その中身のバイト列に書く (PNG、JPEG、WebP、BMP) |
 
-リファレンスの操作は、どれも同じ名前のメソッドになっている。必須の引数は位置でもキーワードでも
-渡せて、ほかはキーワード専用。
+リファレンスで説明する各操作は、同名のメソッドとして呼び出せる。必須の引数は位置でもキーワードでも渡せる。ほかの引数はキーワード専用で、省略するとリファレンスの既定値を使う。`None` を渡した場合は null の説明に従う。null を受け付けない引数に `None` を渡すと `TypeError` になる。
 
-- 省略したキーワードは、リファレンスの既定値になる。
-- `None` は、リファレンスで null に書いた意味になる。null を受けない引数の `None` は `TypeError`。
-- `find` と `find_all` の `threshold` は 3 通り。省略は指標の既定値 (zncc なら 0.8)、`None` は
-  しきい値なし (最良の位置が必ず一致になる)、数はその値。
-- 矩形 (`roi`、`rect`) は `mw.Rect` か `(x, y, width, height)` のタプル。`deadline` は秒数か
-  `datetime.timedelta`。
+`find` と `find_all` の `threshold` には 3 通りの指定方法がある。
+
+| `threshold` | しきい値 |
+|---|---|
+| 省略 | 指標の既定値 (zncc なら 0.8) |
+| `None` | しきい値なし。最良の位置が必ず一致になる |
+| 数値 | 指定した値 |
+
+矩形 (`roi`、`rect`) には `mw.Rect` か `(x, y, width, height)` のタプルを、`deadline` には秒数か `datetime.timedelta` を渡す。
 
 操作は実行の間 GIL を離すので、複数のスレッドで同時に画像を処理できる。メインスレッドの
 テンプレートマッチングは Ctrl-C (`KeyboardInterrupt`) で中断できる。
@@ -149,7 +151,7 @@ wheel に OCR モデルは含まれていません。次のコマンドを同じ
 python -m miwake models install
 ```
 
-配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](../README.ja.md#ocr-モデルのダウンロードと配置)
+配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](../README.md#ocr-モデルのダウンロードと配置)
 
 モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から、インストーラが置いた既定の組 (認識モデル・行の検出モデル・検出の倍率) を読む。組の設定 (`miwake-ocr-default.txt`) が無いディレクトリでは、認識モデルだけを読み、行は射影と連結成分で検出する。
 

@@ -5,6 +5,12 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  MISE_LOCKED: "1"
+  MISE_DISABLE_TOOLS: ruby,maturin
 
 jobs:
   test:
@@ -15,10 +21,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-mise
         with:
-          tools: rust python uv
-      - run: cargo fmt --all --check
-      - run: cargo xtask codegen --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: uv run --locked --project tools/model-convert pytest tools/model-convert/tests
-      - run: python -m unittest discover -s .github/scripts/tests
+          tools: make rust python uv
+      - run: make setup
+      - run: make ci

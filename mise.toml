@@ -2,7 +2,11 @@
 # Python と Ruby のライブラリ (numpy、opencv-python、rake-compiler など) は
 # pyproject.toml と Gemfile の側で固定する。
 
+# mise.lock の書式 3 を読める版を使う。
+min_version = "2026.9.16"
+
 [tools]
+make = "4.4.1"
 # profile と components を明示する。未指定だと rustup の既定の profile 次第で入るものが変わる。
 # x86_64-pc-windows-gnu は、Windows の Ruby (RubyInstaller、mingw-ucrt) 向けの拡張を作るために要る
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"], targets = ["x86_64-pc-windows-gnu"] }
