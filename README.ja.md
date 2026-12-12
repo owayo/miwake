@@ -133,11 +133,17 @@ fn main() -> miwake::Result<()> {
 `mise.toml` に Rust・Python・uv のバージョンを固定しています。Rust、Python、CLI で共有する画像操作は `xtask/src/ops/` で定義し、メソッド、CLI オプション、リファレンスをまとめて生成します。[共通の適合試験](conformance/README.md)
 
 ```sh
-cargo fmt --check
+cargo fmt --all --check
 cargo xtask codegen --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+uv run --locked --project tools/model-convert pytest tools/model-convert/tests
+python -m unittest discover -s .github/scripts/tests
 ```
+
+モデル変換器の試験には `mise.toml` で指定した Python 3.14 系を使います。
+整数画像のヒストグラムは `cargo run --locked --profile test -p miwake-ops --example bench_histogram` で計測できます。
+入力は毎回同じ RGB 画像で、スレッド数は 1 です。画像の生成と初回の呼び出しを除き、一定回数の平均時間を 1 回あたりのマイクロ秒で CSV に出力します。入力ごとに 7 回分の中央値を比較します。
 
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 

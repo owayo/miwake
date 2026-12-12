@@ -226,10 +226,19 @@ Python package is built and tested as described in the [Python guide](docs/pytho
 ```sh
 cargo xtask codegen          # regenerate after changing a declaration
 cargo xtask codegen --check  # fail if the generated files are out of date
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all --check
+uv run --locked --project tools/model-convert pytest tools/model-convert/tests
+python -m unittest discover -s .github/scripts/tests
 ```
+
+Use the Python 3.14 interpreter pinned in `mise.toml` for the model converter.
+To measure integer histograms, run
+`cargo run --locked --profile test -p miwake-ops --example bench_histogram`.
+It uses one worker and fixed RGB inputs. Each CSV row gives the average time in
+microseconds per call for one batch. Compare the median of the seven batches for
+each input. Image creation and the first call are excluded.
 
 On x86_64, [`.cargo/config.toml`](.cargo/config.toml) aligns the start of loops to 64-byte
 boundaries (`-C llvm-args=-align-loops=64`). Without it, the speed of the tight per-pixel loops
