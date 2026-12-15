@@ -177,9 +177,11 @@ fn arranged_from(m: usize, n: usize, kind: RhsKind) -> usize {
 const LOCAL_ROWS: usize = 128;
 
 /// `m × k × n` の積が、帯を共有するために要る領域の要素数 ([`gemm`] の `shared`)。共有しない積は 0。
+/// 領域に並べるのは、並べ直す帯 ([`arranged_from`] から右) だけで、右辺をそのまま読む帯の分は
+/// 入らない (帯の順の `f32` の右辺と、行が [`PACK_ROWS`] 以下で端数の帯が無い行優先の右辺は 0)。
 ///
 /// 共有しない積は、タスクが自分の帯をスレッドごとの領域に並べる。その領域は実行の割り当ての外に
-/// あるので、1 帯 (`k × NR` 要素) が [`LOCAL_KEEP`] を超える積は、行の数や右辺の種類によらず、
+/// あるので、1 帯 (`k × NR` 要素) が [`LOCAL_KEEP`] を超える積は、行の数によらず、並べ直す帯を
 /// 共有の領域 (割り当ての一部) に並べる。
 pub(crate) fn shared_len(m: usize, k: usize, n: usize, kind: RhsKind) -> usize {
     if m == 0 || k == 0 || n == 0 {
@@ -373,7 +375,7 @@ pub(crate) fn relu(v: f32) -> f32 {
 /// 経路を選んで計算する。`parallelism` が `Serial` なら呼び出したスレッドだけで計算する (利用者が
 /// 直列を選んだときと、外側で並列にしているとき)。
 ///
-/// `shared` は、帯を共有する積が全部の帯を並べる領域 ([`shared_len`] 要素以上。中身は決まって
+/// `shared` は、帯を共有する積が、並べ直す帯を並べる領域 ([`shared_len`] 要素以上。中身は決まって
 /// いなくてよい)。足りなければ、その場で確保する。
 pub(crate) fn gemm(
     g: &Gemm<'_>,
@@ -451,7 +453,7 @@ const PACK_ROWS: usize = 16;
 /// タスクが自分の帯を並べる領域の要素数の目安 (約 128 KiB。1 帯がこれより大きければ 1 帯ずつ)。
 const LOCAL_FLOATS: usize = 128 * 1024 / size_of::<f32>();
 /// スレッドが持つ帯の領域の要素数の上限 (1 MiB)。1 帯がこれより大きい積 (k が 16384 を超える) は、
-/// 帯を共有の領域に並べる ([`shared_len`])。
+/// 並べ直す帯を共有の領域に並べる ([`shared_len`])。
 const LOCAL_KEEP: usize = 1024 * 1024 / size_of::<f32>();
 /// 積和の回数がこれより少なければ、並列にしない (分ける手間の方が大きい)。
 pub(crate) const SMALL: usize = 1 << 15;
@@ -530,7 +532,9 @@ fn fast(
             let from = s0.max(packed_from);
             let need = s1.saturating_sub(from) * g.k * NR;
             if local.len() < need {
-                // 前の中身は要らない (下で全部書き直す) ので、写さずに、要る大きさちょうどで取り直す
+                // 前の中身は要らない (下で全部書き直す)。古い領域を先に手放してから、要る大きさ
+                // ちょうどで取り直す (取り直すあいだも、新旧の領域を同時に持たない)
+                drop(std::mem::take(local));
                 *local = vec![0.0; need];
             }
             let buf = &mut local[..need];
@@ -1216,7 +1220,7 @@ mod tests {
         }
         assert_eq!(shared_len(4096, 300, 100, RhsKind::HalfStrips), 0);
         assert_eq!(shared_len(4096, 300, 100, RhsKind::Packed), 0);
-        // 1 帯がスレッドの領域の上限 (1 MiB) を超える積は、行の数や右辺の種類によらず共有する
+        // 1 帯がスレッドの領域の上限 (1 MiB) を超える積は、行の数によらず、並べ直す帯を共有する
         let long = LOCAL_KEEP / NR + 1;
         assert_eq!(shared_len(1, long - 1, 100, RhsKind::Im2col), 0);
         assert_eq!(shared_len(1, long, 100, RhsKind::Im2col), long * 112);
