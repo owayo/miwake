@@ -70,10 +70,12 @@ mod kernels;
 mod meta;
 mod model;
 mod op;
+mod plan;
 mod schema;
 mod tensor;
 #[cfg(test)]
 mod testutil;
+mod workspace;
 
 pub use exec::NodeTiming;
 pub use format::{FORMAT_MAJOR, FORMAT_MINOR};
@@ -85,3 +87,4 @@ pub use meta::{
 };
 pub use model::{Model, Path, RunOptions};
 pub use tensor::Tensor;
+pub use workspace::Workspace;

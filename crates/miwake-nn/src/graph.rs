@@ -40,13 +40,34 @@ pub(crate) struct Node {
 pub(crate) enum Weights {
     Float(Vec<f32>),
     Half(Vec<half::f16>),
+    /// 行列の積の右辺にだけ使う `f16` の行列 `[k, n]`。行列の積が読む帯の順に並べ替えて持つ
+    /// ([`gemm::strips_of`])。値は同じで、メモリは端の帯の埋め草の分だけ増える。
+    HalfStrips(Strips),
+}
+
+/// 帯の順に並べ替えた `f16` の行列。
+pub(crate) struct Strips {
+    /// 帯の順の値 (長さは [`gemm::packed_len`])。
+    pub values: Vec<half::f16>,
+    /// 並べ替える前の要素数 (`k × n`)。
+    len: usize,
 }
 
 impl Weights {
+    /// 要素数 (並べ替える前の、テンソルの形の要素数)。
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Float(v) => v.len(),
             Self::Half(v) => v.len(),
+            Self::HalfStrips(s) => s.len,
+        }
+    }
+
+    /// `f16` のまま持つ定数なら、その要素数 (`f32` に広げたときの大きさ)。
+    pub(crate) fn compact_len(&self) -> Option<usize> {
+        match self {
+            Self::Float(_) => None,
+            Self::Half(_) | Self::HalfStrips(_) => Some(self.len()),
         }
     }
 
@@ -55,14 +76,28 @@ impl Weights {
         match self {
             Self::Float(v) => v.iter().all(|x| x.is_finite()),
             Self::Half(v) => v.iter().all(|x| x.is_finite()),
+            Self::HalfStrips(s) => s.values.iter().all(|x| x.is_finite()),
         }
     }
 }
 
-/// A constant tensor in canonical logical order.
+/// A constant tensor. Its shape is logical; see [`Weights`] for how the values are stored.
 pub(crate) struct Constant {
     pub shape: Vec<usize>,
     pub data: Weights,
+}
+
+impl Constant {
+    /// 値を、行優先の `f32` に広げて `dst` に書く (`f16` のまま持つ定数だけ)。
+    pub(crate) fn widen_into(&self, dst: &mut [f32], kernel: crate::kernels::Kernel) {
+        match &self.data {
+            Weights::Float(v) => dst.copy_from_slice(v),
+            Weights::Half(v) => crate::kernels::widen::slice(v, dst, kernel),
+            Weights::HalfStrips(s) => {
+                gemm::widen_strips(&s.values, self.shape[0], self.shape[1], dst, kernel)
+            }
+        }
+    }
 }
 
 pub(crate) struct Graph {
@@ -110,7 +145,45 @@ impl Graph {
             })
             .max()
             .map(|(_, id)| (id, std::sync::OnceLock::new()));
+        self.arrange_matmul_operands();
         Ok(())
+    }
+
+    /// 行列の積の右辺にだけ使う `f16` の行列を、帯の順に並べ替える (詰めた形を共有する 1 枚は、
+    /// 行優先のまま残す)。
+    ///
+    /// 行列の積は右辺を 16 列ずつの帯で読む。行優先のままだと、実行のたびに全体を `f32` に広げ、
+    /// さらに帯の順に並べ直す (文字認識の分類層 `[192, 18710]` で、約 14 MiB を 2 回)。帯の順で
+    /// 持てば、タスクが自分の帯だけを小さい領域に広げて、すぐに掛けられる。
+    fn arrange_matmul_operands(&mut self) {
+        let shared = self.packed_rhs.as_ref().map(|(id, _)| *id);
+        // テンソルごとの、行列の積の右辺に使う回数と、ほかの使い方の回数
+        let mut uses = vec![(0usize, 0usize); self.tensors.len()];
+        for node in &self.nodes {
+            for (slot, input) in node.inputs.iter().enumerate() {
+                if let Ref::Tensor(t) = *input {
+                    if node.op == Op::MatMul && slot == 1 {
+                        uses[t].0 += 1;
+                    } else {
+                        uses[t].1 += 1;
+                    }
+                }
+            }
+        }
+        for (id, t) in self.tensors.iter_mut().enumerate() {
+            let [k, n] = *t.shape.as_slice() else {
+                continue;
+            };
+            if Some(id) == shared || uses[id].0 == 0 || uses[id].1 != 0 || k == 0 || n == 0 {
+                continue;
+            }
+            if let Weights::Half(values) = &t.data {
+                t.data = Weights::HalfStrips(Strips {
+                    values: gemm::strips_of(values, k, n),
+                    len: values.len(),
+                });
+            }
+        }
     }
 
     /// 参照先、単一代入、トポロジカル順、使われない値とテンソルを確かめる。

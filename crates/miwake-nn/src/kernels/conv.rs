@@ -12,11 +12,14 @@ use std::borrow::Cow;
 
 use miwake_core::{Execution, Result, parallel};
 
-use super::gemm::{self, Gemm, Im2col, Matrix, Rhs, relu};
+use super::gemm::{self, Gemm, Im2col, Matrix, Rhs, RhsKind, relu};
 use super::{Kernel, widen};
 use crate::op::{Activation, Conv2d};
 
 /// 畳み込みの引数。形は `[N, C, H, W]`、重みは `[M, C / groups, kh, kw]`。
+///
+/// `shared` ([`conv2d`]) は、行列の積の帯を共有する領域 ([`shared_len`] 要素以上。中身は決まって
+/// いなくてよい)。足りなければ、その場で確保する。
 pub(crate) struct ConvArgs<'a> {
     pub x: &'a [f32],
     pub x_shape: [usize; 4],
@@ -32,6 +35,7 @@ pub(crate) fn conv2d(
     out: &mut [f32],
     execution: &Execution,
     kernel: Kernel,
+    shared: &mut [f32],
 ) -> Result<()> {
     if args.params.groups > 1 {
         return depthwise(args, out, execution, kernel);
@@ -73,9 +77,27 @@ pub(crate) fn conv2d(
             execution,
             kernel,
             kernel.parallelism(execution),
+            shared,
         )?;
     }
     Ok(())
+}
+
+/// 畳み込みが、行列の積の帯を共有するために要る領域の要素数 ([`conv2d`] の `shared`)。形は、入力、
+/// 重み、出力。depthwise (`groups > 1`) と、帯を共有しない大きさの畳み込みは 0。
+pub(crate) fn shared_len(
+    x_shape: [usize; 4],
+    w_shape: [usize; 4],
+    out_shape: [usize; 4],
+    groups: usize,
+) -> usize {
+    if groups > 1 {
+        return 0;
+    }
+    let [_, c, _, _] = x_shape;
+    let [m, _, kh, kw] = w_shape;
+    let [_, _, oh, ow] = out_shape;
+    gemm::shared_len(m, c * kh * kw, oh * ow, RhsKind::Raw)
 }
 
 /// depthwise の 1 枚 (1 チャネル) の計算に要るもの。
@@ -392,7 +414,15 @@ mod tests {
             ..Execution::default()
         };
         let mut out = vec![f32::NAN; args.out_shape.iter().product()];
-        conv2d(args, &mut out, &execution, kernel).unwrap();
+        // 帯を共有する領域は、汚したまま渡す (結果は中身によらない)
+        let len = shared_len(
+            args.x_shape,
+            args.w_shape,
+            args.out_shape,
+            args.params.groups,
+        );
+        let mut shared = vec![f32::NAN; len];
+        conv2d(args, &mut out, &execution, kernel, &mut shared).unwrap();
         out
     }
 
@@ -464,6 +494,9 @@ mod tests {
             (2, 4, 2, 2, 5, 5, [1, 1], [2, 2, 2, 2], 2),
             // 埋め草が片側だけ・核より広い入力の端
             (2, 4, 90, 2, 3, 5, [1, 1], [0, 4, 2, 0], 2),
+            // 出力のチャネルが多く、行もタスクに分ける (帯を共有する) 畳み込み
+            (3, 5, 37, 131, 1, 1, [1, 1], [0, 0, 0, 0], 1),
+            (2, 4, 19, 150, 3, 3, [1, 1], [1, 1, 1, 1], 1),
         ];
         for (i, &(c, h, w, m, kh, kw, stride, pad, groups)) in cases.iter().enumerate() {
             let x = lcg(10 + i as u32, 2 * c * h * w);

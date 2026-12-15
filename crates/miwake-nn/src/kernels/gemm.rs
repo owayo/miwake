@@ -7,8 +7,14 @@
 //! 計算する。区間の途中の和は C に書いて、次の区間で読み戻す。`f32` の値を置いて戻すだけなので、
 //! 足す順序も丸めも変わらない。埋めた列の結果は捨てる。タイルの大きさ・タスクの分け方・スレッドの数・
 //! 並列か直列か・命令の幅を変えても、結果のビット列は経路によらない。
+//!
+//! 帯を並べ直す場所は 2 通りある。行が少ない積 (と、帯の順の `f16` で持つ定数の右辺) は、タスクが
+//! 全部の行を受け持ち、自分の帯だけをスレッドごとの小さい領域に並べて、すぐに掛ける。行が多い積は、
+//! 行もタスクに分けるので、全部の帯を先に 1 つの領域 (呼び出し側が渡す) に並べて、タスクの間で
+//! 共有する。
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
 
 use miwake_core::{Execution, Parallelism, Result, parallel};
@@ -42,7 +48,8 @@ impl Matrix<'_> {
         }
     }
 
-    /// `f32` ならそのまま借り、`f16` ならこのタスクが使う区間だけを `scratch` に広げる。
+    /// `f32` ならそのまま借り、`f16` ならこのタスクが使う区間だけを `scratch` に広げる。`scratch` は
+    /// 足りなければ伸ばすだけで、縮めない (タスクの間で使い回す)。
     fn panel<'a>(
         &'a self,
         stride: usize,
@@ -55,7 +62,11 @@ impl Matrix<'_> {
         match self {
             Self::Float(v) => (&v[rows.start * stride + pc..], stride),
             Self::Half(v) => {
-                scratch.resize(rows.len() * kc, 0.0);
+                let need = rows.len() * kc;
+                if scratch.len() < need {
+                    scratch.resize(need, 0.0);
+                }
+                let scratch = &mut scratch[..need];
                 if stride == kc {
                     widen::slice(&v[rows.start * stride..rows.end * stride], scratch, kernel);
                     return (scratch, kc);
@@ -84,6 +95,69 @@ pub(crate) fn pack_half_rhs(values: &[half::f16], k: usize, n: usize, kernel: Ke
         }
     }
     packed
+}
+
+thread_local! {
+    /// タスクごとの作業領域 (並べ直した帯と、`f16` から広げた重みの区画)。スレッドごとに持って、
+    /// タスクの間で使い回す。大きさはタスク 1 つぶん (帯は約 128 KiB か 1 帯、重みは 1 区画)。
+    /// 帯の領域が [`LOCAL_KEEP`] を超えたときは、タスクの終わりに手放す。
+    /// 中身は使うたびに全部書き直すので、前の中身は結果に関わらない。
+    static TASK_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// 行列 `values` (`k × n`、行優先) を、`NR` 列ずつの帯の順に並べ直したもの。帯の中は行ごとに `NR`
+/// 列で、足りない列は `+0`。長さは [`packed_len`]。
+pub(crate) fn strips_of(values: &[half::f16], k: usize, n: usize) -> Vec<half::f16> {
+    let mut strips = vec![half::f16::ZERO; packed_len(k as u64, n as u64) as usize];
+    for (strip, block) in strips.chunks_exact_mut(k * NR).enumerate() {
+        let j = strip * NR;
+        let cols = NR.min(n - j);
+        for (r, dst) in block.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+            dst[..cols].copy_from_slice(&values[r * n + j..r * n + j + cols]);
+        }
+    }
+    strips
+}
+
+/// 帯の順の行列 `strips` ([`strips_of`]) を、行優先の `f32` に広げて `dst` (`k × n`) に書く。
+pub(crate) fn widen_strips(
+    strips: &[half::f16],
+    k: usize,
+    n: usize,
+    dst: &mut [f32],
+    kernel: Kernel,
+) {
+    assert_eq!(dst.len(), k * n);
+    for (strip, block) in strips.chunks_exact(k * NR).enumerate() {
+        let j = strip * NR;
+        let cols = NR.min(n - j);
+        for (r, src) in block.as_chunks::<NR>().0.iter().enumerate() {
+            widen::slice(&src[..cols], &mut dst[r * n + j..r * n + j + cols], kernel);
+        }
+    }
+}
+
+/// 右辺の並び方の種類 ([`shared_len`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RhsKind {
+    /// 並べ直しが要る (行優先の行列、畳み込みの入力)。
+    Raw,
+    /// 帯の順に並んでいる ([`Rhs::Packed`]、[`Rhs::HalfStrips`])。
+    Strips,
+}
+
+/// 行がこれ以下の積は、タスクが全部の行を受け持ち、自分の帯だけを並べ直す (帯を共有しない)。
+/// これより多い行は、重みの区画 ([`MC`] 行) ごとのタスクに分け、帯を先に並べて共有する。
+const LOCAL_ROWS: usize = 128;
+
+/// `m × k × n` の積が、帯を共有するために要る領域の要素数 ([`gemm`] の `shared`)。共有しない積は 0。
+pub(crate) fn shared_len(m: usize, k: usize, n: usize, kind: RhsKind) -> usize {
+    if kind == RhsKind::Strips || m <= LOCAL_ROWS || m == 0 || k == 0 || n == 0 {
+        0
+    } else {
+        packed_len(k as u64, n as u64) as usize
+    }
 }
 
 /// `C (m × n) = init + A (m × k) · B (k × n)`。A と C は行優先で、隙間なく並ぶ。
@@ -116,7 +190,10 @@ impl Gemm<'_> {
 pub(crate) enum Rhs<'a> {
     /// 行優先で隙間なく並んだ行列。
     Dense(&'a [f32]),
+    /// `NR` 列ずつの帯の順に並べ直してある行列 ([`pack_half_rhs`])。
     Packed(&'a [f32]),
+    /// 帯の順に並べ直してある `f16` の行列 ([`strips_of`])。タスクが自分の帯だけを `f32` に広げる。
+    HalfStrips(&'a [half::f16]),
     /// 畳み込みの入力 1 枚を im2col で並べた行列。並べた行列は作らず、入力から直接読む。
     Im2col(Im2col<'a>),
 }
@@ -246,7 +323,7 @@ impl Rhs<'_> {
                     }
                 }
             }
-            Rhs::Packed(_) => unreachable!("already packed"),
+            Rhs::Packed(_) | Rhs::HalfStrips(_) => unreachable!("already in strip order"),
             Rhs::Im2col(im) => im.pack(k, j0, cols, dst),
         }
     }
@@ -260,17 +337,22 @@ pub(crate) fn relu(v: f32) -> f32 {
 
 /// 経路を選んで計算する。`parallelism` が `Serial` なら呼び出したスレッドだけで計算する (利用者が
 /// 直列を選んだときと、外側で並列にしているとき)。
+///
+/// `shared` は、帯を共有する積が全部の帯を並べる領域 ([`shared_len`] 要素以上。中身は決まって
+/// いなくてよい)。足りなければ、その場で確保する。
 pub(crate) fn gemm(
     g: &Gemm<'_>,
     c: &mut [f32],
     execution: &Execution,
     kernel: Kernel,
     parallelism: Parallelism,
+    shared: &mut [f32],
 ) -> Result<()> {
     assert!(g.a.len() == g.m * g.k && c.len() == g.m * g.n);
     assert!(g.bias.is_none_or(|b| b.len() == g.m));
     match g.b {
         Rhs::Packed(b) => assert_eq!(b.len() as u64, packed_len(g.k as u64, g.n as u64)),
+        Rhs::HalfStrips(b) => assert_eq!(b.len() as u64, packed_len(g.k as u64, g.n as u64)),
         Rhs::Dense(b) => assert_eq!(b.len(), g.k * g.n),
         Rhs::Im2col(im) => {
             let channels = g.k / (im.kh * im.kw);
@@ -282,7 +364,7 @@ pub(crate) fn gemm(
         Kernel::Reference => reference(g, c, execution),
         Kernel::Fast { avx2 } => {
             let isa = if avx2 { Isa::Avx2 } else { Isa::Portable };
-            fast(g, c, execution, isa, parallelism)
+            fast(g, c, execution, isa, parallelism, shared)
         }
     }
 }
@@ -291,7 +373,7 @@ pub(crate) fn gemm(
 fn reference(g: &Gemm<'_>, c: &mut [f32], execution: &Execution) -> Result<()> {
     let col;
     let b = match g.b {
-        Rhs::Packed(_) => unreachable!("reference uses the logical weights"),
+        Rhs::Packed(_) | Rhs::HalfStrips(_) => unreachable!("reference uses the logical weights"),
         Rhs::Dense(b) => b,
         Rhs::Im2col(im) => {
             col = im.materialize(g.k, g.n);
@@ -324,22 +406,30 @@ const MR: usize = 4;
 const NR: usize = 16;
 /// k の区間の長さ。B の帯の 1 区間 (`KC × NR`) が L1 に収まる大きさ。
 const KC: usize = 256;
-/// 1 タスクの行数の上限 (`MR` の倍数)。
+/// 重みの区画の行数 (`MR` の倍数)。区画 (`MC × KC`) と B の帯の 1 区間が L1 と L2 に収まる大きさ。
+/// 行もタスクに分ける積では、これが 1 タスクの行数の上限になる。
 const MC: usize = 32;
 /// 1 タスクの帯の数の上限。
 const NC: usize = 16;
 /// 行がこれ以下の `Dense` は、端の帯だけ並べ直す (並べ直す手間が引き合わない)。
 const PACK_ROWS: usize = 16;
+/// タスクが自分の帯を並べる領域の要素数の目安 (約 128 KiB。1 帯がこれより大きければ 1 帯ずつ)。
+const LOCAL_FLOATS: usize = 128 * 1024 / size_of::<f32>();
+/// スレッドが持ち続ける帯の領域の要素数の上限 (1 MiB)。1 帯がこれより大きい積 (k が 16384 を
+/// 超える) の領域は、タスクごとに確保して手放す。
+const LOCAL_KEEP: usize = 1024 * 1024 / size_of::<f32>();
 /// 積和の回数がこれより少なければ、並列にしない (分ける手間の方が大きい)。
 pub(crate) const SMALL: usize = 1 << 15;
 
-/// C をタスク (`mc` 行 × `nc` 帯) に分け、各タスクの中を k の区間 → 帯 → `MR` 行のタイルの順に計算する。
+/// C をタスク (行の範囲 × `nc` 帯) に分け、各タスクの中を k の区間 → 重みの区画 (`MC` 行) → 帯 →
+/// `MR` 行のタイルの順に計算する。
 fn fast(
     g: &Gemm<'_>,
     c: &mut [f32],
     execution: &Execution,
     isa: Isa,
     parallelism: Parallelism,
+    shared: &mut [f32],
 ) -> Result<()> {
     if g.m == 0 || g.n == 0 {
         return Ok(());
@@ -350,53 +440,75 @@ fn fast(
         }
         return Ok(());
     }
+    let kernel = Kernel::Fast {
+        avx2: isa == Isa::Avx2,
+    };
     let large = g.m.saturating_mul(g.n).saturating_mul(g.k) >= SMALL;
     let parallelism = parallelism.when(large);
     let strips = g.n.div_ceil(NR);
 
-    // 帯 `[packed_from, strips)` を並べ直す。それより左の帯は Dense をそのまま読む
+    // 帯 `[packed_from, strips)` を並べ直す (`f16` の帯なら広げる)。それより左の帯はそのまま読む
     let packed_from = match g.b {
         Rhs::Packed(_) => strips,
         Rhs::Dense(_) if g.m <= PACK_ROWS => g.n / NR,
         _ => 0,
     };
-    let (mc, mut nc) = partition(g.m, strips, parallelism);
-    // 行を分割しないときは、各帯を使うタスクは 1 つだけ。入力全体を展開せず、
-    // タスクごとに約 128 KiB (最低 1 帯) まで並べ直してすぐに積を計算する。
-    let local = g.m <= mc && packed_from == 0;
-    if local {
-        const LOCAL_FLOATS: usize = 128 * 1024 / size_of::<f32>();
-        nc = nc.min((LOCAL_FLOATS / NR / g.k).max(1));
-    }
-    let shared_strips = if local { 0 } else { strips - packed_from };
-    let mut packed = vec![0.0f32; shared_strips * g.k * NR];
-    let pack = |s: usize, dst: &mut [f32]| {
-        let j0 = (packed_from + s) * NR;
-        g.b.pack(g.k, g.n, j0, NR.min(g.n - j0), dst);
+    let prepare = |s: usize, dst: &mut [f32]| match g.b {
+        Rhs::HalfStrips(b) => widen::slice(&b[s * g.k * NR..(s + 1) * g.k * NR], dst, kernel),
+        _ => {
+            let j0 = s * NR;
+            g.b.pack(g.k, g.n, j0, NR.min(g.n - j0), dst);
+        }
+    };
+    // 帯を共有するのは、行もタスクに分ける積だけ ([`shared_len`] と同じ条件)。ほかは、タスクが
+    // 全部の行を受け持ち、自分の帯だけを並べる (各帯を並べるのは 1 回だけ)
+    let whole = packed_from < strips && (matches!(g.b, Rhs::HalfStrips(_)) || g.m <= LOCAL_ROWS);
+    let (mc, nc) = if whole {
+        // 帯の領域の目安に収まる数まで
+        let fit = (LOCAL_FLOATS / NR / g.k).max(1);
+        (g.m, partition_columns(strips, NC.min(fit), parallelism))
+    } else {
+        partition(g.m, strips, parallelism)
+    };
+    let shared_strips = if whole { 0 } else { strips - packed_from };
+    let mut fallback = Vec::new();
+    let shared = if shared.len() >= shared_strips * g.k * NR {
+        &mut shared[..shared_strips * g.k * NR]
+    } else {
+        fallback.resize(shared_strips * g.k * NR, 0.0);
+        &mut fallback[..]
     };
     if large {
         // 大きな積は並べ直しにも時間がかかるので、その前に確かめる
         execution.check()?;
     }
-    parallel::for_each_chunk_mut(parallelism, &mut packed, g.k * NR, pack);
+    // 並べ直しは帯の全要素を書く (足りない列は 0)。領域の前の中身は残らない
+    parallel::for_each_chunk_mut(parallelism, shared, g.k * NR, |s, dst| {
+        prepare(packed_from + s, dst)
+    });
+    let shared: &[f32] = shared;
     let col_tasks = strips.div_ceil(nc);
     let tasks = g.m.div_ceil(mc) * col_tasks;
     let out = SharedOut::new(c);
-    let task = |t: usize| -> Result<()> {
-        execution.check()?;
+    let task = |t: usize, local: &mut Vec<f32>, scratch: &mut Vec<f32>| -> Result<()> {
         let (i0, s0) = (t / col_tasks * mc, t % col_tasks * nc);
         let (i1, s1) = ((i0 + mc).min(g.m), (s0 + nc).min(strips));
-        let mut buf;
-        let (bands, first) = if local {
-            buf = vec![0.0; (s1 - s0) * g.k * NR];
-            for (s, dst) in (s0..s1).zip(buf.chunks_exact_mut(g.k * NR)) {
-                pack(s, dst);
+        // このタスクが並べた帯と、その最初の帯の番号
+        let (bands, first) = if whole {
+            let from = s0.max(packed_from);
+            let need = s1.saturating_sub(from) * g.k * NR;
+            if local.len() < need {
+                // 前の中身は要らない (下で全部書き直す) ので、写さずに、要る大きさちょうどで取り直す
+                *local = vec![0.0; need];
             }
-            (buf.as_slice(), s0)
+            let buf = &mut local[..need];
+            for (s, dst) in (from..s1).zip(buf.chunks_exact_mut(g.k * NR)) {
+                prepare(s, dst);
+            }
+            (&*buf, from)
         } else {
-            (packed.as_slice(), packed_from)
+            (shared, packed_from)
         };
-        let mut scratch = Vec::new();
         let mut pc = 0;
         while pc < g.k {
             let kc = KC.min(g.k - pc);
@@ -405,41 +517,53 @@ fn fast(
                 first: pc == 0,
                 last: pc + kc == g.k,
             };
-            let (panel, lda) = g.a.panel(
-                g.k,
-                i0..i1,
-                pc,
-                kc,
-                &mut scratch,
-                Kernel::Fast {
-                    avx2: isa == Isa::Avx2,
-                },
-            );
-            for s in s0..s1 {
-                let (b, ldb) = match g.b {
-                    Rhs::Packed(b) => (&b[(s * g.k + pc) * NR..], NR),
-                    Rhs::Dense(b) if s < packed_from => (&b[pc * g.n + s * NR..], g.n),
-                    _ => (&bands[((s - first) * g.k + pc) * NR..], NR),
-                };
-                let (j, cols) = (s * NR, NR.min(g.n - s * NR));
-                let mut i = i0;
-                while i < i1 {
-                    let rows = MR.min(i1 - i);
-                    let a = &panel[(i - i0) * lda..];
-                    match rows {
-                        4 => tile::<4>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                        3 => tile::<3>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                        2 => tile::<2>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                        _ => tile::<1>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+            // 重みの区画ごとに、タスクの帯を一巡する
+            let mut block = i0;
+            while block < i1 {
+                let block_end = (block + MC).min(i1);
+                let (panel, lda) = g.a.panel(g.k, block..block_end, pc, kc, scratch, kernel);
+                for s in s0..s1 {
+                    let (b, ldb) = match g.b {
+                        Rhs::Packed(b) => (&b[(s * g.k + pc) * NR..], NR),
+                        Rhs::Dense(b) if s < packed_from => (&b[pc * g.n + s * NR..], g.n),
+                        _ => (&bands[((s - first) * g.k + pc) * NR..], NR),
+                    };
+                    let (j, cols) = (s * NR, NR.min(g.n - s * NR));
+                    let mut i = block;
+                    while i < block_end {
+                        let rows = MR.min(block_end - i);
+                        let a = &panel[(i - block) * lda..];
+                        match rows {
+                            4 => tile::<4>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+                            3 => tile::<3>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+                            2 => tile::<2>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+                            _ => tile::<1>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+                        }
+                        i += rows;
                     }
-                    i += rows;
                 }
+                block = block_end;
             }
             pc += kc;
         }
         Ok(())
     };
-    parallel::try_for_each_index(parallelism, tasks, task)
+    parallel::try_for_each_index(parallelism, tasks, |t| {
+        execution.check()?;
+        // タスクの作業領域はスレッドごとのものを使い回す。タスクの中で別のタスクを始めることは
+        // 無いが、借りられなければ新しい領域で計算する
+        TASK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut both) => {
+                let (bands, panel) = &mut *both;
+                let done = task(t, bands, panel);
+                if bands.len() > LOCAL_KEEP {
+                    *bands = Vec::new();
+                }
+                done
+            }
+            Err(_) => task(t, &mut Vec::new(), &mut Vec::new()),
+        })
+    })
 }
 
 /// Upper bound even if every column strip runs concurrently in a caller's thread pool.
@@ -467,6 +591,19 @@ fn partition(m: usize, strips: usize, parallelism: Parallelism) -> (usize, usize
         }
     }
     (mc, nc)
+}
+
+/// タスクが全部の行を受け持つ積の、1 タスクの帯の数。`nc` 以下で、並列のときは、スレッドの数の
+/// 2 倍以上のタスクになるまで小さくする。分け方は結果を変えない。
+fn partition_columns(strips: usize, nc: usize, parallelism: Parallelism) -> usize {
+    let mut nc = nc.max(1);
+    if parallelism == Parallelism::Auto {
+        let want = 2 * parallel::thread_count_hint(parallelism);
+        while strips.div_ceil(nc) < want && nc > 1 {
+            nc = nc.div_ceil(2);
+        }
+    }
+    nc
 }
 
 /// k の区間 `[pc, pc + kc)`。`first` なら初期値から、`last` なら最後に `finish` を掛けて書く。
@@ -626,6 +763,7 @@ pub(crate) fn matmul(
     out: &mut [f32],
     execution: &Execution,
     kernel: Kernel,
+    shared: &mut [f32],
 ) -> Result<()> {
     let (ra, rb) = (a_shape.len(), b_shape.len());
     let (m, k, n) = (a_shape[ra - 2], a_shape[ra - 1], b_shape[rb - 1]);
@@ -645,9 +783,9 @@ pub(crate) fn matmul(
             bias: None,
             relu: false,
         };
-        return gemm(&g, out, execution, kernel, parallelism);
+        return gemm(&g, out, execution, kernel, parallelism, shared);
     }
-    let item = |bi: usize, c: &mut [f32], parallelism: Parallelism| {
+    let item = |bi: usize, c: &mut [f32], parallelism: Parallelism, shared: &mut [f32]| {
         let g = Gemm {
             m,
             n,
@@ -657,18 +795,19 @@ pub(crate) fn matmul(
             bias: None,
             relu: false,
         };
-        gemm(&g, c, execution, kernel, parallelism)
+        gemm(&g, c, execution, kernel, parallelism, shared)
     };
     if batch > 1 && m.saturating_mul(n).saturating_mul(k) < SMALL {
-        // 小さい積がたくさんあるとき (注意機構の頭ごとの積) は、積ごとに並列にし、積の中は直列にする
+        // 小さい積がたくさんあるとき (注意機構の頭ごとの積) は、積ごとに並列にし、積の中は直列にする。
+        // 同時に走るので、帯を共有する領域は渡さない (要る積は、その場で確保する)
         parallel::try_for_each_chunk_mut(parallelism, out, m * n, |bi, c| {
-            item(bi, c, Parallelism::Serial)
+            item(bi, c, Parallelism::Serial, &mut [])
         })
     } else {
         // 積を順に計算し、積の中で (利用者が選んだとおりに) 並列にする
         out.chunks_mut(m * n)
             .enumerate()
-            .try_for_each(|(bi, c)| item(bi, c, parallelism))
+            .try_for_each(|(bi, c)| item(bi, c, parallelism, shared))
     }
 }
 
@@ -689,7 +828,20 @@ mod tests {
             ..Execution::default()
         };
         let mut c = vec![f32::NAN; g.m * g.n];
-        gemm(g, &mut c, &execution, kernel, parallelism).unwrap();
+        // 帯を共有する領域は、汚したまま渡す (結果は中身によらない)
+        let kind = match g.b {
+            Rhs::Packed(_) | Rhs::HalfStrips(_) => RhsKind::Strips,
+            _ => RhsKind::Raw,
+        };
+        let mut shared = vec![f32::NAN; shared_len(g.m, g.k, g.n, kind)];
+        gemm(g, &mut c, &execution, kernel, parallelism, &mut shared).unwrap();
+        // 領域を渡さなくても (その場で確保しても) 同じ
+        let mut again = vec![f32::NAN; g.m * g.n];
+        gemm(g, &mut again, &execution, kernel, parallelism, &mut []).unwrap();
+        assert!(
+            same_bits(&c, &again),
+            "the result depends on the shared buffer"
+        );
         c
     }
 
@@ -710,6 +862,10 @@ mod tests {
             (70, 300, 64),
             (37, 13, 600),
             (9, 70, 513),
+            // 行が 128 以下ならタスクが全部の行を受け持ち、多ければ行もタスクに分けて帯を共有する
+            (128, 50, 70),
+            (129, 50, 70),
+            (200, 33, 300),
         ] {
             let a = lcg(1, m * k);
             let b = lcg(2, k * n);
@@ -828,7 +984,18 @@ mod tests {
                     ..Execution::default()
                 };
                 let mut out = vec![f32::NAN; batch * m * n];
-                matmul(&a, &a_shape, &b, &b_shape, &mut out, &execution, kernel).unwrap();
+                let mut shared = vec![f32::NAN; shared_len(m, k, n, RhsKind::Raw)];
+                matmul(
+                    &a,
+                    &a_shape,
+                    &b,
+                    &b_shape,
+                    &mut out,
+                    &execution,
+                    kernel,
+                    &mut shared,
+                )
+                .unwrap();
                 out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             let want = bits(Kernel::Reference, Parallelism::Auto);
@@ -870,6 +1037,112 @@ mod tests {
             let got = run(&compact, kernel, Parallelism::Auto);
             assert!(same_bits(&want, &got), "{kernel:?}");
         }
+    }
+
+    /// 帯の順で持つ `f16` の右辺は、行優先に広げた右辺と同じビット列を出す。帯の端数、行の数
+    /// (タスクが全部の行を受け持つ)、k の区間の境界によらない。
+    #[test]
+    fn strip_ordered_operands_match_the_logical_matrix() {
+        for &(m, k, n) in &[
+            (1, 1, 1),
+            (5, 3, 16),
+            (7, 9, 17),
+            (40, 192, 300),
+            (33, 300, 47),
+            (130, 20, 100),
+            (300, 7, 33),
+        ] {
+            let a = lcg(11, m * k);
+            let halves: Vec<_> = lcg(12, k * n)
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| match i % 97 {
+                    0 => half::f16::from_bits(0x8000),
+                    1 => half::f16::from_bits(0x0001),
+                    _ => half::f16::from_f32(v),
+                })
+                .collect();
+            let floats: Vec<f32> = halves.iter().map(|v| widen::scalar(v.to_bits())).collect();
+            let strips = strips_of(&halves, k, n);
+            assert_eq!(strips.len() as u64, packed_len(k as u64, n as u64));
+            // 帯から行優先に戻すと、元の値になる
+            for kernel in fast_kernels().chain([Kernel::Reference]) {
+                let mut back = vec![f32::NAN; k * n];
+                widen_strips(&strips, k, n, &mut back, kernel);
+                assert!(same_bits(&back, &floats), "{kernel:?} {k}x{n}");
+            }
+            let dense = Gemm {
+                m,
+                n,
+                k,
+                a: Matrix::Float(&a),
+                b: Rhs::Dense(&floats),
+                bias: None,
+                relu: false,
+            };
+            let want = run(&dense, Kernel::Reference, Parallelism::Serial);
+            let arranged = Gemm {
+                b: Rhs::HalfStrips(&strips),
+                ..dense
+            };
+            for kernel in fast_kernels() {
+                for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                    let got = run(&arranged, kernel, parallelism);
+                    assert!(
+                        same_bits(&got, &want),
+                        "{kernel:?} {parallelism:?} {m}x{n}x{k}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 1 帯が大きい積の領域は、スレッドが持ち続けない。小さい積の領域は使い回す。
+    #[test]
+    fn a_thread_does_not_keep_the_strips_of_a_product_with_a_long_inner_dimension() {
+        let kept = || TASK_SCRATCH.with(|cell| cell.borrow().0.len());
+        for kernel in fast_kernels() {
+            // 端の 1 帯 (k × 16 要素) が上限を超える
+            let (m, k, n) = (1, LOCAL_KEEP / NR + 1, NR + 1);
+            let (a, b) = (lcg(21, m * k), lcg(22, k * n));
+            let g = Gemm {
+                m,
+                n,
+                k,
+                a: Matrix::Float(&a),
+                b: Rhs::Dense(&b),
+                bias: None,
+                relu: false,
+            };
+            let want = run(&g, Kernel::Reference, Parallelism::Serial);
+            assert!(same_bits(&run(&g, kernel, Parallelism::Serial), &want));
+            assert_eq!(kept(), 0, "{kernel:?}");
+            // 端の 1 帯が小さい積の領域は残す
+            let (m, k, n) = (7, 9, NR + 1);
+            let (a, b) = (lcg(23, m * k), lcg(24, k * n));
+            let g = Gemm {
+                m,
+                n,
+                k,
+                a: Matrix::Float(&a),
+                b: Rhs::Dense(&b),
+                bias: None,
+                relu: false,
+            };
+            let want = run(&g, Kernel::Reference, Parallelism::Serial);
+            assert!(same_bits(&run(&g, kernel, Parallelism::Serial), &want));
+            assert_eq!(kept(), k * NR, "{kernel:?}");
+        }
+    }
+
+    #[test]
+    fn only_products_that_split_rows_share_their_strips() {
+        // 行が 128 以下、または帯の順の右辺なら、帯を共有しない
+        assert_eq!(shared_len(128, 300, 100, RhsKind::Raw), 0);
+        assert_eq!(shared_len(4096, 300, 100, RhsKind::Strips), 0);
+        assert_eq!(shared_len(129, 300, 100, RhsKind::Raw), 300 * 112);
+        assert_eq!(shared_len(129, 0, 100, RhsKind::Raw), 0);
+        assert_eq!(shared_len(129, 300, 0, RhsKind::Raw), 0);
     }
 
     #[test]

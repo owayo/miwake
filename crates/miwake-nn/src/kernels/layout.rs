@@ -1,6 +1,6 @@
 //! 値を並べ替えるだけの演算 (転置・連結・切り出し)。計算はしないので、ビット列はそのまま移る。
 
-use miwake_core::Parallelism;
+use miwake_core::{Parallelism, parallel};
 
 use super::{for_rows, row_offset, strides};
 
@@ -111,18 +111,36 @@ pub(crate) fn transpose(
         }
     });
 }
-/// `axis` で連結する。出力の先頭から順に書き込み、大きな画像のゼロ初期化を省く。
-pub(crate) fn concat(parts: &[(&[f32], &[usize])], axis: usize, out_shape: &[usize]) -> Vec<f32> {
-    let outer: usize = out_shape[..axis].iter().product();
+/// `axis` で連結して `out` に書く (全要素を書く)。大きい塊は、区切って並列に写す。
+pub(crate) fn concat(
+    parts: &[(&[f32], &[usize])],
+    axis: usize,
+    out: &mut [f32],
+    out_shape: &[usize],
+    parallelism: Parallelism,
+) {
+    /// 並列に写すときの 1 つの区切りの要素数。
+    const TASK: usize = 1 << 16;
     let inner: usize = out_shape[axis + 1..].iter().product();
-    let mut out = Vec::with_capacity(outer * out_shape[axis] * inner);
-    for o in 0..outer {
+    // 外側の添字 1 つぶんの出力の長さ
+    let block = out_shape[axis] * inner;
+    if block == 0 {
+        return;
+    }
+    for (o, dst) in out.chunks_exact_mut(block).enumerate() {
+        let mut at = 0;
         for &(data, shape) in parts {
             let len = shape[axis] * inner;
-            out.extend_from_slice(&data[o * len..(o + 1) * len]);
+            let src = &data[o * len..(o + 1) * len];
+            parallel::for_each_chunk_mut(
+                parallelism.when(len > TASK),
+                &mut dst[at..at + len],
+                TASK,
+                |t, chunk| chunk.copy_from_slice(&src[t * TASK..t * TASK + chunk.len()]),
+            );
+            at += len;
         }
     }
-    out
 }
 
 /// `axis` の `start, start + step, ...` を切り出す (個数は出力の形)。
@@ -201,6 +219,61 @@ mod tests {
         }
     }
 
+    /// 連結は、軸・入力の数・並列か直列かによらず、入力を順に並べる。並列に区切る大きさを超える
+    /// 塊と、長さ 0 の入力も同じ。
+    #[test]
+    fn concatenation_copies_every_part_in_order() {
+        // (入力の形の並び, 軸)
+        let cases: [(&[&[usize]], usize); 5] = [
+            (&[&[2, 3], &[2, 1], &[2, 4]], 1),
+            (&[&[1, 2, 5], &[3, 2, 5]], 0),
+            (&[&[2, 2, 3], &[2, 2, 0], &[2, 2, 1]], 2),
+            (&[&[1, 2, 300, 150], &[1, 1, 300, 150]], 1),
+            (&[&[70_000], &[3]], 0),
+        ];
+        for (shapes, axis) in cases {
+            let parts: Vec<Vec<f32>> = shapes
+                .iter()
+                .enumerate()
+                .map(|(p, s)| {
+                    let n: usize = s.iter().product();
+                    (0..n).map(|i| (p * 1_000_000 + i) as f32).collect()
+                })
+                .collect();
+            let mut out_shape = shapes[0].to_vec();
+            out_shape[axis] = shapes.iter().map(|s| s[axis]).sum();
+            let total: usize = out_shape.iter().product();
+            // 定義: 出力の添字が、軸の上でどの入力の範囲に入るかを見る
+            let inner: usize = out_shape[axis + 1..].iter().product();
+            let want: Vec<f32> = (0..total)
+                .map(|flat| {
+                    let (o, rest) = (
+                        flat / (out_shape[axis] * inner),
+                        flat % (out_shape[axis] * inner),
+                    );
+                    let mut a = rest / inner;
+                    for (data, shape) in parts.iter().zip(shapes) {
+                        if a < shape[axis] {
+                            return data[(o * shape[axis] + a) * inner + rest % inner];
+                        }
+                        a -= shape[axis];
+                    }
+                    unreachable!("the index is inside one of the parts")
+                })
+                .collect();
+            let args: Vec<(&[f32], &[usize])> = parts
+                .iter()
+                .map(Vec::as_slice)
+                .zip(shapes.iter().copied())
+                .collect();
+            for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                let mut got = vec![f32::NAN; total];
+                concat(&args, axis, &mut got, &out_shape, parallelism);
+                assert_eq!(got, want, "{shapes:?} axis {axis} {parallelism:?}");
+            }
+        }
+    }
+
     #[test]
     fn nearest_resize_repeats_each_pixel() {
         for (scale, shape) in [
@@ -253,7 +326,14 @@ mod tests {
         // [2, 1, 2] と [2, 2, 2] を軸 1 で → [2, 3, 2]
         let a = [0.0f32, 1.0, 2.0, 3.0];
         let b = [10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0];
-        let c = concat(&[(&a, &[2, 1, 2]), (&b, &[2, 2, 2])], 1, &[2, 3, 2]);
+        let mut c = [f32::NAN; 12];
+        concat(
+            &[(&a, &[2, 1, 2]), (&b, &[2, 2, 2])],
+            1,
+            &mut c,
+            &[2, 3, 2],
+            Parallelism::Serial,
+        );
         assert_eq!(c, [0., 1., 10., 11., 12., 13., 2., 3., 14., 15., 16., 17.]);
         // [2, 3, 4] の軸 2 を 1, 3 で → [2, 3, 2]
         let mut s = vec![0.0; 12];

@@ -11,8 +11,10 @@ use crate::golden::{self, GoldenReport};
 use crate::graph::Graph;
 use crate::kernels::Kernel;
 use crate::meta::ModelMeta;
+use crate::plan::Budget;
 use crate::schema;
 use crate::tensor::Tensor;
+use crate::workspace::Workspace;
 
 /// 計算の経路 (カーネルの選び方)。結果のビット列は変わらず、速さだけが変わる。
 ///
@@ -130,8 +132,26 @@ impl Model {
     /// 速い経路で `parallelism` が `Auto` なら、計算は `miwake_core::parallel` のスレッドプール
     /// (Rayon のプールのスレッドの上から呼んだときはそのプール) で行う。`Serial` か基準の経路なら、
     /// 呼んだスレッドだけで計算し、どのプールにも入らない。
+    ///
+    /// 途中の値の領域は、この実行の中で使い回し、最後に使った後すぐに手放す。同時に持つ量は、値ごとに
+    /// 確保しては捨てるときの最大を超えない。続けて何度も実行するときは、[`Model::run_with`] に
+    /// 作業領域を渡すと、実行の間でも使い回す。
     pub fn run(&self, input: &Tensor, options: &RunOptions) -> Result<Tensor> {
-        self.execute(input, options, None)
+        self.execute(input, options, None, &mut Workspace::new(), Budget::Peak)
+    }
+
+    /// [`Model::run`] と同じ計算を、作業領域 `workspace` の領域を使い回して行う。
+    ///
+    /// 結果は [`Model::run`] と同じビット列で、作業領域が前にどの実行で使われたかによらない。失敗した
+    /// とき (宣言に合わない入力、中断、期限) も、作業領域はそのまま次の実行に使える。同時に実行する
+    /// ときは、実行ごとに別の作業領域を渡す。
+    pub fn run_with(
+        &self,
+        input: &Tensor,
+        options: &RunOptions,
+        workspace: &mut Workspace,
+    ) -> Result<Tensor> {
+        self.execute(input, options, None, workspace, Budget::Total)
     }
 
     /// 実行し、ノードごとの実行時間も返す (調査用)。
@@ -141,7 +161,20 @@ impl Model {
         options: &RunOptions,
     ) -> Result<(Tensor, Vec<NodeTiming>)> {
         let mut timings = Vec::with_capacity(self.graph.nodes.len());
-        let out = self.execute(input, options, Some(&mut timings))?;
+        let (workspace, budget) = (&mut Workspace::new(), Budget::Peak);
+        let out = self.execute(input, options, Some(&mut timings), workspace, budget)?;
+        Ok((out, timings))
+    }
+
+    /// [`Model::run_profiled`] と同じ計測を、作業領域 `workspace` の領域を使い回して行う。
+    pub fn run_profiled_with(
+        &self,
+        input: &Tensor,
+        options: &RunOptions,
+        workspace: &mut Workspace,
+    ) -> Result<(Tensor, Vec<NodeTiming>)> {
+        let mut timings = Vec::with_capacity(self.graph.nodes.len());
+        let out = self.execute(input, options, Some(&mut timings), workspace, Budget::Total)?;
         Ok((out, timings))
     }
 
@@ -152,6 +185,7 @@ impl Model {
     pub fn verify_golden(&self, options: &RunOptions) -> Result<GoldenReport> {
         let golden = &self.meta.golden;
         let mut report = GoldenReport::default();
+        // 記録ごとに入力の大きさが違い、検証は 1 度きりなので、領域を持ち続けない
         for record in &golden.records {
             // golden のあるモデルの記号は幅だけ (読み込み時に確かめてある)
             let shapes = self
@@ -176,6 +210,8 @@ impl Model {
         input: &Tensor,
         options: &RunOptions,
         timings: Option<&mut Vec<NodeTiming>>,
+        workspace: &mut Workspace,
+        budget: Budget,
     ) -> Result<Tensor> {
         let kernel = match options.path {
             Path::Auto => Kernel::fast(),
@@ -184,7 +220,15 @@ impl Model {
         let execution = &options.execution;
         // 実行全体を 1 度だけプールに渡す (ノードごとに渡し直さないように)。直列ならこのスレッドで
         parallel::install_with(kernel.parallelism(execution), || {
-            exec::run(&self.graph, input, execution, kernel, timings)
+            exec::run(
+                &self.graph,
+                input,
+                execution,
+                kernel,
+                timings,
+                workspace,
+                budget,
+            )
         })
     }
 }

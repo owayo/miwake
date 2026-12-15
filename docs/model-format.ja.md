@@ -358,11 +358,11 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 // output.shape() は [1, T, K]。「出力の読み方」のとおりに rec.classes で復号する
 ```
 
-`Model::open` と `Model::from_bytes` は、ここまでに書いたことをすべて確かめ、重みをファイルから写し取る。大きい `f16` のテンソルは `f16` のまま持ち、読むノードが動くときに `f32` へ広げる。ほかのテンソルは `f32` で持つ。読み込んだ後はバイト列を捨ててよい。
+`Model::open` と `Model::from_bytes` は、ここまでに書いたことをすべて確かめ、重みをファイルから写し取る。大きい `f16` のテンソルは `f16` のまま持ち、読むノードが動くときに `f32` へ広げる (行列の積の右辺にだけ使うものは、積が読む 16 列の帯の順に並べ替えて持ち、使う帯だけを広げる)。ほかのテンソルは `f32` で持つ。読み込んだ後はバイト列を捨ててよい。
 
 `Model::meta` は、種類、記号、入出力、`recognition` (`InputSpec`、`OutputSpec`、`ClassTable`)、出自、golden を返す。
 
-`Model::run` は宣言どおりの形の入力 (違えば `InvalidArgument`) を受けて、出力を返す。`RunOptions` は `path` と `execution` (`miwake_core::Execution`) を持つ。`execution` の `cancel` は `Cancelled` に、`deadline` は `TimeLimit` になり、計算の前、ノードの境目、大きな演算の途中、成功を返す直前に確かめる。期限は時刻なので、同じ `execution` を複数の実行に渡すと 1 つの期限を共有する。
+`Model::run` は宣言どおりの形の入力 (違えば `InvalidArgument`) を受けて、出力を返す。途中の値の領域は実行の中で使い回し、同時に持つ量は「上限」の節の数え方のピークを超えない (ほかに、行列の積を計算するスレッドが、それぞれ 1 MiB あまりまでの作業領域を持ち続ける)。同じモデルを続けて実行するときは、`Model::run_with` に `Workspace` を渡すと、領域を実行の間でも使い回す (結果は同じ。読み終えた出力は `Workspace::recycle` で返せる)。`RunOptions` は `path` と `execution` (`miwake_core::Execution`) を持つ。`execution` の `cancel` は `Cancelled` に、`deadline` は `TimeLimit` になり、計算の前、ノードの境目、大きな演算の途中、成功を返す直前に確かめる。期限は時刻なので、同じ `execution` を複数の実行に渡すと 1 つの期限を共有する。
 
 `Path::Auto` は CPU が対応していれば AVX2 を使い、`Path::Reference` は素朴なスカラの実装を 1 スレッドで動かす。`Path::Auto` では、`execution.parallelism` でスレッドプール (`Parallelism::Auto`) か呼んだスレッドだけ (`Parallelism::Serial`) かを選ぶ。どの組み合わせでも結果のビット列は同じ。
 
