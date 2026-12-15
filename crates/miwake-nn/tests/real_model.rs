@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use common::{bits, container, options};
 use miwake_core::Parallelism;
-use miwake_nn::{Model, Path, RunOptions, Tensor};
+use miwake_nn::{Model, Path, RunOptions, Tensor, Workspace};
 
 fn load() -> Option<Model> {
     let Some(dir) = std::env::var_os("MIWAKE_MODEL_DIR") else {
@@ -119,5 +119,43 @@ fn release_weights_match_expanded_weights_bit_for_bit() {
         let b = new.run(&input, &RunOptions::default()).unwrap();
         assert_eq!(a.shape(), b.shape());
         assert!(bits(&a) == bits(&b), "width {width}");
+    }
+}
+
+#[test]
+#[ignore = "needs MIWAKE_MODEL_DIR with miwake-ocr-ja.mwk"]
+fn a_reused_workspace_gives_the_same_bits_and_stops_allocating() {
+    let Some(model) = load() else { return };
+    let rec = model.meta().recognition().unwrap();
+    let input = |width: usize| {
+        let shape = rec.input.shape(width);
+        let data = (0..shape.iter().product())
+            .map(|i: usize| ((i % 197) as f32 - 98.0) / 99.0)
+            .collect();
+        Tensor::new(shape.to_vec(), data).unwrap()
+    };
+    let options = RunOptions::default();
+    let mut workspace = Workspace::new();
+    // 幅を変えながら、同じ作業領域で実行する。出力は、作業領域を渡さない実行と同じ
+    for width in [320, 104, 2048, 104, 8, 648, 320] {
+        let x = input(width);
+        let want = bits(&model.run(&x, &options).unwrap());
+        let got = model.run_with(&x, &options, &mut workspace).unwrap();
+        assert!(bits(&got) == want, "width {width}");
+        workspace.recycle(got);
+    }
+    // 同じ幅を続けて実行し、出力を返していれば、確保した量も抱える量も 2 回目から増えない
+    for width in [320, 104, 2048] {
+        let x = input(width);
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            let out = model.run_with(&x, &options, &mut workspace).unwrap();
+            workspace.recycle(out);
+            sizes.push((workspace.allocated_bytes(), workspace.retained_bytes()));
+        }
+        assert!(
+            sizes[1..].windows(2).all(|pair| pair[0] == pair[1]),
+            "width {width}: {sizes:?}"
+        );
     }
 }

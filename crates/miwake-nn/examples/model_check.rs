@@ -207,16 +207,25 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 warm.data().len()
             );
         }
+        let expected = (warm.shape().to_vec(), digest(warm.data()));
         drop(warm);
-        // --reuse なら、モデルごとに 1 つの作業領域を使い回す。そうでなければ実行ごとに作って捨てる
+        // --reuse なら、モデルごとに 1 つの作業領域を使い回す。そうでなければ実行ごとに作って捨てる。
+        // 作業領域を使い回した実行の出力は、毎回、上の実行の出力と照らす (計測の外)
         let mut workspaces = [Workspace::new(), Workspace::new()];
         let reuse = args.reuse;
-        let mut timed = |model: &Model, slot: usize| -> miwake_core::Result<Duration> {
+        let mut timed = |model: &Model,
+                         slot: usize|
+         -> Result<Duration, Box<dyn std::error::Error>> {
             let start = Instant::now();
             if reuse {
                 let workspace = &mut workspaces[slot];
                 let out = model.run_with(&input, &options, workspace)?;
                 let elapsed = start.elapsed();
+                if (out.shape(), digest(out.data())) != (expected.0.as_slice(), expected.1) {
+                    return Err(
+                        format!("output differs with a reused workspace at {dimensions}").into(),
+                    );
+                }
                 workspace.recycle(out);
                 return Ok(elapsed);
             }
@@ -256,7 +265,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         if args.reuse {
             let workspace = &workspaces[0];
             println!(
-                "  workspace: {:.1} MiB allocated in {} runs, {:.1} MiB retained",
+                "  workspace: {:.1} MiB allocated in {} runs, {:.1} MiB retained (every output matches)",
                 workspace.allocated_bytes() as f64 / (1 << 20) as f64,
                 times.len(),
                 workspace.retained_bytes() as f64 / (1 << 20) as f64

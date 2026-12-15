@@ -39,9 +39,10 @@ impl Buf {
 /// 同じモデルを続けて何度も実行するとき (行ごとの文字認識など) に、1 つを作って使い回す。結果は
 /// 作業領域の有無にも、前に何を実行したかにもよらない。
 ///
-/// 作業領域は、実行の後も領域を持ち続ける (いちばん大きい入力の実行で要った分)。手放すには
-/// [`Workspace::clear`] を呼ぶか、作業領域を捨てる。1 つの作業領域は同時に 1 つの実行だけが使える
-/// (`&mut`)。同時に実行する数だけ用意する。
+/// 作業領域は、実行の後も領域を持ち続ける (いちばん大きい入力の実行で要った分)。抱える領域の数は、
+/// 1 回の実行が使う領域の数に 1 つ (返された出力の分) を足した数までで、超えたら、長く使って
+/// いないものから手放す。全部を手放すには [`Workspace::clear`] を呼ぶか、作業領域を捨てる。1 つの
+/// 作業領域は同時に 1 つの実行だけが使える (`&mut`)。同時に実行する数だけ用意する。
 ///
 /// ```no_run
 /// use miwake_nn::{Model, RunOptions, Tensor, Workspace};
@@ -60,8 +61,12 @@ impl Buf {
 /// ```
 #[derive(Default)]
 pub struct Workspace {
-    /// 抱えている領域。長さは確保した大きさで、すべて初期化済み。
-    buffers: Vec<Vec<f32>>,
+    /// 抱えている領域と、最後に使った実行の番号。領域の長さは確保した大きさで、すべて初期化済み。
+    buffers: Vec<(Vec<f32>, u64)>,
+    /// 実行の番号 ([`Workspace::bind`] のたびに進む)。
+    run: u64,
+    /// 抱える領域の数の上限 (これまでの実行の領域の数の最大 + 返された出力の 1 つ)。
+    keep: usize,
     /// これまでに新しく確保したバイト数。
     allocated: u64,
 }
@@ -101,7 +106,7 @@ impl Workspace {
 
     /// いま抱えている領域のバイト数。
     pub fn retained_bytes(&self) -> usize {
-        self.buffers.iter().map(Vec::len).sum::<usize>() * size_of::<f32>()
+        self.buffers.iter().map(|(v, _)| v.len()).sum::<usize>() * size_of::<f32>()
     }
 
     /// これまでに新しく確保したバイト数の合計 (使い回した分は数えない)。同じ大きさの入力を続けて
@@ -114,7 +119,22 @@ impl Workspace {
     pub fn recycle(&mut self, tensor: Tensor) {
         let data = tensor.into_buffer();
         if !data.is_empty() {
-            self.buffers.push(data);
+            self.buffers.push((data, self.run));
+            self.trim();
+        }
+    }
+
+    /// 抱える領域を、数の上限 (`keep`) まで減らす。長く使っていないものから手放す (同じなら、
+    /// 小さいものから)。
+    ///
+    /// 実行の領域と、返された出力 1 つを超える手持ちは、次の実行で使い切れない。大きさの違う入力を
+    /// 続けて実行したときに、返された出力や、どの領域にも当たらなくなった領域が増え続けることを防ぐ。
+    fn trim(&mut self) {
+        while self.buffers.len() > self.keep.max(1) {
+            let stale = (0..self.buffers.len())
+                .min_by_key(|&i| (self.buffers[i].1, self.buffers[i].0.len()))
+                .expect("the list is not empty");
+            self.buffers.swap_remove(stale);
         }
     }
 
@@ -124,6 +144,8 @@ impl Workspace {
     /// 当たらなかった手持ちを手放す (使わない領域を抱えたまま増やさない)。`budget` が
     /// [`Budget::Peak`] なら、領域を最後に使ったノードの後すぐに手放す。
     pub(crate) fn bind(&mut self, plan: &Plan, budget: Budget) -> Slots {
+        self.run += 1;
+        self.keep = self.keep.max(plan.slot_len.len() + 1);
         let mut order: Vec<usize> = (0..plan.slot_len.len()).collect();
         order.sort_by_key(|&s| std::cmp::Reverse(plan.slot_len[s]));
         let mut buffers: Vec<Lot> = (0..plan.slot_len.len()).map(|_| Lot::Empty).collect();
@@ -134,11 +156,11 @@ impl Workspace {
                 .buffers
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| v.len() >= need)
-                .min_by_key(|(_, v)| v.len())
+                .filter(|(_, (v, _))| v.len() >= need)
+                .min_by_key(|(_, (v, _))| v.len())
                 .map(|(i, _)| i);
             match best {
-                Some(i) => buffers[slot] = Lot::Free(self.buffers.swap_remove(i)),
+                Some(i) => buffers[slot] = Lot::Free(self.buffers.swap_remove(i).0),
                 None => grows = true,
             }
         }
@@ -159,15 +181,16 @@ impl Workspace {
         self.allocated += slots.allocated;
         for lot in slots.buffers {
             if let Lot::Free(data) = lot {
-                self.buffers.push(data);
+                self.buffers.push((data, self.run));
             }
         }
+        self.trim();
     }
 
     /// 抱えている領域を `value` で埋める (試験用。結果が中身によらないことを確かめる)。
     #[cfg(test)]
     pub(crate) fn poison(&mut self, value: f32) {
-        for v in &mut self.buffers {
+        for (v, _) in &mut self.buffers {
             v.fill(value);
         }
     }
@@ -217,8 +240,10 @@ impl Slots {
     /// グラフの出力の値の領域を、呼び出し側に渡すテンソルにする。
     ///
     /// 領域はそのまま渡す (割り当てから外れる。[`Workspace::recycle`] で返せば、次の実行で使い
-    /// 回せる)。ただし、値の 2 倍を超える領域 (大きい値と共有していた領域) は渡さず、値だけを
-    /// 写した列を渡して、領域は割り当てに残す (呼び出し側に余分な容量を持たせない)。
+    /// 回せる)。割り当ては、出力の値に、値と同じ大きさの専用の領域を当てる。ただし、手持ちから
+    /// 当たった領域が値の 2 倍を超えるとき (もっと大きい入力の実行で使った領域) は渡さず、値だけを
+    /// 写した列を渡して、領域は割り当てに残す (呼び出し側に余分な容量を持たせない)。写した列が
+    /// 返されれば、次の実行では、それが出力の領域に当たる。
     pub(crate) fn output_tensor(&mut self, buf: Buf, shape: Vec<usize>) -> Tensor {
         if buf.data.len() > buf.len.saturating_mul(2) {
             let tensor = Tensor::from_buffer(shape, buf.as_slice().to_vec(), buf.len);
@@ -366,5 +391,60 @@ mod tests {
         assert_eq!(ws.retained_bytes(), 111 * 4);
         ws.clear();
         assert_eq!(ws.retained_bytes(), 0);
+    }
+
+    /// 同じ割り当ての実行を繰り返し、出力を返す。出力の領域 (値と同じ大きさ) は、返されれば次の
+    /// 実行の出力にそのまま当たる。抱える量も確保した量も、2 回目から増えない。
+    #[test]
+    fn an_output_that_is_handed_back_is_bound_to_the_output_slot_again() {
+        let mut ws = Workspace::new();
+        let with_output = plan(&[4096, 512]);
+        let mut sizes = Vec::new();
+        for round in 0..4 {
+            let mut slots = ws.bind(&with_output, Budget::Total);
+            let big = slots.take(0, 4096).unwrap();
+            slots.give(big, 0);
+            let mut out = slots.take(1, 512).unwrap();
+            out.as_mut_slice().fill(round as f32);
+            let tensor = slots.output_tensor(out, vec![512]);
+            ws.release(slots);
+            ws.recycle(tensor);
+            sizes.push((ws.retained_bytes(), ws.allocated_bytes()));
+        }
+        assert_eq!(sizes, [((4096 + 512) * 4, (4096 + 512) * 4); 4]);
+    }
+
+    /// 大きい入力の実行の後で、小さい入力を繰り返す。出力の領域に大きい手持ちが当たるので、最初は
+    /// 値を写して渡すが、返された列が次から出力の領域に当たり、確保は 1 回で止まる。抱える数が
+    /// 上限を超えたら、長く使っていない領域から手放す (返されたばかりの小さい列を手放さない)。
+    #[test]
+    fn the_least_recently_used_buffer_goes_first_when_too_many_are_held() {
+        let mut ws = Workspace::new();
+        let large = plan(&[1000, 400]);
+        let mut slots = ws.bind(&large, Budget::Total);
+        touch(&mut slots, &large);
+        ws.release(slots);
+        // 抱える数の上限は 3。もう 1 つ返されるまでは、どれも抱える
+        ws.recycle(Tensor::from_parts(vec![300], vec![0.0; 300]));
+        assert_eq!(ws.retained_bytes(), 1700 * 4);
+
+        let small = plan(&[100, 40]);
+        let mut history = Vec::new();
+        for _ in 0..4 {
+            let mut slots = ws.bind(&small, Budget::Total);
+            let scratch = slots.take(0, 100).unwrap();
+            slots.give(scratch, 0);
+            let out = slots.take(1, 40).unwrap();
+            let tensor = slots.output_tensor(out, vec![40]);
+            ws.release(slots);
+            ws.recycle(tensor);
+            history.push((ws.allocated_bytes(), ws.retained_bytes()));
+        }
+        // 1 回目: 領域 0 に 300、出力の領域に 400 が当たり (40 の 2 倍を超える)、写した 40 を渡す
+        // (確保は 40 だけ)。返されると 4 つになるので、この実行で使わなかった 1000 を手放す。
+        // 2 回目からは、出力の領域に 40 が当たり、確保しない
+        let allocated = (1400 + 40) * 4;
+        let retained = (300 + 400 + 40) * 4;
+        assert_eq!(history, [(allocated, retained); 4]);
     }
 }
