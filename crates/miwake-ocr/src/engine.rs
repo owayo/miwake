@@ -328,6 +328,9 @@ impl Engine {
     /// 画像はどの形式でもよい (グレーにし、透明な部分は白い背景に合成して読む)。切り出したビューを渡せば、
     /// その範囲だけを読み、矩形はビューの左上を原点にする。文字が見つからなければ行は空。
     ///
+    /// 検出した枠から何も読めなかったとき (文字列が空か、空白だけ) は、その行を返さない。結果の行は、
+    /// どれも文字を持つ。アイコンや枠線に出た検出の枠は、読めなければ結果に残らない。
+    ///
     /// 学習した検出が、縦書きの列の行末の句読点に、列とは別の枠を出したときは、枠の中が句読点だけ
     /// なら、列を句読点まで延ばして読み、読みで確かめて、句読点の枠の行を返さないことがある
     /// ([`EndMark`])。そのとき、行の数は、同じ画像と設定の [`Engine::prepare`] の行の数より少ない
@@ -450,6 +453,10 @@ impl Engine {
             .flatten()
             .collect();
         }
+        // 行を検出して読むときは、何も読めなかった枠の行を返さない (渡した領域は、領域ごとに返す)
+        if matches!(source, LineSource::Detect(_)) {
+            lines.retain(|line| !is_blank(&line.text));
+        }
         // 中断と期限は、行を決め終えてから、結果を返す前に確かめる
         execution.check()?;
         Ok(OcrResult {
@@ -469,8 +476,8 @@ impl Engine {
     ///
     /// 行 (`lines`) は、読みで確かめる前の候補。行末の句読点だけを囲む枠の行は、その句読点まで
     /// 延ばした列と組にして残す (`end_marks`。[`EndMark`])。[`Engine::recognize`] は、読みで
-    /// 確かめてその行を外すことがあるので、`recognize` の行の数は、`lines` の数より少なくなりうる。
-    /// 行の対応は [`Engine::result_lines`] で決める。
+    /// 確かめてその行を外すことがあり、何も読めなかった行も返さないので、`recognize` の行の数は、
+    /// `lines` の数より少なくなりうる。行の対応は [`Engine::result_lines`] で決める。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
         self.record(image, LineSource::Detect(self.detector.as_ref()), options)
     }
@@ -590,9 +597,10 @@ impl Engine {
     /// 結果の `i` 番目は、`preparation.lines[i]` の行の結果。行末の句読点だけを囲む枠の行を、読みで
     /// 確かめて外したときは `None` で、その組の列は延ばした枠の行 (`traces[i].line`)。外さなかった
     /// 組の列は、延ばす前の枠の行 ([`Extension::unextended`])、句読点の行は `traces[i].line` (決まりは
-    /// [`EndMark`])。組に入らない行は `traces[i].line`。`None` を除いて順に並べると、同じ画像と
-    /// 設定の [`Engine::recognize`] の行と同じ。領域を渡した記録 ([`Engine::prepare_lines`]) には
-    /// 組が無いので、どの行も `traces[i].line`。
+    /// [`EndMark`])。組に入らない行は `traces[i].line`。何も読めなかった行 (文字列が空か、空白だけ)
+    /// も `None`。`None` を除いて順に並べると、同じ画像と設定の [`Engine::recognize`] の行と同じ。
+    /// 領域を渡した記録 ([`Engine::prepare_lines`]) には組が無く、何も読めなかった領域の行も
+    /// 返すので、どの行も `traces[i].line`。
     ///
     /// `traces` の数が `preparation.lines` の数と違えば [`Error::InvalidArgument`]。
     /// 輪の単独の読みと列の読みが違うときの再認識にも、列を読んだときの設定・中断・期限が効く。
@@ -608,7 +616,7 @@ impl Engine {
                 preparation.lines.len()
             )));
         }
-        settle_marks(traces, &preparation.end_marks, |pair, column| {
+        let mut lines = settle_marks(traces, &preparation.end_marks, |pair, column| {
             let Some(options) = traces[pair.column].ring_options.as_deref() else {
                 return Ok(false);
             };
@@ -623,7 +631,16 @@ impl Engine {
                 |x, y| gray.row(y)[x as usize],
                 options,
             )
-        })
+        })?;
+        // 検出した行は、何も読めなければ結果に入らない ([`Engine::recognize`] と同じ)
+        if preparation.layout.method != LineMethod::Given {
+            for line in &mut lines {
+                if line.as_ref().is_some_and(|line| is_blank(&line.text)) {
+                    *line = None;
+                }
+            }
+        }
+        Ok(lines)
     }
 
     /// 輪だけを列幅の升目に置き、横書き・縦書きのいずれで読んでも句点になるかを確かめる。
@@ -1020,6 +1037,11 @@ impl fmt::Debug for Engine {
     }
 }
 
+/// 文字列が空か、空白だけか (何も読めなかった行)。
+fn is_blank(text: &str) -> bool {
+    text.chars().all(char::is_whitespace)
+}
+
 /// モデルの実行の設定。中断・期限・並列は呼び出しの設定に従う。
 fn run_options(execution: &Execution) -> RunOptions {
     RunOptions {
@@ -1354,26 +1376,27 @@ mod tests {
         fnv(input.data().iter().flat_map(|v| v.to_bits().to_le_bytes()))
     }
 
-    /// 行ごとの記録。結果の行が [`Engine::recognize`] の行と同じことも確かめる。
+    /// 行ごとの記録。結果の行が [`Engine::recognize`] の行と同じことも確かめる (何も読めなかった
+    /// 行は、結果に入らない)。
     fn traces(engine: &Engine, image: &Image, options: &Options) -> Vec<LineTrace> {
         let prep = engine.prepare(image, options).unwrap();
         let result = engine.recognize(image, options).unwrap();
-        assert_eq!(result.lines.len(), prep.lines.len());
         let traces: Vec<_> = (0..prep.lines.len())
             .map(|i| {
                 let trace = engine.trace_line(&prep, i, options).unwrap();
-                assert_eq!(trace.line, result.lines[i]);
                 assert_eq!(trace.line.bbox, prep.lines[i].rect);
                 assert_eq!(trace.line.confidence, trace.voted.confidence);
                 trace
             })
             .collect();
-        // 組の無いページでは、記録から決めた結果の行は、どれも記録の行
-        let lines = engine.result_lines(&prep, &traces).unwrap();
-        assert_eq!(
-            lines,
-            result.lines.into_iter().map(Some).collect::<Vec<_>>()
-        );
+        // 組の無いページでは、記録から決めた結果の行は、どれも記録の行。何も読めなかった行は `None`
+        let expected: Vec<_> = traces
+            .iter()
+            .map(|trace| (!is_blank(&trace.line.text)).then(|| trace.line.clone()))
+            .collect();
+        assert_eq!(engine.result_lines(&prep, &traces).unwrap(), expected);
+        let kept: Vec<_> = expected.into_iter().flatten().collect();
+        assert_eq!(result.lines, kept);
         traces
     }
 
@@ -1532,10 +1555,11 @@ mod tests {
         let confirmed = column(["あa｡", "あa。"], ["あa", "あa"]);
         for mark in ["o", "0", "｡", ""] {
             let found = lines(&confirmed, &read(1, mark, mark));
-            let expected = if mark == "｡" {
-                [line("あa｡", long), None]
-            } else {
-                [line("あa", short), line(mark, mark_rect)]
+            let expected = match mark {
+                "｡" => [line("あa｡", long), None],
+                // 組にしなかった句読点の枠も、何も読めなければ行として返さない
+                "" => [line("あa", short), None],
+                _ => [line("あa", short), line(mark, mark_rect)],
             };
             assert_eq!(found, expected, "{mark}");
         }
@@ -2273,16 +2297,22 @@ mod tests {
                 ..Options::default()
             };
             let prep = engine.prepare(&image, &options).unwrap();
+            assert_eq!(prep.lines.len(), 2);
             let result = engine.recognize(&image, &options).unwrap();
-            assert_eq!(result.lines.len(), 2);
-            for (i, line) in result.lines.iter().enumerate() {
+            let mut returned = result.lines.iter();
+            for i in 0..2 {
                 let trace = engine.trace_line(&prep, i, &options).unwrap();
-                assert_eq!(&trace.line, line);
                 assert!(!trace.spaces.checked);
-                assert!(line.text.chars().all(|c| allowed.contains(c)));
-                if allowed == "123" {
-                    assert!(line.text.is_empty());
+                assert!(trace.line.text.chars().all(|c| allowed.contains(c)));
+                // 何も読めなかった行は、ページの結果に入らない
+                if !trace.line.text.is_empty() {
+                    assert_eq!(returned.next(), Some(&trace.line));
                 }
+            }
+            assert_eq!(returned.next(), None);
+            if allowed == "123" {
+                // 文字の表に無い字だけを許すと、どの行も何も読めない
+                assert!(result.lines.is_empty());
             }
         }
     }
@@ -2480,6 +2510,28 @@ mod tests {
             assert!(line.text.is_empty() && line.ruby.is_empty());
         }
         assert_eq!(empty.full_text(), "\n\n\n");
+        // 記録から決めた結果の行も、領域ごとに 1 行 (何も読めなくても外さない)
+        let prep = engine.prepare_lines(&image, &regions, &options).unwrap();
+        let read: Vec<_> = (0..4)
+            .map(|i| engine.trace_line(&prep, i, &options).unwrap())
+            .collect();
+        let lines = engine.result_lines(&prep, &read).unwrap();
+        assert_eq!(
+            lines,
+            empty.lines.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        // 行を検出して読むときは、何も読めなかった枠の行を返さない。記録には行が残り、記録から
+        // 決めた結果の行は `None` になる
+        let prep = engine.prepare(&image, &options).unwrap();
+        assert_eq!(prep.lines.len(), 2);
+        let detected = engine.recognize(&image, &options).unwrap();
+        assert!(detected.lines.is_empty());
+        assert_eq!(detected.full_text(), "");
+        let read: Vec<_> = (0..2)
+            .map(|i| engine.trace_line(&prep, i, &options).unwrap())
+            .collect();
+        assert!(read.iter().all(|trace| trace.line.text.is_empty()));
+        assert_eq!(engine.result_lines(&prep, &read).unwrap(), [None, None]);
         // 重なる領域も、同じ領域も、渡したとおりに読む
         let free = engine
             .recognize_lines(&image, &regions, &Options::default())
