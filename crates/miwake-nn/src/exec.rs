@@ -9,7 +9,7 @@ use crate::kernels::conv::{self, ConvArgs};
 use crate::kernels::{Kernel, elementwise, gemm, layout, norm, pool};
 use crate::meta::Dim;
 use crate::op::{Binary, Conv2d, Op};
-use crate::plan::{Budget, Plan};
+use crate::plan::{Budget, NO_SLOT, Plan};
 use crate::tensor::Tensor;
 use crate::workspace::{Buf, Slots, Workspace};
 
@@ -91,7 +91,11 @@ pub(crate) fn run(
         &shapes,
         budget,
         MAX_LIVE_ELEMENTS,
-        |i, slot, _| widens(graph, &graph.nodes[i], slot, kernel),
+        // 出力に要素が無いノードは計算をしないので、定数も広げない
+        |i, slot, _| {
+            let node = &graph.nodes[i];
+            elements(&shapes[node.output]) != 0 && widens(graph, node, slot, kernel)
+        },
         |i| scratch_len(graph, &graph.nodes[i], &shapes, kernel),
     );
     let mut slots = workspace.bind(&plan, budget);
@@ -318,6 +322,11 @@ impl<'a> Step<'a> {
     /// ノードを実行し、出力の値を返す。このノードの間だけ使う領域 (広げた定数、演算の作業用) は、
     /// 割り当てに戻す。
     fn run(&self, regs: &mut Registers<'_>, slots: &mut Slots) -> Result<Buf> {
+        if elements(self.out_shape()) == 0 {
+            // 出力に要素が無い。定数を広げたり詰めたりせずに、空の値を返す (読み終わる入力の領域は、
+            // 呼び出し側が戻す)
+            return slots.take(NO_SLOT, 0);
+        }
         let packed = self.packed_rhs();
         let expanded = self.widen_constants(slots)?;
         let (slot, len) = self.plan.scratch[self.index];
@@ -908,6 +917,49 @@ mod tests {
                 let len = scratch_len(&g, &g.nodes[1], &shapes, kernel);
                 // 129 行の積は、帯 (8 × 16 要素) を共有する
                 assert_eq!(len, if batch == 0 { 0 } else { 8 * 16 }, "{kernel:?}");
+            }
+        }
+    }
+
+    /// 出力に要素が無いノードは、計算をしない。読む `f16` の定数を広げず、詰めた形も作らず、領域も
+    /// 取らない。
+    #[test]
+    fn a_node_without_output_elements_neither_widens_nor_packs_its_constants() {
+        let cut = Op::Slice {
+            axis: 1,
+            start: crate::meta::Dim::Const(0),
+            end: crate::meta::Dim::Const(0),
+            step: 1,
+        };
+        let (full, none): (&[usize], &[usize]) = (&[2, 5, 64], &[2, 0, 64]);
+        let build = || {
+            validated(graph(
+                &[full, none, none, none],
+                vec![
+                    constant(&[64, 64], &halves(61, 64 * 64), true),
+                    constant(&[64], &halves(62, 64), true),
+                ],
+                vec![
+                    node(cut.clone(), &[Ref::Value(0)], 1),
+                    // 右辺は、速い経路が詰めた形を共有する定数 (基準の経路は広げて読む)
+                    node(Op::MatMul, &[Ref::Value(1), Ref::Tensor(0)], 2),
+                    // 要素ごとの演算は、定数を広げて読む
+                    node(Op::Binary(Binary::Add), &[Ref::Value(2), Ref::Tensor(1)], 3),
+                ],
+            ))
+        };
+        let x = input(full, 11);
+        for kernel in kernels() {
+            for budget in [Budget::Total, Budget::Peak] {
+                let g = build();
+                let (_, cache) = g.packed_rhs.as_ref().expect("an operand is selected");
+                let mut workspace = Workspace::new();
+                let execution = Execution::default();
+                let out = run(&g, &x, &execution, kernel, None, &mut workspace, budget).unwrap();
+                assert_eq!(out.shape(), none, "{kernel:?} {budget:?}");
+                assert!(out.data().is_empty());
+                assert!(cache.get().is_none(), "{kernel:?}: packed for nothing");
+                assert_eq!(workspace.allocated_bytes(), 0, "{kernel:?} {budget:?}");
             }
         }
     }
