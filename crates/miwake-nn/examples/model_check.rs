@@ -2,15 +2,24 @@
 //!
 //! ```text
 //! cargo run --release -p miwake-nn --example model_check -- MODEL.mwk \
-//!     [--path auto|reference] [--threads N] [--serial] [--bench 104,320] [--iters 20] [--compare OTHER.mwk] [--profile]
+//!     [--path auto|reference] [--threads N] [--serial] [--bench 104,320] [--iters 20] [--compare OTHER.mwk] \
+//!     [--profile] [--profile-runs 5] [--profile-nodes] [--input flat|noise] [--digest]
 //! ```
+//!
+//! `--bench` の入力は、既定ではすべての要素が 0.25 (`flat`)。`--input noise` は、大きさごとに決まった
+//! `[-1, 1)` の乱数にする。`--digest` は、出力の全要素のビット列のハッシュ (FNV-1a、64 ビット) を出す。
+//! 2 つのビルドで同じ入力のハッシュが同じなら、出力はビット単位で同じ。
+//!
+//! `--profile` は、ノードごとの時間を `--profile-runs` 回測り、ノードごとに最小の時間を取って、演算の
+//! 種類ごとにまとめる (畳み込みは 1×1・depthwise・そのほかに分け、積和の回数と速さも出す)。
+//! `--profile-nodes` は、すべてのノードの形と時間をタブ区切りで出す。
 
 use std::cmp::Reverse;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use miwake_core::{Execution, Parallelism};
-use miwake_nn::{Model, Path, RunOptions, Tensor};
+use miwake_nn::{Model, NodeTiming, Path, RunOptions, Tensor};
 
 struct Args {
     model: String,
@@ -21,6 +30,10 @@ struct Args {
     bench: Vec<String>,
     iters: usize,
     profile: bool,
+    profile_runs: usize,
+    profile_nodes: bool,
+    noise: bool,
+    digest: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -33,6 +46,10 @@ fn parse() -> Result<Args, String> {
         bench: Vec::new(),
         iters: 20,
         profile: false,
+        profile_runs: 5,
+        profile_nodes: false,
+        noise: false,
+        digest: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -50,6 +67,25 @@ fn parse() -> Result<Args, String> {
             "--iters" => args.iters = value()?.parse().map_err(|_| "bad --iters")?,
             "--compare" => args.compare = Some(value()?),
             "--profile" => args.profile = true,
+            "--profile-runs" => {
+                args.profile_runs = value()?.parse().map_err(|_| "bad --profile-runs")?;
+            }
+            "--profile-nodes" => {
+                args.profile = true;
+                args.profile_nodes = true;
+            }
+            "--input" => {
+                args.noise = match value()?.as_str() {
+                    "flat" => false,
+                    "noise" => true,
+                    other => {
+                        return Err(format!(
+                            "unknown --input {other:?} (expected flat or noise)"
+                        ));
+                    }
+                };
+            }
+            "--digest" => args.digest = true,
             _ if args.model.is_empty() && !a.starts_with("--") => args.model = a,
             _ => return Err(format!("unknown argument {a:?}")),
         }
@@ -57,7 +93,8 @@ fn parse() -> Result<Args, String> {
     if args.model.is_empty() {
         return Err(
             "usage: model_check MODEL.mwk [--path auto|reference] [--threads N] [--serial] \
-                    [--bench W,... or WxH,...] [--iters N] [--compare OTHER.mwk] [--profile]"
+                    [--bench W,... or WxH,...] [--iters N] [--compare OTHER.mwk] [--profile] \
+                    [--profile-runs N] [--profile-nodes] [--input flat|noise] [--digest]"
                 .into(),
         );
     }
@@ -136,7 +173,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         } else {
             size.clone()
         };
-        let input = Tensor::new(shape.to_vec(), vec![0.25; shape.iter().product()])?;
+        let count: usize = shape.iter().product();
+        let values = if args.noise {
+            noise(count as u32, count)
+        } else {
+            vec![0.25; count]
+        };
+        let input = Tensor::new(shape.to_vec(), values)?;
         let warm = model.run(&input, &options)?;
         if let Some(other) = &other {
             let reference = other.run(&input, &options)?;
@@ -149,6 +192,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             {
                 return Err(format!("output differs at {dimensions}").into());
             }
+        }
+        if args.digest {
+            println!(
+                "{dimensions}: digest {:016x} ({} values)",
+                digest(warm.data()),
+                warm.data().len()
+            );
         }
         drop(warm);
         let timed = |model: &Model| -> miwake_core::Result<Duration> {
@@ -187,32 +237,118 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             times.len()
         );
         if args.profile {
-            let (_, timings) = model.run_profiled(&input, &options)?;
-            let mut by_op: Vec<(&str, Duration)> = Vec::new();
-            for t in &timings {
-                match by_op.iter_mut().find(|(op, _)| *op == t.op) {
-                    Some((_, d)) => *d += t.elapsed,
-                    None => by_op.push((t.op, t.elapsed)),
-                }
-            }
-            by_op.sort_by_key(|&(_, d)| Reverse(d));
-            for (op, d) in by_op {
-                println!("  {op:<12} {:.2} ms", ms(d));
-            }
-            let mut slowest: Vec<_> = timings.iter().collect();
-            slowest.sort_by_key(|t| Reverse(t.elapsed));
-            for t in slowest.iter().take(8) {
-                println!(
-                    "  #{:<4} {:<12} {:.2} ms  {}",
-                    t.index,
-                    t.op,
-                    ms(t.elapsed),
-                    t.name
-                );
-            }
+            profile(&model, &input, &options, &args)?;
         }
     }
     Ok(report.passed())
+}
+
+/// `[-1, 1)` の決まった値 (線形合同法)。
+fn noise(seed: u32, n: usize) -> Vec<f32> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((s >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// 値のビット列の FNV-1a (64 ビット)。
+fn digest(values: &[f32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for v in values {
+        for byte in v.to_bits().to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// ノードの種類。畳み込みは、核の大きさと depthwise かどうかで分ける (速さの決まり方が違う)。
+fn kind(t: &NodeTiming) -> String {
+    if t.op != "conv2d" {
+        return t.op.to_string();
+    }
+    let (x, w) = (&t.input_shapes[0], &t.input_shapes[1]);
+    let (kh, kw) = (w[2], w[3]);
+    if w[1] != x[1] {
+        format!("conv dw {kh}x{kw}")
+    } else if t.output_shape[2] * t.output_shape[3] == 1 {
+        "conv 1x1 (one cell)".to_string()
+    } else {
+        format!("conv {kh}x{kw}")
+    }
+}
+
+/// ノードごとの時間を `args.profile_runs` 回測り、ノードごとの最小を種類ごとにまとめて出す。
+fn profile(
+    model: &Model,
+    input: &Tensor,
+    options: &RunOptions,
+    args: &Args,
+) -> miwake_core::Result<()> {
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let (_, mut timings) = model.run_profiled(input, options)?;
+    for _ in 1..args.profile_runs.max(1) {
+        let (_, again) = model.run_profiled(input, options)?;
+        for (best, t) in timings.iter_mut().zip(&again) {
+            best.elapsed = best.elapsed.min(t.elapsed);
+        }
+    }
+    let total: Duration = timings.iter().map(|t| t.elapsed).sum();
+    println!(
+        "  sum of the per-node minimum over {} runs: {:.2} ms",
+        args.profile_runs.max(1),
+        ms(total)
+    );
+    // (種類, ノードの数, 時間, 積和の回数)
+    let mut kinds: Vec<(String, usize, Duration, u64)> = Vec::new();
+    for t in &timings {
+        let name = kind(t);
+        match kinds.iter_mut().find(|k| k.0 == name) {
+            Some(k) => {
+                k.1 += 1;
+                k.2 += t.elapsed;
+                k.3 += t.multiply_adds;
+            }
+            None => kinds.push((name, 1, t.elapsed, t.multiply_adds)),
+        }
+    }
+    kinds.sort_by_key(|k| Reverse(k.2));
+    for (name, count, elapsed, work) in &kinds {
+        let share = 100.0 * elapsed.as_secs_f64() / total.as_secs_f64().max(f64::MIN_POSITIVE);
+        let line = format!(
+            "  {name:<20} {count:>4} {:>9.2} ms {share:>5.1}%",
+            ms(*elapsed)
+        );
+        if *work > 0 {
+            println!(
+                "{line} {:>9.1} M multiply-adds {:>6.1} G/s",
+                *work as f64 / 1e6,
+                *work as f64 / elapsed.as_secs_f64().max(f64::MIN_POSITIVE) / 1e9
+            );
+        } else {
+            println!("{line}");
+        }
+    }
+    if args.profile_nodes {
+        println!("  index\top\tms\tmultiply_adds\tinputs\toutput\tname");
+        for t in &timings {
+            let inputs: Vec<String> = t.input_shapes.iter().map(|s| format!("{s:?}")).collect();
+            println!(
+                "  {}\t{}\t{:.3}\t{}\t{}\t{:?}\t{}",
+                t.index,
+                kind(t),
+                ms(t.elapsed),
+                t.multiply_adds,
+                inputs.join(" "),
+                t.output_shape,
+                t.name
+            );
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

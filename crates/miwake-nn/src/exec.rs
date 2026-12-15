@@ -22,6 +22,27 @@ pub struct NodeTiming {
     /// 演算の名前 (`conv2d` など)。
     pub op: &'static str,
     pub elapsed: Duration,
+    /// 入力の形 (枠の順。値も定数も含む)。畳み込みなら `[入力, 重み, バイアス]`。
+    pub input_shapes: Vec<Vec<usize>>,
+    /// 出力の形。
+    pub output_shape: Vec<usize>,
+    /// 積和の回数 (畳み込みと行列の積。ほかの演算は 0)。速さを積和あたりで比べるのに使う。
+    pub multiply_adds: u64,
+}
+
+/// ノードの積和の回数 (畳み込みは出力の要素ごとに重みの 1 出力ぶん、行列の積は出力の要素ごとに
+/// 内側の長さ)。
+fn multiply_adds(op: &Op, inputs: &[&[usize]], output: &[usize]) -> u64 {
+    match op {
+        Op::Conv2d(_) => inputs
+            .get(1)
+            .map_or(0, |w| elements(output).saturating_mul(elements(&w[1..]))),
+        Op::MatMul => inputs
+            .first()
+            .and_then(|a| a.last())
+            .map_or(0, |&k| elements(output).saturating_mul(k as u64)),
+        _ => 0,
+    }
 }
 
 type Registers = [Option<Vec<f32>>];
@@ -59,11 +80,21 @@ pub(crate) fn run(
             regs[v] = None;
         }
         if let (Some(t), Some(s)) = (timings.as_deref_mut(), started) {
+            let elapsed = s.elapsed();
+            let inputs: Vec<&[usize]> = node
+                .inputs
+                .iter()
+                .map(|&r| graph.input_shape(r, &shapes))
+                .collect();
+            let output = &shapes[node.output];
             t.push(NodeTiming {
                 index: i,
                 name: node.name.clone(),
                 op: node.op.name(),
-                elapsed: s.elapsed(),
+                elapsed,
+                multiply_adds: multiply_adds(&node.op, &inputs, output),
+                input_shapes: inputs.iter().map(|s| s.to_vec()).collect(),
+                output_shape: output.clone(),
             });
         }
     }
