@@ -386,7 +386,8 @@ pub struct DecodeTrace {
     pub greedy: Decoded,
     /// 貪欲な復号の文字の位置 (フレーム)。
     pub spans: Vec<Span>,
-    /// 貪欲な復号が空白だけのときの、フレームを通した集計。試さなければ `None`。
+    /// 貪欲な復号が空白だけのときの、フレームを通した集計。試さなければ `None`。候補の 1 文字が
+    /// 空の文字列より確からしくなければ、文字列は空。
     pub tla: Option<Decoded>,
     /// 集計の結果を採ったか。
     pub tla_used: bool,
