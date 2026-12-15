@@ -5,6 +5,22 @@ use miwake_core::{Execution, Result, parallel};
 use super::Kernel;
 use crate::op::{Pool2d, PoolKind};
 
+/// 和 `sum` を数 `count` で割った平均。NaN になる結果は、符号と中身を決めた quiet NaN
+/// (`0x7fc00000`) にする。
+///
+/// NaN を含む窓や、正と負の無限大がある窓の和は NaN になる。NaN どうしを足したときに、どちらの
+/// NaN の符号と中身が残るかは、命令の被演算子の並びで決まり、同じ式でも経路 (1 つずつ足すか、
+/// 並べて足すか) で変わりうる。出力する NaN を 1 つに決めて、経路によらず同じビット列にする。
+#[inline(always)]
+fn mean(sum: f32, count: f32) -> f32 {
+    let v = sum / count;
+    if v.is_nan() {
+        f32::from_bits(0x7fc0_0000)
+    } else {
+        v
+    }
+}
+
 /// プーリングの 1 枚 (1 チャネル) の計算に要るもの。
 struct Plane<'a> {
     kind: PoolKind,
@@ -45,7 +61,7 @@ impl Plane<'_> {
         match self.kind {
             PoolKind::Max => best,
             // 埋め草は窓より小さいので、count は 1 以上
-            PoolKind::Avg => sum / count as f32,
+            PoolKind::Avg => mean(sum, count as f32),
         }
     }
 
@@ -115,7 +131,7 @@ impl Plane<'_> {
                 // 内側の出力は、入力の中にある行の数 × 窓の幅の位置を足している
                 let count = (rows * kw as u32) as f32;
                 for sum in inner.iter_mut() {
-                    *sum /= count;
+                    *sum = mean(*sum, count);
                 }
             }
         }
@@ -140,7 +156,7 @@ fn fold_sum<'a>(sums: &mut [f32], taps: impl Iterator<Item = &'a f32>) {
 }
 
 /// 最大値は、窓を `(ky, kx)` の順に見て、それまでの最大より大きい値で置き換える (同じ値なら先のまま)。
-/// 平均は、同じ順に足した和を、入力の中にある位置の数で割る。
+/// 平均は、同じ順に足した和を、入力の中にある位置の数で割る (NaN になる結果は [`mean`] の NaN)。
 pub(crate) fn pool2d(
     kind: PoolKind,
     x: &[f32],
@@ -201,7 +217,7 @@ const PLANES: usize = 8;
 /// 入力に含まれる埋め草も含め、各面を行優先で足す。並列にするのは面の間だけ。
 ///
 /// 1 つの面の和は前から順に足すので、足し算が 1 本の鎖になる。速い経路は [`PLANES`] 面の鎖を並べて
-/// 進める (面ごとの足す順は変わらない)。
+/// 進める (面ごとの足す順は変わらない)。NaN になる平均は [`mean`] の NaN。
 pub(crate) fn global_avg_pool2d(
     x: &[f32],
     out: &mut [f32],
@@ -212,13 +228,13 @@ pub(crate) fn global_avg_pool2d(
         return Ok(());
     }
     let size = x.len() / out.len();
-    let mean = |plane: &[f32]| plane.iter().fold(0.0, |sum, &v| sum + v) / size as f32;
+    let plane_mean = |plane: &[f32]| mean(plane.iter().fold(0.0, |sum, &v| sum + v), size as f32);
     parallel::try_for_each_chunk_mut(kernel.parallelism(execution), out, PLANES, |g, dst| {
         execution.check()?;
         let planes = &x[g * PLANES * size..][..dst.len() * size];
         if kernel == Kernel::Reference || dst.len() != PLANES || size == 0 {
             for (o, plane) in dst.iter_mut().zip(planes.chunks_exact(size.max(1))) {
-                *o = mean(plane);
+                *o = plane_mean(plane);
             }
             return Ok(());
         }
@@ -230,7 +246,7 @@ pub(crate) fn global_avg_pool2d(
             }
         }
         for (o, sum) in dst.iter_mut().zip(sums) {
-            *o = sum / size as f32;
+            *o = mean(sum, size as f32);
         }
         Ok(())
     })
@@ -338,14 +354,8 @@ mod tests {
                         };
                         let mut got = vec![f32::NAN; want.len()];
                         pool2d(kind, &x, xs, &p, &mut got, os, &execution, fast).unwrap();
-                        // 平均は、無限大どうしの和で NaN ができる。NaN の符号と中身は演算の
-                        // 被演算子の並びで変わりうる (言語が決めていない) ので、NaN どうしは同じと見る
-                        let same = match kind {
-                            PoolKind::Max => same_bits(&got, &want),
-                            PoolKind::Avg => got.iter().zip(&want).all(|(a, b)| {
-                                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
-                            }),
-                        };
+                        // 平均が NaN になる窓 (NaN、無限大どうしの和) も、同じビット列
+                        let same = same_bits(&got, &want);
                         assert!(same, "case {i} {kind:?} {fast:?}");
                     }
                 }
@@ -367,11 +377,38 @@ mod tests {
                     *v *= 1.0e7;
                 }
             }
+            // 2 枚目からは、面ごとに違う特別な値を置く (無限大、符号の違う無限大、中身の違う NaN)。
+            // 和が NaN になる面の平均は、決まった NaN になる
+            let specials = [
+                [f32::INFINITY, 1.0, 2.0],
+                [f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                [
+                    f32::from_bits(0xffc0_0001),
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                [f32::NEG_INFINITY, f32::from_bits(0x7fc0_0002), 3.0],
+            ];
+            if size >= 3 {
+                for (plane, values) in x
+                    .chunks_exact_mut(size)
+                    .skip(1)
+                    .zip(specials.iter().cycle())
+                {
+                    for (v, special) in plane.iter_mut().step_by(size / 3).zip(values) {
+                        *v = *special;
+                    }
+                }
+            }
             let mut want = vec![f32::NAN; planes];
             global_avg_pool2d(&x, &mut want, &Execution::default(), Kernel::Reference).unwrap();
             for (o, plane) in want.iter().zip(x.chunks_exact(size)) {
                 let sum = plane.iter().fold(0.0f32, |s, &v| s + v);
-                assert_eq!(o.to_bits(), (sum / size as f32).to_bits());
+                if sum.is_nan() {
+                    assert_eq!(o.to_bits(), 0x7fc0_0000);
+                } else {
+                    assert_eq!(o.to_bits(), (sum / size as f32).to_bits());
+                }
             }
             for fast in fast_kernels() {
                 for parallelism in [
