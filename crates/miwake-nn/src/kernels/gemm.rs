@@ -141,8 +141,10 @@ pub(crate) fn widen_strips(
 /// 右辺の並び方の種類 ([`shared_len`])。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RhsKind {
-    /// 並べ直しが要る (行優先の行列、畳み込みの入力)。
-    Raw,
+    /// 行優先の行列 ([`Rhs::Dense`])。行が少ない積は、端数の帯だけを並べ直し、ほかはそのまま読む。
+    Dense,
+    /// 畳み込みの入力 ([`Rhs::Im2col`])。どの帯も並べ直す。
+    Im2col,
     /// 帯の順に並んだ `f16` ([`Rhs::HalfStrips`])。帯ごとに `f32` に広げる。
     HalfStrips,
     /// 帯の順に並んだ `f32` ([`Rhs::Packed`])。そのまま読む。
@@ -154,8 +156,19 @@ impl RhsKind {
         match b {
             Rhs::Packed(_) => RhsKind::Packed,
             Rhs::HalfStrips(_) => RhsKind::HalfStrips,
-            _ => RhsKind::Raw,
+            Rhs::Dense(_) => RhsKind::Dense,
+            Rhs::Im2col(_) => RhsKind::Im2col,
         }
+    }
+}
+
+/// 並べ直す (`f16` の帯なら広げる) 帯の、最初の番号。それより左の帯は、右辺をそのまま読む。
+fn arranged_from(m: usize, n: usize, kind: RhsKind) -> usize {
+    match kind {
+        RhsKind::Packed => n.div_ceil(NR),
+        // 並べ直す手間が引き合わないので、端数の帯だけ
+        RhsKind::Dense if m <= PACK_ROWS => n / NR,
+        _ => 0,
     }
 }
 
@@ -169,14 +182,16 @@ const LOCAL_ROWS: usize = 128;
 /// あるので、1 帯 (`k × NR` 要素) が [`LOCAL_KEEP`] を超える積は、行の数や右辺の種類によらず、
 /// 共有の領域 (割り当ての一部) に並べる。
 pub(crate) fn shared_len(m: usize, k: usize, n: usize, kind: RhsKind) -> usize {
-    if kind == RhsKind::Packed || m == 0 || k == 0 || n == 0 {
+    if m == 0 || k == 0 || n == 0 {
         return 0;
     }
+    // 並べ直す帯の数 (そのまま読める帯には、領域が要らない)
+    let arranged = n.div_ceil(NR) - arranged_from(m, n, kind);
     let local = kind == RhsKind::HalfStrips || m <= LOCAL_ROWS;
-    if local && k.saturating_mul(NR) <= LOCAL_KEEP {
+    if arranged == 0 || (local && k.saturating_mul(NR) <= LOCAL_KEEP) {
         0
     } else {
-        packed_len(k as u64, n as u64) as usize
+        arranged * k * NR
     }
 }
 
@@ -468,11 +483,8 @@ fn fast(
     let strips = g.n.div_ceil(NR);
 
     // 帯 `[packed_from, strips)` を並べ直す (`f16` の帯なら広げる)。それより左の帯はそのまま読む
-    let packed_from = match g.b {
-        Rhs::Packed(_) => strips,
-        Rhs::Dense(_) if g.m <= PACK_ROWS => g.n / NR,
-        _ => 0,
-    };
+    let rhs_kind = RhsKind::of(&g.b);
+    let packed_from = arranged_from(g.m, g.n, rhs_kind);
     let prepare = |s: usize, dst: &mut [f32]| match g.b {
         Rhs::HalfStrips(b) => widen::slice(&b[s * g.k * NR..(s + 1) * g.k * NR], dst, kernel),
         _ => {
@@ -482,7 +494,7 @@ fn fast(
     };
     // 帯を共有するのは、行もタスクに分ける積と、1 帯が大きい積だけ ([`shared_len`])。ほかは、
     // タスクが全部の行を受け持ち、自分の帯だけを並べる (各帯を並べるのは 1 回だけ)
-    let whole = packed_from < strips && shared_len(g.m, g.k, g.n, RhsKind::of(&g.b)) == 0;
+    let whole = packed_from < strips && shared_len(g.m, g.k, g.n, rhs_kind) == 0;
     let (mc, nc) = if whole {
         // 帯の領域の目安に収まる数まで
         let fit = (LOCAL_FLOATS / NR / g.k).max(1);
@@ -815,9 +827,8 @@ pub(crate) fn matmul(
         };
         gemm(&g, c, execution, kernel, parallelism, shared)
     };
-    if batch > 1 && m.saturating_mul(n).saturating_mul(k) < SMALL {
-        // 小さい積がたくさんあるとき (注意機構の頭ごとの積) は、積ごとに並列にし、積の中は直列にする。
-        // 同時に走るので、帯を共有する領域は渡さない (要る積は、その場で確保する)
+    if parallel_over_batch(batch, m, k, n) {
+        // 積ごとに並列にし、積の中は直列にする。同時に走るので、帯を共有する領域は使わない
         parallel::try_for_each_chunk_mut(parallelism, out, m * n, |bi, c| {
             item(bi, c, Parallelism::Serial, &mut [])
         })
@@ -827,6 +838,16 @@ pub(crate) fn matmul(
             .enumerate()
             .try_for_each(|(bi, c)| item(bi, c, parallelism, shared))
     }
+}
+
+/// まとめた積 (`batch` 個の `m × k × n`、右辺は積ごとの行優先の行列) を、積ごとに並列にするか。
+///
+/// 小さい積がたくさんあるとき (注意機構の頭ごとの積) は、積ごとに並列にする。ただし、帯を共有の
+/// 領域に並べる積 ([`shared_len`]) は、同時に走らせると、積ごとに別の領域が要る (割り当てには 1 つ分
+/// しか無い) ので、順に計算する。
+fn parallel_over_batch(batch: usize, m: usize, k: usize, n: usize) -> bool {
+    let small = m.saturating_mul(n).saturating_mul(k) < SMALL;
+    batch > 1 && small && shared_len(m, k, n, RhsKind::Dense) == 0
 }
 
 /// 積 1 つで B を並べ直す作業領域の要素数の上限 (`k × n` の列を `NR` の倍数に切り上げたもの)。
@@ -978,11 +999,13 @@ mod tests {
     #[test]
     fn batched_matmul_gives_the_same_bits_on_every_path() {
         // (前の軸, m, k, n, 右が共通の行列か)。小さい積がたくさん (積ごとに並列)、大きい積 (積の中で
-        // 並列)、右が共通 (1 つの積にまとめる)
+        // 並列)、右が共通 (1 つの積にまとめる)、小さいが 1 帯が長い積 (帯を共有の領域に並べるので、
+        // 積ごとに並列にせず、順に計算する)
         for &(batch, m, k, n, shared) in &[
             (6, 5, 7, 9, false),
             (3, 40, 300, 33, false),
             (4, 9, 20, 17, true),
+            (2, 1, LOCAL_KEEP / NR + 1, 1, false),
         ] {
             let a = lcg(4, batch * m * k);
             let b = lcg(5, if shared { k * n } else { batch * k * n });
@@ -998,7 +1021,7 @@ mod tests {
                     ..Execution::default()
                 };
                 let mut out = vec![f32::NAN; batch * m * n];
-                let mut shared = vec![f32::NAN; shared_len(m, k, n, RhsKind::Raw)];
+                let mut shared = vec![f32::NAN; shared_len(m, k, n, RhsKind::Dense)];
                 matmul(
                     &a,
                     &a_shape,
@@ -1139,7 +1162,8 @@ mod tests {
                 b: Rhs::HalfStrips(&strips),
                 ..g
             };
-            assert_eq!(shared_len(m, k, n, RhsKind::Raw), k * 2 * NR);
+            // 行が少ない行優先の右辺は、端数の 1 帯だけを並べる。帯の順の `f16` は、2 帯とも広げる
+            assert_eq!(shared_len(m, k, n, RhsKind::Dense), k * NR);
             assert_eq!(shared_len(m, k, n, RhsKind::HalfStrips), k * 2 * NR);
             TASK_SCRATCH.with(|cell| cell.borrow_mut().0 = Vec::new());
             let want = run(&g, Kernel::Reference, Parallelism::Serial);
@@ -1168,19 +1192,40 @@ mod tests {
     }
 
     #[test]
+    fn products_that_share_their_strips_are_not_run_in_parallel_over_the_batch() {
+        // 小さい積がたくさん
+        assert!(parallel_over_batch(6, 5, 7, 9));
+        // 積が 1 つのときと、大きい積は、積の中で並列にする
+        assert!(!parallel_over_batch(1, 5, 7, 9));
+        assert!(!parallel_over_batch(3, 40, 300, 33));
+        // 積和の回数は少ないが、1 帯 (k × 16 要素) がスレッドの領域の上限を超える。帯は割り当ての
+        // 領域に並べるので、同時には走らせない
+        assert!(parallel_over_batch(2, 1, LOCAL_KEEP / NR, 1));
+        assert!(!parallel_over_batch(2, 1, LOCAL_KEEP / NR + 1, 1));
+        assert!(!parallel_over_batch(2, 1, 24_576, 1));
+    }
+
+    #[test]
     fn only_products_that_split_rows_or_have_long_strips_share_their_strips() {
         // 行が 128 以下、または帯の順の右辺なら、帯を共有しない
-        assert_eq!(shared_len(128, 300, 100, RhsKind::Raw), 0);
+        for kind in [RhsKind::Dense, RhsKind::Im2col] {
+            assert_eq!(shared_len(128, 300, 100, kind), 0);
+            assert_eq!(shared_len(129, 300, 100, kind), 300 * 112);
+            assert_eq!(shared_len(129, 0, 100, kind), 0);
+            assert_eq!(shared_len(129, 300, 0, kind), 0);
+        }
         assert_eq!(shared_len(4096, 300, 100, RhsKind::HalfStrips), 0);
         assert_eq!(shared_len(4096, 300, 100, RhsKind::Packed), 0);
-        assert_eq!(shared_len(129, 300, 100, RhsKind::Raw), 300 * 112);
-        assert_eq!(shared_len(129, 0, 100, RhsKind::Raw), 0);
-        assert_eq!(shared_len(129, 300, 0, RhsKind::Raw), 0);
         // 1 帯がスレッドの領域の上限 (1 MiB) を超える積は、行の数や右辺の種類によらず共有する
         let long = LOCAL_KEEP / NR + 1;
-        assert_eq!(shared_len(1, long - 1, 100, RhsKind::Raw), 0);
-        assert_eq!(shared_len(1, long, 100, RhsKind::Raw), long * 112);
+        assert_eq!(shared_len(1, long - 1, 100, RhsKind::Im2col), 0);
+        assert_eq!(shared_len(1, long, 100, RhsKind::Im2col), long * 112);
         assert_eq!(shared_len(4096, long, 100, RhsKind::HalfStrips), long * 112);
+        // 行が 16 以下の行優先の右辺は、端数の帯だけを並べる (ほかの帯はそのまま読む)。端数が
+        // 無ければ、領域は要らない
+        assert_eq!(shared_len(16, long, 100, RhsKind::Dense), long * 16);
+        assert_eq!(shared_len(16, long, 96, RhsKind::Dense), 0);
+        assert_eq!(shared_len(17, long, 96, RhsKind::Dense), long * 96);
         // そのまま読める右辺は、並べる領域が要らない
         assert_eq!(shared_len(4096, long, 100, RhsKind::Packed), 0);
     }

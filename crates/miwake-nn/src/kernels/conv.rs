@@ -44,7 +44,7 @@ pub(crate) fn conv2d(
     let [m, _, kh, kw] = args.w_shape;
     let [_, _, oh, ow] = args.out_shape;
     let p = args.params;
-    let pointwise = kh == 1 && kw == 1 && p.stride == [1, 1] && p.pad == [0; 4];
+    let pointwise = pointwise([kh, kw], p);
     let spatial = oh * ow;
     for b in 0..n {
         let x = &args.x[b * c * h * w..(b + 1) * c * h * w];
@@ -83,21 +83,30 @@ pub(crate) fn conv2d(
     Ok(())
 }
 
+/// 入力をそのまま行列の積の右辺として読める畳み込みか (1×1 の窓で、間引きも埋め草も無い)。
+fn pointwise(kernel: [usize; 2], p: &Conv2d) -> bool {
+    kernel == [1, 1] && p.stride == [1, 1] && p.pad == [0; 4]
+}
+
 /// 畳み込みが、行列の積の帯を共有するために要る領域の要素数 ([`conv2d`] の `shared`)。形は、入力、
 /// 重み、出力。depthwise (`groups > 1`) と、帯を共有しない大きさの畳み込みは 0。
 pub(crate) fn shared_len(
     x_shape: [usize; 4],
     w_shape: [usize; 4],
     out_shape: [usize; 4],
-    groups: usize,
+    p: &Conv2d,
 ) -> usize {
-    if groups > 1 {
+    if p.groups > 1 {
         return 0;
     }
     let [_, c, _, _] = x_shape;
     let [m, _, kh, kw] = w_shape;
     let [_, _, oh, ow] = out_shape;
-    gemm::shared_len(m, c * kh * kw, oh * ow, RhsKind::Raw)
+    let kind = match pointwise([kh, kw], p) {
+        true => RhsKind::Dense,
+        false => RhsKind::Im2col,
+    };
+    gemm::shared_len(m, c * kh * kw, oh * ow, kind)
 }
 
 /// depthwise の 1 枚 (1 チャネル) の計算に要るもの。
@@ -415,12 +424,7 @@ mod tests {
         };
         let mut out = vec![f32::NAN; args.out_shape.iter().product()];
         // 帯を共有する領域は、汚したまま渡す (結果は中身によらない)
-        let len = shared_len(
-            args.x_shape,
-            args.w_shape,
-            args.out_shape,
-            args.params.groups,
-        );
+        let len = shared_len(args.x_shape, args.w_shape, args.out_shape, args.params);
         let mut shared = vec![f32::NAN; len];
         conv2d(args, &mut out, &execution, kernel, &mut shared).unwrap();
         out
