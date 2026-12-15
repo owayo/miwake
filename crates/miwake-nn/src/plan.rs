@@ -10,6 +10,12 @@
 //! 入力の領域にそのまま書く演算 (形を変えるだけの演算、要素ごとの演算) の出力は、入力と同じ領域を
 //! 使う。そういう値のつながりを 1 本の鎖として、まとめて 1 つの領域に入れる。
 //!
+//! グラフの出力の値 (の鎖) は、ほかの値と領域を分け合わない。出力の領域は呼び出し側に渡すので、
+//! 値と同じ大きさの専用の領域にしておけば、写さずに渡せて、返された領域 ([`Workspace::recycle`]) を
+//! 次の実行の出力にそのまま使える。大きい値と分け合うと、渡すたびに値を写すことになる。
+//!
+//! [`Workspace::recycle`]: crate::Workspace::recycle
+//!
 //! # 2 つの決め方
 //!
 //! 領域は、最初に使うときに確保する。決め方は、実行の後に領域をどうするかで変える ([`Budget`])。
@@ -64,6 +70,8 @@ struct Need {
 /// 割り当て中の領域。
 struct Slot {
     len: usize,
+    /// グラフの出力の領域 (ほかの値を入れない)。
+    output: bool,
     /// 入っているものの期間。
     busy: Vec<(usize, usize)>,
     /// 最初に使うノードと、最後に使うノード (この間は領域を持つ)。
@@ -150,9 +158,11 @@ impl Plan {
         }
         let limit = pending.iter().copied().max().unwrap_or(0);
 
+        // グラフの出力の値の鎖 (入力は鎖に入らないので、出力がどのノードの値でもなければ無い)
+        let output_need = chain[graph.output];
         let mut slots: Vec<Slot> = Vec::new();
         // 大きい順に、期間が重ならない領域のうち、いちばん小さいものへ入れる (同じ大きさなら
-        // 作られた順、同じ大きさの領域なら番号の小さい方)
+        // 作られた順、同じ大きさの領域なら番号の小さい方)。グラフの出力は、専用の領域に入れる
         let mut order: Vec<usize> = (0..needs.len()).filter(|&n| needs[n].len > 0).collect();
         order.sort_by(|&a, &b| needs[b].len.cmp(&needs[a].len).then(a.cmp(&b)));
         for n in order {
@@ -162,10 +172,12 @@ impl Plan {
             }
             let mut candidates: Vec<usize> = (0..slots.len())
                 .filter(|&s| {
-                    slots[s]
-                        .busy
-                        .iter()
-                        .all(|&(from, to)| last < from || first > to)
+                    n != output_need
+                        && !slots[s].output
+                        && slots[s]
+                            .busy
+                            .iter()
+                            .all(|&(from, to)| last < from || first > to)
                 })
                 .collect();
             candidates.sort_by_key(|&s| (slots[s].len, s));
@@ -185,6 +197,7 @@ impl Plan {
                 None => {
                     slots.push(Slot {
                         len,
+                        output: n == output_need,
                         busy: Vec::new(),
                         first,
                         last: first,
@@ -348,10 +361,11 @@ mod tests {
         let p = plan(&g, &shapes);
         // グラフの入力は引き取らない。値 2 は値 1 の領域、値 5 は値 4 の領域に書く
         assert_eq!(p.inplace, [None, Some(1), None, None, Some(4)]);
-        // 値 1・2 と値 3 は同時に生きる (ノード 2 が読んで書く) ので別の領域。値 4・5 は、値 3 と
-        // 同時に生きるので値 3 とは別で、読み終えた値 1・2 の領域を使う。合わせて 2 つ
-        assert_eq!(p.slot_len, [6, 6]);
-        assert_eq!(p.out_slot[3], p.out_slot[0]);
+        // 値 1・2 と値 3 は同時に生きる (ノード 2 が読んで書く) ので別の領域。値 4・5 はグラフの出力
+        // なので、読み終えた値 1・2 の領域を使わず、専用の領域に入る。合わせて 3 つ
+        assert_eq!(p.slot_len, [6, 6, 6]);
+        let slots = [p.out_slot[0], p.out_slot[2], p.out_slot[3]];
+        assert!(slots[0] != slots[1] && slots[1] != slots[2] && slots[0] != slots[2]);
         assert_no_overlap(&g, &p, &shapes);
     }
 
@@ -374,8 +388,8 @@ mod tests {
         let p = plan(&g, &shapes);
         assert_eq!(p.inplace, [None, None, Some(1), None]);
         assert_no_overlap(&g, &p, &shapes);
-        // 値 1 (と 3) の領域と、値 2 の領域。出力の値 4 は、読み終えた値 2 の領域を使う
-        assert_eq!(p.total_len(), 8);
+        // 値 1 (と 3) の領域、値 2 の領域、出力の値 4 の専用の領域
+        assert_eq!(p.total_len(), 12);
     }
 
     #[test]
@@ -411,11 +425,12 @@ mod tests {
         let shapes = [big, big, small, small, big, big];
         let p = plan(&g, &shapes);
         assert_eq!(p.inplace, [None; 5]);
-        // 値 1 と値 4 が同じ大きい領域を使い、出力の値 5 がもう 1 つの大きい領域を使う。小さい値 2 は、
-        // その間に空いている値 5 の領域に入り、値 3 だけが小さい領域を取る
-        assert_eq!(p.slot_len, [100, 100, 10]);
+        // 値 1 と値 4 が同じ大きい領域を使い、出力の値 5 が専用の大きい領域を使う。小さい値 2 と
+        // 値 3 は、同時に生きるので、小さい領域を 1 つずつ取る (出力の領域には入れない)
+        assert_eq!(p.slot_len, [100, 100, 10, 10]);
         assert_eq!(p.out_slot[0], p.out_slot[3]);
-        assert_eq!(p.out_slot[1], p.out_slot[4]);
+        assert_ne!(p.out_slot[1], p.out_slot[4]);
+        assert_ne!(p.out_slot[1], p.out_slot[2]);
         assert_no_overlap(&g, &p, &shapes);
     }
 
