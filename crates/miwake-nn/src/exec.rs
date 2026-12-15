@@ -145,7 +145,7 @@ fn scratch_len(graph: &Graph, node: &Node, shapes: &[Vec<usize>], kernel: Kernel
             rank4(shape(1)),
             rank4(&shapes[node.output]),
         ) {
-            (Ok(x), Ok(w), Ok(out)) => conv::shared_len(x, w, out, p.groups),
+            (Ok(x), Ok(w), Ok(out)) => conv::shared_len(x, w, out, p),
             _ => 0,
         },
         Op::MatMul if !shares_packed_rhs(graph, node, kernel) => {
@@ -164,7 +164,7 @@ fn scratch_len(graph: &Graph, node: &Node, shapes: &[Vec<usize>], kernel: Kernel
             // 帯の順で持つ定数は、帯ごとに広げる (1 帯が大きいときだけ、共有の領域を使う)
             let kind = match strips_rhs(graph, node, kernel) {
                 Some(_) => gemm::RhsKind::HalfStrips,
-                None => gemm::RhsKind::Raw,
+                None => gemm::RhsKind::Dense,
             };
             gemm::shared_len(rows, k, n, kind)
         }
