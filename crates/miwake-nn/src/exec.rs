@@ -132,9 +132,10 @@ fn strips_rhs<'g>(graph: &'g Graph, node: &Node, kernel: Kernel) -> Option<&'g [
     }
 }
 
-/// ノードの演算が要る作業用の領域の要素数 (行列の積と畳み込みが、帯を共有する領域)。
+/// ノードの演算が要る作業用の領域の要素数 (行列の積と畳み込みが、帯を共有する領域)。出力に要素が
+/// 無いノードは計算をしないので、領域も要らない。
 fn scratch_len(graph: &Graph, node: &Node, shapes: &[Vec<usize>], kernel: Kernel) -> usize {
-    if kernel == Kernel::Reference {
+    if kernel == Kernel::Reference || elements(&shapes[node.output]) == 0 {
         return 0;
     }
     let shape = |slot: usize| graph.input_shape(node.inputs[slot], shapes);
@@ -147,10 +148,7 @@ fn scratch_len(graph: &Graph, node: &Node, shapes: &[Vec<usize>], kernel: Kernel
             (Ok(x), Ok(w), Ok(out)) => conv::shared_len(x, w, out, p.groups),
             _ => 0,
         },
-        Op::MatMul
-            if !shares_packed_rhs(graph, node, kernel)
-                && strips_rhs(graph, node, kernel).is_none() =>
-        {
+        Op::MatMul if !shares_packed_rhs(graph, node, kernel) => {
             let (a, b) = (shape(0), shape(1));
             let (ra, rb) = (a.len(), b.len());
             if ra < 2 || rb < 2 {
@@ -163,7 +161,12 @@ fn scratch_len(graph: &Graph, node: &Node, shapes: &[Vec<usize>], kernel: Kernel
             } else {
                 m
             };
-            gemm::shared_len(rows, k, n, gemm::RhsKind::Raw)
+            // 帯の順で持つ定数は、帯ごとに広げる (1 帯が大きいときだけ、共有の領域を使う)
+            let kind = match strips_rhs(graph, node, kernel) {
+                Some(_) => gemm::RhsKind::HalfStrips,
+                None => gemm::RhsKind::Raw,
+            };
+            gemm::shared_len(rows, k, n, kind)
         }
         _ => 0,
     }
@@ -843,6 +846,70 @@ mod tests {
         }
         let shapes: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
         graph(&shapes, tensors, nodes)
+    }
+
+    /// 1 帯 (`k × 16` 要素) がスレッドの領域の上限 (1 MiB) を超える積は、帯を並べる領域を割り当てに
+    /// 入れる (行優先の定数でも、帯の順で持つ `f16` の定数でも)。結果は、どの経路でも同じ。
+    #[test]
+    fn a_product_with_long_strips_takes_its_strip_area_from_the_plan() {
+        let k = 16_385;
+        // 1 つ目の定数が、詰めた形を共有する (詰めた長さが長い方)。2 つ目は帯の順で持つ
+        let rhs = [([64, k], halves(51, 64 * k)), ([k, 2], halves(52, k * 2))];
+        let chain = |compact| {
+            let mut g = matmul_chain(&rhs, compact);
+            // 入力は [1, 1, 64] (行は 1 本)
+            for value in &mut g.values {
+                value.dims[0] = crate::meta::Dim::Const(1);
+                value.dims[1] = crate::meta::Dim::Const(1);
+            }
+            g
+        };
+        let shapes = vec![vec![1, 1, 64], vec![1, 1, k], vec![1, 1, 2]];
+        for compact in [false, true] {
+            let g = validated(chain(compact));
+            assert_eq!(g.packed_rhs.is_some(), compact);
+            for kernel in fast_kernels() {
+                let lens: Vec<usize> = g
+                    .nodes
+                    .iter()
+                    .map(|node| scratch_len(&g, node, &shapes, kernel))
+                    .collect();
+                // 行優先の定数は、どちらも帯を並べる。1 つ目は 1 帯が小さいので、スレッドの領域で足りる。
+                // `f16` の定数は、1 つ目をそのまま読み、2 つ目を帯ごとに広げる
+                assert_eq!(lens, [0, k * 16], "compact {compact} {kernel:?}");
+            }
+            let reference = Kernel::Reference;
+            assert_eq!(scratch_len(&g, &g.nodes[1], &shapes, reference), 0);
+        }
+        assert_compact_matches_expanded(chain, &input(&[1, 1, 64], 9));
+    }
+
+    /// 出力に要素が無い積は計算をしないので、帯を並べる領域も取らない。
+    #[test]
+    fn a_product_without_elements_needs_no_strip_area() {
+        let cut = Op::Slice {
+            axis: 1,
+            start: crate::meta::Dim::Const(0),
+            end: crate::meta::Dim::Const(8),
+            step: 1,
+        };
+        for batch in [2, 0] {
+            let (a, b): (&[usize], &[usize]) = (&[batch, 129, 8], &[batch, 8, 8]);
+            let g = graph(
+                &[a, b, a],
+                vec![],
+                vec![
+                    node(cut.clone(), &[Ref::Value(0)], 1),
+                    node(Op::MatMul, &[Ref::Value(0), Ref::Value(1)], 2),
+                ],
+            );
+            let shapes = vec![a.to_vec(), b.to_vec(), a.to_vec()];
+            for kernel in fast_kernels() {
+                let len = scratch_len(&g, &g.nodes[1], &shapes, kernel);
+                // 129 行の積は、帯 (8 × 16 要素) を共有する
+                assert_eq!(len, if batch == 0 { 0 } else { 8 * 16 }, "{kernel:?}");
+            }
+        }
     }
 
     #[test]
