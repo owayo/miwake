@@ -37,7 +37,10 @@ pub struct Preparation {
     /// 行の検出の各段の矩形。
     pub layout: LayoutInfo,
     /// 認識する行 (読む順)。読みで確かめる前の行で、行末の句読点だけを囲む枠の行
-    /// ([`Preparation::end_marks`]) も含む。
+    /// ([`Preparation::end_marks`]) も、読んでみると何も読めない枠の行も含む。
+    /// [`Engine::recognize`](crate::Engine::recognize) は、何も読めなかった行を結果に入れないので、
+    /// その行は `lines` より少ないことがある。行ごとの対応は
+    /// [`Engine::result_lines`](crate::Engine::result_lines) が返す。
     pub lines: Vec<PreparedLine>,
     /// 行末の句読点だけを囲む枠の行と、その句読点まで延ばした縦書きの列の組 (列の順)。組の無い
     /// ページ (古典的な検出と、渡した領域では、いつも) は空。
@@ -71,7 +74,8 @@ pub struct Preparation {
 ///   読点かコンマ、小さな点を区別する。点は、単独の読みも同じ記号のときだけまとめる。
 ///
 /// 成り立たなければ、列は延ばす前の枠の行にし ([`Extension::unextended`])、句読点の枠の行も返す
-/// (列と句読点の行の両方に、同じ字が出ないようにする)。
+/// (列と句読点の行の両方に、同じ字が出ないようにする)。句読点の枠から何も読めなかったときは、
+/// ほかの行と同じく、その行は結果に入らない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EndMark {
@@ -335,7 +339,8 @@ pub struct LineTrace {
     /// 小書きの仮名の補正。
     pub small_kana: SmallKana,
     /// 結果の行 ([`Engine::recognize`](crate::Engine::recognize) の行と同じ。領域を渡した記録では
-    /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。行末の句読点の行と
+    /// [`Engine::recognize_lines`](crate::Engine::recognize_lines) の行と同じ)。何も読めなかった行は
+    /// 文字列が空で、`recognize` の結果には入らない。行末の句読点の行と
     /// 列の組 ([`EndMark`]) の行は、この行だけでは決まらない。句読点の行は、その枠を単独で読んだ
     /// もの。列の行は、延長を確かめたもの。結果から外すか、延ばす前の枠の行に戻すかは、ページの
     /// 単位で決まる ([`Engine::result_lines`](crate::Engine::result_lines))。
@@ -386,12 +391,13 @@ pub struct DecodeTrace {
     pub greedy: Decoded,
     /// 貪欲な復号の文字の位置 (フレーム)。
     pub spans: Vec<Span>,
-    /// 貪欲な復号が空白だけのときの、フレームを通した集計。試さなければ `None`。候補の 1 文字が
-    /// 空の文字列より確からしくなければ、文字列は空。
+    /// 貪欲な復号が空白だけのときの、フレームを通した集計。試さなければ `None`。いちばん確からしい
+    /// 1 文字の文字列が、空の文字列より確からしくなければ、文字列は空。確信度は、選んだ文字の確率
+    /// (選んでよいクラスの合計を 1 に直したもの) の、余白でないフレームの平均。
     pub tla: Option<Decoded>,
-    /// 集計の結果を採ったか。
+    /// 集計の結果を採ったか。採ったときの結果の確信度は、集計と貪欲な復号の大きい方。
     pub tla_used: bool,
-    /// 確信度が低いときのビーム探索。試さなければ `None`。
+    /// 確信度が低いときのビーム探索。試さなければ `None` (貪欲な復号が空白だけの行には試さない)。
     pub beam: Option<Decoded>,
     /// ビーム探索の文字列を採ったか。
     pub beam_used: bool,

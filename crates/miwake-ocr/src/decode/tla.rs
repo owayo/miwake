@@ -1,23 +1,39 @@
 //! フレームを通した集計 (TLA)。1 文字を中心にした行で、どのフレームでも blank が最大のときに使う。
 //!
-//! モデルの出力は確率。フレームごとに、選んでよいクラスの確率を合計が 1 になるように直し (文字の
-//! 種類で禁じたクラスを除く)、blank の確率が 0.95 を超えるフレーム (余白) を除いて、blank 以外の
-//! クラスの確率を足す。最大のクラスの 1 文字が候補で、確信度はその合計を数えたフレームの数で割った値。
+//! モデルの出力は確率。フレームごとに、選んでよいクラスの確率を合計が 1 になるように直す (文字の
+//! 種類で禁じたクラスを除く)。blank の確率が 0.95 を超えるフレームは余白として扱い、blank だけの
+//! フレームと見る (文字の無い領域では、blank でないクラスの確率はどれも小さい。その小さい確率を
+//! フレームの数だけ集めて文字にしない)。
 //!
-//! 候補を返すのは、その 1 文字の文字列が、空の文字列より確からしいときだけ。CTC では、文字列の確率は、
-//! その文字列になるフレームの並びの確率の合計になる。空の文字列になる並びは、全部のフレームが blank の
-//! 1 つだけ。1 文字 c の文字列になる並びは、c が続く区間が 1 つあり、ほかのフレームが blank のもの。
-//! フレーム t の c と blank の確率の比を r(t) とすると、2 つの文字列の確率の比は、区間ごとの r(t) の
-//! 積を、すべての区間について足した値になる。この値が 1 を超えるときに c を返す。
+//! その上で、1 文字だけの文字列のうち、いちばん確からしいものを選び、空の文字列より確からしい
+//! ときだけ返す。CTC では、文字列の確率は、その文字列になるフレームの並びの確率の合計になる。空の
+//! 文字列になる並びは、全部のフレームが blank の 1 つだけ。1 文字 c の文字列になる並びは、c のクラスが
+//! 続く区間が 1 つあり、ほかのフレームが blank のもの。フレーム t の c と blank の確率の比を r(t) と
+//! すると、2 つの文字列の確率の比は、区間ごとの r(t) の積を、すべての区間について足した値になる。
+//! 同じ文字のクラスが複数あるときは、クラスごとの値を足す (違うクラスが続くと、2 文字になる)。
 //!
-//! 文字の無い領域では、blank でないクラスの確率はどれも小さい。その中でいちばん大きいクラスを、
-//! 支持の大きさを確かめずに返すと、何も無い所から文字が出る。
+//! どの 1 文字の比も 1 以下なら、2 文字以上の文字列も、空の文字列より確からしくない (文字列の比は、
+//! その文字ごとの比の積以下になる)。このときは、空の文字列がいちばん確からしい。
+//!
+//! 確信度は、選んだ文字の確率の、余白でないフレームの平均。
 
 use crate::classes::Classes;
 use crate::diagnostics::Decoded;
 
-/// blank の確率がこれを超えるフレームは、余白として集計に数えない。
+/// blank の確率がこれを超えるフレームは、余白 (blank だけのフレーム) として扱う。
 const PADDING_BLANK: f64 = 0.95;
+
+/// 数えるフレーム (選んでよいクラスに確率があるもの)。
+struct Frame {
+    /// `data` の中の位置 (フレームの番号)。
+    at: usize,
+    /// 選んでよいクラスの確率の合計。
+    sum: f64,
+    /// blank の確率 (合計を 1 に直す前)。
+    blank: f64,
+    /// 余白でないか。
+    informative: bool,
+}
 
 /// `data` は `[T, C]` (C = `class_count`) の確率。`mask` が偽のクラスは選ばず、確率を 0 として扱う。
 /// 有限でない値と負の値も 0 として扱う。
@@ -35,70 +51,133 @@ pub(crate) fn decode(
             0.0
         }
     };
-    let mut votes = vec![0.0f64; class_count];
-    let mut informative = 0usize;
-    for frame in data.chunks_exact(class_count) {
+    let total = data.len() / class_count.max(1);
+    let mut frames: Vec<Frame> = Vec::with_capacity(total);
+    // 空の文字列より確からしくなりうるクラス。比が 1 を超えるには、どこかのフレームで
+    // r(t) >= 1 / (T + 1) が要る (どのフレームでもそれ未満なら、区間の積の合計は 1 に届かない)
+    let mut listed = vec![false; class_count];
+    let mut candidates: Vec<usize> = Vec::new();
+    for (at, frame) in data.chunks_exact(class_count).enumerate() {
         let sum: f64 = frame
             .iter()
             .enumerate()
             .map(|(id, &v)| probability(id, v))
             .sum();
+        // 選んでよいクラスに確率が無いフレームは、無いものとして飛ばす
         if !sum.is_finite() || sum <= 0.0 {
             continue;
         }
-        // blank の確率が極めて高いフレームは余白として数えない
-        if probability(blank, frame[blank]) / sum > PADDING_BLANK {
+        let blank_probability = probability(blank, frame[blank]);
+        let informative = blank_probability / sum <= PADDING_BLANK;
+        frames.push(Frame {
+            at,
+            sum,
+            blank: blank_probability,
+            informative,
+        });
+        if !informative {
             continue;
         }
-        informative += 1;
-        for (id, (vote, &v)) in votes.iter_mut().zip(frame).enumerate() {
-            if id != blank {
-                *vote += probability(id, v) / sum;
+        let floor = blank_probability / (total + 1) as f64;
+        for (id, &v) in frame.iter().enumerate() {
+            let p = probability(id, v);
+            if id != blank && p > 0.0 && p >= floor && !listed[id] {
+                listed[id] = true;
+                candidates.push(id);
             }
         }
     }
+    candidates.sort_unstable();
 
-    let mut best = None;
-    let mut best_vote = 0.0f64;
-    for (id, &vote) in votes.iter().enumerate() {
-        if id != blank && vote > best_vote {
-            best = Some(id);
-            best_vote = vote;
+    // 文字ごとの (文字、文字列の確率の対数、確率の合計)。同じ文字のクラスは足す
+    let mut best: Option<(char, f64, f64)> = None;
+    let mut seen: Vec<char> = Vec::new();
+    for &id in &candidates {
+        let Some(character) = classes.char(id) else {
+            continue;
+        };
+        if seen.contains(&character) {
+            continue;
+        }
+        seen.push(character);
+        let (mut likelihood, mut votes) = (f64::NEG_INFINITY, 0.0f64);
+        for &other in candidates.iter().filter(|&&other| other >= id) {
+            if classes.char(other) != Some(character) {
+                continue;
+            }
+            let pairs = frames.iter().map(|frame| {
+                let p = match frame.informative {
+                    true => probability(other, data[frame.at * class_count + other]),
+                    false => 0.0,
+                };
+                (p / frame.sum, frame.blank / frame.sum)
+            });
+            likelihood = log_sum_exp(likelihood, single_run(pairs));
+            votes += frames
+                .iter()
+                .filter(|frame| frame.informative)
+                .map(|frame| probability(other, data[frame.at * class_count + other]) / frame.sum)
+                .sum::<f64>();
+        }
+        // いちばん確からしい文字を残す (同じなら、クラスの番号が小さい方)
+        if best.is_none_or(|(_, kept, _)| likelihood > kept) {
+            best = Some((character, likelihood, votes));
         }
     }
-    let Some((id, character)) = best.and_then(|id| Some((id, classes.char(id)?))) else {
+    let Some((character, likelihood, votes)) = best else {
         return Decoded::default();
     };
-    let pairs = data
-        .chunks_exact(class_count)
-        .map(|frame| (probability(id, frame[id]), probability(blank, frame[blank])));
-    if !more_likely_than_nothing(pairs) {
+    // 空の文字列の確率の対数 (blank の確率が 0 のフレームがあれば -∞)
+    let nothing: f64 = frames
+        .iter()
+        .map(|frame| (frame.blank / frame.sum).ln())
+        .sum();
+    // `>` なので、どちらも -∞ (この文字の文字列にも、空の文字列にもならない) なら採らない
+    if likelihood.partial_cmp(&nothing) != Some(std::cmp::Ordering::Greater) {
         return Decoded::default();
     }
-    let confidence = (best_vote / informative as f64).clamp(0.0, 1.0) as f32;
+    let informative = frames.iter().filter(|frame| frame.informative).count();
+    let confidence = (votes / informative as f64).clamp(0.0, 1.0) as f32;
     Decoded::new(character.to_string(), confidence)
 }
 
-/// フレームごとの (文字の確率, blank の確率) から、その 1 文字の文字列が、空の文字列より確からしいか。
+/// フレームごとの (文字のクラスの確率, blank の確率) から、そのクラスの 1 文字の文字列の確率の対数を
+/// 求める (そのクラスが続く区間が 1 つで、ほかのフレームが blank の並びの確率の合計)。そういう並びが
+/// 無ければ `-∞`。
 ///
-/// 2 つの文字列の確率の比 (文字が続く区間ごとの、確率の比の積の合計) が 1 を超えるかで決める。
-/// `run` は、いまのフレームで終わる区間の分の合計。文字も blank も確率が 0 のフレーム (選んでよい
-/// クラスに確率が無い) は、無いものとして飛ばす。
-fn more_likely_than_nothing(pairs: impl Iterator<Item = (f64, f64)>) -> bool {
-    let (mut run, mut total) = (0.0f64, 0.0f64);
+/// `nothing` はここまでが全部 blank の並び、`open` は文字が続いている並び、`closed` は文字が終わって
+/// blank が続いている並びの確率。フレームごとに 3 つを最大の値で割り、割った値の対数を別に足して
+/// いく (blank の確率がほとんど無い出力では、比のままだと桁があふれ、確率のままだと 0 に落ちる)。
+fn single_run(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (mut nothing, mut open, mut closed) = (1.0f64, 0.0f64, 0.0f64);
+    let mut scale = 0.0f64;
     for (character, blank) in pairs {
-        if character <= 0.0 && blank <= 0.0 {
-            continue;
+        (nothing, open, closed) = (
+            nothing * blank,
+            character * (open + nothing),
+            blank * (closed + open),
+        );
+        let top = nothing.max(open).max(closed);
+        if top <= 0.0 {
+            // 文字も blank も確率が 0 のフレーム。この文字の文字列にも、空の文字列にもならない
+            return f64::NEG_INFINITY;
         }
-        // blank の確率が 0 なら比は無限大 (空の文字列にはなりえない)
-        run = if character > 0.0 {
-            character / blank * (1.0 + run)
-        } else {
-            0.0
-        };
-        total += run;
+        (nothing, open, closed) = (nothing / top, open / top, closed / top);
+        scale += top.ln();
     }
-    total > 1.0
+    (open + closed).ln() + scale
+}
+
+/// `ln(exp(a) + exp(b))`。
+fn log_sum_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let max = a.max(b);
+    max + ((a - max).exp() + (b - max).exp()).ln()
 }
 
 #[cfg(test)]
@@ -177,23 +256,86 @@ mod tests {
     }
 
     #[test]
-    fn the_ratio_sums_every_run_of_the_character() {
-        // 区間は [1]、[2]、[1..2] の 3 つ。比は 0.5 + 0.5 + 0.25 = 1.25
-        assert!(more_likely_than_nothing(
-            [(0.2, 0.4), (0.2, 0.4)].into_iter()
-        ));
-        // 0.4 + 0.4 + 0.16 = 0.96
-        assert!(!more_likely_than_nothing(
-            [(0.2, 0.5), (0.2, 0.5)].into_iter()
-        ));
-        // 間のフレームに文字の確率が無ければ、区間はつながらない (0.45 + 0.45 = 0.9)
-        assert!(!more_likely_than_nothing(
-            [(0.45, 1.0), (0.0, 1.0), (0.45, 1.0)].into_iter()
-        ));
-        // blank の確率が 0 のフレームがあれば、空の文字列にはなりえない
-        assert!(more_likely_than_nothing(
-            [(0.01, 0.0), (0.0, 1.0)].into_iter()
-        ));
-        assert!(!more_likely_than_nothing(std::iter::empty()));
+    fn the_likelihood_sums_every_run_of_the_character() {
+        // 1 文字の文字列の確率
+        let p = |pairs: &[(f64, f64)]| single_run(pairs.iter().copied()).exp();
+        // 区間は [1]、[2]、[1..2] の 3 つ: 0.2 × 0.4 × 2 + 0.2² = 0.2 (空の文字列は 0.16)
+        assert!((p(&[(0.2, 0.4), (0.2, 0.4)]) - 0.2).abs() < 1e-15);
+        // 間のフレームに文字の確率が無ければ、区間はつながらない: 0.45 + 0.45
+        assert!((p(&[(0.45, 1.0), (0.0, 1.0), (0.45, 1.0)]) - 0.9).abs() < 1e-15);
+        assert_eq!(p(&[]), 0.0);
+        // blank の確率が 0 のフレームは、文字が通る並びだけが残る
+        assert!((p(&[(0.01, 0.0), (0.0, 1.0)]) - 0.01).abs() < 1e-15);
+        assert!((p(&[(1.0, 0.0), (0.5, 0.5), (1.0, 0.0)]) - 0.5).abs() < 1e-15);
+        // そのフレームで文字の確率も 0 なら、この文字の文字列にならない
+        assert_eq!(p(&[(0.4, 0.6), (0.0, 0.0), (0.4, 0.6)]), 0.0);
+        // blank の確率が 0 のフレームが 2 つあり、間で文字が途切れるときも同じ
+        assert_eq!(p(&[(1.0, 0.0), (0.0, 1.0), (1.0, 0.0)]), 0.0);
+        // blank の確率がほとんど無いフレームが続いても、桁があふれない
+        let long = [(0.9, 1e-22); 40];
+        let expected = 40.0 * 0.9f64.ln();
+        assert!((single_run(long.into_iter()) - expected).abs() < 1e-9);
+        // 確率が小さいフレームが続いても、0 に落ちない
+        let faint = [(1e-30, 1e-30); 40];
+        assert!(single_run(faint.into_iter()).is_finite());
+    }
+
+    #[test]
+    fn a_line_of_spaces_is_not_read_as_a_weaker_character() {
+        // どのフレームも空白が最大で、blank の確率はほとんど無い。空白の文字列がいちばん確からしい
+        let table = classes(&["a", " "]);
+        let data = [1e-22, 0.1, 0.9].repeat(20);
+        assert_eq!(decode(&data, 3, &table, None).text, " ");
+    }
+
+    #[test]
+    fn the_most_likely_character_is_picked_not_the_one_with_the_most_votes() {
+        let table = classes(&["a", "b"]);
+        // 票 (余白でないフレームの確率の合計) は 'b' の 0.54 が 'a' の 0.52 より多い。文字列の確率は
+        // 'a' が 0.2723、空が 0.2606、'b' が 0.2341 で、'a' がいちばん確からしい
+        let data = [0.51, 0.49, 0.0, 0.70, 0.03, 0.27, 0.73, 0.0, 0.27];
+        let d = decode(&data, 3, &table, None);
+        assert_eq!(d.text, "a");
+        assert!((d.confidence - 0.52 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn classes_of_the_same_character_add_up() {
+        // 'a' のクラスが 2 つ。どちらか 1 つでは空の文字列に届かない (0.3 / 0.4 = 0.75) が、
+        // 'a' の文字列になる並びは 2 つあり、合わせて 1.5
+        let table = classes(&["a", "a"]);
+        let d = decode(&[0.4, 0.3, 0.3], 3, &table, None);
+        assert_eq!(d.text, "a");
+        assert!((d.confidence - 0.6).abs() < 1e-6);
+        // 違うクラスが続く並びは 2 文字になるので、1 文字の分には数えない。クラスごとの確率は
+        // 0.3 × 0.4 × 2 + 0.3² = 0.33
+        let d = decode(&[0.4, 0.3, 0.3, 0.4, 0.3, 0.3], 3, &table, None);
+        assert_eq!(d.text, "a");
+        let one = single_run([(0.3, 0.4), (0.3, 0.4)].into_iter()).exp();
+        assert!((one - 0.33).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_frame_that_is_surely_another_character_rules_the_candidate_out() {
+        // 最後のフレームは必ず空白。'a' の文字列にも、空の文字列にもならない
+        let table = classes(&["a", " "]);
+        let mut data = [0.6, 0.4, 0.0].repeat(3);
+        data.extend([0.0, 0.0, 1.0]);
+        let d = decode(&data, 3, &table, None);
+        assert_ne!(d.text, "a");
+        // 空白のフレームが無ければ 'a'
+        assert_eq!(decode(&data[..9], 3, &table, None).text, "a");
+    }
+
+    #[test]
+    fn weak_support_on_many_blank_frames_is_not_collected() {
+        let table = classes(&["a", "b"]);
+        // blank が 0.95 を超えるフレームは余白。何フレーム続いても、文字にしない
+        let wide = [0.97, 0.02, 0.01].repeat(400);
+        assert_eq!(decode(&wide, 3, &table, None), Decoded::default());
+        // 余白でないフレームの弱い支持は、区間の数だけ足す (20 フレームで比が 1 を超える)
+        let faint = [0.9, 0.06, 0.04];
+        assert_eq!(decode(&faint.repeat(12), 3, &table, None).text, "");
+        assert_eq!(decode(&faint.repeat(20), 3, &table, None).text, "a");
     }
 }
