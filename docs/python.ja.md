@@ -177,6 +177,8 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出の倍率。
 
+`recognize` の `page.lines` は、どれも文字を持つ。検出した枠から何も読めなかったとき (アイコンや枠線に出た枠など) は、その行を返さない。領域を渡す `recognize_lines` は、下のとおり、領域ごとに 1 行を返す。
+
 `recognize`、`recognize_lines`、`recognize_line` は `charset` で復号の候補を選べる。
 既定の `"ja"` は日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白を残す。
 人名などで文字表にない漢字を読むときは `charset="full"` でモデルの全候補を使う。
