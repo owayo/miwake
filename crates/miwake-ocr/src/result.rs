@@ -12,7 +12,8 @@ pub struct OcrResult {
     pub height: u32,
     /// この画像の行を見つけるのに使った方式。
     pub detection: Detection,
-    /// 読む順の行。文字が見つからなければ空。領域を渡して読んだとき
+    /// 読む順の行。文字が見つからなければ空。行を検出して読んだときは、何も読めなかった枠の行を
+    /// 含まない。領域を渡して読んだとき
     /// ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) は、領域と同じ順に 1 つずつ
     /// (何も読めなかった領域の行は、文字列が空)。
     pub lines: Vec<TextLine>,
