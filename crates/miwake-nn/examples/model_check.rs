@@ -272,7 +272,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             );
         }
         if args.profile {
-            profile(&model, &input, &options, &args)?;
+            profile(&model, &input, &options, &args, &expected)?;
         }
     }
     Ok(report.passed())
@@ -316,21 +316,28 @@ fn kind(t: &NodeTiming) -> String {
     }
 }
 
-/// ノードごとの時間を `args.profile_runs` 回測り、ノードごとの最小を種類ごとにまとめて出す。
+/// ノードごとの時間を `args.profile_runs` 回測り、ノードごとの最小を種類ごとにまとめて出す。出力は、
+/// 毎回 (数えない 1 回目も)、`expected` (形と、値のダイジェスト) と照らす。
 fn profile(
     model: &Model,
     input: &Tensor,
     options: &RunOptions,
     args: &Args,
-) -> miwake_core::Result<()> {
+    expected: &(Vec<usize>, u64),
+) -> Result<(), Box<dyn std::error::Error>> {
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let mut workspace = Workspace::new();
-    let run = |workspace: &mut Workspace| -> miwake_core::Result<Vec<NodeTiming>> {
-        if !args.reuse {
-            return Ok(model.run_profiled(input, options)?.1);
+    let run = |workspace: &mut Workspace| -> Result<Vec<NodeTiming>, Box<dyn std::error::Error>> {
+        let (out, timings) = match args.reuse {
+            true => model.run_profiled_with(input, options, workspace)?,
+            false => model.run_profiled(input, options)?,
+        };
+        if (out.shape(), digest(out.data())) != (expected.0.as_slice(), expected.1) {
+            return Err("output differs in a profiled run".into());
         }
-        let (out, timings) = model.run_profiled_with(input, options, workspace)?;
-        workspace.recycle(out);
+        if args.reuse {
+            workspace.recycle(out);
+        }
         Ok(timings)
     };
     if args.reuse {
