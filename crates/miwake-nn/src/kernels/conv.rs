@@ -8,10 +8,12 @@
 //! depthwise (groups = C = M) は、各出力をバイアスから始めて `(ky, kx)` の順に、入力の中にある位置の
 //! 積だけを足す。埋め草の位置を飛ばしても、0 を掛けた積を足しても、違うのは厳密な 0 の符号だけ。
 
+use std::borrow::Cow;
+
 use miwake_core::{Execution, Result, parallel};
 
-use super::Kernel;
 use super::gemm::{self, Gemm, Im2col, Matrix, Rhs, relu};
+use super::{Kernel, widen};
 use crate::op::{Activation, Conv2d};
 
 /// 畳み込みの引数。形は `[N, C, H, W]`、重みは `[M, C / groups, kh, kw]`。
@@ -127,12 +129,11 @@ impl Plane<'_> {
         }
     }
 
-    /// 横の内側 (すべての kx が入力の中にある列) を 8 列ずつまとめて計算する。端は `point`。
-    #[inline(always)]
-    fn fast(&self, dst: &mut [f32]) {
-        let (sy, sx) = (self.p.stride[0], self.p.stride[1]);
-        let (top, left) = (self.p.pad[0], self.p.pad[1]);
-        // ox·sx >= left かつ ox·sx + kw - 1 - left < w となる ox の範囲 [lo, hi)
+    /// 横の内側の列の範囲 `[lo, hi)`。この範囲の出力は、すべての kx が入力の中にある
+    /// (`ox·sx >= left` かつ `ox·sx + kw - 1 - left < w`)。
+    fn interior(&self) -> (usize, usize) {
+        let sx = self.p.stride[1];
+        let left = self.p.pad[1];
         let lo = left.div_ceil(sx).min(self.ow);
         let hi = if self.w + left >= self.kw {
             ((self.w + left - self.kw) / sx + 1).min(self.ow)
@@ -140,43 +141,75 @@ impl Plane<'_> {
             0
         }
         .max(lo);
+        (lo, hi)
+    }
+
+    /// 行 `oy` の、列 `ox` から 8 列の出力。8 列とも横の内側にあること。
+    #[inline(always)]
+    fn eight(&self, oy: usize, ox: usize) -> [f32; 8] {
+        let (sy, sx) = (self.p.stride[0], self.p.stride[1]);
+        let (top, left) = (self.p.pad[0], self.p.pad[1]);
+        let mut acc = [self.bias; 8];
+        for ky in 0..self.kh {
+            let iy = (oy * sy + ky).wrapping_sub(top);
+            if iy >= self.h {
+                continue;
+            }
+            let line = &self.src[iy * self.w..(iy + 1) * self.w];
+            for kx in 0..self.kw {
+                let wv = self.k[ky * self.kw + kx];
+                let base = ox * sx + kx - left;
+                if sx == 1 {
+                    let xs: &[f32; 8] = line[base..base + 8].try_into().expect("eight inputs");
+                    for (a, &xv) in acc.iter_mut().zip(xs) {
+                        *a += xv * wv;
+                    }
+                } else {
+                    for (t, a) in acc.iter_mut().enumerate() {
+                        *a += line[base + t * sx] * wv;
+                    }
+                }
+            }
+        }
+        acc.map(|a| self.finish(a))
+    }
+
+    /// 行 `oy` の横の内側 `[lo, hi)` を 8 列ずつ計算して `row` に書き、計算を終えた列の次の位置を
+    /// 返す。8 列に満たない端数は、最後の 8 列をもう一度計算して埋める (重なる列には同じ値を書く)。
+    /// 内側が 8 列に満たなければ何も計算せずに `lo` を返す。
+    #[inline(always)]
+    fn span(&self, oy: usize, lo: usize, hi: usize, row: &mut [f32]) -> usize {
+        if hi - lo < 8 {
+            return lo;
+        }
+        let mut ox = lo;
+        while ox + 8 <= hi {
+            row[ox..ox + 8].copy_from_slice(&self.eight(oy, ox));
+            ox += 8;
+        }
+        if ox < hi {
+            row[hi - 8..hi].copy_from_slice(&self.eight(oy, hi - 8));
+        }
+        hi
+    }
+
+    /// 横の内側 (すべての kx が入力の中にある列) をまとめて計算する。端は `point`。
+    /// `span(行, lo, hi, 出力の行)` は内側を計算して、計算を終えた列の次の位置を返す。
+    #[inline(always)]
+    fn fast(
+        &self,
+        dst: &mut [f32],
+        span: impl Fn(&Self, usize, usize, usize, &mut [f32]) -> usize,
+    ) {
+        let (lo, hi) = self.interior();
         for oy in 0..self.oh {
             let row = &mut dst[oy * self.ow..(oy + 1) * self.ow];
             for (ox, v) in row.iter_mut().enumerate().take(lo) {
                 *v = self.point(oy, ox);
             }
-            let mut ox = lo;
-            while ox + 8 <= hi {
-                let mut acc = [self.bias; 8];
-                for ky in 0..self.kh {
-                    let iy = (oy * sy + ky).wrapping_sub(top);
-                    if iy >= self.h {
-                        continue;
-                    }
-                    let line = &self.src[iy * self.w..(iy + 1) * self.w];
-                    for kx in 0..self.kw {
-                        let wv = self.k[ky * self.kw + kx];
-                        let base = ox * sx + kx - left;
-                        if sx == 1 {
-                            let xs: &[f32; 8] =
-                                line[base..base + 8].try_into().expect("eight inputs");
-                            for (a, &xv) in acc.iter_mut().zip(xs) {
-                                *a += xv * wv;
-                            }
-                        } else {
-                            for (t, a) in acc.iter_mut().enumerate() {
-                                *a += line[base + t * sx] * wv;
-                            }
-                        }
-                    }
-                }
-                for (o, &a) in row[ox..ox + 8].iter_mut().zip(&acc) {
-                    *o = self.finish(a);
-                }
-                ox += 8;
-            }
-            for (x, v) in row.iter_mut().enumerate().skip(ox) {
-                *v = self.point(oy, x);
+            let done = span(self, oy, lo, hi, row);
+            for (ox, v) in row.iter_mut().enumerate().skip(done) {
+                *v = self.point(oy, ox);
             }
         }
     }
@@ -195,15 +228,19 @@ fn depthwise(
     if size == 0 {
         return Ok(());
     }
+    // f16 の重みは、ここで 1 度だけ広げる (面ごとに広げ直さない)
+    let weights: Cow<'_, [f32]> = match args.weight {
+        Matrix::Float(values) => Cow::Borrowed(values),
+        Matrix::Half(values) => Cow::Owned(widen::to_vec(values, kernel)),
+    };
     let task = |idx: usize, dst: &mut [f32]| -> Result<()> {
         execution.check()?;
         let ch = idx % c;
-        let weights = args.weight.row(ch * kh * kw..(ch + 1) * kh * kw);
         let plane = Plane {
             src: &args.x[idx * h * w..(idx + 1) * h * w],
             h,
             w,
-            k: &weights,
+            k: &weights[ch * kh * kw..(ch + 1) * kh * kw],
             kh,
             kw,
             bias: args.bias.map_or(0.0, |b| b[ch]),
@@ -224,20 +261,120 @@ fn fast_plane(plane: &Plane<'_>, dst: &mut [f32], avx2: bool) {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         // SAFETY: avx2 は Kernel::fast が CPU の対応を確かめたときだけ真になる。
-        unsafe { fast_plane_avx2(plane, dst) };
+        unsafe { x86::plane(plane, dst) };
         return;
     }
     let _ = avx2;
-    plane.fast(dst);
+    plane.fast(dst, Plane::span);
 }
 
-/// 同じ計算を AVX2 の命令でコンパイルしたもの (8 列の束がそのまま 1 本のベクトルになる)。
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn fast_plane_avx2(plane: &Plane<'_>, dst: &mut [f32]) {
-    plane.fast(dst);
-}
+mod x86 {
+    use std::arch::x86_64::*;
 
+    use super::{Activation, Plane};
+
+    /// AVX2 の命令でコンパイルした 1 枚の計算。横のストライドが 1 なら、内側を 64 列ずつ
+    /// (8 本のベクトル) 計算する。ほかは 8 列ずつの計算をそのままコンパイルする。
+    ///
+    /// # Safety
+    ///
+    /// CPU が AVX2 を持つこと。
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn plane(plane: &Plane<'_>, dst: &mut [f32]) {
+        if plane.p.stride[1] == 1 {
+            // SAFETY: AVX2 は呼び出し側が確かめた。span の前提は fast が渡す内側の範囲で成り立つ。
+            plane.fast(dst, |p, oy, lo, hi, row| unsafe {
+                span(p, oy, lo, hi, row)
+            });
+        } else {
+            plane.fast(dst, Plane::span);
+        }
+    }
+
+    /// 行 `oy` の横の内側 `[lo, hi)` を、64 列ずつ、残りを 32・16・8 列ずつ計算する
+    /// ([`Plane::span`] と同じ値を書く)。1 つの出力は、バイアスから始めて `(ky, kx)` の順に積を 1 つずつ足す (積と和は
+    /// 別々に丸める)。64 列ずつにするのは、足し算の鎖を 8 本並べて進めるため。
+    ///
+    /// # Safety
+    ///
+    /// CPU が AVX2 を持つこと。横のストライドが 1 で、`[lo, hi)` が [`Plane::interior`] の範囲に
+    /// 入ること。
+    #[target_feature(enable = "avx2")]
+    unsafe fn span(p: &Plane<'_>, oy: usize, lo: usize, hi: usize, row: &mut [f32]) -> usize {
+        let left = p.p.pad[1];
+        // 読む範囲: 列 ox - left + kx (lo <= ox < hi、kx < kw) が入力の行の中にあること
+        assert!(p.p.stride[1] == 1 && lo <= hi && hi <= row.len());
+        assert!(lo == hi || (lo >= left && hi + p.kw <= p.w + left + 1));
+        assert!(p.src.len() >= p.h * p.w && p.k.len() >= p.kh * p.kw);
+        if hi - lo < 8 {
+            return lo;
+        }
+        let out = row.as_mut_ptr();
+        let mut ox = lo;
+        // SAFETY: どの block も、[lo, hi) の中の列だけを読み書きする。
+        unsafe {
+            while ox + 64 <= hi {
+                block::<8>(p, oy, ox, out.add(ox));
+                ox += 64;
+            }
+            if ox + 32 <= hi {
+                block::<4>(p, oy, ox, out.add(ox));
+                ox += 32;
+            }
+            if ox + 16 <= hi {
+                block::<2>(p, oy, ox, out.add(ox));
+                ox += 16;
+            }
+            while ox + 8 <= hi {
+                block::<1>(p, oy, ox, out.add(ox));
+                ox += 8;
+            }
+            if ox < hi {
+                block::<1>(p, oy, hi - 8, out.add(hi - 8));
+            }
+        }
+        hi
+    }
+
+    /// 行 `oy` の列 `ox` から `8·V` 列の出力を `out` に書く。
+    ///
+    /// # Safety
+    ///
+    /// CPU が AVX2 を持つこと。`ox` から `8·V` 列が横の内側にあり ([`span`] の前提)、`out` から
+    /// `8·V` 要素を書けること。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn block<const V: usize>(p: &Plane<'_>, oy: usize, ox: usize, out: *mut f32) {
+        let (sy, top, left) = (p.p.stride[0], p.p.pad[0], p.p.pad[1]);
+        let mut acc = [_mm256_set1_ps(p.bias); V];
+        for ky in 0..p.kh {
+            let iy = (oy * sy + ky).wrapping_sub(top);
+            if iy >= p.h {
+                continue;
+            }
+            // SAFETY: iy < h。列 ox - left + kx + 8·V - 1 は入力の行の中 (span の前提)。重みは kh·kw 個。
+            unsafe {
+                let line = p.src.as_ptr().add(iy * p.w + ox - left);
+                for kx in 0..p.kw {
+                    let weight = _mm256_set1_ps(*p.k.get_unchecked(ky * p.kw + kx));
+                    for (v, a) in acc.iter_mut().enumerate() {
+                        let x = _mm256_loadu_ps(line.add(kx + 8 * v));
+                        *a = _mm256_add_ps(*a, _mm256_mul_ps(x, weight));
+                    }
+                }
+            }
+        }
+        let relu = p.p.activation == Activation::Relu;
+        let zero = _mm256_setzero_ps();
+        for (v, &a) in acc.iter().enumerate() {
+            // `x > 0` なら `x`、それ以外 (`-0`、NaN を含む) は `+0` (maxps は比較が偽なら第 2 引数)
+            let value = if relu { _mm256_max_ps(a, zero) } else { a };
+            // SAFETY: out から 8·V 要素を書ける。
+            unsafe { _mm256_storeu_ps(out.add(8 * v), value) };
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use miwake_core::Parallelism;
@@ -315,6 +452,18 @@ mod tests {
             // ストライド 2 の帯の右端が入力の端に一致する場合と、行をまたぐ場合。
             (2, 5, 63, 4, 3, 3, [2, 2], [1, 2, 1, 0], 1),
             (2, 7, 99, 5, 3, 3, [2, 2], [1, 1, 1, 1], 1),
+            // depthwise の横の内側が 64 列の束・8 列の束・重ねた最後の 8 列に分かれる幅
+            (3, 5, 150, 3, 3, 3, [1, 1], [1, 1, 1, 1], 3),
+            (2, 9, 80, 2, 7, 7, [1, 1], [3, 3, 3, 3], 2),
+            (2, 2, 70, 2, 1, 7, [1, 1], [0, 3, 0, 3], 2),
+            (2, 9, 131, 2, 3, 3, [2, 1], [1, 1, 1, 1], 2),
+            // 内側がちょうど 64 列・72 列、8 列に満たない幅、内側が無い幅
+            (2, 3, 66, 2, 3, 3, [1, 1], [1, 1, 1, 1], 2),
+            (2, 3, 74, 2, 3, 3, [1, 1], [1, 1, 1, 1], 2),
+            (2, 4, 6, 2, 3, 3, [1, 1], [1, 1, 1, 1], 2),
+            (2, 4, 2, 2, 5, 5, [1, 1], [2, 2, 2, 2], 2),
+            // 埋め草が片側だけ・核より広い入力の端
+            (2, 4, 90, 2, 3, 5, [1, 1], [0, 4, 2, 0], 2),
         ];
         for (i, &(c, h, w, m, kh, kw, stride, pad, groups)) in cases.iter().enumerate() {
             let x = lcg(10 + i as u32, 2 * c * h * w);
