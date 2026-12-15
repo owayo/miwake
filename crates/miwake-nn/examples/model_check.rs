@@ -3,8 +3,12 @@
 //! ```text
 //! cargo run --release -p miwake-nn --example model_check -- MODEL.mwk \
 //!     [--path auto|reference] [--threads N] [--serial] [--bench 104,320] [--iters 20] [--compare OTHER.mwk] \
-//!     [--profile] [--profile-runs 5] [--profile-nodes] [--input flat|noise] [--digest]
+//!     [--profile] [--profile-runs 5] [--profile-nodes] [--input flat|noise] [--digest] [--reuse]
 //! ```
+//!
+//! `--reuse` は、`--bench` と `--profile` の実行で 1 つの作業領域を使い回す (続けて実行するときの
+//! 時間。既定は実行ごとに作業領域を作って捨てる)。新しく確保したバイト数と、実行の後に抱えている
+//! バイト数も出す。
 //!
 //! `--bench` の入力は、既定ではすべての要素が 0.25 (`flat`)。`--input noise` は、大きさごとに決まった
 //! `[-1, 1)` の乱数にする。`--digest` は、出力の全要素のビット列のハッシュ (FNV-1a、64 ビット) を出す。
@@ -19,7 +23,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use miwake_core::{Execution, Parallelism};
-use miwake_nn::{Model, NodeTiming, Path, RunOptions, Tensor};
+use miwake_nn::{Model, NodeTiming, Path, RunOptions, Tensor, Workspace};
 
 struct Args {
     model: String,
@@ -34,6 +38,7 @@ struct Args {
     profile_nodes: bool,
     noise: bool,
     digest: bool,
+    reuse: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -50,6 +55,7 @@ fn parse() -> Result<Args, String> {
         profile_nodes: false,
         noise: false,
         digest: false,
+        reuse: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -86,6 +92,7 @@ fn parse() -> Result<Args, String> {
                 };
             }
             "--digest" => args.digest = true,
+            "--reuse" => args.reuse = true,
             _ if args.model.is_empty() && !a.starts_with("--") => args.model = a,
             _ => return Err(format!("unknown argument {a:?}")),
         }
@@ -94,7 +101,7 @@ fn parse() -> Result<Args, String> {
         return Err(
             "usage: model_check MODEL.mwk [--path auto|reference] [--threads N] [--serial] \
                     [--bench W,... or WxH,...] [--iters N] [--compare OTHER.mwk] [--profile] \
-                    [--profile-runs N] [--profile-nodes] [--input flat|noise] [--digest]"
+                    [--profile-runs N] [--profile-nodes] [--input flat|noise] [--digest] [--reuse]"
                 .into(),
         );
     }
@@ -201,8 +208,18 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             );
         }
         drop(warm);
-        let timed = |model: &Model| -> miwake_core::Result<Duration> {
+        // --reuse なら、モデルごとに 1 つの作業領域を使い回す。そうでなければ実行ごとに作って捨てる
+        let mut workspaces = [Workspace::new(), Workspace::new()];
+        let reuse = args.reuse;
+        let mut timed = |model: &Model, slot: usize| -> miwake_core::Result<Duration> {
             let start = Instant::now();
+            if reuse {
+                let workspace = &mut workspaces[slot];
+                let out = model.run_with(&input, &options, workspace)?;
+                let elapsed = start.elapsed();
+                workspace.recycle(out);
+                return Ok(elapsed);
+            }
             model.run(&input, &options)?;
             Ok(start.elapsed())
         };
@@ -212,13 +229,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             if let Some(other) = &other
                 && i % 2 == 0
             {
-                compare_times.push(timed(other)?);
+                compare_times.push(timed(other, 1)?);
             }
-            times.push(timed(&model)?);
+            times.push(timed(&model, 0)?);
             if let Some(other) = &other
                 && i % 2 == 1
             {
-                compare_times.push(timed(other)?);
+                compare_times.push(timed(other, 1)?);
             }
         }
         if !compare_times.is_empty() {
@@ -236,6 +253,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             ms(times[0]),
             times.len()
         );
+        if args.reuse {
+            let workspace = &workspaces[0];
+            println!(
+                "  workspace: {:.1} MiB allocated in {} runs, {:.1} MiB retained",
+                workspace.allocated_bytes() as f64 / (1 << 20) as f64,
+                times.len(),
+                workspace.retained_bytes() as f64 / (1 << 20) as f64
+            );
+        }
         if args.profile {
             profile(&model, &input, &options, &args)?;
         }
@@ -289,9 +315,22 @@ fn profile(
     args: &Args,
 ) -> miwake_core::Result<()> {
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    let (_, mut timings) = model.run_profiled(input, options)?;
+    let mut workspace = Workspace::new();
+    let run = |workspace: &mut Workspace| -> miwake_core::Result<Vec<NodeTiming>> {
+        if !args.reuse {
+            return Ok(model.run_profiled(input, options)?.1);
+        }
+        let (out, timings) = model.run_profiled_with(input, options, workspace)?;
+        workspace.recycle(out);
+        Ok(timings)
+    };
+    if args.reuse {
+        // 1 回目は領域を確保するので、数えない
+        run(&mut workspace)?;
+    }
+    let mut timings = run(&mut workspace)?;
     for _ in 1..args.profile_runs.max(1) {
-        let (_, again) = model.run_profiled(input, options)?;
+        let again = run(&mut workspace)?;
         for (best, t) in timings.iter_mut().zip(&again) {
             best.elapsed = best.elapsed.min(t.elapsed);
         }

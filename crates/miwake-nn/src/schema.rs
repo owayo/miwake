@@ -1219,8 +1219,19 @@ mod tests {
         let shape = models[0].meta.recognition().unwrap().input.shape(16);
         let x = golden::input(7, &shape);
         for kernel in std::iter::once(Kernel::Reference).chain(fast_kernels()) {
-            let [a, b] = [&models[0], &models[1]]
-                .map(|m| exec::run(&m.graph, &x, &Execution::default(), kernel, None).unwrap());
+            let [a, b] = [&models[0], &models[1]].map(|m| {
+                let mut workspace = crate::Workspace::new();
+                exec::run(
+                    &m.graph,
+                    &x,
+                    &Execution::default(),
+                    kernel,
+                    None,
+                    &mut workspace,
+                    crate::plan::Budget::Total,
+                )
+                .unwrap()
+            });
             assert_eq!(a.shape(), b.shape());
             assert!(same_bits(a.data(), b.data()), "{kernel:?}");
         }
