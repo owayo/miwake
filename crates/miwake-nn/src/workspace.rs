@@ -40,8 +40,8 @@ impl Buf {
 /// 作業領域の有無にも、前に何を実行したかにもよらない。
 ///
 /// 作業領域は、実行の後も領域を持ち続ける (いちばん大きい入力の実行で要った分)。抱える領域の数は、
-/// 1 回の実行が使う領域の数に 1 つ (返された出力の分) を足した数までで、超えたら、長く使って
-/// いないものから手放す。全部を手放すには [`Workspace::clear`] を呼ぶか、作業領域を捨てる。1 つの
+/// それまでの実行のうち、使う領域の数がいちばん多かった実行の数に 1 つ (返された出力の分) を足した
+/// 数までで、超えたら、長く使っていないものから手放す。全部を手放すには [`Workspace::clear`] を呼ぶか、作業領域を捨てる。1 つの
 /// 作業領域は同時に 1 つの実行だけが使える (`&mut`)。同時に実行する数だけ用意する。
 ///
 /// ```no_run
@@ -140,14 +140,16 @@ impl Workspace {
 
     /// 割り当て `plan` の領域に、抱えている領域を当てる。足りない領域は、最初に使うときに確保する。
     ///
-    /// 大きい領域から順に、足りるいちばん小さいものを当てる。確保が要るときは、どの領域にも
-    /// 当たらなかった手持ちを手放す (使わない領域を抱えたまま増やさない)。`budget` が
-    /// [`Budget::Peak`] なら、領域を最後に使ったノードの後すぐに手放す。
+    /// 大きい領域から順に、足りるいちばん小さいものを当てる (同じ大きさなら、グラフの出力の領域を
+    /// 先にする。出力は値と同じ大きさの手持ちが当たれば写さずに渡せるので、同じ大きさの途中の値に
+    /// 先に取らせない)。確保が要るときは、どの領域にも当たらなかった手持ちを手放す (使わない領域を
+    /// 抱えたまま増やさない)。`budget` が [`Budget::Peak`] なら、領域を最後に使ったノードの後すぐに
+    /// 手放す。
     pub(crate) fn bind(&mut self, plan: &Plan, budget: Budget) -> Slots {
         self.run += 1;
         self.keep = self.keep.max(plan.slot_len.len() + 1);
         let mut order: Vec<usize> = (0..plan.slot_len.len()).collect();
-        order.sort_by_key(|&s| std::cmp::Reverse(plan.slot_len[s]));
+        order.sort_by_key(|&s| (std::cmp::Reverse(plan.slot_len[s]), s != plan.output_slot));
         let mut buffers: Vec<Lot> = (0..plan.slot_len.len()).map(|_| Lot::Empty).collect();
         let mut grows = false;
         for slot in order {
@@ -278,6 +280,7 @@ mod tests {
             scratch: Vec::new(),
             slot_len: slot_len.to_vec(),
             slot_last: vec![usize::MAX; slot_len.len()],
+            output_slot: NO_SLOT,
         }
     }
 
@@ -446,5 +449,33 @@ mod tests {
         let allocated = (1400 + 40) * 4;
         let retained = (300 + 400 + 40) * 4;
         assert_eq!(history, [(allocated, retained); 4]);
+    }
+
+    /// 途中の値と出力が同じ大きさの割り当てで、大きい入力と小さい入力を交互に実行する。同じ
+    /// 大きさの領域では、出力の領域を先に当てるので、返された小さい出力が次の小さい実行の出力に
+    /// 当たる (途中の値が先に取ると、出力には大きい手持ちが当たり、写して確保し直すことを
+    /// 繰り返す)。確保は、最初の小さい実行で値を写す 1 回で止まる。
+    #[test]
+    fn equal_slots_bind_the_output_first_so_alternating_sizes_stop_allocating() {
+        let with_output = |len: usize| {
+            let mut plan = plan(&[len, len]);
+            plan.output_slot = 1;
+            plan
+        };
+        let mut ws = Workspace::new();
+        let mut allocated = Vec::new();
+        for len in [400, 100, 400, 100, 400, 100] {
+            let plan = with_output(len);
+            let mut slots = ws.bind(&plan, Budget::Total);
+            let scratch = slots.take(0, len).unwrap();
+            slots.give(scratch, 0);
+            let out = slots.take(1, len).unwrap();
+            let tensor = slots.output_tensor(out, vec![len]);
+            ws.release(slots);
+            ws.recycle(tensor);
+            allocated.push(ws.allocated_bytes() / 4);
+        }
+        assert_eq!(allocated, [800, 900, 900, 900, 900, 900]);
+        assert_eq!(ws.retained_bytes(), 900 * 4);
     }
 }
