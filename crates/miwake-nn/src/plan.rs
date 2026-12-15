@@ -56,6 +56,8 @@ pub(crate) struct Plan {
     pub slot_len: Vec<usize>,
     /// 領域ごとの、最後に使うノードの番号 (グラフの出力の領域はノードの数)。
     pub slot_last: Vec<usize>,
+    /// グラフの出力の値の領域の番号 (出力に要素が無ければ [`NO_SLOT`])。
+    pub output_slot: usize,
 }
 
 /// 領域を要るもの (値の鎖か、ノードの間だけの作業用)。
@@ -234,6 +236,7 @@ impl Plan {
                 .collect(),
             slot_len: slots.iter().map(|s| s.len).collect(),
             slot_last: slots.iter().map(|s| s.last).collect(),
+            output_slot: needs.get(output_need).map_or(NO_SLOT, |need| need.slot),
         }
     }
 
@@ -364,6 +367,7 @@ mod tests {
         // 値 1・2 と値 3 は同時に生きる (ノード 2 が読んで書く) ので別の領域。値 4・5 はグラフの出力
         // なので、読み終えた値 1・2 の領域を使わず、専用の領域に入る。合わせて 3 つ
         assert_eq!(p.slot_len, [6, 6, 6]);
+        assert_eq!(p.output_slot, p.out_slot[3]);
         let slots = [p.out_slot[0], p.out_slot[2], p.out_slot[3]];
         assert!(slots[0] != slots[1] && slots[1] != slots[2] && slots[0] != slots[2]);
         assert_no_overlap(&g, &p, &shapes);
