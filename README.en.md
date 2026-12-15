@@ -97,6 +97,15 @@ We tested thread reuse, early rejection of template candidates and smaller convo
 
 Both builds returned the same OCR text, boxes, directions and confidence scores, and the same match coordinates, scores and no-match decisions on every input. We used the same hardware, thread counts and repetitions as above. We regenerated the small-template inputs using the same procedure, so some differ from those in the OpenCV comparison.
 
+After 26.12.114 we reworked how inference buffers are allocated and how matrix products are laid out, the depthwise convolution, GELU and pooling kernels, and how short lines are read together. This table compares [26.12.114](https://github.com/owayo/miwake/commit/ee56ec0661a8ed2c0d2f381a393b25a8bb743974) with the reworked code using the same procedure. Its last column is the median of the per-input reductions.
+
+| Operation | Inputs | Before | After | Reduction |
+|---|---:|---:|---:|---:|
+| Full-screen line detection and recognition | 23 screens | 1,244.9 ms | 803.9 ms | 31.3% |
+| Recognition of cropped lines | 605 lines | 31.05 ms | 20.78 ms | 31.8% |
+
+Both builds returned the same text, boxes, directions and confidence scores on every input. The full-screen row was measured before two later changes: a region without text no longer yields a single character, and lines where nothing was read are left out of the page result. With them, the 23 screens return 786 lines instead of 789 (three one-character lines disappear and the other 786 lines are unchanged). Template matching was not changed.
+
 </details>
 
 ## Installation
