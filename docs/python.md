@@ -176,6 +176,8 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the scale of the learned detector.
 
+Every line in the `page.lines` of `recognize` has text. A detected box in which nothing is read (a box on an icon or a frame, for example) is left out. `recognize_lines`, which reads given regions, keeps one line per region, as described below.
+
 The `charset` argument to `recognize`, `recognize_lines` and `recognize_line` selects the decoding candidates.
 The default `"ja"` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces.
 Use `charset="full"` for all model classes, for example when a name contains a rare kanji outside that list.
