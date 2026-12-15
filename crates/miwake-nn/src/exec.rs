@@ -179,7 +179,7 @@ impl<'a> Step<'a> {
             Op::Reshape => self.take_or_copy(0, regs, expanded),
             Op::Unary(op) => {
                 let mut buf = self.take_or_copy(0, regs, expanded)?;
-                elementwise::unary(*op, &mut buf, self.parallelism());
+                elementwise::unary(*op, &mut buf, self.parallelism(), self.kernel);
                 Ok(buf)
             }
             Op::Binary(op) => self.binary(*op, regs, expanded),
