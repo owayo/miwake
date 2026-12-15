@@ -2,7 +2,7 @@
 
 use miwake_core::{Parallelism, parallel};
 
-use super::{for_rows, row_offset};
+use super::{Kernel, for_rows, row_offset};
 use crate::op::{Binary, Unary};
 
 impl Binary {
@@ -91,6 +91,17 @@ pub(crate) fn binary_assign(
         acc[0] = op.apply(acc[0], b[0]);
         return;
     };
+    if b_shape == out_shape {
+        // 同じ形どうしは、行に分けずに前から順に計算する (要素ごとの計算は同じ)
+        const TASK: usize = 1 << 14;
+        parallel::for_each_chunk_mut(parallelism.when(acc.len() > TASK), acc, TASK, |t, chunk| {
+            let other = &b[t * TASK..t * TASK + chunk.len()];
+            for (o, &bv) in chunk.iter_mut().zip(other) {
+                *o = op.apply(*o, bv);
+            }
+        });
+        return;
+    }
     let sb = broadcast_strides(b_shape, out_shape);
     let ib = sb[out_shape.len() - 1];
     for_rows(acc, inner, parallelism, |r, row| {
@@ -151,7 +162,158 @@ fn gelu(x: f32, table: &GeluTable) -> f32 {
     (x * cdf) as f32
 }
 
-pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
+/// GELU を列の全体に掛ける。AVX2 の経路は 8 要素ずつ、[`gelu`] と同じ演算を同じ順で行う
+/// (どの経路でも同じビット列になる)。
+fn gelu_slice(values: &mut [f32], kernel: Kernel) {
+    let table = &*GELU_TABLE;
+    #[cfg(target_arch = "x86_64")]
+    if matches!(kernel, Kernel::Fast { avx2: true }) {
+        // SAFETY: avx2 は Kernel::fast が CPU の対応を確かめたときだけ真になる。
+        unsafe { x86::gelu(values, table) };
+        return;
+    }
+    let _ = kernel;
+    values.iter_mut().for_each(|v| *v = gelu(*v, table));
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    use super::{GELU_RADIUS, GELU_SCALE, GeluTable};
+
+    /// まとめて計算する要素の数 (4 要素の組が 16 個)。
+    const BLOCK: usize = 64;
+
+    /// [`BLOCK`] 要素ずつ GELU を掛ける。すべての要素が表の範囲 (-6〜6) にある区画だけをベクトルで
+    /// 計算し、範囲の外の値 (NaN と無限大を含む) がある区画と端数は [`super::gelu`] に回す。
+    ///
+    /// 区画の中は 2 回に分けて走査する。1 回目で表の番号と中心からのずれを求めて置き、2 回目で表を
+    /// 引いて多項式を計算する。1 要素の計算は、番号を決めてから多項式を終えるまで長い鎖になる。
+    /// 鎖を 2 つに分けると、CPU が同時に進められる要素が増える (演算の順と丸めは変わらない)。
+    ///
+    /// # Safety
+    ///
+    /// CPU が AVX2 を持つこと。
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gelu(values: &mut [f32], table: &GeluTable) {
+        let (blocks, tail) = values.as_chunks_mut::<BLOCK>();
+        let low = _mm256_set1_ps(-6.0);
+        let high = _mm256_set1_ps(6.0);
+        let mut slots = [0i32; BLOCK];
+        let mut offsets = [0f64; BLOCK];
+        for block in blocks {
+            // NaN はどちらの比較も偽になるので、範囲の外として扱われる
+            let mut inside = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+            for chunk in block.as_chunks::<8>().0 {
+                // SAFETY: chunk は 8 要素。
+                let v = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
+                inside = _mm256_and_ps(
+                    inside,
+                    _mm256_and_ps(
+                        _mm256_cmp_ps::<_CMP_GE_OQ>(v, low),
+                        _mm256_cmp_ps::<_CMP_LE_OQ>(v, high),
+                    ),
+                );
+            }
+            if _mm256_movemask_ps(inside) != 0xFF {
+                for x in block.iter_mut() {
+                    *x = super::gelu(*x, table);
+                }
+                continue;
+            }
+            let groups = block.as_chunks_mut::<4>().0;
+            for ((group, slot), offset) in groups
+                .iter()
+                .zip(slots.as_chunks_mut::<4>().0)
+                .zip(offsets.as_chunks_mut::<4>().0)
+            {
+                // SAFETY: group・slot・offset はどれも 4 要素。
+                unsafe {
+                    let (index, dx) = locate(_mm256_cvtps_pd(_mm_loadu_ps(group.as_ptr())));
+                    _mm_storeu_si128(slot.as_mut_ptr().cast(), index);
+                    _mm256_storeu_pd(offset.as_mut_ptr(), dx);
+                }
+            }
+            for ((group, slot), offset) in groups
+                .iter_mut()
+                .zip(slots.as_chunks::<4>().0)
+                .zip(offsets.as_chunks::<4>().0)
+            {
+                // SAFETY: group と offset は 4 要素。
+                unsafe {
+                    let x = _mm256_cvtps_pd(_mm_loadu_ps(group.as_ptr()));
+                    let dx = _mm256_loadu_pd(offset.as_ptr());
+                    _mm_storeu_ps(group.as_mut_ptr(), evaluate(x, dx, slot, table));
+                }
+            }
+        }
+        for x in tail {
+            *x = super::gelu(*x, table);
+        }
+    }
+
+    /// 表の範囲にある 4 要素の、表の番号と、その中心からのずれ。演算は [`super::gelu`] と同じ順。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn locate(x: __m256d) -> (__m128i, __m256d) {
+        let position = _mm256_add_pd(
+            _mm256_mul_pd(x, _mm256_set1_pd(GELU_SCALE)),
+            _mm256_set1_pd(GELU_RADIUS as f64 + 0.5),
+        );
+        // 正の値の切り捨て (スカラの `as usize` と同じ)
+        let index = _mm256_cvttpd_epi32(position);
+        // 中心は 1/32 の整数倍。32 で割るのと 1/32 を掛けるのは、どちらも誤差なしで同じ値になる
+        let center = _mm256_mul_pd(
+            _mm256_sub_pd(
+                _mm256_cvtepi32_pd(index),
+                _mm256_set1_pd(GELU_RADIUS as f64),
+            ),
+            _mm256_set1_pd(1.0 / GELU_SCALE),
+        );
+        (index, _mm256_sub_pd(x, center))
+    }
+
+    /// 4 要素 `x` の GELU。`slots` は表の番号、`dx` は中心からのずれ ([`locate`])。多項式は
+    /// [`super::gelu`] と同じ順で、積と和を別々に丸める (FMA は使わない)。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn evaluate(x: __m256d, dx: __m256d, slots: &[i32; 4], table: &GeluTable) -> __m128 {
+        // 範囲の中の値の番号は 0..=2·GELU_RADIUS (表の添字の検査は残す)
+        let rows = slots.map(|i| &table[i as usize]);
+        // SAFETY: 表の行は f64 が 6 個。先頭の 4 個と、続く 2 個を読む。
+        let (r, s) = unsafe {
+            (
+                rows.map(|row| _mm256_loadu_pd(row.as_ptr())),
+                rows.map(|row| _mm_loadu_pd(row.as_ptr().add(4))),
+            )
+        };
+        // 行ごとの係数 [a, b, c, d]・[e, f] を、係数ごとの 4 要素に並べ替える
+        let (t0, t1) = (
+            _mm256_unpacklo_pd(r[0], r[1]),
+            _mm256_unpackhi_pd(r[0], r[1]),
+        );
+        let (t2, t3) = (
+            _mm256_unpacklo_pd(r[2], r[3]),
+            _mm256_unpackhi_pd(r[2], r[3]),
+        );
+        let a = _mm256_permute2f128_pd::<0x20>(t0, t2);
+        let b = _mm256_permute2f128_pd::<0x20>(t1, t3);
+        let c = _mm256_permute2f128_pd::<0x31>(t0, t2);
+        let d = _mm256_permute2f128_pd::<0x31>(t1, t3);
+        let e = _mm256_set_m128d(_mm_unpacklo_pd(s[2], s[3]), _mm_unpacklo_pd(s[0], s[1]));
+        let f = _mm256_set_m128d(_mm_unpackhi_pd(s[2], s[3]), _mm_unpackhi_pd(s[0], s[1]));
+        let mut cdf = _mm256_add_pd(e, _mm256_mul_pd(dx, f));
+        cdf = _mm256_add_pd(d, _mm256_mul_pd(dx, cdf));
+        cdf = _mm256_add_pd(c, _mm256_mul_pd(dx, cdf));
+        cdf = _mm256_add_pd(b, _mm256_mul_pd(dx, cdf));
+        cdf = _mm256_add_pd(a, _mm256_mul_pd(dx, cdf));
+        // f64 から f32 へは最近接偶数への丸め (スカラの `as f32` と同じ)
+        _mm256_cvtpd_ps(_mm256_mul_pd(x, cdf))
+    }
+}
+
+pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism, kernel: Kernel) {
     const TASK: usize = 1 << 14;
     parallel::for_each_chunk_mut(
         parallelism.when(x.len() > TASK),
@@ -162,10 +324,7 @@ pub(crate) fn unary(op: Unary, x: &mut [f32], parallelism: Parallelism) {
             Unary::Sigmoid => chunk
                 .iter_mut()
                 .for_each(|v| *v = 1.0 / (1.0 + (-*v).exp())),
-            Unary::Gelu => {
-                let table = &*GELU_TABLE;
-                chunk.iter_mut().for_each(|v| *v = gelu(*v, table));
-            }
+            Unary::Gelu => gelu_slice(chunk, kernel),
             Unary::HardSigmoid { alpha, beta } => {
                 for v in chunk {
                     *v = (alpha * *v + beta).clamp(0.0, 1.0);
@@ -189,6 +348,75 @@ mod tests {
                 got.to_bits().abs_diff(expected.to_bits()) <= 1,
                 "{x} {got} {expected}"
             );
+        }
+    }
+
+    /// 速い経路の GELU (AVX2 は 8 要素ずつ) が、どの値でも、束の中の位置と端数によらず、1 要素ずつの
+    /// 計算と同じビット列を返す。
+    #[test]
+    fn gelu_gives_the_same_bits_on_every_kernel() {
+        use crate::kernels::testutil::{fast_kernels, same_bits};
+
+        // 表の範囲の中を細かく、範囲の境と外、0 の符号、非正規化数、無限大、NaN
+        let mut samples: Vec<f32> = (-110_000..=110_000).map(|i| i as f32 / 16_384.0).collect();
+        samples.extend([
+            -6.0,
+            6.0,
+            (-6.0f32).next_down(),
+            (-6.0f32).next_up(),
+            6.0f32.next_down(),
+            6.0f32.next_up(),
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            1e-30,
+            -1e-30,
+            37.5,
+            -37.5,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]);
+        // 範囲の外の値を、束 (8 要素) の中のいろいろな位置に混ぜる
+        let mut mixed = samples.clone();
+        for (i, v) in mixed.iter_mut().enumerate() {
+            match i % 37 {
+                0 => *v = 9.5,
+                5 => *v = -9.5,
+                11 => *v = f32::NAN,
+                _ => {}
+            }
+        }
+        let want =
+            |values: &[f32]| -> Vec<f32> { values.iter().map(|&v| gelu(v, &GELU_TABLE)).collect() };
+        for values in [&samples, &mixed] {
+            // 端数が 0〜7 個になる長さと、束の区切りがずれる始まり
+            for (start, len) in [
+                (0, values.len()),
+                (1, 4097),
+                (3, 12),
+                (5, 7),
+                (2, 8),
+                (7, 0),
+            ] {
+                let part = &values[start..start + len];
+                let expected = want(part);
+                for kernel in fast_kernels().chain([Kernel::Reference]) {
+                    let mut got = part.to_vec();
+                    gelu_slice(&mut got, kernel);
+                    assert!(same_bits(&got, &expected), "{kernel:?} {start} {len}");
+                    for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                        let mut got = part.to_vec();
+                        unary(Unary::Gelu, &mut got, parallelism, kernel);
+                        assert!(same_bits(&got, &expected), "{kernel:?} {parallelism:?}");
+                    }
+                }
+            }
         }
     }
 
@@ -269,7 +497,7 @@ mod tests {
                 &shape,
                 parallelism,
             );
-            unary(Unary::Sigmoid, &mut out, parallelism);
+            unary(Unary::Sigmoid, &mut out, parallelism, Kernel::Reference);
             out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         };
         assert_eq!(run(Parallelism::Auto), run(Parallelism::Serial));
