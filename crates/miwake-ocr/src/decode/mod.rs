@@ -2,13 +2,18 @@
 //! ビーム探索を試す。
 //!
 //! モデルの出力は確率 (エンジンは、出力が確率のモデルだけを受け付ける)。貪欲な復号と TLA は、値を
-//! 確率としてそのまま使う。TLA は、1 文字の候補が空の文字列より確からしいときだけ、その文字を返す
-//! (文字の無い領域から文字を出さない)。
+//! 確率としてそのまま使う。
+//!
+//! 貪欲な復号が空 (空白だけ) の行は、TLA が決める。TLA は、いちばん確からしい 1 文字の文字列が
+//! 空の文字列より確からしいときだけ、その文字を返す。どの 1 文字も空の文字列より確からしくなければ、
+//! 2 文字以上の文字列も確からしくない ([`tla`]) ので、この行にはビーム探索を試さない。
 //!
 //! ビーム探索は、旧エンジンと同じく、値を Softmax の前の値として扱い、もう一度 Softmax をかける。
-//! 確率に Softmax をかけるとクラスの差がほとんど無くなるので、ビーム探索の確信度が貪欲な復号を
-//! 上回ることは無く、結果は貪欲な復号のままになる。確率をそのまま使うように直しても、手元の実画面では
-//! 読みが良くならなかった (全部の行に使うと、貪欲な復号より誤りが増えた) ので、変えていない。
+//! 確率に Softmax をかけるとクラスの差が小さくなり、選んでよいクラスが多いとき (既定の日本語の
+//! 文字集合など) は、ビーム探索の確信度が貪欲な復号を上回らず、結果は貪欲な復号のままになる。選んで
+//! よい文字を数個に絞ったときは、上回って結果が替わることがある。確率をそのまま使うように直しても、
+//! 手元の実画面では読みが良くならなかった (全部の行に使うと、貪欲な復号より誤りが増えた) ので、
+//! 変えていない。
 
 mod beam;
 mod greedy;
@@ -79,7 +84,8 @@ pub(crate) fn decode(
     };
 
     // どのフレームでも blank が最大でも、文字への支持をフレームを通して集計すると読めることがある
-    if greedy.text.chars().all(char::is_whitespace) {
+    let empty = greedy.text.chars().all(char::is_whitespace);
+    if empty {
         let tla = tla::decode(data, c, classes, mask);
         let found = !tla.text.chars().all(char::is_whitespace);
         trace.tla = Some(tla.clone());
@@ -91,8 +97,9 @@ pub(crate) fn decode(
         }
     }
 
-    // 確信度の低い行だけ、同じ候補でビーム探索を試す。
-    if greedy.confidence < options.beam_threshold && options.beam_width > 1 {
+    // 確信度の低い行だけ、同じ候補でビーム探索を試す。空の行は、集計が「空の文字列がいちばん
+    // 確からしい」と決めているので、試さない
+    if !empty && greedy.confidence < options.beam_threshold && options.beam_width > 1 {
         let beam = beam::search(data, t, c, classes, options.beam_width, mask);
         trace.beam = Some(beam.clone());
         if beam.confidence > greedy.confidence {
@@ -185,6 +192,23 @@ mod tests {
         assert_eq!(trace.result, trace.greedy);
         assert_eq!(trace.result.text, "");
         assert!((trace.result.confidence - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beam_search_does_not_put_text_on_a_line_the_votes_left_empty() {
+        // 確率の多くは、日本語の文字集合で選ばないハングルにある。残りの中では blank が最大で、
+        // 'a' の文字列 (0.1 × 0.4 × 2 + 0.1² = 0.09) は空の文字列 (0.4² = 0.16) より確からしくない
+        let classes = classes(&["a", "한", "가"]);
+        let mask = classes.mask(crate::Charset::Japanese);
+        let out = output([0.40, 0.10, 0.25, 0.25].repeat(2), 2, 4);
+        let trace = decode(&out, &classes, options(mask));
+        assert_eq!(trace.greedy.text, "");
+        assert!(trace.greedy.confidence < 0.5);
+        assert_eq!(trace.tla, Some(Decoded::default()));
+        // 選んでよいクラスが 2 つだけだと、ビーム探索は 'a' を高い確信度で出す。空の行には試さない
+        assert!(trace.beam.is_none());
+        assert_eq!(trace.decoder, Decoder::Greedy);
+        assert_eq!(trace.result, trace.greedy);
     }
 
     #[test]

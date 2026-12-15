@@ -346,8 +346,9 @@ impl Engine {
     /// 渡した領域を、行の検出をせずに読む。1 つの領域を 1 行として読む。
     ///
     /// 行の位置を呼ぶ側が知っているとき (字幕の領域、UI のラベル、ほかの検出の結果) に使う。結果の
-    /// `lines[i]` は `regions[i]` を読んだもので、矩形と書字方向は渡したまま。何も読めなかった領域の
-    /// 行は文字列が空になる。領域は重なっていてもよい。`regions` が空なら行も空。
+    /// `lines[i]` は `regions[i]` を読んだもので、矩形と書字方向は渡したまま。何も読めなかった領域
+    /// (読みが空か、空白だけ) の行は文字列が空になる。領域は重なっていてもよい。`regions` が空なら
+    /// 行も空。
     ///
     /// 行の入力の作り方 (グレー、暗い背景の反転、切り出し、縦書きの行の字形と余白、縮尺、読み方ごとの
     /// 入力)、推論、復号、空白の復元、辞書、文字の幅は [`Engine::recognize`] と同じで、設定も同じに
@@ -552,11 +553,13 @@ impl Engine {
     /// (診断のため)。
     ///
     /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ (領域を渡した記録では、
-    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。ただし、行末の句読点の
-    /// 行と列の組 ([`Preparation::end_marks`]) の行は、ページの単位で決まる。句読点の行の記録は、
-    /// その枠を単独で読んだもの (列は読み直さない)。列の行の記録は、延ばした枠と延ばす前の枠を
-    /// 読んで延長を確かめたもの ([`LineTrace::extension`])。`recognize` の行にするには、全部の行の
-    /// 記録を [`Engine::result_lines`] に渡す。
+    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。ただし、`recognize` は、
+    /// 何も読めなかった行 (文字列が空) を結果に入れない。また、行末の句読点の行と列の組
+    /// ([`Preparation::end_marks`]) の行は、ページの単位で決まる。句読点の行の記録は、その枠を
+    /// 単独で読んだもの (列は読み直さない)。列の行の記録は、延ばした枠と延ばす前の枠を読んで延長を
+    /// 確かめたもの ([`LineTrace::extension`])。`index` は [`Preparation::lines`] の添字で、
+    /// `recognize` の行の添字とは限らない。`recognize` の行にするには、全部の行の記録を
+    /// [`Engine::result_lines`] に渡す。
     ///
     /// `index` が範囲外なら [`Error::InvalidArgument`]。
     pub fn trace_line(
@@ -888,8 +891,11 @@ impl Engine {
             Some(dictionary) => dictionary.correct(&text),
             None => text,
         };
+        // 何も読めなかった行 (空白だけ) の文字列は、空にそろえる
+        let text = crate::width::normalize(&text);
+        let text = if is_blank(&text) { String::new() } else { text };
         let result = TextLine {
-            text: crate::width::normalize(&text),
+            text,
             bbox: rect,
             direction: line.direction,
             confidence: voted.confidence,
@@ -1790,7 +1796,9 @@ mod tests {
         let image = two_panels();
         let once = traces(&engine, &image, &Options::default());
         let spaced = format!("{FLAG} {FLAG}");
-        assert_eq!(texts(&once), [spaced.as_str(), FLAG, " "]);
+        // 3 行目の読みは空白だけ。何も読めなかった行として、結果の文字列は空にする
+        assert_eq!(texts(&once), [spaced.as_str(), FLAG, ""]);
+        assert_eq!(once[2].voted.text, " ");
         let frames = [20, 16, 20];
         for (i, trace) in once.iter().enumerate() {
             // 出力は入力ごとに [1, 入力の幅 / 2, クラスの数]
@@ -1810,8 +1818,8 @@ mod tests {
                 Spaces {
                     checked: false,
                     variant: None,
-                    before: trace.line.text.clone(),
-                    after: trace.line.text.clone()
+                    before: trace.voted.text.clone(),
+                    after: trace.voted.text.clone()
                 }
             );
             assert!(!trace.small_kana.corrected);
@@ -1868,8 +1876,8 @@ mod tests {
         assert_eq!(thrice[0].vote, vote(FLAG, 2, false));
         assert_eq!(thrice[1].vote, vote(FLAG, 3, false));
         assert_eq!(thrice[2].vote, vote(" ", 1, true));
-        assert_eq!(texts(&thrice), [FLAG, FLAG, " "]);
-        assert_eq!(voted(&thrice), texts(&thrice));
+        assert_eq!(voted(&thrice), [FLAG, FLAG, " "]);
+        assert_eq!(texts(&thrice), [FLAG, FLAG, ""]);
         // 票で 1 文字になった行にも中心が付く
         assert_eq!(
             centers(&thrice),

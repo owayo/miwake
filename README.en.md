@@ -104,7 +104,7 @@ After 26.12.114 we reworked how inference buffers are allocated and how matrix p
 | Full-screen line detection and recognition | 23 screens | 1,244.9 ms | 803.9 ms | 31.3% |
 | Recognition of cropped lines | 605 lines | 31.05 ms | 20.78 ms | 31.8% |
 
-Both builds returned the same text, boxes, directions and confidence scores on every input. The full-screen row was measured before two later changes: a region without text no longer yields a single character, and lines where nothing was read are left out of the page result. With them, the 23 screens return 786 lines instead of 789 (three one-character lines disappear and the other 786 lines are unchanged). Template matching was not changed.
+Both builds returned the same text, boxes, directions and confidence scores on every input. The full-screen row was measured before two later changes: a region without text no longer yields a single weakly supported character, and lines where nothing was read are left out of the page result. With them, the 23 screens return 786 lines instead of 789 (three one-character lines disappear and the other 786 lines are unchanged). Template matching was not changed.
 
 </details>
 
