@@ -1,8 +1,14 @@
 //! CTC の復号。貪欲な復号を基本に、空の結果にはフレームを通した集計 (TLA)、確信度の低い結果には
-//! ビーム探索を試す (旧エンジンと同じ規則)。
+//! ビーム探索を試す。
 //!
-//! 出力の値は、TLA とビーム探索では Softmax の前の値として扱い、もう一度 Softmax をかける
-//! (旧エンジンと同じ。出力が確率のモデルでは二重になるが、互換のためにそのままにしている)。
+//! モデルの出力は確率 (エンジンは、出力が確率のモデルだけを受け付ける)。貪欲な復号と TLA は、値を
+//! 確率としてそのまま使う。TLA は、1 文字の候補が空の文字列より確からしいときだけ、その文字を返す
+//! (文字の無い領域から文字を出さない)。
+//!
+//! ビーム探索は、旧エンジンと同じく、値を Softmax の前の値として扱い、もう一度 Softmax をかける。
+//! 確率に Softmax をかけるとクラスの差がほとんど無くなるので、ビーム探索の確信度が貪欲な復号を
+//! 上回ることは無く、結果は貪欲な復号のままになる。確率をそのまま使うように直しても、手元の実画面では
+//! 読みが良くならなかった (全部の行に使うと、貪欲な復号より誤りが増えた) ので、変えていない。
 
 mod beam;
 mod greedy;
@@ -157,11 +163,28 @@ mod tests {
         assert_eq!(trace.result.text, "漢");
 
         // blank に次ぐ支持が最も強いのはハングル。空の行の再判定にもマスクを使う。
-        let out = output(vec![0.5, 0.10, 0.15, 0.25], 1, 4);
+        let out = output([0.4, 0.10, 0.22, 0.28].repeat(2), 2, 4);
         assert_eq!(decode(&out, &classes, options(None)).result.text, "한");
         let trace = decode(&out, &classes, options(mask));
         assert_eq!(trace.decoder, Decoder::Tla);
         assert_eq!(trace.result.text, "漢");
+    }
+
+    #[test]
+    fn a_line_without_text_stays_empty() {
+        // どのフレームも blank が最大で、文字への支持は小さい。集計の候補 ('b') は、空の文字列より
+        // 確からしくないので、採らない
+        let classes = classes(&["a", "b"]);
+        let out = output([0.9, 0.04, 0.06].repeat(8), 8, 3);
+        let trace = decode(&out, &classes, options(None));
+        assert_eq!(trace.greedy.text, "");
+        assert_eq!(trace.tla, Some(Decoded::default()));
+        assert!(!trace.tla_used);
+        assert_eq!(trace.decoder, Decoder::Greedy);
+        // 結果は貪欲な復号のまま (確信度は、フレームごとの最大の値の平均)
+        assert_eq!(trace.result, trace.greedy);
+        assert_eq!(trace.result.text, "");
+        assert!((trace.result.confidence - 0.9).abs() < 1e-6);
     }
 
     #[test]
