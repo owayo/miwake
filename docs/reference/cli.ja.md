@@ -495,7 +495,9 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 ## recognize
 
-`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`
+`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset ja|full|jis] [--ruby] [--threads N]`
+
+既定の `--charset ja` は、復号の候補を日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白に絞る。中国語と共通の漢字も残る。モデルの全候補を使うには `--charset full` を指定する。従来の `--charset jis` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。
 
 画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは `--model-dir`、省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` から読む。ディレクトリに既定の組 (`miwake-ocr-default.txt`。モデルのインストーラが書く) があれば、その認識モデル・行の検出モデル・検出の倍率を使う。組が無ければ、認識モデルは `miwake-ocr-ja.mwk` を使い、行は射影と連結成分で検出する (検出モデルのファイルがあっても使わない)。読めない設定と、設定が指すモデルが無い・壊れているときはエラーにする。
 

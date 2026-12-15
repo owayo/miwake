@@ -18,7 +18,7 @@ use miwake_core::{Error, Execution, Result};
 pub struct Options {
     /// 読み方。既定は [`Mode::Auto`]。
     pub mode: Mode,
-    /// 出力してよい文字。既定は [`Charset::Full`]。
+    /// 出力してよい文字。既定は [`Charset::Japanese`]。
     pub charset: Charset,
     /// 復号で選べる文字をさらに絞る。明示した場合は、空白の復元、小書きの仮名の補正、辞書の
     /// 置き換えも行わない (文字の幅はそろえる)。
@@ -43,7 +43,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             mode: Mode::Auto,
-            charset: Charset::Full,
+            charset: Charset::default(),
             allowed_chars: None,
             beam_width: 5,
             beam_threshold: 0.5,
@@ -106,8 +106,10 @@ impl Mode {
 /// 出力してよい文字。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Charset {
-    /// モデルのすべてのクラス。
+    /// 日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英数字、記号、空白。
     #[default]
+    Japanese,
+    /// モデルのすべてのクラス。
     Full,
     /// JIS の漢字 (第 1〜第 4 水準)、常用漢字、仮名、全角と半角の英数字・記号だけ。ほかのクラスは
     /// 復号で選ばない。空白も選ばない。
@@ -118,6 +120,7 @@ impl Charset {
     /// 名前。
     pub const fn name(self) -> &'static str {
         match self {
+            Charset::Japanese => "ja",
             Charset::Full => "full",
             Charset::Jis => "jis",
         }
@@ -126,10 +129,11 @@ impl Charset {
     /// 名前から作る (大文字小文字と前後の空白は無視する)。
     pub fn parse(name: &str) -> Result<Charset> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "ja" => Ok(Charset::Japanese),
             "full" => Ok(Charset::Full),
             "jis" => Ok(Charset::Jis),
             _ => Err(Error::invalid(format!(
-                "unknown charset {name:?} (expected full or jis)"
+                "unknown charset {name:?} (expected ja, full or jis)"
             ))),
         }
     }
@@ -168,7 +172,7 @@ mod tests {
         for mode in [Mode::Auto, Mode::Accurate] {
             assert_eq!(Mode::parse(mode.name()).unwrap(), mode);
         }
-        for charset in [Charset::Full, Charset::Jis] {
+        for charset in [Charset::Japanese, Charset::Full, Charset::Jis] {
             assert_eq!(
                 Charset::parse(&charset.name().to_uppercase()).unwrap(),
                 charset

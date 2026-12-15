@@ -731,7 +731,11 @@ fn models_section(out: &mut String, lang: Lang) {
 fn recognize_section(out: &mut String, lang: Lang) {
     let t = |en, ja| lang.text(en, ja);
     writeln!(out, "## recognize\n").unwrap();
-    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset full|jis] [--ruby] [--threads N]`\n").unwrap();
+    writeln!(out, "`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset ja|full|jis] [--ruby] [--threads N]`\n").unwrap();
+    writeln!(out, "{}\n", t(
+        "The default `--charset ja` limits decoding to Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces. Kanji shared with Chinese remain available. Use `--charset full` for all model classes. The older `--charset jis` uses a separate list that excludes spaces and some symbols, and disables beam search.",
+        "既定の `--charset ja` は、復号の候補を日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白に絞る。中国語と共通の漢字も残る。モデルの全候補を使うには `--charset full` を指定する。従来の `--charset jis` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。"
+    )).unwrap();
     writeln!(out, "{}\n", t(
         "Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja.mwk`, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.",
         "画像ファイルまたは標準入力 (`-`) の文字を読む。モデルは `--model-dir`、省略時は `MIWAKE_MODEL_DIR`、次いで OS のユーザーデータディレクトリ下の `miwake/models` から読む。ディレクトリに既定の組 (`miwake-ocr-default.txt`。モデルのインストーラが書く) があれば、その認識モデル・行の検出モデル・検出の倍率を使う。組が無ければ、認識モデルは `miwake-ocr-ja.mwk` を使い、行は射影と連結成分で検出する (検出モデルのファイルがあっても使わない)。読めない設定と、設定が指すモデルが無い・壊れているときはエラーにする。"

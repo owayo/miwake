@@ -172,6 +172,8 @@ miwake recognize page.png --format json
 
 `miwake recognize page.png` はプレーンテキストを出力します。行の座標と確信度も取得するには `--format json` を付けてください。Rust では `miwake::ocr::Engine::load_default()` で一度モデルを読み込めば、`engine.recognize(&image, &options)` を繰り返し呼べます。認識モデルだけを指定する場合は `Engine::open(path)` を使います。
 
+既定の `--charset ja` は、日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、ローマ字、数字、記号、空白を候補に残します。「縮」を「缩」と読むような誤りを減らし、日本語と中国語で共通の漢字は引き続き読めます。人名などで文字表にない漢字も候補にするには、`--charset full` (Python は `charset="full"`、Rust は `Charset::Full`) を指定してください。
+
 行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、行を検出せずに読めます。`miwake recognize page.png --regions regions.json` は一覧の領域を 1 つずつ 1 行として読み、`miwake recognize line.png --line` は画像の全体を 1 行として読みます (縦書きは `--line=vertical`)。出力には、渡した順に、領域ごとの 1 行が入ります。Rust では `engine.recognize_lines(&image, &regions, &options)` と `engine.recognize_line(&image, direction, &options)`、Python では `engine.recognize_lines(image, regions)` と `engine.recognize_line(image)` を使います。
 
 ### 行検出とモデルの選択

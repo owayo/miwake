@@ -45,12 +45,13 @@ enum Key {
 }
 
 /// `data` は `[T, C]` (C = `class_count`)。
-pub(crate) fn decode(
+pub(super) fn search(
     data: &[f32],
     t: usize,
     class_count: usize,
     classes: &Classes,
     width: usize,
+    mask: Option<&[bool]>,
 ) -> Decoded {
     if width == 0 || class_count <= 1 {
         return Decoded::default();
@@ -62,7 +63,20 @@ pub(crate) fn decode(
         text: f64::NEG_INFINITY,
     }];
     let mut step = Step::new(class_count);
+    // 正規化の前に候補を絞る。作業領域はマスクがあるときだけ 1 フレーム分使う。
+    let mut masked = Vec::new();
     for frame in data.chunks_exact(class_count) {
+        let frame = if let Some(mask) = mask {
+            masked.clear();
+            masked.extend(frame.iter().zip(mask).map(
+                |(&v, &keep)| {
+                    if keep { v } else { f32::NEG_INFINITY }
+                },
+            ));
+            &masked[..]
+        } else {
+            frame
+        };
         beams = step.run(&beams, frame, classes, width);
     }
     let Some(best) = beams.first() else {
@@ -442,28 +456,45 @@ mod tests {
     }
 
     #[test]
+    fn masked_classes_contribute_neither_paths_nor_probability_mass() {
+        let table = classes(&["汉", "漢", "한"]);
+        let mask = table.mask(crate::Charset::Japanese);
+        let data = [0., 99., 3., 98., 5., 99., 0., 98., 0., 99., 3., 98.];
+        let actual = search(&data, 3, 4, &table, 5, mask);
+        let expected = reference(&[0., 3., 5., 0., 0., 3.], 3, 2, &classes(&["漢"]), 5);
+        assert_eq!(actual.text, "漢漢");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn simple_sequences_decode_like_greedy() {
         let table = classes(&["a", "b", "c"]);
         let data = one_hot(&[1, 1, 2], 4, 10.0, -10.0);
-        assert_eq!(decode(&data, 3, 4, &table, 5).text, "ab");
+        assert_eq!(search(&data, 3, 4, &table, 5, None).text, "ab");
         let table = classes(&["a", "b"]);
         let data = one_hot(&[1, 0, 1], 3, 10.0, -10.0);
-        assert_eq!(decode(&data, 3, 3, &table, 5).text, "aa");
+        assert_eq!(search(&data, 3, 3, &table, 5, None).text, "aa");
         let data = one_hot(&[1, 2], 3, 10.0, -10.0);
-        assert_eq!(decode(&data, 2, 3, &table, 1).text, "ab");
+        assert_eq!(search(&data, 2, 3, &table, 1, None).text, "ab");
     }
 
     #[test]
     fn degenerate_inputs_decode_to_nothing() {
         let table = classes(&["a"]);
-        assert_eq!(decode(&[0.0, 1.0], 1, 2, &table, 0), Decoded::default());
-        assert_eq!(decode(&[1.0], 1, 1, &table, 5), Decoded::default());
-        assert_eq!(decode(&[], 1, 2, &table, 5).text, "");
-        let d = decode(&[f32::NAN, 1.0], 1, 2, &table, 5);
+        assert_eq!(
+            search(&[0.0, 1.0], 1, 2, &table, 0, None),
+            Decoded::default()
+        );
+        assert_eq!(search(&[1.0], 1, 1, &table, 5, None), Decoded::default());
+        assert_eq!(search(&[], 1, 2, &table, 5, None).text, "");
+        let d = search(&[f32::NAN, 1.0], 1, 2, &table, 5, None);
         assert_eq!(d.text, "a");
         assert!(d.confidence.is_finite());
         // 有限の値が無いフレームではビームが消える
-        assert_eq!(decode(&[f32::NAN; 4], 2, 2, &table, 5), Decoded::default());
+        assert_eq!(
+            search(&[f32::NAN; 4], 2, 2, &table, 5, None),
+            Decoded::default()
+        );
     }
 
     #[test]
@@ -501,7 +532,7 @@ mod tests {
                         k => (k as f32 - 6.0) * 0.5,
                     })
                     .collect();
-                let fast = decode(&data, t, c, table, width);
+                let fast = search(&data, t, c, table, width, None);
                 let slow = reference(&data, t, c, table, width);
                 assert_eq!(fast.text, slow.text, "table {n} case {case}");
                 assert_eq!(

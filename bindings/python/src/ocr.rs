@@ -46,12 +46,9 @@ fn read_options<'py>(
         || Mode::Auto,
         |v, name| Mode::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
     )?;
-    let charset = convert::or_default(
-        charset,
-        "charset",
-        || Charset::Full,
-        |v, name| Charset::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e)),
-    )?;
+    let charset = convert::or_default(charset, "charset", Charset::default, |v, name| {
+        Charset::parse(&convert::choice(v, name)?).map_err(|e| errors::to_py(py, e))
+    })?;
     let ruby_separation = match ruby_separation {
         Some(kw) => convert::or_default(kw, "ruby_separation", || false, convert::boolean)?,
         None => false,
@@ -147,7 +144,7 @@ impl PyOcrEngine {
     /// Set allowed_chars to restrict the decoder to the characters of a counter or label.
     #[pyo3(
         signature = (image, *, mode = Kw::omitted(), charset = Kw::omitted(), ruby_separation = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
-        text_signature = "($self, image, *, mode='auto', charset='full', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+        text_signature = "($self, image, *, mode='auto', charset='ja', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"
     )]
     fn recognize<'py>(
         &self,
@@ -189,7 +186,7 @@ impl PyOcrEngine {
     /// one that leaves the image, raises InvalidArgumentError.
     #[pyo3(
         signature = (image, regions, *, mode = Kw::omitted(), charset = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
-        text_signature = "($self, image, regions, *, mode='auto', charset='full', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+        text_signature = "($self, image, regions, *, mode='auto', charset='ja', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
     )]
     fn recognize_lines<'py>(
         &self,
@@ -239,7 +236,7 @@ impl PyOcrEngine {
     /// nothing is read. direction is "horizontal" or "vertical".
     #[pyo3(
         signature = (image, *, direction = Kw::omitted(), mode = Kw::omitted(), charset = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
-        text_signature = "($self, image, *, direction='horizontal', mode='auto', charset='full', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+        text_signature = "($self, image, *, direction='horizontal', mode='auto', charset='ja', beam_width=5, beam_threshold=0.5, allowed_chars=None)"
     )]
     fn recognize_line<'py>(
         &self,

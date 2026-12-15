@@ -670,14 +670,10 @@ impl Engine {
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
         if let Some(chars) = &options.allowed_chars {
             return Some(Cow::Owned(
-                self.classes
-                    .character_mask(chars, options.charset == Charset::Jis),
+                self.classes.character_mask(chars, options.charset),
             ));
         }
-        match options.charset {
-            Charset::Full => None,
-            Charset::Jis => Some(Cow::Borrowed(self.classes.jis_mask())),
-        }
+        self.classes.mask(options.charset).map(Cow::Borrowed)
     }
 
     /// 行の候補から、読み方ごとのモデルの入力を作る。`page` は、ページのグレーの読み方ごとの面。
@@ -783,7 +779,12 @@ impl Engine {
         let run = run_options(&options.execution);
         let decode_options = DecodeOptions {
             mask,
-            beam_width: options.beam_width,
+            // JIS と文字の個別指定では、従来どおりビーム探索を使わない。
+            beam_width: if options.charset == Charset::Jis || options.allowed_chars.is_some() {
+                1
+            } else {
+                options.beam_width
+            },
             beam_threshold: options.beam_threshold,
         };
         let mut outputs = Vec::new();
@@ -1799,6 +1800,51 @@ mod tests {
     }
 
     #[test]
+    fn japanese_applies_to_each_variant_and_full_keeps_the_model_labels() {
+        let engine = relabeled(&[(3, "汉"), (4, "한")]);
+        let image = two_panels();
+        let options = Options {
+            mode: Mode::Accurate,
+            charset: Charset::Full,
+            ..Options::default()
+        };
+        let all = traces(&engine, &image, &options);
+        assert_eq!(voted(&all), ["汉", "汉", "한"]);
+        let japanese = Options {
+            mode: Mode::Accurate,
+            ..Options::default()
+        };
+        assert_eq!(japanese.charset, Charset::Japanese);
+        for line in traces(&engine, &image, &japanese) {
+            assert_eq!(line.decodes.len(), 3);
+            for read in line.decodes {
+                assert!(!read.result.text.contains(['汉', '한']));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_allowlists_and_legacy_jis_still_disable_beam_search() {
+        let engine = tiny_engine();
+        let image = two_panels();
+        for (charset, allowed_chars) in [
+            (Charset::Jis, None),
+            (Charset::Japanese, Some("aあ".into())),
+            (Charset::Full, Some("aあ".into())),
+        ] {
+            let options = Options {
+                charset,
+                allowed_chars,
+                beam_threshold: 1.0,
+                ..Options::default()
+            };
+            for line in traces(&engine, &image, &options) {
+                assert!(line.decodes[0].beam.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn restricted_lines_skip_spaces_kana_and_the_dictionary_but_not_the_width() {
         // 国旗の代わりに全角の A、空白の代わりに「あ」を読むエンジン
         let dictionary = Dictionary::parse("A\tx\nＡ\tｚ\nぁ\tＹ\n").unwrap();
@@ -1808,7 +1854,7 @@ mod tests {
         // 文字を絞らなければ、辞書を当て、最後に幅をそろえる。辞書のキーは幅をそろえる前の文字列に
         // 当たるので、全角の A の規則だけが当たる。行が 3 つあるページなので、下寄りの 1 文字の「あ」は
         // 小書きにしない (小書きの規則も当たらない)。JIS の文字に絞っても同じ
-        for charset in [Charset::Full, Charset::Jis] {
+        for charset in [Charset::Japanese, Charset::Full, Charset::Jis] {
             let options = Options {
                 charset,
                 ..Options::default()

@@ -177,6 +177,8 @@ The operation options are generated from the same declarations as the methods, a
 
 Once the model is installed, run `miwake recognize page.png` for plain text or add `--format json` for line positions and confidence scores. Rust callers can reuse loaded models with `miwake::ocr::Engine::load_default()` and `engine.recognize(&image, &options)`. `Engine::open(path)` loads one recognition model without the default set. OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equivalents, and full-width katakana. For example, `￥９，０００　ﾎﾟｲﾝﾄ` becomes `¥9,000 ポイント`.
 
+The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces. This helps prevent misreading 縮 as 缩 while retaining kanji shared with Chinese. For names or other text with characters outside this set, use `--charset full` (`charset="full"` in Python or `Charset::Full` in Rust) to enable all model classes.
+
 When the positions of the lines are known (a subtitle area, the labels of a UI, the output of another detector), read them without detecting lines. `miwake recognize page.png --regions regions.json` reads each listed region as one line, and `miwake recognize line.png --line` reads the whole image as one line (`--line=vertical` for a vertical line). The output has one line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions, &options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers `engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
 
 ### Line detection and model selection

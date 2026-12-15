@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import inspect
 import pickle
 import re
 import subprocess
@@ -422,6 +423,29 @@ def seen(result: mw.OcrResult) -> list[tuple[object, ...]]:
         (line.text, line.bbox, line.direction, line.confidence, line.ruby)
         for line in result.lines
     ]
+
+
+def test_japanese_is_the_default_for_all_ocr_methods(engine: mw.OcrEngine) -> None:
+    """The public signatures and default decoding select Japanese."""
+    for method in (engine.recognize, engine.recognize_lines, engine.recognize_line):
+        assert inspect.signature(method).parameters["charset"].default == "ja"
+    image = block_page(6, 200)
+    assert seen(engine.recognize(image)) == seen(engine.recognize(image, charset="ja"))
+
+
+@pytest.mark.parametrize("charset", ["ja", "full", "jis"])
+def test_charset_applies_to_pages_regions_and_lines(
+    engine: mw.OcrEngine, charset: str
+) -> None:
+    """All recognition entry points accept the same character sets."""
+    image = block_page(1, 200)
+    page = engine.recognize(image, charset=charset)
+    [line] = page.lines
+    region = mw.LineRegion(line.bbox, direction=line.direction)
+    assert seen(engine.recognize_lines(image, [region], charset=charset)) == seen(page)
+    crop = image.crop(*line.bbox)
+    single = engine.recognize_line(crop, direction=line.direction, charset=charset)
+    assert (single.text, single.confidence) == (line.text, line.confidence)
 
 
 def test_given_regions_are_read_like_the_detected_lines(engine: mw.OcrEngine) -> None:

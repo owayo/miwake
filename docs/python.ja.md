@@ -177,8 +177,13 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出の倍率。
 
+`recognize`、`recognize_lines`、`recognize_line` は `charset` で復号の候補を選べる。
+既定の `"ja"` は日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白を残す。
+人名などで文字表にない漢字を読むときは `charset="full"` でモデルの全候補を使う。
+従来の `"jis"` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。
+
 数字やカウンターには `engine.recognize(image, allowed_chars="0123456789/")` を使う。
-指定した文字と CTC の blank だけを復号候補に残し、自動の空白挿入、小書きの仮名の補正、辞書置換を省く。
+指定した文字のうち `charset` に含まれるものと CTC の blank だけを復号候補に残し、自動の空白挿入、小書きの仮名の補正、辞書置換を省く。
 文字の幅の統一 (英数字と記号は半角、カタカナは全角) は、このときも行う。
 
 ### 領域を渡して読む

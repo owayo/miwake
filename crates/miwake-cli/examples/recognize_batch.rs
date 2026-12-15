@@ -4,7 +4,7 @@
 mod ocr_json;
 
 use clap::Parser;
-use miwake::ocr::{Engine, Options};
+use miwake::ocr::{Charset, Engine, Options};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -15,6 +15,9 @@ struct Args {
     model_dir: PathBuf,
     /// Number of worker threads for recognition.
     threads: NonZeroUsize,
+    /// Character set for decoding.
+    #[arg(long, default_value = Charset::default().name())]
+    charset: String,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,7 +25,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<PathBuf> = serde_json::from_reader(io::stdin().lock())?;
     miwake_core::parallel::set_threads(args.threads.get())?;
     let engine = Engine::open_dir(args.model_dir)?;
-    let options = Options::default();
+    let options = Options {
+        charset: Charset::parse(&args.charset)?,
+        ..Options::default()
+    };
     let mut documents = Vec::with_capacity(paths.len());
     for path in paths {
         let page = engine.recognize(&miwake::open(&path)?, &options)?;

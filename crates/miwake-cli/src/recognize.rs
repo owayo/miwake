@@ -103,8 +103,9 @@ pub(crate) fn command() -> Command {
         .arg(
             Arg::new("charset")
                 .long("charset")
-                .value_parser(["full", "jis"])
-                .default_value("full"),
+                .value_parser(["ja", "full", "jis"])
+                .default_value(Charset::default().name())
+                .help("Character set for decoding (ja keeps Japanese, English letters, numbers, symbols and spaces)"),
         )
         .arg(
             Arg::new("ruby")
@@ -214,6 +215,16 @@ mod tests {
     /// 引数の列を `OsString` にする (`std::env::args_os` と同じ型)。
     fn os_args(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn japanese_is_the_default_and_all_charsets_can_be_selected() {
+        let args = command().get_matches_from(["recognize", "in.png"]);
+        assert_eq!(args.get_one::<String>("charset").unwrap(), "ja");
+        for name in ["ja", "full", "jis"] {
+            let args = command().get_matches_from(["recognize", "in.png", "--charset", name]);
+            assert_eq!(args.get_one::<String>("charset").unwrap(), name);
+        }
     }
 
     /// `--format json` だけを見る (`--json` は main が見る)。clap が読めるコマンドラインでは、

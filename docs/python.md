@@ -176,8 +176,13 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the scale of the learned detector.
 
+The `charset` argument to `recognize`, `recognize_lines` and `recognize_line` selects the decoding candidates.
+The default `"ja"` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces.
+Use `charset="full"` for all model classes, for example when a name contains a rare kanji outside that list.
+The older `"jis"` uses a separate list that excludes spaces and some symbols, and disables beam search.
+
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
-keeps those characters and the CTC blank. It skips automatic spacing, the small-kana correction
+keeps the listed characters in the selected `charset` and the CTC blank. It skips automatic spacing, the small-kana correction
 and dictionary corrections. Character widths are still normalized (narrow Latin letters, digits
 and punctuation, full-width katakana).
 

@@ -85,9 +85,9 @@ pub(crate) fn decode(
         }
     }
 
-    // 確信度の低い行だけビーム探索を試す。ビーム探索はマスクを扱わないので、文字を絞るときは使わない
-    if greedy.confidence < options.beam_threshold && options.beam_width > 1 && mask.is_none() {
-        let beam = beam::decode(data, t, c, classes, options.beam_width);
+    // 確信度の低い行だけ、同じ候補でビーム探索を試す。
+    if greedy.confidence < options.beam_threshold && options.beam_width > 1 {
+        let beam = beam::search(data, t, c, classes, options.beam_width, mask);
         trace.beam = Some(beam.clone());
         if beam.confidence > greedy.confidence {
             // 旧エンジンと同じく、確信度は貪欲な復号の値を返す
@@ -146,6 +146,25 @@ mod tests {
     }
 
     #[test]
+    fn japanese_excludes_unwanted_classes_before_every_decode() {
+        let classes = classes(&["汉", "漢", "한"]);
+        let mask = classes.mask(crate::Charset::Japanese);
+        let out = output(vec![0.01, 0.48, 0.30, 0.21], 1, 4);
+        assert_eq!(decode(&out, &classes, options(None)).greedy.text, "汉");
+        let trace = decode(&out, &classes, options(mask));
+        assert_eq!(trace.greedy.text, "漢");
+        assert_eq!(trace.beam.unwrap().text, "漢");
+        assert_eq!(trace.result.text, "漢");
+
+        // blank に次ぐ支持が最も強いのはハングル。空の行の再判定にもマスクを使う。
+        let out = output(vec![0.5, 0.10, 0.15, 0.25], 1, 4);
+        assert_eq!(decode(&out, &classes, options(None)).result.text, "한");
+        let trace = decode(&out, &classes, options(mask));
+        assert_eq!(trace.decoder, Decoder::Tla);
+        assert_eq!(trace.result.text, "漢");
+    }
+
+    #[test]
     fn beam_search_keeps_the_greedy_confidence() {
         // 'a' が最大だが確信度は 0.5 未満
         let classes = classes(&["a", "b"]);
@@ -161,10 +180,7 @@ mod tests {
         } else {
             assert_eq!(trace.result, greedy);
         }
-        // マスクがあればビーム探索はしない
-        let mask = [true, true, true];
-        assert!(decode(&out, &classes, options(Some(&mask))).beam.is_none());
-        // 幅 1 でもしない
+        // 幅 1 ではビーム探索をしない
         let narrow = DecodeOptions {
             beam_width: 1,
             ..options(None)

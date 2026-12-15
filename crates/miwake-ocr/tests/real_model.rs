@@ -72,7 +72,7 @@ fn results_do_not_depend_on_parallelism_or_the_entry_point() {
     let Some(engine) = load() else { return };
     let image = page();
     for mode in [Mode::Auto, Mode::Accurate] {
-        for charset in [Charset::Full, Charset::Jis] {
+        for charset in [Charset::Japanese, Charset::Full, Charset::Jis] {
             let options = |parallelism| Options {
                 mode,
                 charset,
