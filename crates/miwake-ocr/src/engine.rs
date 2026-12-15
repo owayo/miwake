@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
 use miwake_core::{Error, Execution, Image, Rect, Result, parallel};
@@ -26,7 +27,9 @@ use crate::plane::Plane;
 use crate::result::{Detection, Direction, LineRegion, OcrResult, TextLine};
 use crate::spacing;
 
-/// 同時に認識する行の数の上限。行ごとのモデルの出力 (最大で数十 MB) を抱える数を抑える。
+/// 幅によらず同時に認識する行の数。行の入力とモデルの実行が使うメモリ (行の幅に比例し、長い行で
+/// 数十 MB) を抱える数を抑える。短い行は、幅の合計が決まった量に収まる間、これより多く同時に
+/// 読む ([`Engine::next_lines`])。
 const LINES_IN_FLIGHT: usize = 4;
 
 /// 行の検出に使うモデルの選び方。
@@ -402,15 +405,17 @@ impl Engine {
             lines: source.detected_lines(page.lines.candidates.len()),
         };
         let end_marks = page.lines.end_marks;
-        let mut candidates = page.lines.candidates.into_iter();
+        let mut candidates = page.lines.candidates.into_iter().peekable();
+        // 同時に読む行の数は、スレッドの数まで
+        let most = parallel::thread_count_hint(execution.parallelism);
         // 行末の句読点の行と列の組があるページだけ、全部の行を読んだ後に組を決めるので、行の記録を
         // 残す。ほかのページは、行の結果だけを集める
         let mut lines = Vec::with_capacity(candidates.len());
         let mut traces = Vec::new();
-        // 行の入力とモデルの出力を抱える数を抑えるために、行を LINES_IN_FLIGHT 個ずつ取り出して、
-        // 入力を作るところから読む
+        // 行の入力とモデルの出力を抱える数を抑えるために、行を何行かずつ取り出して、入力を作る
+        // ところから読む
         loop {
-            let chunk: Vec<Candidate> = candidates.by_ref().take(LINES_IN_FLIGHT).collect();
+            let chunk = self.next_lines(&mut candidates, most);
             if chunk.is_empty() {
                 break;
             }
@@ -674,6 +679,55 @@ impl Engine {
             ));
         }
         self.classes.mask(options.charset).map(Cow::Borrowed)
+    }
+
+    /// 次に同時に読む行を、候補の先頭から順に取り出す (候補が無ければ空)。
+    ///
+    /// [`LINES_IN_FLIGHT`] 行までは、幅によらず取る。その先は、取った行のモデルの入力の幅の合計が、
+    /// いちばん長い行 1 本ぶん ([`InputSpec::max_width`]) に収まる間だけ、`most` 行まで取る。
+    ///
+    /// 行の入力とモデルの実行が使うメモリは、入力の幅に比例する。短い行が多いページでは、スレッドの
+    /// 数だけ行を並べて読めて、同時に抱える量は、いちばん長い行を `LINES_IN_FLIGHT` 行読むときを
+    /// 超えない。行の分け方は結果を変えない (行ごとの読みは、ほかの行によらない)。
+    fn next_lines(
+        &self,
+        candidates: &mut Peekable<impl Iterator<Item = Candidate>>,
+        most: usize,
+    ) -> Vec<Candidate> {
+        let budget = self.spec.max_width;
+        let mut chunk = Vec::new();
+        let mut width = 0usize;
+        while let Some(next) = candidates.peek() {
+            let next_width = self.input_width(next);
+            let fits = chunk.len() < most && width.saturating_add(next_width) <= budget;
+            if chunk.len() >= LINES_IN_FLIGHT && !fits {
+                break;
+            }
+            width = width.saturating_add(next_width);
+            chunk.extend(candidates.next());
+        }
+        chunk
+    }
+
+    /// 行の候補のモデルの入力の幅 (同時に読む行を決めるための見積もり。入力を作る前に、行の矩形か
+    /// 入力面の大きさから求める)。大きさから決まらない行は、いちばん長い行として数える。
+    fn input_width(&self, candidate: &Candidate) -> usize {
+        let (width, height) = match &candidate.normalized {
+            Some(gray) => (gray.width, gray.height),
+            None => (
+                candidate.rect.width as usize,
+                candidate.rect.height as usize,
+            ),
+        };
+        let (width, height) = match candidate.direction {
+            Direction::Vertical => (height, width),
+            _ => (width, height),
+        };
+        self.spec
+            .content_width(width, height)
+            .map_or(self.spec.max_width, |content| {
+                self.spec.input_width(content)
+            })
     }
 
     /// 行の候補から、読み方ごとのモデルの入力を作る。`page` は、ページのグレーの読み方ごとの面。
@@ -2015,6 +2069,73 @@ mod tests {
                 [spaced.as_str(), FLAG, FLAG, FLAG, FLAG, FLAG]
             );
         }
+    }
+
+    #[test]
+    fn short_lines_are_read_together_up_to_the_width_of_the_longest_line() {
+        let engine = tiny_engine();
+        // 試験のモデルは高さ 8 で、入力の幅は 8〜64。高さ 8 の行は、矩形の幅がそのまま入力の幅になる
+        assert_eq!((engine.spec.height, engine.spec.max_width), (8, 64));
+        let line = |width: u32, height: u32, direction| Candidate {
+            rect: Rect::new(0, 0, width, height),
+            direction,
+            ruby: Vec::new(),
+            normalized: None,
+            unextended: None,
+        };
+        // 取り出した行の、矩形の幅の列
+        let chunks = |lines: Vec<Candidate>, most: usize| -> Vec<Vec<u32>> {
+            let mut candidates = lines.into_iter().peekable();
+            std::iter::from_fn(|| {
+                let chunk = engine.next_lines(&mut candidates, most);
+                (!chunk.is_empty()).then(|| chunk.iter().map(|c| c.rect.width).collect())
+            })
+            .collect()
+        };
+        let rows = |widths: &[u32]| -> Vec<Candidate> {
+            widths
+                .iter()
+                .map(|&w| line(w, 8, Direction::Horizontal))
+                .collect()
+        };
+        // いちばん長い行は、4 行ずつ
+        assert_eq!(
+            chunks(rows(&[64; 9]), 16),
+            [vec![64; 4], vec![64; 4], vec![64]]
+        );
+        // 短い行は、幅の合計がいちばん長い行 1 本ぶん (64) に収まる間、スレッドの数まで
+        assert_eq!(
+            chunks(rows(&[8; 20]), 16),
+            [vec![8; 8], vec![8; 8], vec![8; 4]]
+        );
+        assert_eq!(
+            chunks(rows(&[8; 14]), 6),
+            [vec![8; 6], vec![8; 6], vec![8; 2]]
+        );
+        // スレッドが少なくても、4 行までは取る
+        assert_eq!(chunks(rows(&[8; 9]), 1), [vec![8; 4], vec![8; 4], vec![8]]);
+        // 行の順は変えない。収まらない行の手前で区切る
+        assert_eq!(
+            chunks(rows(&[8, 8, 8, 8, 8, 64, 8, 8, 24, 24, 16]), 16),
+            [vec![8, 8, 8, 8, 8], vec![64, 8, 8, 24], vec![24, 16]]
+        );
+        // 縦書きの列は、回した後の幅 (列の高さ) で数える。大きさの無い行は、いちばん長い行として数える
+        let columns: Vec<Candidate> = (0..6).map(|_| line(8, 64, Direction::Vertical)).collect();
+        assert_eq!(chunks(columns, 16), [vec![8; 4], vec![8; 2]]);
+        let mut mixed = rows(&[8; 4]);
+        mixed.push(line(0, 8, Direction::Horizontal));
+        assert_eq!(chunks(mixed, 16), [vec![8; 4], vec![0]]);
+        // 入力面を持つ行は、その面の大きさで数える
+        let label = |width: usize| {
+            Candidate::label(
+                Rect::new(0, 0, 3, 3),
+                Plane::from_vec(width, 8, vec![255; width * 8]),
+            )
+        };
+        let labels: Vec<Candidate> = (0..9).map(|_| label(16)).collect();
+        assert_eq!(chunks(labels, 16), [vec![3; 4], vec![3; 4], vec![3]]);
+        let labels: Vec<Candidate> = (0..9).map(|_| label(8)).collect();
+        assert_eq!(chunks(labels, 16), [vec![3; 8], vec![3]]);
     }
 
     #[test]
