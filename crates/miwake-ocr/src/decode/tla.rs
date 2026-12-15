@@ -12,8 +12,11 @@
 //! すると、2 つの文字列の確率の比は、区間ごとの r(t) の積を、すべての区間について足した値になる。
 //! 同じ文字のクラスが複数あるときは、クラスごとの値を足す (違うクラスが続くと、2 文字になる)。
 //!
-//! どの 1 文字の比も 1 以下なら、2 文字以上の文字列も、空の文字列より確からしくない (文字列の比は、
-//! その文字ごとの比の積以下になる)。このときは、空の文字列がいちばん確からしい。
+//! どのフレームにも blank の確率があるとき、どの 1 文字の比も 1 以下なら、2 文字以上の文字列も、
+//! 空の文字列より確からしくない (文字列の比は、その文字ごとの比の積以下になる)。このときは、空の
+//! 文字列がいちばん確からしい。blank の確率が 0 のフレームがあると、空の文字列にも、どの 1 文字の
+//! 文字列にもならないことがある (2 文字以上の文字列だけがありうる)。その行も、ここでは文字を
+//! 返さない。
 //!
 //! 確信度は、選んだ文字の確率の、余白でないフレームの平均。
 
@@ -54,7 +57,8 @@ pub(crate) fn decode(
     let total = data.len() / class_count.max(1);
     let mut frames: Vec<Frame> = Vec::with_capacity(total);
     // 空の文字列より確からしくなりうるクラス。比が 1 を超えるには、どこかのフレームで
-    // r(t) >= 1 / (T + 1) が要る (どのフレームでもそれ未満なら、区間の積の合計は 1 に届かない)
+    // r(t) >= 1 / (T + 1) が要る (どのフレームでもそれ未満なら、区間の積の合計は 1 に届かない)。
+    // 文字をほかのクラスと分け合うクラスは、クラスごとの比を足すので、確率があれば残す
     let mut listed = vec![false; class_count];
     let mut candidates: Vec<usize> = Vec::new();
     for (at, frame) in data.chunks_exact(class_count).enumerate() {
@@ -81,7 +85,8 @@ pub(crate) fn decode(
         let floor = blank_probability / (total + 1) as f64;
         for (id, &v) in frame.iter().enumerate() {
             let p = probability(id, v);
-            if id != blank && p > 0.0 && p >= floor && !listed[id] {
+            let likely = p >= floor || classes.shares_char(id);
+            if id != blank && p > 0.0 && likely && !listed[id] {
                 listed[id] = true;
                 candidates.push(id);
             }
@@ -146,26 +151,22 @@ pub(crate) fn decode(
 /// 無ければ `-∞`。
 ///
 /// `nothing` はここまでが全部 blank の並び、`open` は文字が続いている並び、`closed` は文字が終わって
-/// blank が続いている並びの確率。フレームごとに 3 つを最大の値で割り、割った値の対数を別に足して
-/// いく (blank の確率がほとんど無い出力では、比のままだと桁があふれ、確率のままだと 0 に落ちる)。
+/// blank が続いている並びの確率。3 つとも対数で持つ (blank の確率がほとんど無い出力では、比のままだと
+/// 桁があふれ、確率のままだと 0 に落ちる。大きさが何百桁も違う状態が、後のフレームで生き残ることも
+/// ある)。
 fn single_run(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
-    let (mut nothing, mut open, mut closed) = (1.0f64, 0.0f64, 0.0f64);
-    let mut scale = 0.0f64;
+    let never = f64::NEG_INFINITY;
+    let (mut nothing, mut open, mut closed) = (0.0f64, never, never);
     for (character, blank) in pairs {
+        // 確率 0 の対数は -∞ (その先の並びは無い)
+        let (character, blank) = (character.ln(), blank.ln());
         (nothing, open, closed) = (
-            nothing * blank,
-            character * (open + nothing),
-            blank * (closed + open),
+            nothing + blank,
+            character + log_sum_exp(open, nothing),
+            blank + log_sum_exp(closed, open),
         );
-        let top = nothing.max(open).max(closed);
-        if top <= 0.0 {
-            // 文字も blank も確率が 0 のフレーム。この文字の文字列にも、空の文字列にもならない
-            return f64::NEG_INFINITY;
-        }
-        (nothing, open, closed) = (nothing / top, open / top, closed / top);
-        scale += top.ln();
     }
-    (open + closed).ln() + scale
+    log_sum_exp(open, closed)
 }
 
 /// `ln(exp(a) + exp(b))`。
@@ -278,6 +279,40 @@ mod tests {
         // 確率が小さいフレームが続いても、0 に落ちない
         let faint = [(1e-30, 1e-30); 40];
         assert!(single_run(faint.into_iter()).is_finite());
+    }
+
+    #[test]
+    fn states_hundreds_of_digits_apart_survive_to_later_frames() {
+        // blank の確率がほとんど無い 20 フレームの後に、必ず blank のフレームと、blank の確率が 0 の
+        // フレームが続く。文字が通れる並びは「最初の 21 フレームが blank で、22 フレーム目から文字」
+        // だけで、その確率は 1e-440 ほど (f64 では表せない)。'a' は 0.4、空白は 0.6 × 0.51 を掛けた
+        // 値なので、'a' の方が確からしい
+        let table = classes(&["a", " "]);
+        let mut data = [1e-22, 0.4, 0.6].repeat(20);
+        data.extend([1.0, 0.0, 0.0, 0.0, 0.4, 0.6, 0.51, 0.49, 0.0]);
+        let frames = data.as_chunks::<3>().0;
+        // クラス `class` の 1 文字の文字列の確率の対数
+        let run = |class: usize| {
+            single_run(
+                frames
+                    .iter()
+                    .map(|f| (f64::from(f[class]), f64::from(f[0]))),
+            )
+        };
+        let (a, space) = (run(1), run(2));
+        assert!(a.is_finite() && space.is_finite());
+        assert!((a - space - (0.4f64 / (0.6 * 0.51)).ln()).abs() < 1e-6);
+        assert_eq!(decode(&data, 3, &table, None).text, "a");
+    }
+
+    #[test]
+    fn classes_of_the_same_character_are_candidates_even_when_each_is_weak() {
+        // 'a' のクラスが 2 つ。どちらも単独では候補の目安 (0.625 / 3) に届かないが、合わせた
+        // 'a' の文字列 (0.539) は、空の文字列 (0.391) より確からしい
+        let table = classes(&["a", "a"]);
+        let d = decode(&[0.625, 0.1875, 0.1875].repeat(2), 3, &table, None);
+        assert_eq!(d.text, "a");
+        assert!((d.confidence - 0.375).abs() < 1e-6);
     }
 
     #[test]
