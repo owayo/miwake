@@ -21,7 +21,7 @@ use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
 use crate::input::line_input;
 use crate::kana;
-use crate::layout::{self, Candidate, Lines};
+use crate::layout::{self, Bar, Bars, Candidate, Lines};
 use crate::model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, DefaultSet};
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
@@ -797,6 +797,7 @@ impl Engine {
                     inputs,
                     content_width,
                     cut: shorter.cut,
+                    bars: shorter.bars,
                 })
             }
             None => None,
@@ -811,8 +812,9 @@ impl Engine {
         })
     }
 
-    /// 行を読む。行末の小さい字まで延ばした行 ([`PreparedLine::unextended`]) は、延ばす前の枠でも
-    /// 読み、返す側を決める ([`settle`])。
+    /// 行を読む。枠の外の字まで延ばした行 ([`PreparedLine::unextended`]。行末の小さい字まで
+    /// 延ばした縦書きの行と、端の横棒まで延ばした横書きの行) は、延ばす前の枠でも読み、返す側を
+    /// 決める ([`settle`])。
     ///
     /// 行を読む間、認識モデルの作業領域を置き場から 1 つ借り、この行の入力 (読み方ごとの入力と、
     /// 延ばす前の枠の入力) の実行で使い回す。読み終えたら (失敗したときも) 置き場に戻る。
@@ -843,7 +845,7 @@ impl Engine {
         let part = (shorter.rect, shorter.inputs.as_slice());
         let unextended =
             self.read_inputs(line, part, kana_page, options, mask, record, workspace)?;
-        Ok(settle(extended, unextended, shorter.cut))
+        Ok(settle(extended, unextended, shorter.cut, shorter.bars))
     }
 
     /// 行の入力をモデルで読み、復号し、票・空白・小書きの仮名・辞書・文字の幅の順に仕上げる。
@@ -997,13 +999,23 @@ impl parallel::Gate for LineGate<'_> {
     }
 }
 
-/// 行末の小さい字まで延ばした行の読み `extended` と、延ばす前の行の読み `unextended` から、返す側を
-/// 選ぶ。延ばした先に増えた字が句読点なら、延ばした側 ([`adds_an_end_mark`])。`cut` は、延ばす前の
-/// 枠が行末の字を切っていたか。確かめの記録 ([`LineTrace::extension`]) を付ける。辞書を当てる前の
-/// 読みで、延ばす前の枠の読みを変えずに句読点が 1 字増えたか (`cut` でも、行末の記号の置き換えを
-/// 許さない) も残す (句読点だけを囲む枠の行を外すかに使う。[`settle_marks`])。
-fn settle(extended: LineTrace, unextended: LineTrace, cut: bool) -> LineTrace {
-    let kept = adds_an_end_mark(&extended.line.text, &unextended.line.text, cut);
+/// 枠の外の字まで延ばした行の読み `extended` と、延ばす前の行の読み `unextended` から、返す側を選ぶ。
+///
+/// 縦書きの列 (`bars` が `None`) は、延ばした先に増えた字が句読点なら、延ばした側
+/// ([`adds_an_end_mark`])。`cut` は、延ばす前の枠が行末の字を切っていたか。横書きの行 (`bars` が、
+/// 延ばした側) は、延ばした側の端に増えた字が横棒の字なら、延ばした側 ([`adds_bars`]。枠が棒を
+/// 切っていたかは、`bars` が側ごとに持つので、`cut` は見ない)。
+///
+/// 確かめの記録 ([`LineTrace::extension`]) を付ける。辞書を当てる前の読みで、延ばす前の枠の読みを
+/// 変えずに句読点が 1 字増えたか (`cut` でも、行末の記号の置き換えを許さない) も残す (句読点だけを
+/// 囲む枠の行を外すかに使う。[`settle_marks`]。横書きの行は、句読点の枠と組にならないので、
+/// 使われない)。
+fn settle(extended: LineTrace, unextended: LineTrace, cut: bool, bars: Option<Bars>) -> LineTrace {
+    let (long, short) = (&extended.line.text, &unextended.line.text);
+    let kept = match bars {
+        Some(bars) => adds_bars(long, short, bars),
+        None => adds_an_end_mark(long, short, cut),
+    };
     // 辞書を当てる前の読み (空白を戻した後の文字列の幅をそろえたもの)
     let read = |trace: &LineTrace| crate::width::normalize(&trace.spaces.after);
     let raw = read(&extended);
@@ -1114,6 +1126,64 @@ fn adds_an_end_mark(extended: &str, unextended: &str, cut: bool) -> bool {
     let mut symbols = tail.chars();
     let symbol = symbols.next().is_some_and(|c| !c.is_alphanumeric()) && symbols.next().is_none();
     !body.is_empty() && extended != unextended && (tail.is_empty() || (cut && symbol))
+}
+
+/// 横書きの行の端の横棒まで延ばした枠の読み `extended` が、延ばす前の枠の読み `unextended` の、
+/// 延ばした側 (`bars`) の端に、横棒の字を 1 字ずつ足したものか。
+///
+/// 画素からは、字の横棒 (「一」「ー」) と、同じ形の飾りや罫の切れ端を見分けられないので、延ばした
+/// 先に増えた字で確かめる。延ばした枠の読みは、延ばした側の端が横棒の字 (漢数字の「一」、長音符、
+/// ハイフン・ダッシュ・マイナスの類) で、それを除いた本文が、延ばす前の枠の読みと同じであること。
+///
+/// 延ばす前の枠が棒を切っていた側 ([`Bar::Cut`]) では、延ばす前の枠の読みの、その側の端に、切れた
+/// 棒の読みが 1 字あってもよい (その 1 字を外して比べる)。切れた棒の読みは、記号 (字でも数字でも
+/// ない字。「-」「･」など) か、横棒の字 (切れていても、棒の字まで読めた行。延ばした枠は、棒の全体を
+/// 囲む)。棒が枠の外にあった側 ([`Bar::Outside`]) の端は、外さない。
+///
+/// 本文の読みが 1 字でも変わるとき、延ばした先の字が横棒の字でないとき、本文が読めないとき
+/// (空か、空白だけ) は、偽 (延ばす前の行を返す)。
+///
+/// 文字列は、文字の幅をそろえた後のもの ([`crate::width::normalize`])。
+fn adds_bars(extended: &str, unextended: &str, bars: Bars) -> bool {
+    const BARS: [char; 9] = ['一', 'ー', '-', '‐', '–', '—', '―', '−', '─'];
+    let is_bar = |c: char| BARS.contains(&c);
+    // 延ばした側の端の、横棒の字を除いた本文
+    let mut body = extended;
+    if bars.leading.is_some() {
+        let mut chars = body.chars();
+        if !chars.next().is_some_and(is_bar) {
+            return false;
+        }
+        body = chars.as_str();
+    }
+    if bars.trailing.is_some() {
+        let mut chars = body.chars();
+        if !chars.next_back().is_some_and(is_bar) {
+            return false;
+        }
+        body = chars.as_str();
+    }
+    if is_blank(body) {
+        return false;
+    }
+    // 延ばす前の読みと、枠が棒を切っていた側の端から、切れた棒の読みを 1 字外したもの
+    let piece = |c: char| is_bar(c) || !c.is_alphanumeric();
+    let mut readings = vec![unextended];
+    if bars.leading == Some(Bar::Cut) {
+        let mut chars = unextended.chars();
+        if chars.next().is_some_and(piece) {
+            readings.push(chars.as_str());
+        }
+    }
+    if bars.trailing == Some(Bar::Cut) {
+        for i in 0..readings.len() {
+            let mut chars = readings[i].chars();
+            if chars.next_back().is_some_and(piece) {
+                readings.push(chars.as_str());
+            }
+        }
+    }
+    readings.contains(&body)
 }
 impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1551,14 +1621,14 @@ mod tests {
         };
         let (long, short) = (Rect::new(0, 0, 10, 60), Rect::new(0, 0, 10, 40));
         // 行末に句読点が増えれば、延ばした側
-        let kept = settle(read("あa｡", long), read("あa", short), false);
+        let kept = settle(read("あa｡", long), read("あa", short), false, None);
         assert_eq!((kept.line.text.as_str(), kept.line.bbox), ("あa｡", long));
         let extension = kept.extension.unwrap();
         assert!(extension.kept);
         assert_eq!(extension.extended.bbox, long);
         assert_eq!(extension.unextended.bbox, short);
         // 増えた字が句読点でなければ、延ばす前の側
-        let dropped = settle(read("あa▼", long), read("あa", short), false);
+        let dropped = settle(read("あa▼", long), read("あa", short), false, None);
         assert_eq!(
             (dropped.line.text.as_str(), dropped.line.bbox),
             ("あa", short)
@@ -1567,9 +1637,9 @@ mod tests {
         assert!(!extension.kept);
         assert_eq!(extension.extended.text, "あa▼");
         // 枠が切っていた字の読み (「…」) が句読点に替わるのは、切っていた行だけ
-        let cut = settle(read("あa｡", long), read("あa…", short), true);
+        let cut = settle(read("あa｡", long), read("あa…", short), true, None);
         assert_eq!((cut.line.text.as_str(), cut.line.bbox), ("あa｡", long));
-        let whole = settle(read("あa｡", long), read("あa…", short), false);
+        let whole = settle(read("あa｡", long), read("あa…", short), false, None);
         assert_eq!((whole.line.text.as_str(), whole.line.bbox), ("あa…", short));
     }
 
@@ -1586,7 +1656,7 @@ mod tests {
             trace
         };
         let flags = |extended: LineTrace, unextended: LineTrace, cut: bool| {
-            let extension = settle(extended, unextended, cut).extension.unwrap();
+            let extension = settle(extended, unextended, cut, None).extension.unwrap();
             (extension.kept, extension.mark_appended_before_dictionary)
         };
         // どちらの読みでも、句読点が 1 字増える。辞書を当てる前の読みは、幅をそろえて比べる
@@ -1631,7 +1701,7 @@ mod tests {
         let column = |extended: [&str; 2], unextended: [&str; 2]| {
             let mut shorter = read(0, unextended[0], unextended[1]);
             shorter.line.bbox = short;
-            settle(read(0, extended[0], extended[1]), shorter, false)
+            settle(read(0, extended[0], extended[1]), shorter, false, None)
         };
         let lines = |column: &LineTrace, mark: &LineTrace| -> Vec<Option<(String, Rect)>> {
             let found = engine.result_lines(&prep, &[column.clone(), mark.clone()]);
@@ -1714,7 +1784,7 @@ mod tests {
         // 延ばすなら採る読みだが、別の行を外すには、延ばす前の読みが本文そのものであること
         let mut shorter = read(0, "あa…", "あa…");
         shorter.line.bbox = short;
-        let replaced = settle(read(0, "あa｡", "あa｡"), shorter, true);
+        let replaced = settle(read(0, "あa｡", "あa｡"), shorter, true, None);
         assert!(replaced.extension.as_ref().unwrap().kept);
         let found = lines(&replaced, &read(1, "o", "o"));
         assert_eq!(found, [line("あa…", short), line("o", mark_rect)]);
@@ -1722,7 +1792,7 @@ mod tests {
         // 読みが句点に替わった読み (「あa｡」)。辞書を当てた後の読みでも、足しただけであること
         let mut shorter = read(0, "あa…", "あa…");
         shorter.line.bbox = short;
-        let rewritten = settle(read(0, "あa｡", "あa…。"), shorter, true);
+        let rewritten = settle(read(0, "あa｡", "あa…。"), shorter, true, None);
         let extension = rewritten.extension.as_ref().unwrap();
         assert!(extension.kept && extension.mark_appended_before_dictionary);
         let found = lines(&rewritten, &read(1, "o", "o"));
@@ -1752,6 +1822,7 @@ mod tests {
             inputs: line.inputs.clone(),
             content_width: line.content_width,
             cut: false,
+            bars: None,
         });
         let trace = engine.trace_line(&prep, 0, &options).unwrap();
         assert_eq!(trace.line.text, plain.line.text);
@@ -3010,6 +3081,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stretched_line_is_kept_when_its_reading_adds_the_bars() {
+        let ends = |leading, trailing| Bars { leading, trailing };
+        let (out, cut) = (Some(Bar::Outside), Some(Bar::Cut));
+        let (lead, trail, both) = (ends(out, None), ends(None, out), ends(out, out));
+        // 延ばした側の端に、横棒の字が 1 字増えた
+        assert!(adds_bars("一覧", "覧", lead));
+        assert!(adds_bars("シスター", "シスタ", trail));
+        assert!(adds_bars("-21", "21", lead));
+        assert!(adds_bars("ー報酬ー", "報酬", both));
+        // 増えた字が横棒の字でない、反対の端に増えた、片方しか増えていない
+        assert!(!adds_bars("A覧", "覧", lead));
+        assert!(!adds_bars("覧一", "覧", lead));
+        assert!(!adds_bars("一覧", "覧", trail));
+        assert!(!adds_bars("ー報酬", "報酬", both));
+        // 本文の読みが変わった、何も増えていない、本文が読めない
+        assert!(!adds_bars("一賢", "覧", lead));
+        assert!(!adds_bars("覧", "覧", lead));
+        assert!(!adds_bars("一", "", lead));
+        assert!(!adds_bars("", "", lead));
+        assert!(!adds_bars("一 ", " ", lead));
+        // 枠が棒を切っていた側は、切れた棒を記号に読んだ 1 字が、横棒の字に替わってもよい
+        let (lead_cut, trail_cut, both_cut) = (ends(cut, None), ends(None, cut), ends(cut, cut));
+        assert!(adds_bars("一括受取り", "-括受取り", lead_cut));
+        assert!(adds_bars("メニュー", "メニュ･", trail_cut));
+        assert!(adds_bars("ー報酬ー", "･報酬-", both_cut));
+        assert!(adds_bars("一括受取り", "括受取り", lead_cut));
+        assert!(!adds_bars("一括受取り", "-括受取り", lead));
+        // 字や数字は、切れた棒の読みに数えない。外すのは 1 字まで。本文が空白だけなら採らない
+        assert!(!adds_bars("一括", "A括", lead_cut));
+        assert!(!adds_bars("一括", "--括", lead_cut));
+        assert!(!adds_bars("一 ", "- ", lead_cut));
+        // 棒を切っていた枠でも、棒の字まで読めていたときは、棒の全体を囲む枠を採る
+        assert!(adds_bars("メンバー", "メンバー", trail_cut));
+        assert!(adds_bars("一括受取り", "一括受取り", lead_cut));
+        assert!(!adds_bars("メンバー", "メンバー", trail));
+        // 切れた棒の読みを外すのは、枠が棒を切っていた側の端だけ
+        let (cut_out, out_cut) = (ends(cut, out), ends(out, cut));
+        assert!(adds_bars("ー報酬ー", "-報酬", cut_out));
+        assert!(adds_bars("ー報酬ー", "ー報酬", cut_out));
+        assert!(adds_bars("ー報酬ー", "報酬･", out_cut));
+        assert!(!adds_bars("ー報酬ー", "報酬･", cut_out));
+        assert!(!adds_bars("ー報酬ー", "-報酬", out_cut));
+        assert!(!adds_bars("ー報酬ー", "-報酬･", cut_out));
+    }
     /// 呼んだスレッドだけで読む設定 (行は順に読むので、作業領域を 1 つだけ使う)。
     fn serial() -> Options {
         Options {
