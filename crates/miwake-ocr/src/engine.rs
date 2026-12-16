@@ -32,7 +32,7 @@ use crate::workspaces::Workspaces;
 
 /// 幅によらず同時に認識する行の数。行の入力とモデルの実行が使うメモリ (行の幅に比例し、長い行で
 /// 数十 MB) を抱える数を抑える。短い行は、幅の合計が決まった量に収まる間、これより多く同時に
-/// 読む ([`Engine::next_lines`])。
+/// 読む ([`LineGate`])。
 const LINES_IN_FLIGHT: usize = 4;
 
 /// 行の検出に使うモデルの選び方。
@@ -442,37 +442,33 @@ impl Engine {
             lines: source.detected_lines(page.lines.candidates.len()),
         };
         let end_marks = page.lines.end_marks;
-        let mut candidates = page.lines.candidates.into_iter().peekable();
-        // 同時に読む行の数は、スレッドの数まで
+        // 短い行を並べて読むときの行の数は、スレッドの数まで
         let most = parallel::thread_count_hint(execution.parallelism);
+        // 行の入力とモデルの出力を抱える数を抑えながら、行を、入力を作るところから読む。行を 1 つ
+        // 読み終えるたびに、次に読める行を始める ([`LineGate`])
+        let gate = LineGate::new(self, page.lines.candidates, most);
         // 行末の句読点の行と列の組があるページだけ、全部の行を読んだ後に組を決めるので、行の記録を
-        // 残す。ほかのページは、行の結果だけを集める
-        let mut lines = Vec::with_capacity(candidates.len());
-        let mut traces = Vec::new();
-        // 行の入力とモデルの出力を抱える数を抑えるために、行を何行かずつ取り出して、入力を作る
-        // ところから読む
-        loop {
-            let chunk = self.next_lines(&mut candidates, most);
-            if chunk.is_empty() {
-                break;
-            }
-            let read = parallel::try_map_collect(
-                execution.parallelism,
-                chunk,
-                || (),
-                |_, candidate| {
-                    execution.check()?;
-                    let line = self.prepare_line(&variants, candidate, options.mode)?;
-                    self.read_line(&line, kana_page, options, mask.as_deref(), false)
-                },
-            )?;
-            if end_marks.is_empty() {
-                lines.extend(read.into_iter().map(|trace| trace.line));
+        // 残す。ほかのページは、行の結果だけを残す
+        let keep_traces = !end_marks.is_empty();
+        let read = parallel::try_map_gated(execution.parallelism, gate, |candidate| {
+            execution.check()?;
+            let line = self.prepare_line(&variants, candidate, options.mode)?;
+            let trace = self.read_line(&line, kana_page, options, mask.as_deref(), false)?;
+            Ok(if keep_traces {
+                Read::Trace(Box::new(trace))
             } else {
-                traces.extend(read);
+                Read::Line(trace.line)
+            })
+        })?;
+        let mut lines = Vec::with_capacity(read.len());
+        let mut traces = Vec::new();
+        for line in read {
+            match line {
+                Read::Line(line) => lines.push(line),
+                Read::Trace(trace) => traces.push(*trace),
             }
         }
-        if !end_marks.is_empty() {
+        if keep_traces {
             lines = settle_marks(&traces, &end_marks, |pair, column| {
                 let gray = &variants[0];
                 self.confirm_full_stop(
@@ -734,34 +730,6 @@ impl Engine {
         self.classes.mask(options.charset).map(Cow::Borrowed)
     }
 
-    /// 次に同時に読む行を、候補の先頭から順に取り出す (候補が無ければ空)。
-    ///
-    /// [`LINES_IN_FLIGHT`] 行までは、幅によらず取る。その先は、取った行のモデルの入力の幅の合計が、
-    /// いちばん長い行 1 本ぶん ([`InputSpec::max_width`]) に収まる間だけ、`most` 行まで取る。
-    ///
-    /// 行の入力とモデルの実行が使うメモリは、入力の幅に比例する。短い行が多いページでは、スレッドの
-    /// 数だけ行を並べて読めて、同時に抱える量は、いちばん長い行を `LINES_IN_FLIGHT` 行読むときを
-    /// 超えない。行の分け方は結果を変えない (行ごとの読みは、ほかの行によらない)。
-    fn next_lines(
-        &self,
-        candidates: &mut Peekable<impl Iterator<Item = Candidate>>,
-        most: usize,
-    ) -> Vec<Candidate> {
-        let budget = self.spec.max_width;
-        let mut chunk = Vec::new();
-        let mut width = 0usize;
-        while let Some(next) = candidates.peek() {
-            let next_width = self.input_width(next);
-            let fits = chunk.len() < most && width.saturating_add(next_width) <= budget;
-            if chunk.len() >= LINES_IN_FLIGHT && !fits {
-                break;
-            }
-            width = width.saturating_add(next_width);
-            chunk.extend(candidates.next());
-        }
-        chunk
-    }
-
     /// 行の候補のモデルの入力の幅 (同時に読む行を決めるための見積もり。入力を作る前に、行の矩形か
     /// 入力面の大きさから求める)。大きさから決まらない行は、いちばん長い行として数える。
     fn input_width(&self, candidate: &Candidate) -> usize {
@@ -964,6 +932,68 @@ impl Engine {
             extension: None,
             ring_options: None,
         })
+    }
+}
+
+/// 読んだ行。行末の句読点の組があるページでは記録を、ほかのページでは結果だけを残す。
+enum Read {
+    Line(TextLine),
+    Trace(Box<LineTrace>),
+}
+
+/// 同時に読む行を決める門。行の候補を先頭から順に出す。
+///
+/// 読んでいる途中の行が [`LINES_IN_FLIGHT`] 行に満たなければ、幅によらず次の行を始める。それ以上は、
+/// 読んでいる途中の行と次の行の、モデルの入力の幅の合計が、いちばん長い行 1 本ぶん
+/// ([`InputSpec::max_width`]) に収まる間だけ、`most` 行まで始める。
+///
+/// 行の入力とモデルの実行が使うメモリは、入力の幅に比例する。短い行が多いページでは、スレッドの
+/// 数だけ行を並べて読めて、同時に抱える量は、いちばん長い行を `LINES_IN_FLIGHT` 行読むときを
+/// 超えない。行を 1 つ読み終えると、その分の数と幅が空き、次の行を始められる (行を組に分けて、組の
+/// 全部が終わるのを待つことはしない)。始める順は結果を変えない (行ごとの読みは、ほかの行に
+/// よらない)。
+struct LineGate<'a> {
+    engine: &'a Engine,
+    candidates: Peekable<std::vec::IntoIter<Candidate>>,
+    /// [`LINES_IN_FLIGHT`] 行を超えて同時に読むときの、行の数の上限 (スレッドの数)。
+    most: usize,
+    /// 読んでいる途中の行の数と、その入力の幅の合計。
+    count: usize,
+    width: usize,
+}
+
+impl<'a> LineGate<'a> {
+    fn new(engine: &'a Engine, candidates: Vec<Candidate>, most: usize) -> Self {
+        LineGate {
+            engine,
+            candidates: candidates.into_iter().peekable(),
+            most,
+            count: 0,
+            width: 0,
+        }
+    }
+}
+
+impl parallel::Gate for LineGate<'_> {
+    type Item = Candidate;
+    /// 始めた行の、モデルの入力の幅。
+    type Ticket = usize;
+
+    fn start(&mut self) -> Option<(Candidate, usize)> {
+        let width = self.engine.input_width(self.candidates.peek()?);
+        let budget = self.engine.spec.max_width;
+        let fits = self.count < self.most && self.width.saturating_add(width) <= budget;
+        if self.count >= LINES_IN_FLIGHT && !fits {
+            return None;
+        }
+        self.count += 1;
+        self.width = self.width.saturating_add(width);
+        self.candidates.next().map(|candidate| (candidate, width))
+    }
+
+    fn finish(&mut self, width: usize) {
+        self.count -= 1;
+        self.width = self.width.saturating_sub(width);
     }
 }
 
@@ -1340,6 +1370,7 @@ fn vote(decodes: &[DecodeTrace]) -> (Decoded, Option<Vote>) {
 
 #[cfg(test)]
 mod tests {
+    use miwake_core::parallel::Gate as _;
     use miwake_core::{Cancel, ErrorKind, Layout, Parallelism, Rect};
 
     use super::*;
@@ -2167,12 +2198,17 @@ mod tests {
             normalized: None,
             unextended: None,
         };
-        // 取り出した行の、矩形の幅の列
+        // 読んでいる途中の行が無いところから、門が続けて始める行の、矩形の幅の列。始めた行を全部
+        // 読み終えてから、次を聞く
         let chunks = |lines: Vec<Candidate>, most: usize| -> Vec<Vec<u32>> {
-            let mut candidates = lines.into_iter().peekable();
+            let mut gate = LineGate::new(&engine, lines, most);
             std::iter::from_fn(|| {
-                let chunk = engine.next_lines(&mut candidates, most);
-                (!chunk.is_empty()).then(|| chunk.iter().map(|c| c.rect.width).collect())
+                let started: Vec<_> = std::iter::from_fn(|| gate.start()).collect();
+                let widths: Vec<u32> = started.iter().map(|(c, _)| c.rect.width).collect();
+                for (_, ticket) in started {
+                    gate.finish(ticket);
+                }
+                (!widths.is_empty()).then_some(widths)
             })
             .collect()
         };
@@ -2218,6 +2254,28 @@ mod tests {
         };
         let labels: Vec<Candidate> = (0..9).map(|_| label(16)).collect();
         assert_eq!(chunks(labels, 16), [vec![3; 4], vec![3; 4], vec![3]]);
+        // 行を 1 つ読み終えると、次の行を始められる (始めた行の全部が終わるのを待たない)
+        let mut gate = LineGate::new(&engine, rows(&[64, 64, 64, 64, 64, 8, 8, 8]), 16);
+        let mut reading: Vec<_> = std::iter::from_fn(|| gate.start()).collect();
+        assert_eq!(reading.len(), 4);
+        let (_, ticket) = reading.remove(0);
+        gate.finish(ticket);
+        // 長い行が 3 行残っている。4 行目までは幅によらず始めるが、5 行目は幅が収まらない
+        let (next, ticket) = gate.start().unwrap();
+        assert_eq!((next.rect.width, ticket), (64, 64));
+        assert!(gate.start().is_none());
+        // 長い行が全部終わると、残りの短い行を続けて始める
+        for (_, ticket) in reading {
+            gate.finish(ticket);
+        }
+        gate.finish(64);
+        let short: Vec<_> = std::iter::from_fn(|| gate.start()).collect();
+        assert_eq!(short.len(), 3);
+        assert!(
+            short
+                .iter()
+                .all(|(line, ticket)| (line.rect.width, *ticket) == (8, 8))
+        );
         let labels: Vec<Candidate> = (0..9).map(|_| label(8)).collect();
         assert_eq!(chunks(labels, 16), [vec![3; 8], vec![3]]);
     }
