@@ -141,15 +141,18 @@ impl PyOcrEngine {
 
     /// Read text lines from an image in reading order.
     ///
-    /// Set allowed_chars to restrict the decoder to the characters of a counter or label.
+    /// With roi, detect lines only in the intersection with the image. An empty intersection
+    /// raises InvalidArgumentError. Page dimensions and line and ruby boxes refer to the input
+    /// image. Set allowed_chars to restrict the decoder to the characters of a counter or label.
     #[pyo3(
-        signature = (image, *, mode = Kw::omitted(), charset = Kw::omitted(), ruby_separation = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
-        text_signature = "($self, image, *, mode='auto', charset='ja', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"
+        signature = (image, *, roi = Kw::omitted(), mode = Kw::omitted(), charset = Kw::omitted(), ruby_separation = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
+        text_signature = "($self, image, *, roi=None, mode='auto', charset='ja', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"
     )]
     fn recognize<'py>(
         &self,
         py: Python<'py>,
         image: &Bound<'py, PyAny>,
+        roi: Kw<'py>,
         mode: Kw<'py>,
         charset: Kw<'py>,
         ruby_separation: Kw<'py>,
@@ -158,6 +161,7 @@ impl PyOcrEngine {
         allowed_chars: Kw<'py>,
     ) -> PyResult<PyOcrResult> {
         let image = convert::image(image, "image")?;
+        let roi = convert::optional(roi, "roi", convert::rect)?;
         let mut options = read_options(
             py,
             mode,
@@ -169,7 +173,10 @@ impl PyOcrEngine {
         )?;
         run::cancellable(py, |cancel| {
             options.execution.cancel = Some(cancel);
-            self.0.recognize(&image, &options)
+            match roi {
+                Some(area) => self.0.recognize_in(&image, area, &options),
+                None => self.0.recognize(&image, &options),
+            }
         })
         .map(PyOcrResult)
     }

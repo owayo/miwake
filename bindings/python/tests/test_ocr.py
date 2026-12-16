@@ -425,6 +425,57 @@ def seen(result: mw.OcrResult) -> list[tuple[object, ...]]:
     ]
 
 
+def test_roi_detects_only_inside_the_crop() -> None:
+    """A small crop uses classic detection even on a page read by the model."""
+    engine = mw.OcrEngine(MODEL, detector=DETECTOR, detector_scale=1.5)
+    image = block_page(6, 200)
+    roi = mw.Rect(5, 21, 180, 40)
+    cropped = engine.recognize(image.crop(*roi))
+    page = engine.recognize(image, roi=roi)
+    assert (page.width, page.height) == (image.width, image.height)
+    assert (page.detection, page.detector_scale) == ("classic", None)
+    assert len(page.lines) == 2
+    for line, local in zip(page.lines, cropped.lines, strict=True):
+        x, y, w, h = local.bbox
+        assert line.bbox == mw.Rect(x + roi.x, y + roi.y, w, h)
+        assert (line.text, line.confidence) == (local.text, local.confidence)
+
+    whole = engine.recognize(image)
+    for area in (None, (0, 0, image.width, image.height)):
+        page = engine.recognize(image, roi=area)
+        assert (page.detection, page.detector_scale) == ("learned", 1.5)
+        assert seen(page) == seen(whole)
+
+
+def test_roi_translates_ruby_and_vertical_lines(engine: mw.OcrEngine) -> None:
+    """Clip at the right and bottom edges and offset every box exactly once."""
+    pixels = np.full((120, 240), 255, np.uint8)
+    pixels[30:36, 90:122] = 0
+    for x in range(65, 185, 25):
+        pixels[40:58, x : x + 17] = 0
+    image = mw.Image.from_buffer(pixels)
+    page = engine.recognize(image, roi=(40, 20, 2**32 - 1, 200), ruby_separation=True)
+    [line] = page.lines
+    assert line.ruby == [mw.Rect(90, 30, 32, 6)]
+    # Leave only the body before transposing. Vertical ruby goes on the right.
+    pixels[30:36, 90:122] = 255
+    column = mw.Image.from_buffer(pixels.T.copy())
+    [local] = engine.recognize(column.crop(20, 40, 100, 200)).lines
+    [line] = engine.recognize(column, roi=(20, 40, 100, 200)).lines
+    assert line.direction == "vertical"
+    x, y, w, h = local.bbox
+    assert line.bbox == mw.Rect(x + 20, y + 40, w, h)
+
+
+def test_blank_and_invalid_roi(engine: mw.OcrEngine) -> None:
+    """An empty intersection is invalid, a blank one still gives a page."""
+    page = engine.recognize(BLANK, roi=(2, 3, 16, 8))
+    assert (page.width, page.height, page.lines) == (16, 8, [])
+    for roi in ((0, 0, 0, 1), (0, 0, 1, 0), (16, 0, 1, 1), (-1, 0, 2, 2)):
+        with pytest.raises(mw.InvalidArgumentError, match="roi"):
+            engine.recognize(BLANK, roi=roi)
+
+
 def test_japanese_is_the_default_for_all_ocr_methods(engine: mw.OcrEngine) -> None:
     """The public signatures and default decoding select Japanese."""
     for method in (engine.recognize, engine.recognize_lines, engine.recognize_line):

@@ -1004,6 +1004,7 @@ class OcrEngine:
         self,
         image: Image,
         *,
+        roi: _RectLike | None = None,
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
         ruby_separation: bool = False,
@@ -1013,7 +1014,9 @@ class OcrEngine:
     ) -> OcrResult:
         """Read text lines from an image in reading order.
 
-        Set allowed_chars to restrict the decoder to the characters of a counter or label.
+        With roi, detect lines only in the intersection with the image. An empty intersection
+        raises InvalidArgumentError. Page dimensions and line and ruby boxes refer to the input
+        image. Set allowed_chars to restrict the decoder to the characters of a counter or label.
         """
 
     def recognize_lines(

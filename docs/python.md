@@ -178,6 +178,16 @@ Images whose short side is 64 px or less, or whose long side is 96 px or less, u
 
 Every line in the `page.lines` of `recognize` has text. A detected box in which nothing is read (a box on an icon or a frame, for example) is left out. `recognize_lines`, which reads given regions, keeps one line per region, as described below.
 
+To detect lines inside a dialog, use `engine.recognize(image, roi=(120, 80, 360, 180))`.
+Pass a `Rect` or a nonnegative `(x, y, width, height)` tuple. The right and bottom edges
+are clipped to the image. An empty rectangle or one entirely outside the image raises
+`InvalidArgumentError`. A blank area returns a page with no lines.
+
+Detection and scale selection use only the clipped area, just as for a manual crop.
+`page.width` and `page.height` describe the input image. Line and ruby boxes use its
+coordinates, so a box at (8, 12) in the example crop starts at (128, 92) in the result.
+Omit `roi` or pass `None` to read the whole image.
+
 The `charset` argument to `recognize`, `recognize_lines` and `recognize_line` selects the decoding candidates.
 The default `"ja"` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces.
 Use `charset="full"` for all model classes, for example when a name contains a rare kanji outside that list.
