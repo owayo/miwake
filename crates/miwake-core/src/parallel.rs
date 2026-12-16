@@ -8,14 +8,15 @@
 //! [`Parallelism::Auto`] ならプールの中で並列に (Rayon のプールのスレッドの上から呼んだときは
 //! そのプールで) 処理し、[`Parallelism::Serial`] なら呼んだスレッドだけで番号の順に処理する。
 //! `Serial` はプールを作らず、プールにも入らず、Rayon の並列のイテレータも使わない。
-//! 仕事が 1 つ以下なら、`Auto` でもプールに入らずに呼んだスレッドで処理する。
+//! 仕事が 1 つ以下なら、`Auto` でもプールに入らずに呼んだスレッドで処理する ([`try_map_gated`] は、
+//! 項目の数が始める前には分からないので、項目が 1 つでもプールの中で処理する)。
 //!
 //! 仕事の切り方 (切れ端の長さ、番号や項目の数) は呼び出し側が決め、`Parallelism` では変わらない。
 //! 各部分の結果が切り方だけで決まるようにすれば、成功したときの結果はどちらでも同じになる。
 //! 中断と期限は補助関数では確かめないので、`f` の中で [`crate::Execution::check`] を呼ぶ。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -286,6 +287,156 @@ fn map_in_order<T, S, A>(
     items
         .map(|item| f(scratch.get_or_insert_with(&init), item))
         .collect()
+}
+
+/// 同時に処理する項目を決める門。[`try_map_gated`] が、項目を始める前と、終えた後に呼ぶ。
+///
+/// 項目ごとに使うメモリが違い、同時に抱える量を抑えたい処理で使う (文字認識の行など)。門は、処理中の
+/// 項目の数や大きさを自分で数え、次の項目を始めてよいかを答える。
+pub trait Gate {
+    /// 処理する項目。
+    type Item: Send;
+    /// 始めた項目の札。処理を終えたときに [`Gate::finish`] に返される (項目の大きさなど、門が数えて
+    /// いた量を戻すのに使う)。
+    type Ticket: Send;
+
+    /// 次の項目を、いま始めてよければ取り出す。処理中の項目が終わるのを待つときと、残りが無いときは
+    /// `None`。
+    ///
+    /// 処理中の項目が無いときは、残りがあれば必ず返すこと (返さなければ、残りの項目は処理されない)。
+    fn start(&mut self) -> Option<(Self::Item, Self::Ticket)>;
+
+    /// 処理を終えた (成功でも失敗でも) 項目の札を受け取る。
+    fn finish(&mut self, ticket: Self::Ticket);
+}
+
+/// 門 `gate` が始めてよいと答えた項目を `f` で処理し、結果を、門が項目を出した順に並べて返す。
+///
+/// 項目を 1 つ終えるたびに、門に札を返して、次に始められる項目を聞く。項目を組に分けて組ごとに
+/// 待つのと違い、同時に処理する量を門の上限に保ったまま、手の空いたスレッドがすぐ次の項目を始める。
+/// 門の呼び出し ([`Gate::start`] と [`Gate::finish`]) は、1 つずつ順に行う。`Auto` では、門が出した
+/// 項目について `f` を呼ぶ順は決まっていない (結果の順は、門が出した順)。
+///
+/// `Serial` なら、呼んだスレッドで、項目を 1 つずつ始めて終える。失敗したら、残りは始めない。`Auto`
+/// では、失敗を見たら新しい項目を始めず、処理中の項目が終わってから、最初に見たエラーを返す
+/// (失敗したときは、それまでの結果を捨てる)。項目が 1 つも無ければ、プールに入らずに空の列を返す。
+/// 項目が 1 つだけでも、`Auto` ではプールの中で処理する (残りの数は、始めてみるまで分からない)。
+///
+/// 結果を `Serial` と同じにするには、項目ごとの `f` の結果が、ほかの項目の進み方によらないこと。
+pub fn try_map_gated<G, A>(
+    parallelism: Parallelism,
+    mut gate: G,
+    f: impl Fn(G::Item) -> Result<A> + Sync,
+) -> Result<Vec<A>>
+where
+    G: Gate + Send,
+    A: Send,
+{
+    if parallelism == Parallelism::Serial {
+        let mut results = Vec::new();
+        while let Some((item, ticket)) = gate.start() {
+            let result = f(item);
+            gate.finish(ticket);
+            results.push(result?);
+        }
+        return Ok(results);
+    }
+    // 最初の項目は呼んだスレッドで取り出す (項目が無ければ、プールに入らない)
+    let Some(first) = gate.start() else {
+        return Ok(Vec::new());
+    };
+    let shared = Mutex::new(Gated {
+        gate,
+        results: vec![None],
+        error: None,
+    });
+    install(|| {
+        rayon::scope(|scope| {
+            let (item, ticket) = first;
+            run_gated(scope, &shared, &f, 0, item, ticket);
+            admit(scope, &shared, &f);
+        });
+    });
+    let done = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match done.error {
+        Some(error) => Err(error),
+        None => done
+            .results
+            .into_iter()
+            .map(|result| result.ok_or_else(|| Error::internal("a started item did not finish")))
+            .collect(),
+    }
+}
+
+/// [`try_map_gated`] の、スレッドの間で分け合う状態。
+struct Gated<G, A> {
+    gate: G,
+    /// 始めた順の結果 (終わるまで `None`)。
+    results: Vec<Option<A>>,
+    /// 最初に見た失敗。
+    error: Option<Error>,
+}
+
+/// 状態の錠を取る。`f` は錠の外で呼ぶので、錠を持ったままパニックするのは門だけ。そのときも状態を
+/// そのまま使う (パニックは、処理中の項目が終わった後に呼び出し側へ伝わる)。
+fn lock_gated<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 門が許す項目を、許さなくなるまで始める (失敗を見た後は始めない)。
+fn admit<'scope, G, A, F>(
+    scope: &rayon::Scope<'scope>,
+    shared: &'scope Mutex<Gated<G, A>>,
+    f: &'scope F,
+) where
+    G: Gate + Send,
+    A: Send,
+    F: Fn(G::Item) -> Result<A> + Sync,
+{
+    loop {
+        let (index, item, ticket) = {
+            let mut state = lock_gated(shared);
+            if state.error.is_some() {
+                return;
+            }
+            let Some((item, ticket)) = state.gate.start() else {
+                return;
+            };
+            state.results.push(None);
+            (state.results.len() - 1, item, ticket)
+        };
+        run_gated(scope, shared, f, index, item, ticket);
+    }
+}
+
+/// `index` 番目に始めた項目を、プールの仕事にする。終わったら、門に札を返して結果を置き、次に
+/// 始められる項目を始める。
+fn run_gated<'scope, G, A, F>(
+    scope: &rayon::Scope<'scope>,
+    shared: &'scope Mutex<Gated<G, A>>,
+    f: &'scope F,
+    index: usize,
+    item: G::Item,
+    ticket: G::Ticket,
+) where
+    G: Gate + Send,
+    A: Send,
+    F: Fn(G::Item) -> Result<A> + Sync,
+{
+    scope.spawn(move |scope| {
+        let result = f(item);
+        {
+            let mut state = lock_gated(shared);
+            state.gate.finish(ticket);
+            match result {
+                Ok(value) => state.results[index] = Some(value),
+                Err(error) => {
+                    state.error.get_or_insert(error);
+                }
+            }
+        }
+        admit(scope, shared, f);
+    });
 }
 
 /// `0..n` の番号を `step(途中の値, 番号)` で畳み込む。失敗の扱いは [`try_for_each_chunk_mut`] と同じ。
@@ -638,6 +789,227 @@ mod tests {
             assert_eq!(serial, auto);
             assert_eq!(serial[255], 31);
         });
+    }
+
+    /// 番号 `0..n` を順に出し、同時に `limit` 個までを許す門。始めた数と、同時に処理中だった数の
+    /// 最大を数える。
+    struct Window<'a> {
+        next: usize,
+        n: usize,
+        limit: usize,
+        in_flight: usize,
+        started: &'a AtomicUsize,
+        most: &'a AtomicUsize,
+        /// この番号の項目が終わった後に、始めた項目の数 (`watch` で指定する)。
+        watched: Option<(usize, &'a AtomicUsize)>,
+        watched_finished: bool,
+    }
+
+    impl<'a> Window<'a> {
+        fn new(n: usize, limit: usize, started: &'a AtomicUsize, most: &'a AtomicUsize) -> Self {
+            Window {
+                next: 0,
+                n,
+                limit,
+                in_flight: 0,
+                started,
+                most,
+                watched: None,
+                watched_finished: false,
+            }
+        }
+
+        /// 項目 `item` が終わった後に始めた項目を `after` に数える。
+        fn watch(mut self, item: usize, after: &'a AtomicUsize) -> Self {
+            self.watched = Some((item, after));
+            self
+        }
+    }
+
+    impl Gate for Window<'_> {
+        type Item = usize;
+        type Ticket = usize;
+
+        fn start(&mut self) -> Option<(usize, usize)> {
+            if self.next == self.n || self.in_flight == self.limit {
+                return None;
+            }
+            self.in_flight += 1;
+            self.most.fetch_max(self.in_flight, Ordering::Relaxed);
+            self.started.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, after)) = self.watched
+                && self.watched_finished
+            {
+                after.fetch_add(1, Ordering::Relaxed);
+            }
+            self.next += 1;
+            Some((self.next - 1, self.next - 1))
+        }
+
+        fn finish(&mut self, ticket: usize) {
+            assert!(ticket < self.next);
+            self.in_flight -= 1;
+            if self.watched.is_some_and(|(item, _)| item == ticket) {
+                self.watched_finished = true;
+            }
+        }
+    }
+
+    #[test]
+    fn gated_items_keep_the_limit_and_come_back_in_the_order_they_started() {
+        for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+            for limit in [1, 3, 8] {
+                let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let running = AtomicUsize::new(0);
+                let seen = AtomicUsize::new(0);
+                let gate = Window::new(200, limit, &started, &most);
+                let squares = try_map_gated(parallelism, gate, |i| {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    seen.fetch_max(now, Ordering::SeqCst);
+                    // 項目ごとに長さを変える (終わる順が、始めた順と入れ替わる)
+                    let spin = (i * 7919) % 97;
+                    let mut x = i as u64;
+                    for _ in 0..spin * 200 {
+                        x = std::hint::black_box(
+                            x.wrapping_mul(6364136223846793005).wrapping_add(1),
+                        );
+                    }
+                    std::hint::black_box(x);
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(i * i)
+                })
+                .unwrap();
+                assert_eq!(squares, (0..200).map(|i| i * i).collect::<Vec<_>>());
+                assert_eq!(started.into_inner(), 200);
+                // 門が数えた数も、`f` の中で数えた数も、上限を超えない
+                assert!(most.into_inner() <= limit, "{parallelism:?} {limit}");
+                assert!(seen.into_inner() <= limit, "{parallelism:?} {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_starts_the_next_item_as_soon_as_one_finishes() {
+        // 上限は 2。項目 0 は、項目 2 が始まるまで終わらない。組に分けて組ごとに待つ形では、項目 2 は
+        // 項目 0 と 1 の両方が終わるまで始まらない (進まなくなる)。門は、項目 1 が終わると項目 2 を始める
+        if pool().current_num_threads() < 2 {
+            return;
+        }
+        let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let third_started = (Mutex::new(false), std::sync::Condvar::new());
+        let gate = Window::new(6, 2, &started, &most);
+        let out = try_map_gated(Parallelism::Auto, gate, |i| {
+            let (flag, changed) = &third_started;
+            if i == 2 {
+                *flag.lock().unwrap() = true;
+                changed.notify_all();
+            }
+            if i == 0 {
+                let wait = std::time::Duration::from_secs(60);
+                let (guard, timeout) = changed
+                    .wait_timeout_while(flag.lock().unwrap(), wait, |started| !*started)
+                    .unwrap();
+                assert!(*guard && !timeout.timed_out(), "item 2 never started");
+            }
+            Ok(i)
+        })
+        .unwrap();
+        assert_eq!(out, [0, 1, 2, 3, 4, 5]);
+        assert!(most.into_inner() <= 2);
+    }
+
+    #[test]
+    fn a_gated_failure_stops_new_items_and_is_returned() {
+        for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+            let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let after = AtomicUsize::new(0);
+            let gate = Window::new(10_000, 2, &started, &most).watch(3, &after);
+            let e = try_map_gated(parallelism, gate, |i| {
+                if i == 3 { Err(Error::Cancelled) } else { Ok(i) }
+            });
+            assert_eq!(e.unwrap_err().kind(), ErrorKind::Cancelled);
+            // 失敗した項目の札を返した後は、1 つも始めない (それより前に始めた項目は、処理が終わる)
+            assert_eq!(after.into_inner(), 0, "{parallelism:?}");
+            let started = started.into_inner();
+            assert!(started >= 4, "{parallelism:?} {started}");
+            if parallelism == Parallelism::Serial {
+                assert_eq!(started, 4);
+            }
+        }
+    }
+
+    #[test]
+    fn gated_items_finish_on_an_outside_pool_of_one_thread() {
+        // スレッドが 1 つのプールの上から呼んでも、止まらずに全部を処理する (項目は、呼んだ
+        // スレッドが順に処理する)
+        let outside = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let out = outside.install(|| {
+            let gate = Window::new(50, 3, &started, &most);
+            try_map_gated(Parallelism::Auto, gate, |i| {
+                assert!(outside.current_thread_index().is_some());
+                Ok(i + 1)
+            })
+        });
+        assert_eq!(out.unwrap(), (1..=50).collect::<Vec<_>>());
+        assert!(most.into_inner() <= 3);
+    }
+
+    #[test]
+    fn a_panic_in_a_gated_item_reaches_the_caller_after_the_others_finish() {
+        let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let finished = AtomicUsize::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let gate = Window::new(40, 2, &started, &most);
+            try_map_gated(Parallelism::Auto, gate, |i| {
+                if i == 5 {
+                    panic!("item 5 fails");
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(i)
+            })
+        }));
+        assert!(caught.is_err());
+        // 始めた項目は、パニックした 1 つを除いて、どれも最後まで処理されている
+        assert_eq!(finished.into_inner() + 1, started.into_inner());
+    }
+
+    #[test]
+    fn an_empty_gate_stays_out_of_the_pool() {
+        for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+            let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (out, installs) = installs_during(|| {
+                let gate = Window::new(0, 4, &started, &most);
+                try_map_gated(parallelism, gate, |i| -> Result<usize> { never(i) }).unwrap()
+            });
+            assert!(out.is_empty());
+            assert_eq!(installs, 0);
+        }
+        // 項目があれば、直列は呼んだスレッドで、Auto はプールの中で処理する
+        let (started, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let me = thread::current().id();
+        let (out, installs) = installs_during(|| {
+            let gate = Window::new(1, 4, &started, &most);
+            try_map_gated(Parallelism::Serial, gate, |i| {
+                assert_eq!(thread::current().id(), me);
+                Ok(i)
+            })
+            .unwrap()
+        });
+        assert_eq!((out, installs), (vec![0], 0));
+        let miwake = pool();
+        let (out, installs) = installs_during(|| {
+            let gate = Window::new(1, 4, &started, &most);
+            try_map_gated(Parallelism::Auto, gate, |i| {
+                assert!(miwake.current_thread_index().is_some());
+                Ok(i)
+            })
+            .unwrap()
+        });
+        assert_eq!((out, installs), (vec![0], 1));
     }
 
     #[test]
