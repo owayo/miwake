@@ -9,7 +9,7 @@ mod tail;
 
 use std::path::{Path, PathBuf};
 
-use miwake_core::{Error, Image, Layout, Rect, Result, SampleType};
+use miwake_core::{Error, Image, Layout, Parallelism, Rect, Result, SampleType, parallel};
 use miwake_nn::{Model, RunOptions, Symbol, Tensor};
 use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
@@ -81,7 +81,7 @@ impl Detector {
         let width = dimension(image.width(), scale, &spec.width);
         let height = dimension(image.height(), scale, &spec.height);
         let bgr = bgr_on_white(image)?;
-        let input = detector_input(&bgr, width, height)?;
+        let input = detector_input(&bgr, width, height, options.execution.parallelism)?;
         let map = self.model.run(
             &input,
             &RunOptions {
@@ -129,8 +129,26 @@ fn bgr_on_white(image: &Image) -> Result<Image> {
     }
 }
 
+/// 検出モデルの入力の正規化の、チャネル (B、G、R の順) ごとの平均と標準偏差。
+const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const DEVIATION: [f32; 3] = [0.229, 0.224, 0.225];
+
 /// 8 bit の BGR の画像 `bgr` ([`bgr_on_white`]) を、検出モデルの入力の大きさにする。
-fn detector_input(bgr: &Image, width: usize, height: usize) -> Result<Tensor> {
+///
+/// 出力の画素の中心を入力に写し、まわりの 2 × 2 の画素を、横、縦の順に線形に補間する。補間した値を
+/// 整数に丸めて ([`nearest`])、`(値 / 255 - 平均) / 標準偏差` で正規化する。写した位置と補間の係数は
+/// `f64` で求め、係数を `f32` に直してから、画素の補間と正規化を `f32` で計算する。
+///
+/// 丸めた値は 0〜255 の整数なので、正規化の結果は、チャネルごとに 256 個の表から引く。表は同じ式で
+/// 作るので、サンプルごとに計算したときと同じビット列になる (サンプルごとの除算が要らない)。出力の
+/// 行 (チャネルごとの 1 行) の計算は互いに独立で、`parallelism` が `Auto` なら並列にする。結果は
+/// 並列かどうかによらない。
+fn detector_input(
+    bgr: &Image,
+    width: usize,
+    height: usize,
+    parallelism: Parallelism,
+) -> Result<Tensor> {
     let axis = |src: u32, dst: usize| {
         (0..dst)
             .map(|i| {
@@ -143,21 +161,63 @@ fn detector_input(bgr: &Image, width: usize, height: usize) -> Result<Tensor> {
     };
     let xs = axis(bgr.width(), width);
     let ys = axis(bgr.height(), height);
+    let normalized: [[f32; 256]; 3] = std::array::from_fn(|c| {
+        std::array::from_fn(|value| (value as f32 / 255.0 - MEAN[c]) / DEVIATION[c])
+    });
+    // 横が等倍 (出力の列 x が入力の列 x にちょうど重なる) なら、横の補間は入力の値そのものになる
+    // (`1.0 * v + 0.0 * w` は、0 以上の `v` と同じビット列)。入力の幅が、検出モデルの入力の幅に
+    // そのまま使える画面 (幅 1,280 や 960) は、ここを通る
+    let same_columns = xs
+        .iter()
+        .enumerate()
+        .all(|(x, &(x0, _, fx))| x0 == x && fx == 0.0);
     let mut data = vec![0.0; width * height * 3];
-    for (y, &(y0, y1, fy)) in ys.iter().enumerate() {
-        let (a, b) = (bgr.row(y0 as u32), bgr.row(y1 as u32));
-        for (x, &(x0, x1, fx)) in xs.iter().enumerate() {
-            for c in 0..3 {
-                let row = |s: &[u8]| {
+    if !data.is_empty() {
+        // 出力は [チャネル, 行, 列] の順。先頭から幅ごとに切ると、切れ端は、チャネル c の y 行目
+        parallel::for_each_chunk_mut(parallelism, &mut data, width, |row, out| {
+            let (c, y) = (row / height, row % height);
+            let (y0, y1, fy) = ys[y];
+            let (above, below) = (bgr.row(y0 as u32), bgr.row(y1 as u32));
+            let table = &normalized[c];
+            if same_columns {
+                let pixels = above
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(below.as_chunks::<3>().0);
+                for (o, (a, b)) in out.iter_mut().zip(pixels) {
+                    let value = (1.0 - fy) * f32::from(a[c]) + fy * f32::from(b[c]);
+                    *o = table[nearest(value)];
+                }
+                return;
+            }
+            for (o, &(x0, x1, fx)) in out.iter_mut().zip(&xs) {
+                let across = |s: &[u8]| {
                     (1.0 - fx) * f32::from(s[3 * x0 + c]) + fx * f32::from(s[3 * x1 + c])
                 };
-                let pixel = ((1.0 - fy) * row(a) + fy * row(b)).round();
-                data[(c * height + y) * width + x] =
-                    (pixel / 255.0 - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
+                let value = (1.0 - fy) * across(above) + fy * across(below);
+                *o = table[nearest(value)];
             }
-        }
+        });
     }
     Tensor::new(vec![1, 3, height, width], data)
+}
+
+/// 補間した画素の値 (0 以上、255.5 未満) を、いちばん近い整数に丸める。ちょうど中間の値は切り上げる
+/// (`f32::round` と同じ結果)。
+///
+/// x86_64 の既定 (SSE4.1 なし) では、`f32::round` は C ランタイムの関数の呼び出しになる。ここでは、
+/// 切り捨てた値との差を 0.5 と比べる。値は 0 以上なので、整数への変換は切り捨てで、差は誤差なしで
+/// 求まる (`(value + 0.5) as u8` は、0.49999997 のような値で `round` と違う結果になる)。
+///
+/// 補間は 0〜255 の値の重み付きの平均 (重みは 0 以上で、和は 1) なので、丸め誤差を入れても 255.5 に
+/// 届かない。
+#[inline]
+fn nearest(value: f32) -> usize {
+    let floor = value as u32;
+    let up = value - floor as f32 >= 0.5;
+    debug_assert!(value >= 0.0 && floor + u32::from(up) <= 255);
+    (floor + u32::from(up)).min(255) as usize
 }
 
 /// 水平・垂直の行を想定し、確率の成分を軸に平行な矩形として広げる。
@@ -1438,7 +1498,8 @@ mod tests {
     fn inputs_are_bgr_composited_on_white_at_half_pixel_centers() {
         let fmt = PixelFormat::new(SampleType::U8, Layout::Rgba);
         let img = Image::from_packed(2, 1, fmt, &[255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
-        let input = detector_input(&bgr_on_white(&img).unwrap(), 1, 1).unwrap();
+        let bgr = bgr_on_white(&img).unwrap();
+        let input = detector_input(&bgr, 1, 1, Parallelism::Auto).unwrap();
         assert_eq!(input.shape(), [1, 3, 1, 1]);
         let expected = [
             (128.0 / 255.0 - 0.485) / 0.229,
@@ -1447,6 +1508,105 @@ mod tests {
         ];
         assert_eq!(input.data(), expected);
         assert!(!is_page(&img));
+    }
+
+    /// 検出モデルの入力の定義どおりの計算。サンプルごとに、横、縦の順に補間し、`f32::round` で丸めて、
+    /// 正規化する ([`detector_input`] は、同じ値を、表と、関数を呼ばない丸めで求める)。
+    fn input_by_definition(bgr: &Image, width: usize, height: usize) -> Vec<f32> {
+        let axis = |src: u32, dst: usize| {
+            (0..dst)
+                .map(|i| {
+                    let p = ((i as f64 + 0.5) * f64::from(src) / dst as f64 - 0.5)
+                        .clamp(0.0, f64::from(src - 1));
+                    let lo = p as usize;
+                    (lo, (lo + 1).min(src as usize - 1), (p - lo as f64) as f32)
+                })
+                .collect::<Vec<_>>()
+        };
+        let xs = axis(bgr.width(), width);
+        let ys = axis(bgr.height(), height);
+        let mut data = vec![0.0; width * height * 3];
+        for (y, &(y0, y1, fy)) in ys.iter().enumerate() {
+            let (a, b) = (bgr.row(y0 as u32), bgr.row(y1 as u32));
+            for (x, &(x0, x1, fx)) in xs.iter().enumerate() {
+                for c in 0..3 {
+                    let row = |s: &[u8]| {
+                        (1.0 - fx) * f32::from(s[3 * x0 + c]) + fx * f32::from(s[3 * x1 + c])
+                    };
+                    let pixel = ((1.0 - fy) * row(a) + fy * row(b)).round();
+                    data[(c * height + y) * width + x] =
+                        (pixel / 255.0 - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn inputs_match_the_definition_bit_for_bit_at_every_scale() {
+        // 画素ごとに値の違う BGR の画像 (0 と 255 を含む)。縮小、拡大、等倍、縦横で違う倍率、1 画素
+        let image = |w: u32, h: u32| {
+            Image::from_fn_u8(w, h, Layout::Bgr, |x, y, c| {
+                let v = x * 37 + y * 101 + c as u32 * 59 + (x * y) % 7 * 13;
+                [0, 255, (v % 256) as u8, (v % 251) as u8][((x + 2 * y) % 4) as usize]
+            })
+            .unwrap()
+        };
+        let sizes = [
+            ((40, 30), (40, 30)),
+            ((40, 30), (32, 32)),
+            ((40, 30), (64, 96)),
+            ((97, 61), (64, 32)),
+            ((33, 77), (96, 32)),
+            ((1, 1), (32, 32)),
+            ((5, 3), (1, 1)),
+            ((64, 45), (64, 44)),
+        ];
+        for ((w, h), (width, height)) in sizes {
+            let bgr = image(w, h);
+            let want = input_by_definition(&bgr, width, height);
+            for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+                let got = detector_input(&bgr, width, height, parallelism).unwrap();
+                assert_eq!(got.shape(), [1, 3, height, width]);
+                let same = got
+                    .data()
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{w}x{h} -> {width}x{height} {parallelism:?}");
+            }
+        }
+        // 幅か高さが 0 の出力は、要素の無い入力になる
+        let bgr = image(5, 3);
+        for (width, height) in [(0, 32), (32, 0), (0, 0)] {
+            for parallelism in [Parallelism::Serial, Parallelism::Auto] {
+                let empty = detector_input(&bgr, width, height, parallelism).unwrap();
+                assert_eq!(empty.shape(), [1, 3, height, width]);
+                assert!(empty.data().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_rounds_like_round_for_every_interpolated_value() {
+        // 0 以上 255.5 未満の、整数と中間の値のまわり (前後の f32 を含む) と、細かい刻みの値
+        let mut values = vec![0.0f32, 0.49999997, 0.5, 0.50000006, 254.5, 255.0, 255.49998];
+        for whole in 0..=255u32 {
+            for offset in [0.0f32, 0.25, 0.5, 0.75] {
+                let v = whole as f32 + offset;
+                if v < 255.5 {
+                    values.extend([v, f32::from_bits(v.to_bits() + 1)]);
+                    if v > 0.0 {
+                        values.push(f32::from_bits(v.to_bits() - 1));
+                    }
+                }
+            }
+        }
+        values.extend((0..=255_000u32).map(|i| i as f32 / 1000.0));
+        for v in values {
+            assert!((0.0..255.5).contains(&v), "{v}");
+            assert_eq!(nearest(v), v.round() as usize, "{v}");
+        }
     }
 
     /// 1 辺 20 の字 (塗りつぶした正方形) を、ページ `page` の `(x, y)` から、送り `pitch` で縦に
