@@ -98,6 +98,8 @@ mod detector;
 pub mod diagnostics;
 mod dictionary;
 mod engine;
+mod frame_ink;
+mod geometry;
 mod gray;
 mod input;
 #[cfg(feature = "model-install")]
@@ -111,6 +113,7 @@ mod panels;
 mod plane;
 mod profile;
 mod result;
+mod ruby;
 mod spacing;
 mod vertical_marks;
 mod width;

@@ -5,7 +5,7 @@ mod merged;
 mod order;
 mod polarity;
 mod punctuation;
-pub(crate) mod tail;
+mod tail;
 
 use std::path::{Path, PathBuf};
 
@@ -15,8 +15,9 @@ use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{DetectionInfo, EndMark, LayoutInfo, LineMethod, RubySplit};
-use crate::layout::{Candidate, Lines, Shorter, orientation_of, ruby};
+use crate::layout::{Candidate, Lines, Shorter, orientation_of};
 use crate::plane::Plane;
+use crate::ruby;
 use crate::{Direction, Options};
 
 pub(crate) struct Detector {
