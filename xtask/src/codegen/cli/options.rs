@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 
 use super::{
     Cli, Form, OpOption, Setting, Slot, default_label, description, first_sentence, joined_name,
-    lit_cli, positional, range_label, setting_value_name, type_label, value_name,
+    lit_cli, positional, setting_value_name, type_label, value_name,
 };
 use crate::codegen::rust_types::Target;
-use crate::codegen::{Lang, MARK, lit_rust};
+use crate::codegen::{Lang, MARK, append_unit_and_range, lit_rust};
 use crate::spec::{Arg, Build, EnumSpec, Param, Presence, Ty, ident};
 
 impl Cli {
@@ -300,12 +300,7 @@ fn setting_long_help(x: &Setting) -> String {
         value.push_str(" or none");
     }
     write!(value, ". Default: {}.", plain(&default_label(p, Lang::En))).unwrap();
-    if let Some(unit) = p.unit {
-        write!(value, " Unit: {}.", unit.label().en).unwrap();
-    }
-    if let Some(range) = p.range {
-        write!(value, " Range: {}.", range_label(range, Lang::En)).unwrap();
-    }
+    append_unit_and_range(&mut value, p, Lang::En);
     if x.all_only {
         value.push_str(" Only with --all.");
     }

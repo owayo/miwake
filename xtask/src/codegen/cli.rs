@@ -19,10 +19,9 @@ mod options;
 mod reference;
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
-use super::{Lang, bound_number, op_named};
-use crate::spec::{Arg, Bound, CliForm, Lit, OpSpec, Param, Presence, Range, RustTy, Ty};
+use super::{Lang, append_unit_and_range, bound_number, op_named};
+use crate::spec::{Arg, CliForm, Lit, OpSpec, Param, Presence, RustTy, Ty};
 
 /// convert の操作のオプションの形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,48 +604,8 @@ fn lit_cli(lit: Lit) -> String {
 /// param の説明に、単位と範囲を足したもの。
 fn description(p: &Param, lang: Lang) -> String {
     let mut s = lang.pick(p.doc).to_string();
-    if let Some(unit) = p.unit {
-        match lang {
-            Lang::En => write!(s, " Unit: {}.", unit.label().en).unwrap(),
-            Lang::Ja => write!(s, "単位: {}。", unit.label().ja).unwrap(),
-        }
-    }
-    if let Some(range) = p.range {
-        match lang {
-            Lang::En => write!(s, " Range: {}.", range_label(range, lang)).unwrap(),
-            Lang::Ja => write!(s, "範囲: {}。", range_label(range, lang)).unwrap(),
-        }
-    }
+    append_unit_and_range(&mut s, p, lang);
     s
-}
-
-/// 範囲の説明。
-fn range_label(r: Range, lang: Lang) -> String {
-    let n = bound_number;
-    let part = |b: Bound, upper: bool| match (lang, b, upper) {
-        (Lang::En, Bound::Incl(v), false) => format!("≥ {}", n(v)),
-        (Lang::En, Bound::Excl(v), false) => format!("> {}", n(v)),
-        (Lang::En, Bound::Incl(v), true) => format!("≤ {}", n(v)),
-        (Lang::En, Bound::Excl(v), true) => format!("< {}", n(v)),
-        (Lang::Ja, Bound::Incl(v), false) => format!("{} 以上", n(v)),
-        (Lang::Ja, Bound::Excl(v), false) => format!("{} より大きい", n(v)),
-        (Lang::Ja, Bound::Incl(v), true) => format!("{} 以下", n(v)),
-        (Lang::Ja, Bound::Excl(v), true) => format!("{} 未満", n(v)),
-    };
-    match (r.min, r.max) {
-        (Some(Bound::Incl(a)), Some(Bound::Incl(b))) => match lang {
-            Lang::En => format!("{} to {}", n(a), n(b)),
-            Lang::Ja => format!("{}〜{}", n(a), n(b)),
-        },
-        (min, max) => {
-            let parts: Vec<String> = min
-                .map(|b| part(b, false))
-                .into_iter()
-                .chain(max.map(|b| part(b, true)))
-                .collect();
-            parts.join(lang.text(" and ", "、"))
-        }
-    }
 }
 
 #[cfg(test)]
