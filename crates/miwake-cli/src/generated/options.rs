@@ -558,6 +558,41 @@ pub(crate) static OPS: &[OpOption] = &[
         help: "Draw the outline of a rectangle, thickness pixels wide inside the rectangle (a thickness of half the width or height or more fills it)",
         long_help: "Draw the outline of a rectangle, thickness pixels wide inside the rectangle\n(a thickness of half the width or height or more fills it). Parts outside\nthe image are cut off; pixels are replaced, not blended.\n\nThe value is items separated by commas, in this order, or name=value:\n  rect: x,y,width,height; required. Rectangle to draw. An empty one is an\n    error.\n  color: numbers; required. Color, with the rules of fill of pad. Values are\n    written as they are, so give premultiplied values to a premultiplied\n    image. Unit: normalized (0 to 1).\n  thickness: integer; default: 1. By name only. Line width. Unit: pixels.\n    Range: ≥ 1.\n\nExample: --draw-rect 10,10,50,30,1,0,0,thickness=2",
     },
+    OpOption {
+        op: "draw_circle",
+        long: "draw-circle",
+        form: Form::Value,
+        params: &[
+            Param {
+                name: "center",
+                ty: Ty::PixelPoint,
+                required: true,
+                null: false,
+            },
+            Param {
+                name: "radius",
+                ty: Ty::UInt(u32::MAX as u64),
+                required: true,
+                null: false,
+            },
+            Param {
+                name: "color",
+                ty: Ty::F64List,
+                required: true,
+                null: false,
+            },
+            Param {
+                name: "thickness",
+                ty: Ty::UInt(u32::MAX as u64),
+                required: false,
+                null: false,
+            },
+        ],
+        slots: &[Slot::One(0), Slot::One(1), Slot::One(2)],
+        value_name: "X,Y,RADIUS,COLOR...",
+        help: "Draw a circle with its outline inside the radius",
+        long_help: "Draw a circle with its outline inside the radius. Replace pixels at\ndistances greater than radius minus thickness and at most radius from the\ncenter. A thickness of at least the radius fills the disk. Clip at the image\nedges without moving the center.\n\nThe value is items separated by commas, in this order, or name=value:\n  center: x,y; required. Nonnegative pixel coordinates (x, y), such as a\n    match's center_pixel.\n  radius: integer; required. Outer radius. Unit: pixels. Range: ≥ 1.\n  color: numbers; required. Color, with the rules of fill of pad. Values are\n    written as they are, so give premultiplied values to a premultiplied\n    image. Unit: normalized (0 to 1).\n  thickness: integer; default: 1. By name only. Line width. Unit: pixels.\n    Range: ≥ 1.\n\nExample: --draw-circle 30,20,12,1,0,0,thickness=3",
+    },
 ];
 
 /// find の設定のオプション。`find_all` の宣言から作り、find と共通の設定の後ろに、`--all` 専用の
@@ -920,5 +955,9 @@ pub(crate) static EXAMPLES: &[(&str, &[&str])] = &[
     (
         "{\"op\": \"draw_rect\", \"rect\": {\"x\": 10, \"y\": 10, \"width\": 50, \"height\": 30}, \"color\": [1, 0, 0], \"thickness\": 2}",
         &["--draw-rect", "10,10,50,30,1,0,0,thickness=2"],
+    ),
+    (
+        "{\"op\": \"draw_circle\", \"center\": [30, 20], \"radius\": 12, \"color\": [1, 0, 0], \"thickness\": 3}",
+        &["--draw-circle", "30,20,12,1,0,0,thickness=3"],
     ),
 ];

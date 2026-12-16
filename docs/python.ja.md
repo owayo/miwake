@@ -156,6 +156,19 @@ NumPy の配列 (や任意のバッファ) も受け取る。OpenCV のフレー
 `(hit.x + hit.width // 2, hit.y + hit.height // 2)`。検索時に `roi` を指定した場合も、
 元画像の左上を原点とした座標が返る。
 
+照合位置を示すには、RGB 画像に次のように円を描く。
+
+```python
+hit = screen.find(template, threshold=0.95)
+if hit is not None:
+    marked = screen.draw_circle(hit.center_pixel, 12, (1.0, 0.0, 0.0), thickness=3)
+    marked.save("marked.png")
+```
+
+元の画像は変わらない。例では中心からの距離が 9 画素より大きく 12 画素以下の部分だけが赤くなる。
+半径と線幅は正の整数で、線幅の既定値は 1。線幅が半径以上なら円を塗りつぶす。
+色と画素の置き換え方は `draw_rect` と同じ。画像端では中心を動かさず、はみ出した部分だけを切り落とす。
+
 ## 文字認識
 
 wheel に OCR モデルは含まれていません。次のコマンドを同じ Python 環境で一度実行すると、パッケージの版に合うモデルをダウンロードし、`OcrEngine()` が読み込む場所に配置します。

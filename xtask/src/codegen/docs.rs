@@ -301,6 +301,7 @@ fn type_label(ty: Ty, lang: Lang) -> String {
         Ty::F64 => t("number", "数"),
         Ty::F64List => t("list of numbers", "数の列"),
         Ty::Points => t("list of `[x, y]`", "`[x, y]` の列"),
+        Ty::PixelPoint => t("pixel `[x, y]`", "画素の座標 `[x, y]`"),
         Ty::Rect => "[`rect`](#rect)".to_string(),
         Ty::Channels => "[`channels`](#channels)".to_string(),
         Ty::Enum(e) => format!("[`{}`](#{})", e.name, e.name),

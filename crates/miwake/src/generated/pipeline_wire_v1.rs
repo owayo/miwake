@@ -179,6 +179,15 @@ pub(crate) enum OpV1 {
         #[serde(default = "defaults::draw_rect_thickness")]
         thickness: u32,
     },
+    #[serde(rename = "draw_circle")]
+    DrawCircle {
+        center: (u64, u64),
+        radius: u32,
+        #[serde(serialize_with = "super::finite_list")]
+        color: Vec<f64>,
+        #[serde(default = "defaults::draw_circle_thickness")]
+        thickness: u32,
+    },
 }
 
 impl OpV1 {
@@ -209,6 +218,7 @@ impl OpV1 {
             OpV1::Posterize { .. } => "posterize",
             OpV1::Lut { .. } => "lut",
             OpV1::DrawRect { .. } => "draw_rect",
+            OpV1::DrawCircle { .. } => "draw_circle",
         }
     }
 
@@ -367,6 +377,17 @@ impl OpV1 {
                     thickness,
                 }
             }
+            OpV1::DrawCircle {
+                center,
+                radius,
+                color,
+                thickness,
+            } => Op::DrawCircle {
+                center,
+                radius,
+                color,
+                thickness,
+            },
         })
     }
 
@@ -477,6 +498,17 @@ impl OpV1 {
                 thickness,
             } => OpV1::DrawRect {
                 rect: super::RectV1::from(*rect),
+                color: color.clone(),
+                thickness: *thickness,
+            },
+            Op::DrawCircle {
+                center,
+                radius,
+                color,
+                thickness,
+            } => OpV1::DrawCircle {
+                center: *center,
+                radius: *radius,
                 color: color.clone(),
                 thickness: *thickness,
             },
@@ -611,6 +643,10 @@ mod defaults {
     }
 
     pub(super) fn draw_rect_thickness() -> u32 {
+        1
+    }
+
+    pub(super) fn draw_circle_thickness() -> u32 {
         1
     }
 }
@@ -876,4 +912,5 @@ pub(crate) const EXAMPLES: &[&str] = &[
     r#"{"op": "posterize", "levels": 4}"#,
     r#"{"op": "lut", "table": [0, 0.2, 1]}"#,
     r#"{"op": "draw_rect", "rect": {"x": 10, "y": 10, "width": 50, "height": 30}, "color": [1, 0, 0], "thickness": 2}"#,
+    r#"{"op": "draw_circle", "center": [30, 20], "radius": 12, "color": [1, 0, 0], "thickness": 3}"#,
 ];

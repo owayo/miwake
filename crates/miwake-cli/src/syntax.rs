@@ -37,6 +37,8 @@ pub(crate) enum Ty {
     F64List,
     /// 点 `x:y` の列。
     Points,
+    /// 画素の座標 `x,y`。
+    PixelPoint,
     /// 矩形 `x,y,width,height`。
     Rect,
     /// チャネルの指定 (Pipeline の JSON と同じ書き方)。
@@ -122,6 +124,7 @@ pub(crate) enum Val {
     Float(f64),
     Floats(Vec<f64>),
     Points(Vec<(f64, f64)>),
+    PixelPoint(u64, u64),
     Rect(miwake::Rect),
     Seconds(Duration),
     Channels(Channels),
@@ -152,6 +155,7 @@ impl Val {
             Val::Float(f) => J::from(*f),
             Val::Floats(v) => v.iter().copied().map(J::from).collect(),
             Val::Points(v) => v.iter().map(|&(x, y)| J::from(vec![x, y])).collect(),
+            Val::PixelPoint(x, y) => serde_json::json!([x, y]),
             Val::Rect(r) => serde_json::json!({
                 "x": r.x, "y": r.y, "width": r.width, "height": r.height
             }),
@@ -466,7 +470,7 @@ impl Setting {
     pub(crate) fn parse(&self, text: &str) -> Result<Val, String> {
         let p = &self.param;
         match p.ty {
-            Ty::Rect | Ty::F64List | Ty::Points => {
+            Ty::Rect | Ty::PixelPoint | Ty::F64List | Ty::Points => {
                 let items = split_items(text)?;
                 let (val, used) = read(p, items[0], &items[1..])?;
                 if used + 1 != items.len() {
@@ -482,10 +486,24 @@ impl Setting {
     }
 }
 
-/// param の値を、項目 `first` (と、矩形と列なら続く項目 `rest`) から読む。使った続く項目の数も
+/// param の値を、項目 `first` (と、座標・矩形・列なら続く項目 `rest`) から読む。使った続く項目の数も
 /// 返す。
 fn read(p: &Param, first: &str, rest: &[&str]) -> Result<(Val, usize), String> {
     match p.ty {
+        Ty::PixelPoint => {
+            let second = rest
+                .first()
+                .ok_or_else(|| format!("`{}` needs 2 items, x,y", p.name))?;
+            let coordinate = |s: &str| {
+                s.parse::<u64>().map_err(|_| {
+                    format!(
+                        "`{}` must be two nonnegative integers x,y (got `{s}`)",
+                        p.name
+                    )
+                })
+            };
+            Ok((Val::PixelPoint(coordinate(first)?, coordinate(second)?), 1))
+        }
         Ty::Rect => {
             if rest.len() < 3 {
                 return Err(format!(
@@ -585,7 +603,7 @@ fn scalar(p: &Param, s: &str) -> Result<Val, String> {
             )
         }),
         Ty::Mask => Ok(Val::Text(s.to_string())),
-        Ty::Rect | Ty::F64List | Ty::Points => unreachable!("read by `read`"),
+        Ty::Rect | Ty::PixelPoint | Ty::F64List | Ty::Points => unreachable!("read by `read`"),
     }
 }
 
@@ -739,6 +757,24 @@ mod tests {
         assert!(error("levels", "gamma=1.2,0.1").contains("comes after a named value"));
         assert!(error("levels", "gama=1.2").contains("unknown parameter `gama`"));
         assert!(error("levels", "black=").contains("has no value"));
+    }
+
+    #[test]
+    fn circle_center_takes_two_coordinates() {
+        let v = values("draw_circle", "30,20,12,1,0,0,thickness=3");
+        assert_eq!(v[0], Some(Val::PixelPoint(30, 20)));
+        assert_eq!(v[1], Some(Val::UInt(12)));
+        assert_eq!(v[2], Some(Val::Floats(vec![1.0, 0.0, 0.0])));
+        assert_eq!(v[3], Some(Val::UInt(3)));
+        assert_eq!(
+            v,
+            values(
+                "draw_circle",
+                "center=30,20,radius=12,color=1,0,0,thickness=3"
+            )
+        );
+        assert!(error("draw_circle", "1").contains("needs 2 items"));
+        assert!(error("draw_circle", "1,-2,3,1").contains("nonnegative"));
     }
 
     #[test]

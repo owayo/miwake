@@ -18,13 +18,7 @@ pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Resu
     if rect.is_empty() {
         return Err(Error::invalid(format!("rectangle {rect} is empty")));
     }
-    if thickness == 0 {
-        return Err(Error::invalid("thickness must be positive"));
-    }
-    let values = pixel::expand_color(color, img.layout(), "color")?;
-    let px = pixel::encode_pixel(&values, img.sample_type());
-    let bpp = img.bytes_per_pixel();
-    let (w, h) = (img.width() as u64, img.height() as u64);
+    let w = u64::from(img.width());
     let t = thickness as u64;
     let (x0, y0, x1, y1) = (rect.x as u64, rect.y as u64, rect.right(), rect.bottom());
     // 縁の帯: 上下は [y0, y0+t) と [y1-t, y1)、左右は [x0, x0+t) と [x1-t, x1)
@@ -38,18 +32,73 @@ pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Resu
     let left = clip(x0, left_end);
     let right = clip(right_start, x1);
 
+    draw(img, color, thickness, |y| {
+        if y < y0 || y >= y1 {
+            [(0, 0); 2]
+        } else if y < top_end || y >= bottom_start {
+            [full, (0, 0)]
+        } else {
+            [left, right]
+        }
+    })
+}
+
+/// 画素 `center` を中心に、半径 `radius` の円の内側に輪郭を描く。
+/// 半径と線幅は正の画素数。線幅が半径以上なら塗りつぶす。
+/// 色の指定、置き換え、画像の端での切り詰めは [`draw_rect`] と同じ。
+pub fn draw_circle(
+    img: &Image,
+    (cx, cy): (u64, u64),
+    radius: u32,
+    color: &[f64],
+    thickness: u32,
+) -> Result<Image> {
+    if radius == 0 {
+        return Err(Error::invalid("radius must be positive"));
+    }
+    let outer = u64::from(radius);
+    let inner = u64::from(radius.saturating_sub(thickness));
+    let width = u64::from(img.width());
+    draw(img, color, thickness, |y| {
+        let dy = y.abs_diff(cy);
+        if dy > outer {
+            return [(0, 0); 2];
+        }
+        // 円盤とこの行が重なる半開区間。dy <= r <= u32::MAX なので二乗は u64 に収まる。
+        let span = |r: u64| {
+            let dx = (r * r - dy * dy).isqrt();
+            let left = cx.saturating_sub(dx).min(width);
+            let right = cx.saturating_add(dx + 1).min(width);
+            (left as usize, right as usize)
+        };
+        let (left, right) = span(outer);
+        if inner == 0 || dy > inner {
+            [(left, right), (0, 0)]
+        } else {
+            let (a, b) = span(inner);
+            [(left, a), (b, right)]
+        }
+    })
+}
+
+/// 入力の各行を写してから、輪郭と重なる高々 2 区間を同じ色で置き換える。
+fn draw(
+    img: &Image,
+    color: &[f64],
+    thickness: u32,
+    spans: impl Fn(u64) -> [(usize, usize); 2] + Sync + Send,
+) -> Result<Image> {
+    if thickness == 0 {
+        return Err(Error::invalid("thickness must be positive"));
+    }
+    let values = pixel::expand_color(color, img.layout(), "color")?;
+    let px = pixel::encode_pixel(&values, img.sample_type());
+    let bpp = img.bytes_per_pixel();
     let mut buf = ImageBuf::new_like(img);
     pixel::for_each_row(&mut buf, |row, out| {
         out.copy_from_slice(img.row(row));
-        let y = row as u64;
-        if y < y0 || y >= y1 || y >= h {
-            return;
-        }
-        if y < top_end || y >= bottom_start {
-            paint(out, full, &px, bpp);
-        } else {
-            paint(out, left, &px, bpp);
-            paint(out, right, &px, bpp);
+        for span in spans(u64::from(row)) {
+            paint(out, span, &px, bpp);
         }
     });
     Ok(buf.into_image().inherit_metadata(img))
@@ -155,10 +204,63 @@ mod tests {
     }
 
     #[test]
+    fn circles_match_squared_distances_on_every_format() {
+        for format in testutil::all_formats() {
+            let src = testutil::strided(&testutil::noise(13, 9, format, 42));
+            let (color, px) = frame_color(format);
+            for (center, r, t) in [
+                ((6, 4), 4, 1),
+                ((0, 0), 5, 2),
+                ((14, 6), 6, 3),
+                ((9, 7), 3, 3),
+                ((0, 1), 1, u32::MAX),
+                ((u64::from(u32::MAX), 1), u32::MAX, 1),
+            ] {
+                let out = draw_circle(&src, center, r, &color, t).unwrap();
+                assert_eq!(out.format(), format);
+                for y in 0..src.height() {
+                    for x in 0..src.width() {
+                        let dx = u128::from(center.0.abs_diff(u64::from(x)));
+                        let dy = u128::from(center.1.abs_diff(u64::from(y)));
+                        let d2 = dx * dx + dy * dy;
+                        let on_circle =
+                            d2 <= u128::from(r).pow(2) && (t >= r || d2 > u128::from(r - t).pow(2));
+                        let want = if on_circle {
+                            &px
+                        } else {
+                            testutil::pixel_at(&src, x, y)
+                        };
+                        assert_eq!(
+                            testutil::pixel_at(&out, x, y),
+                            want,
+                            "{center:?} {r} {t} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circle_validates_arguments_and_clips_distant_centers() {
+        let img = gray_u8(6, 4, &[0; 24]);
+        for center in [(u64::MAX, 0), (0, u64::MAX)] {
+            let out = draw_circle(&img, center, u32::MAX, &[1.0], 1).unwrap();
+            assert!(out.same_pixels(&img));
+        }
+        assert!(draw_circle(&img, (0, 0), 0, &[1.0], 1).is_err());
+        assert!(draw_circle(&img, (0, 0), 3, &[1.0], 0).is_err());
+        assert!(draw_circle(&img, (0, 0), 3, &[1.0, 0.0], 1).is_err());
+    }
+
+    #[test]
     fn large_results_do_not_depend_on_threads() {
         let img = noise_u8(1000, 1000, Layout::Rgb, 4);
         testutil::assert_thread_invariant(|| {
             draw_rect(&img, Rect::new(100, 200, 700, 500), &[1.0, 0.0, 0.5], 9).unwrap()
+        });
+        testutil::assert_thread_invariant(|| {
+            draw_circle(&img, (450, 450), 350, &[1.0, 0.0, 0.5], 9).unwrap()
         });
     }
 

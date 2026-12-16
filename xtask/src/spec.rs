@@ -200,6 +200,8 @@ pub enum Ty {
     F64List,
     /// `(x, y)` の列。JSON では `[[x, y], ...]`。
     Points,
+    /// 画素の座標。JSON では `[x, y]`。
+    PixelPoint,
     /// 矩形。JSON では `{"x": .., "y": .., "width": .., "height": ..}`。
     Rect,
     /// 操作を当てるチャネル (`miwake_ops::Channels`)。

@@ -152,6 +152,17 @@ pub enum Op {
         /// 線の太さ。
         thickness: u32,
     },
+    /// 円の輪郭を半径の内側に描く ([`ImageExt::draw_circle`](crate::ImageExt::draw_circle) と同じ)。
+    DrawCircle {
+        /// 中心の画素の座標 (x, y)。どちらも非負の整数。照合結果の center_pixel をそのまま使える。
+        center: (u64, u64),
+        /// 外側の半径。
+        radius: u32,
+        /// 色。規則は pad の fill と同じ。値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。
+        color: Vec<f64>,
+        /// 線の太さ。
+        thickness: u32,
+    },
 }
 
 impl Op {
@@ -182,6 +193,7 @@ impl Op {
             Op::Posterize { .. } => "posterize",
             Op::Lut { .. } => "lut",
             Op::DrawRect { .. } => "draw_rect",
+            Op::DrawCircle { .. } => "draw_circle",
         }
     }
 
@@ -235,6 +247,12 @@ impl Op {
                 color,
                 thickness,
             } => miwake_ops::draw::draw_rect(img, *rect, color, *thickness),
+            Op::DrawCircle {
+                center,
+                radius,
+                color,
+                thickness,
+            } => miwake_ops::draw::draw_circle(img, *center, *radius, color, *thickness),
         }
     }
 }
@@ -525,6 +543,29 @@ impl Pipeline {
     ) -> Pipeline {
         self.then(Op::DrawRect {
             rect,
+            color: color.to_vec(),
+            thickness,
+        })
+    }
+
+    /// [`ImageExt::draw_circle`](crate::ImageExt::draw_circle) の操作を足す。
+    #[must_use]
+    pub fn draw_circle(self, center: (u64, u64), radius: u32, color: &[f64]) -> Pipeline {
+        self.draw_circle_with(center, radius, color, 1)
+    }
+
+    /// [`ImageExt::draw_circle_with`](crate::ImageExt::draw_circle_with) の操作を足す。
+    #[must_use]
+    pub fn draw_circle_with(
+        self,
+        center: (u64, u64),
+        radius: u32,
+        color: &[f64],
+        thickness: u32,
+    ) -> Pipeline {
+        self.then(Op::DrawCircle {
+            center,
+            radius,
             color: color.to_vec(),
             thickness,
         })

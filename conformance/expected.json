@@ -926,6 +926,39 @@
         "width": 32
       }
     },
+    "draw_circle": {
+      "image": {
+        "crc32": "cc242982",
+        "height": 48,
+        "layout": "rgb",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 64
+      }
+    },
+    "draw_circle/clipped": {
+      "image": {
+        "crc32": "d45ecf0d",
+        "height": 24,
+        "layout": "rgba",
+        "premultiplied": false,
+        "sample_type": "u8",
+        "width": 32
+      }
+    },
+    "draw_circle/filled": {
+      "image": {
+        "crc32": "0c8ac4fc",
+        "height": 24,
+        "layout": "gray",
+        "premultiplied": false,
+        "sample_type": "u16",
+        "width": 32
+      }
+    },
+    "draw_circle/zero": {
+      "error": "invalid_argument"
+    },
     "draw_rect": {
       "image": {
         "crc32": "be524d94",

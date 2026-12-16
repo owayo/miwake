@@ -753,6 +753,44 @@ pub trait ImageExt: super::sealed::Sealed {
         thickness: u32,
     ) -> miwake_core::Result<miwake_core::Image>;
 
+    /// 円の輪郭を半径の内側に描く。
+    ///
+    /// 中心からの距離が「半径から線幅を引いた値」より大きく半径以下の画素を置き換える。線幅が半径以上なら円を塗りつぶす。中心を動かさず、画像の外にはみ出す部分だけを切り捨てる。
+    ///
+    /// - `center`: 中心の画素の座標 (x, y)。どちらも非負の整数。照合結果の center_pixel をそのまま使える。
+    /// - `radius`: 外側の半径。
+    /// - `color`: 色。規則は pad の fill と同じ。値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。
+    ///
+    /// 省略した引数は既定値になる (`thickness` は `1`)。すべての引数を取る形は [`draw_circle_with`](Self::draw_circle_with)。
+    ///
+    /// 実装は [`miwake_ops::draw::draw_circle`]。
+    fn draw_circle(
+        &self,
+        center: (u64, u64),
+        radius: u32,
+        color: &[f64],
+    ) -> miwake_core::Result<miwake_core::Image>;
+
+    /// 円の輪郭を半径の内側に描く。
+    ///
+    /// 中心からの距離が「半径から線幅を引いた値」より大きく半径以下の画素を置き換える。線幅が半径以上なら円を塗りつぶす。中心を動かさず、画像の外にはみ出す部分だけを切り捨てる。
+    ///
+    /// - `center`: 中心の画素の座標 (x, y)。どちらも非負の整数。照合結果の center_pixel をそのまま使える。
+    /// - `radius`: 外側の半径。
+    /// - `color`: 色。規則は pad の fill と同じ。値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。
+    /// - `thickness`: 線の太さ。
+    ///
+    /// 省略できる引数を既定値にする形は [`draw_circle`](Self::draw_circle)。
+    ///
+    /// 実装は [`miwake_ops::draw::draw_circle`]。
+    fn draw_circle_with(
+        &self,
+        center: (u64, u64),
+        radius: u32,
+        color: &[f64],
+        thickness: u32,
+    ) -> miwake_core::Result<miwake_core::Image>;
+
     /// チャネルごとのヒストグラムを数える。
     ///
     /// 0〜1 (正規化した値) を bins 等分する。u8 で 256 ビンなら値がそのままビンの番号になる。NaN は数えない。
@@ -1217,6 +1255,25 @@ impl ImageExt for miwake_core::Image {
         thickness: u32,
     ) -> miwake_core::Result<miwake_core::Image> {
         miwake_ops::draw::draw_rect(self, rect, color, thickness)
+    }
+
+    fn draw_circle(
+        &self,
+        center: (u64, u64),
+        radius: u32,
+        color: &[f64],
+    ) -> miwake_core::Result<miwake_core::Image> {
+        self.draw_circle_with(center, radius, color, 1)
+    }
+
+    fn draw_circle_with(
+        &self,
+        center: (u64, u64),
+        radius: u32,
+        color: &[f64],
+        thickness: u32,
+    ) -> miwake_core::Result<miwake_core::Image> {
+        miwake_ops::draw::draw_circle(self, center, radius, color, thickness)
     }
 
     fn histogram(&self) -> miwake_core::Result<miwake_ops::stats::Histogram> {

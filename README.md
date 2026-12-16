@@ -226,6 +226,8 @@ screen = mw.open("screen.png")
 hit = screen.find(mw.open("icon.png"), threshold=0.9)
 if hit:
     print(hit.x, hit.y, hit.center_pixel, hit.score)
+    marked = screen.draw_circle(hit.center_pixel, 12, (1.0, 0.0, 0.0), thickness=3)
+    marked.save("marked.png")
 
 screen.crop(x=0, y=0, width=640, height=480).gray().resize(width=320).save("out.png")
 ```

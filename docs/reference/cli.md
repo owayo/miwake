@@ -91,6 +91,7 @@ The output format is decided by the extension of `OUTPUT` (`.png`, `.jpg` or `.j
 | [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1). |
 | [`--lut`](#--lut) | `TABLE...` | Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear interpolation in between). |
 | [`--draw-rect`](#--draw-rect) | `X,Y,WIDTH,HEIGHT,COLOR...` | Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a thickness of half the width or height or more fills it). |
+| [`--draw-circle`](#--draw-circle) | `X,Y,RADIUS,COLOR...` | Draw a circle with its outline inside the radius. |
 | `--pipeline` | `FILE` | Apply the operations of a pipeline JSON file (version 1). |
 
 #### `--crop`
@@ -392,6 +393,21 @@ Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a
 | `thickness` (by name only) | integer | `1` | Line width. Unit: pixels. Range: ≥ 1. |
 
 Example: `--draw-rect 10,10,50,30,1,0,0,thickness=2` is `{"op": "draw_rect", "rect": {"x": 10, "y": 10, "width": 50, "height": 30}, "color": [1, 0, 0], "thickness": 2}`.
+
+#### `--draw-circle`
+
+Draw a circle with its outline inside the radius. Replace pixels at distances greater than radius minus thickness and at most radius from the center. A thickness of at least the radius fills the disk. Clip at the image edges without moving the center. [Reference](operations.md#draw_circle)
+
+`--draw-circle X,Y,RADIUS,COLOR...`
+
+| Parameter | Value | Default | Description |
+|---|---|---|---|
+| `center` | `x,y` | required | Nonnegative pixel coordinates (x, y), such as a match's center_pixel. |
+| `radius` | integer | required | Outer radius. Unit: pixels. Range: ≥ 1. |
+| `color` | numbers | required | Color, with the rules of `fill` of `pad`. Values are written as they are, so give premultiplied values to a premultiplied image. Unit: normalized (0 to 1). |
+| `thickness` (by name only) | integer | `1` | Line width. Unit: pixels. Range: ≥ 1. |
+
+Example: `--draw-circle 30,20,12,1,0,0,thickness=3` is `{"op": "draw_circle", "center": [30, 20], "radius": 12, "color": [1, 0, 0], "thickness": 3}`.
 
 ### Output options
 

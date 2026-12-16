@@ -26,7 +26,7 @@ A rectangle in pixels, `{"x": 10, "y": 20, "width": 30, "height": 40}`. The orig
 - Geometry: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
 - Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`count_color`](#count_color), [`color_run_length`](#color_run_length)
 - Tone: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
-- Drawing: [`draw_rect`](#draw_rect)
+- Drawing: [`draw_rect`](#draw_rect), [`draw_circle`](#draw_circle)
 - Statistics: [`histogram`](#histogram), [`stats`](#stats)
 - Template matching: [`find`](#find), [`find_all`](#find_all), [`score_map`](#score_map)
 - Enumerations: [`layout`](#layout), [`sample_type`](#sample_type), [`gray_weights`](#gray_weights), [`pad_mode`](#pad_mode), [`fit`](#fit), [`filter`](#filter), [`metric`](#metric), [`file_format`](#file_format)
@@ -679,6 +679,26 @@ Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a
 
 ```json
 {"op": "draw_rect", "rect": {"x": 10, "y": 10, "width": 50, "height": 30}, "color": [1, 0, 0], "thickness": 2}
+```
+
+### `draw_circle`
+
+Draw a circle with its outline inside the radius. Replace pixels at distances greater than radius minus thickness and at most radius from the center. A thickness of at least the radius fills the disk. Clip at the image edges without moving the center.
+
+| | |
+|---|---|
+| Rust | `img.draw_circle(center: (u64, u64), radius: u32, color: &[f64]) -> Result<Image>`<br>`img.draw_circle_with(center: (u64, u64), radius: u32, color: &[f64], thickness: u32) -> Result<Image>` |
+| Pipeline | yes |
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `center` | pixel `[x, y]` | required | Nonnegative pixel coordinates (x, y), such as a match's center_pixel. |
+| `radius` | integer | required | Outer radius. Unit: pixels. Range: ≥ 1. |
+| `color` | list of numbers | required | Color, with the rules of `fill` of `pad`. Values are written as they are, so give premultiplied values to a premultiplied image. Unit: normalized (0 to 1). |
+| `thickness` | integer | `1` | Line width. Unit: pixels. Range: ≥ 1. |
+
+```json
+{"op": "draw_circle", "center": [30, 20], "radius": 12, "color": [1, 0, 0], "thickness": 3}
 ```
 
 ## Statistics

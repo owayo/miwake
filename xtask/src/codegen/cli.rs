@@ -380,7 +380,7 @@ fn cli_value(p: &Param, v: &serde_json::Value) -> Result<String, String> {
                 })
                 .collect(),
         ),
-        (Ty::F64List, J::Array(a)) => join(a.iter().map(number).collect()),
+        (Ty::F64List | Ty::PixelPoint, J::Array(a)) => join(a.iter().map(number).collect()),
         (_, J::String(s)) => Ok(s.clone()),
         (_, J::Number(n)) => Ok(n.to_string()),
         (_, J::Bool(b)) => Ok(b.to_string()),
@@ -489,6 +489,7 @@ fn value_name(params: &[&Param], slots: &[Slot]) -> String {
         .map(|s| match s {
             Slot::One(i) => match params[*i].ty {
                 Ty::Rect => "X,Y,WIDTH,HEIGHT".to_string(),
+                Ty::PixelPoint => "X,Y".to_string(),
                 Ty::Points => "X:Y...".to_string(),
                 Ty::F64List => format!("{}...", upper(params[*i].name)),
                 _ => upper(params[*i].name),
@@ -536,6 +537,7 @@ fn type_label(ty: Ty, lang: Lang, ops_doc: &str) -> String {
         Ty::F64List => t("numbers", "数の列"),
         Ty::Points => t("points `x:y`", "点 `x:y` の列"),
         Ty::Rect => t("`x,y,width,height`", "`x,y,width,height`"),
+        Ty::PixelPoint => t("`x,y`", "`x,y`"),
         Ty::Channels if ops_doc.is_empty() => t("channels", "チャネル"),
         Ty::Channels => t("[channels](#channels)", "[チャネル](#channels)"),
         Ty::Enum(e) => {
@@ -708,6 +710,10 @@ mod tests {
         assert_eq!(args("gray"), "--gray=bt709");
         assert_eq!(args("auto_level"), "--auto-level");
         assert_eq!(args("curves"), "--curves 0:0,0.5:0.6,1:1");
+        assert_eq!(
+            args("draw_circle"),
+            "--draw-circle 30,20,12,1,0,0,thickness=3"
+        );
         assert_eq!(
             args("draw_rect"),
             "--draw-rect 10,10,50,30,1,0,0,thickness=2"

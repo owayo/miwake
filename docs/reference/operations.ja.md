@@ -26,7 +26,7 @@
 - 幾何: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
 - 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`count_color`](#count_color), [`color_run_length`](#color_run_length)
 - 階調: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
-- 描画: [`draw_rect`](#draw_rect)
+- 描画: [`draw_rect`](#draw_rect), [`draw_circle`](#draw_circle)
 - 統計: [`histogram`](#histogram), [`stats`](#stats)
 - テンプレートマッチング: [`find`](#find), [`find_all`](#find_all), [`score_map`](#score_map)
 - 列挙: [`layout`](#layout), [`sample_type`](#sample_type), [`gray_weights`](#gray_weights), [`pad_mode`](#pad_mode), [`fit`](#fit), [`filter`](#filter), [`metric`](#metric), [`file_format`](#file_format)
@@ -679,6 +679,26 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 
 ```json
 {"op": "draw_rect", "rect": {"x": 10, "y": 10, "width": 50, "height": 30}, "color": [1, 0, 0], "thickness": 2}
+```
+
+### `draw_circle`
+
+円の輪郭を半径の内側に描く。中心からの距離が「半径から線幅を引いた値」より大きく半径以下の画素を置き換える。線幅が半径以上なら円を塗りつぶす。中心を動かさず、画像の外にはみ出す部分だけを切り捨てる。
+
+| | |
+|---|---|
+| Rust | `img.draw_circle(center: (u64, u64), radius: u32, color: &[f64]) -> Result<Image>`<br>`img.draw_circle_with(center: (u64, u64), radius: u32, color: &[f64], thickness: u32) -> Result<Image>` |
+| Pipeline | 可 |
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `center` | 画素の座標 `[x, y]` | 必須 | 中心の画素の座標 (x, y)。どちらも非負の整数。照合結果の center_pixel をそのまま使える。 |
+| `radius` | 整数 | 必須 | 外側の半径。単位: 画素。範囲: 1 以上。 |
+| `color` | 数の列 | 必須 | 色。規則は pad の fill と同じ。値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。単位: 正規化した値 (0〜1)。 |
+| `thickness` | 整数 | `1` | 線の太さ。単位: 画素。範囲: 1 以上。 |
+
+```json
+{"op": "draw_circle", "center": [30, 20], "radius": 12, "color": [1, 0, 0], "thickness": 3}
 ```
 
 ## 統計

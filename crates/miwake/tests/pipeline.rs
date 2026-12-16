@@ -60,6 +60,12 @@ fn immediate(img: &Image, op: &Op) -> miwake::Result<Image> {
             color,
             thickness,
         } => img.draw_rect_with(*rect, color, *thickness),
+        Op::DrawCircle {
+            center,
+            radius,
+            color,
+            thickness,
+        } => img.draw_circle_with(*center, *radius, color, *thickness),
         other => panic!("this test does not know {other:?}; add it to `immediate` and `op()`"),
     }
 }
@@ -182,6 +188,12 @@ fn one_of_each() -> Vec<Op> {
         Op::DrawRect {
             rect: Rect::new(0, 1, 3, 3),
             color: vec![1.0, 0.0, 0.5],
+            thickness: 1,
+        },
+        Op::DrawCircle {
+            center: (3, 2),
+            radius: 2,
+            color: vec![0.5],
             thickness: 1,
         },
     ]
@@ -498,6 +510,18 @@ fn op() -> impl Strategy<Value = Op> {
                 thickness,
             }
         ),
+        (
+            (0u64..12, 0u64..12),
+            0u32..10,
+            prop::collection::vec(unit(), 1..5),
+            0u32..4
+        )
+            .prop_map(|(center, radius, color, thickness)| Op::DrawCircle {
+                center,
+                radius,
+                color,
+                thickness,
+            }),
     ]
 }
 
