@@ -8,6 +8,10 @@
 //! 足す順序も丸めも変わらない。埋めた列の結果は捨てる。タイルの大きさ・タスクの分け方・スレッドの数・
 //! 並列か直列か・命令の幅を変えても、結果のビット列は経路によらない。
 //!
+//! AVX2 の経路は、帯 1 本と重みの区画の行を 1 回の呼び出しで計算する。列が 8 以下の端の帯は、半分の
+//! 幅 (8 列) で計算する。途中の和は、列が計算の幅ちょうど (16 列か 8 列) なら出力から直接読み
+//! 書きし、足りない列 (端の帯) では 16 要素の領域を挟む。
+//!
 //! 帯を並べ直す場所は 2 通りある。行が少ない積 (と、帯の順の `f16` で持つ定数の右辺) は、タスクが
 //! 全部の行を受け持ち、自分の帯だけをスレッドごとの小さい領域に並べて、すぐに掛ける。行が多い積は、
 //! 行もタスクに分けるので、全部の帯を先に 1 つの領域 (呼び出し側が渡す) に並べて、タスクの間で
@@ -565,15 +569,21 @@ fn fast(
                         _ => (&bands[((s - first) * g.k + pc) * NR..], NR),
                     };
                     let (j, cols) = (s * NR, NR.min(g.n - s * NR));
+                    // AVX2 は、区画の全部の行をまとめて 1 回の呼び出しで計算する
+                    #[cfg(target_arch = "x86_64")]
+                    if isa == Isa::Avx2 {
+                        x86::strip(g, out, block..block_end, j, cols, span, panel, lda, b, ldb);
+                        continue;
+                    }
                     let mut i = block;
                     while i < block_end {
                         let rows = MR.min(block_end - i);
                         let a = &panel[(i - block) * lda..];
                         match rows {
-                            4 => tile::<4>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                            3 => tile::<3>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                            2 => tile::<2>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
-                            _ => tile::<1>(g, out, isa, i, j, cols, span, a, lda, b, ldb),
+                            4 => tile::<4>(g, out, i, j, cols, span, a, lda, b, ldb),
+                            3 => tile::<3>(g, out, i, j, cols, span, a, lda, b, ldb),
+                            2 => tile::<2>(g, out, i, j, cols, span, a, lda, b, ldb),
+                            _ => tile::<1>(g, out, i, j, cols, span, a, lda, b, ldb),
                         }
                         i += rows;
                     }
@@ -649,10 +659,12 @@ struct Span {
 }
 
 /// 行 `[i, i + R)` × 列 `[j, j + cols)` に、k の区間の積和を足す。`b` は帯の区間 (kc 行、行の間隔 `ldb`)。
+///
+/// AVX2 を使わない経路のタイル。途中の和を配列に写して計算し、出力に写し戻す (AVX2 の経路は
+/// `x86::strip`)。
 fn tile<const R: usize>(
     g: &Gemm<'_>,
     out: SharedOut,
-    isa: Isa,
     i: usize,
     j: usize,
     cols: usize,
@@ -676,11 +688,7 @@ fn tile<const R: usize>(
             }
         }
     }
-    match isa {
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => x86::tile::<R>(span.kc, a, lda, b, ldb, &mut acc),
-        _ => tile_portable::<R>(span.kc, a, lda, b, ldb, &mut acc),
-    }
+    tile_portable::<R>(span.kc, a, lda, b, ldb, &mut acc);
     for (r, row) in acc.iter().enumerate() {
         // SAFETY: 同上。
         let c = unsafe { out.slice((i + r) * g.n + j, cols) };
@@ -722,72 +730,226 @@ fn tile_portable<const R: usize>(
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
+    use std::ops::Range;
 
-    use super::NR;
+    use super::{Gemm, MR, NR, SharedOut, Span};
 
-    /// AVX2 のタイル。`Isa::Avx2` は `Kernel::fast` が AVX2 を確かめたときだけ選ばれる。
-    pub(super) fn tile<const R: usize>(
-        kc: usize,
+    /// AVX2 で、行 `rows` × 列 `[j, j + cols)` (帯 1 本) に、k の区間の積和を足す。`Isa::Avx2` は
+    /// `Kernel::fast` が AVX2 を確かめたときだけ選ばれる。
+    ///
+    /// `a` は行 `rows` の重みの区間 (行の間隔 `lda`、kc 列)、`b` は帯の区間 (kc 行、行の間隔 `ldb`)。
+    /// 行を [`MR`] 行ずつ (端数はそれより少ない行で) まとめ、途中の和をレジスタに持って k の小さい順に
+    /// 足す。最初の区間は初期値から始め、ほかの区間は途中の和を出力から読む。最後の区間は、積に
+    /// ReLU が付いていれば (`Gemm::relu`)、ReLU を掛けてから書く。列が 8 以下の帯 (端の帯) は、
+    /// 半分の幅 (8 列) で計算する。途中の和は、列が計算の幅ちょうど (16 列か 8 列) なら出力を直接
+    /// 読み書きし、足りない列では 16 要素の領域を挟む。要素ごとの積と和の順序は [`super::tile`] と
+    /// 同じなので、結果のビット列も同じ。
+    pub(super) fn strip(
+        g: &Gemm<'_>,
+        out: SharedOut,
+        rows: Range<usize>,
+        j: usize,
+        cols: usize,
+        span: Span,
         a: &[f32],
         lda: usize,
         b: &[f32],
         ldb: usize,
-        acc: &mut [[f32; NR]; R],
     ) {
-        assert!(kc >= 1 && R >= 1);
-        assert!(a.len() >= (R - 1) * lda + kc && b.len() >= (kc - 1) * ldb + NR);
-        // SAFETY: AVX2 は選択時に確かめた。読む範囲は上で確かめた。
-        unsafe { tile_avx2::<R>(kc, a.as_ptr(), lda, b.as_ptr(), ldb, acc) }
+        let count = rows.len();
+        if count == 0 {
+            return;
+        }
+        assert!(span.kc >= 1 && (1..=NR).contains(&cols) && j + cols <= g.n);
+        assert!(a.len() >= (count - 1) * lda + span.kc && b.len() >= (span.kc - 1) * ldb + NR);
+        let bias = g.bias.map(|bias| &bias[rows.clone()]);
+        // 行 rows × 列 [j, j + cols) の先頭。範囲 (最後の行の最後の列まで) が出力の中にあることを
+        // 確かめる。行の間に挟まる、ほかの列の要素 (ほかのタスクが書く) には触らない
+        let c = out.ptr(rows.start * g.n + j, (count - 1) * g.n + cols);
+        // SAFETY: AVX2 は選択時に確かめた。a と b の読む範囲、c の読み書きする範囲は上で確かめた。
+        // 行 rows × 列 [j, j + cols) はこのタスクの区画の中にあり、ほかのタスクは触らない。
+        unsafe {
+            strip_avx2(
+                count,
+                span.kc,
+                a.as_ptr(),
+                lda,
+                b.as_ptr(),
+                ldb,
+                c,
+                g.n,
+                cols,
+                bias,
+                span.first,
+                span.last && g.relu,
+            );
+        }
     }
 
     /// # Safety
     ///
-    /// CPU が AVX2 を持つこと。`a` から R 行 (間隔 `lda`) × kc 列、`b` から kc 行 (間隔 `ldb`) × NR 列を
-    /// 読めること。
+    /// CPU が AVX2 を持つこと。`a` から rows 行 (間隔 `lda`) × kc 列、`b` から kc 行 (間隔 `ldb`) ×
+    /// NR 列を読めること。`c` から rows 行 (間隔 `ldc`) × cols 列を読み書きでき、その間、ほかの
+    /// スレッドがその要素に触らないこと。`bias` があれば rows 要素。
     #[target_feature(enable = "avx2")]
-    unsafe fn tile_avx2<const R: usize>(
+    unsafe fn strip_avx2(
+        rows: usize,
         kc: usize,
         a: *const f32,
         lda: usize,
         b: *const f32,
         ldb: usize,
-        acc: &mut [[f32; NR]; R],
+        c: *mut f32,
+        ldc: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        first: bool,
+        relu: bool,
     ) {
-        let mut v = [[_mm256_setzero_ps(); 2]; R];
-        for (dst, row) in v.iter_mut().zip(acc.iter()) {
-            // SAFETY: row は NR = 16 要素。
-            *dst = unsafe {
-                [
-                    _mm256_loadu_ps(row.as_ptr()),
-                    _mm256_loadu_ps(row.as_ptr().add(8)),
-                ]
-            };
+        // 行 i から R 行を、V 本 (8 列ずつ) のベクトルで計算する
+        macro_rules! rows_of {
+            ($i:expr, $r:literal, $v:literal) => {{
+                let init = bias.map(|bias| &bias[$i..$i + $r]);
+                // SAFETY: 行 [i, i + R) は rows の中にある。ほかは呼び出し側の約束どおり。
+                unsafe {
+                    group::<$r, $v>(
+                        kc,
+                        a.add($i * lda),
+                        lda,
+                        b,
+                        ldb,
+                        c.add($i * ldc),
+                        ldc,
+                        cols,
+                        init,
+                        first,
+                        relu,
+                    );
+                }
+            }};
         }
-        for kk in 0..kc {
-            // SAFETY: kk < kc で、b の kk 行目の NR 要素は読める。
-            let (b0, b1) = unsafe {
-                (
-                    _mm256_loadu_ps(b.add(kk * ldb)),
-                    _mm256_loadu_ps(b.add(kk * ldb + 8)),
-                )
-            };
-            for (r, row) in v.iter_mut().enumerate() {
-                // SAFETY: a は R 行 (間隔 lda) × kc 列。
-                let av = _mm256_set1_ps(unsafe { *a.add(r * lda + kk) });
-                row[0] = _mm256_add_ps(row[0], _mm256_mul_ps(av, b0));
-                row[1] = _mm256_add_ps(row[1], _mm256_mul_ps(av, b1));
+        macro_rules! all_rows {
+            ($v:literal) => {{
+                let mut i = 0;
+                while rows - i >= MR {
+                    rows_of!(i, 4, $v);
+                    i += MR;
+                }
+                match rows - i {
+                    3 => rows_of!(i, 3, $v),
+                    2 => rows_of!(i, 2, $v),
+                    1 => rows_of!(i, 1, $v),
+                    _ => {}
+                }
+            }};
+        }
+        const { assert!(MR == 4 && NR == 16) };
+        if cols > 8 {
+            all_rows!(2);
+        } else {
+            all_rows!(1);
+        }
+    }
+
+    /// R 行 × `cols` 列 (`cols <= 8 * V`) に、k の区間の積和を足す。途中の和は R × V 本のレジスタに
+    /// 持つ。足りない列 (帯の埋め草か、読まない列) の結果は捨てる。
+    ///
+    /// 途中の和を補助の関数に配列で渡すと、レジスタに載らずにメモリを往復する。読み込みから書き
+    /// 出しまでを、この関数の中に書く。
+    ///
+    /// # Safety
+    ///
+    /// [`strip_avx2`] と同じ (行は R 行)。`b` の各行からは `8 * V` 列を読む。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn group<const R: usize, const V: usize>(
+        kc: usize,
+        a: *const f32,
+        lda: usize,
+        b: *const f32,
+        ldb: usize,
+        c: *mut f32,
+        ldc: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        first: bool,
+        relu: bool,
+    ) {
+        // 帯の幅ちょうどの列なら、出力を直接読み書きする。足りなければ、NR 要素の領域を挟む
+        let whole = cols == 8 * V;
+        let mut v = [[_mm256_setzero_ps(); V]; R];
+        if first {
+            // 初期値は、行ごとのバイアスか +0
+            if let Some(bias) = bias {
+                for r in 0..R {
+                    let init = _mm256_set1_ps(bias[r]);
+                    for x in 0..V {
+                        v[r][x] = init;
+                    }
+                }
+            }
+        } else if whole {
+            for r in 0..R {
+                for x in 0..V {
+                    // SAFETY: 行 r の 8 * V 列は読める。
+                    v[r][x] = unsafe { _mm256_loadu_ps(c.add(r * ldc + 8 * x)) };
+                }
+            }
+        } else {
+            for r in 0..R {
+                let mut padded = [0.0f32; NR];
+                // SAFETY: 行 r の cols 列は読めて、padded (NR 要素) に収まる。
+                unsafe { std::ptr::copy_nonoverlapping(c.add(r * ldc), padded.as_mut_ptr(), cols) };
+                for x in 0..V {
+                    // SAFETY: padded は NR = 16 要素で、8 * V 要素を読める。
+                    v[r][x] = unsafe { _mm256_loadu_ps(padded.as_ptr().add(8 * x)) };
+                }
             }
         }
-        for (row, src) in acc.iter_mut().zip(&v) {
-            // SAFETY: row は NR = 16 要素。
-            unsafe {
-                _mm256_storeu_ps(row.as_mut_ptr(), src[0]);
-                _mm256_storeu_ps(row.as_mut_ptr().add(8), src[1]);
+        for kk in 0..kc {
+            let mut bv = [_mm256_setzero_ps(); V];
+            for x in 0..V {
+                // SAFETY: kk < kc で、b の kk 行目の 8 * V 列は読める。
+                bv[x] = unsafe { _mm256_loadu_ps(b.add(kk * ldb + 8 * x)) };
+            }
+            for r in 0..R {
+                // SAFETY: a は R 行 (間隔 lda) × kc 列。
+                let av = _mm256_set1_ps(unsafe { *a.add(r * lda + kk) });
+                for x in 0..V {
+                    v[r][x] = _mm256_add_ps(v[r][x], _mm256_mul_ps(av, bv[x]));
+                }
+            }
+        }
+        if relu {
+            // `x > 0` なら `x`、それ以外 (`-0`、NaN を含む) は `+0` ([`super::relu`] と同じ)。
+            // MAXPS は、どちらかが NaN のときと、両方が 0 のときに、2 つ目の被演算子を返す
+            let zero = _mm256_setzero_ps();
+            for r in 0..R {
+                for x in 0..V {
+                    v[r][x] = _mm256_max_ps(v[r][x], zero);
+                }
+            }
+        }
+        if whole {
+            for r in 0..R {
+                for x in 0..V {
+                    // SAFETY: 行 r の 8 * V 列に書ける。
+                    unsafe { _mm256_storeu_ps(c.add(r * ldc + 8 * x), v[r][x]) };
+                }
+            }
+        } else {
+            for r in 0..R {
+                let mut padded = [0.0f32; NR];
+                for x in 0..V {
+                    // SAFETY: padded は NR = 16 要素で、8 * V 要素が収まる。
+                    unsafe { _mm256_storeu_ps(padded.as_mut_ptr().add(8 * x), v[r][x]) };
+                }
+                // SAFETY: 行 r の cols 列に書ける。
+                unsafe { std::ptr::copy_nonoverlapping(padded.as_ptr(), c.add(r * ldc), cols) };
             }
         }
     }
 }
-
 /// matmul。`a` は `[..., m, k]`、`b` は `[..., k, n]` (前の軸は `a` と同じ) か `[k, n]`。
 pub(crate) fn matmul(
     a: &[f32],
@@ -976,6 +1138,52 @@ mod tests {
                     vec![0.0; 16],
                     "{kernel:?} k={k}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn relu_turns_minus_zero_and_nan_into_plus_zero_on_every_path() {
+        // 和が -0・NaN・負・正になる列を、16 列の帯と、8 列以下の端の帯 (21 = 16 + 5) の両方に置く。
+        // 行は 5 行 (4 行のまとまりと、端数の 1 行)
+        let (m, n, k) = (5, 21, 2);
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| if i % 2 == 0 { -1.0 } else { 0.5 })
+            .collect();
+        let mut b = vec![0.0f32; k * n];
+        for j in 0..n {
+            let (first, second) = match j % 4 {
+                0 => (0.0, -0.0),
+                1 => (f32::NAN, 1.0),
+                2 => (3.0, 1.0),
+                _ => (-3.0, 1.0),
+            };
+            b[j] = first;
+            b[n + j] = second;
+        }
+        let bias = vec![-0.0f32; m];
+        let product = |relu: bool| Gemm {
+            m,
+            n,
+            k,
+            a: Matrix::Float(&a),
+            b: Rhs::Dense(&b),
+            bias: Some(&bias),
+            relu,
+        };
+        for kernel in fast_kernels().chain([Kernel::Reference]) {
+            for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                // ReLU を掛けなければ、-0 と NaN はそのまま出る
+                let plain = run(&product(false), kernel, parallelism);
+                assert_eq!(plain[0].to_bits(), (-0.0f32).to_bits(), "{kernel:?}");
+                assert!(plain[1].is_nan(), "{kernel:?}");
+                assert_eq!((plain[2], plain[3]), (-2.5, 3.5), "{kernel:?}");
+                // ReLU は、-0・NaN・負を +0 にし、正はそのまま
+                let rectified = run(&product(true), kernel, parallelism);
+                for (i, v) in rectified.iter().enumerate() {
+                    let want = if i % n % 4 == 3 { 3.5f32 } else { 0.0 };
+                    assert_eq!(v.to_bits(), want.to_bits(), "{kernel:?} element {i}");
+                }
             }
         }
     }
