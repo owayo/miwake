@@ -168,3 +168,64 @@ pub(crate) fn surrounded(binary: &Plane, rect: Rect) -> bool {
             && most(column(xs.end - 1 - k), ys.len())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Glyph::{Full, Low};
+    use crate::testutil::{binary_of, boxed, draw_column, on_page};
+
+    #[test]
+    fn pixels_away_from_the_ground_are_marked_above_its_unevenness() {
+        // 地 245、字 15 の枠。地でない画素の下限は、地と字の差 (230) の 1/16
+        // 幅 40 のページの x 10 から、上に 10 行の余白を置いた列
+        let page = draw_column(&[Full, Full, Full, Full, Low], (40, 120), (10, 10), 245, 15);
+        // 上から 4 つの升目のインクを囲む、検出の枠 (インクの外に 4 画素の余白)
+        let frame = Rect::new(7, 8, 26, 85);
+        let marked = |page: &Plane, value: u8| {
+            let mut page = page.clone();
+            page.data[105 * 40 + 20] = value;
+            let local = Local::new(&page, frame, page.bounds()).unwrap();
+            (local.ink.at(20, 105) == 0, local.marked.at(20, 105) == 0)
+        };
+        assert_eq!(marked(&page, 245), (false, false));
+        assert_eq!(marked(&page, 232), (false, false));
+        assert_eq!(marked(&page, 230), (false, true));
+        assert_eq!(marked(&page, 131), (false, true));
+        assert_eq!(marked(&page, 129), (true, true));
+        // 地にむらがある枠 (1 行おきに 245 と 225) では、下限が、むら (20) の 2 倍に上がる。
+        // 地の明るさは、縁の画素の中央値の 225
+        let mut uneven = page.clone();
+        for y in (0..uneven.height).step_by(2) {
+            for x in 0..40 {
+                if uneven.at(x, y) == 245 {
+                    uneven.data[y * 40 + x] = 225;
+                }
+            }
+        }
+        assert_eq!(marked(&uneven, 215), (false, false));
+        assert_eq!(marked(&uneven, 187), (false, false));
+        assert_eq!(marked(&uneven, 185), (false, true));
+    }
+
+    #[test]
+    fn ink_surrounds_a_line_only_with_a_band_on_every_side() {
+        // 字のインクに詰めた列 (幅 18) の左右の辺は、ほとんどが字のインク (120 画素のうち 102) だが、
+        // 上下の辺は升目の間を通る。ページの二値の画像のまま、字をインクとして面を作る
+        let image = draw_column(&[Full; 6], (20, 120), (0, 0), 245, 15);
+        assert!(!surrounded(&binary_of(&image), Rect::new(1, 0, 18, 120)));
+        // 地をインクにした二値の画像は、まわりに地のある矩形 (列の画像の四方に 5 画素の地を足した
+        // ページの全体) を囲む。字に詰めた矩形は、左右の辺のインクが足りないので、囲まない
+        let page = on_page(&image, (30, 130), 245, (5, 5));
+        let ground = binary_of(&page).map(|v| 255 - v);
+        assert!(surrounded(&ground, page.bounds()));
+        assert!(!surrounded(&ground, Rect::new(6, 5, 18, 120)));
+        // 帯の 2 倍に満たない矩形は、囲まない
+        assert!(!surrounded(&ground, Rect::new(0, 0, 3, 130)));
+        // 字に詰めた矩形の四辺を 1 画素の線で通る画 (小さい「口」の外側の画) は、行を囲まない。
+        // 2 画素の帯なら囲む
+        let ring = |stroke: usize| binary_of(&boxed('口', 12, 12, stroke));
+        assert!(!surrounded(&ring(1), Rect::new(0, 0, 12, 12)));
+        assert!(surrounded(&ring(2), Rect::new(0, 0, 12, 12)));
+    }
+}

@@ -817,7 +817,7 @@ fn supports(support: Rect, pair: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::plane;
+    use crate::testutil::{paint, plane};
 
     /// インクの無い、幅 `width`・高さ `height` のページの二値の画像。
     fn blank(width: usize, height: usize) -> Plane {
@@ -846,14 +846,7 @@ mod tests {
 
     /// ページ `page` の矩形 `(x の範囲, y の範囲)` を、インク (0) で塗る。
     fn ink(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) {
-        fill(page, xs, ys, 0);
-    }
-
-    /// ページ `page` の矩形 `(x の範囲, y の範囲)` を、値 `value` で塗る。
-    fn fill(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, value: u8) {
-        for y in ys {
-            page.data[y * page.width + xs.start..y * page.width + xs.end].fill(value);
-        }
+        paint(page, xs, ys, 0);
     }
 
     #[test]
@@ -1122,11 +1115,11 @@ mod tests {
         for k in 0..3 {
             let (x, y) = (18, 18 + 30 * k);
             ink(&mut rims, x - 2..x + 26, y - 2..y + 26);
-            fill(&mut rims, x..x + 24, y..y + 2, 255);
-            fill(&mut rims, x..x + 24, y + 22..y + 24, 255);
-            fill(&mut rims, x..x + 2, y..y + 24, 255);
-            fill(&mut rims, x + 22..x + 24, y..y + 24, 255);
-            fill(&mut rims, x + 7..x + 17, y + 7..y + 17, 255);
+            paint(&mut rims, x..x + 24, y..y + 2, 255);
+            paint(&mut rims, x..x + 24, y + 22..y + 24, 255);
+            paint(&mut rims, x..x + 2, y..y + 24, 255);
+            paint(&mut rims, x + 22..x + 24, y..y + 24, 255);
+            paint(&mut rims, x + 7..x + 17, y + 7..y + 17, 255);
         }
         assert_eq!(gather(&frames, &rims), apart(3));
     }

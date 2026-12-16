@@ -468,6 +468,7 @@ fn arrange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{binary_of, paint};
     use miwake_core::PixelFormat;
     use std::ops::Range;
 
@@ -1278,18 +1279,6 @@ mod tests {
         }
         paint(&mut page, left + 1..left + 5, 103..107, ink);
         page
-    }
-
-    /// ページの矩形 `(x の範囲, y の範囲)` を、値 `value` で塗る。
-    fn paint(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, value: u8) {
-        for y in ys {
-            page.data[y * page.width + xs.start..y * page.width + xs.end].fill(value);
-        }
-    }
-
-    /// 暗い画素をインクにした、ページの二値の画像。
-    fn binary_of(page: &Plane) -> Plane {
-        page.map(|v| if v < 128 { 0 } else { 255 })
     }
 
     /// 組の (列の枠、句読点の枠) の一覧。

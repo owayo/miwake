@@ -755,6 +755,8 @@ fn small(ink: &Plane, blob: &Blob, pitch: usize, body: usize, frame: &Range<usiz
 mod tests {
     use super::*;
     use crate::layout::Lines;
+    use crate::testutil::Glyph::{Blank, Colon, Dots, Full, Hang, High, Low, Mid, Rule};
+    use crate::testutil::{Glyph, binary_of, draw_column, paint};
 
     /// 色の無いページの [`find`]。
     fn find_gray(gray: &Plane, frame: Rect) -> Option<Tail> {
@@ -766,68 +768,11 @@ mod tests {
         crate::detector::arrange(bounds, gray, None, binary, include_ruby)
     }
 
-    /// 升目の中の字。
-    #[derive(Clone, Copy, PartialEq)]
-    enum Glyph {
-        /// 升目を埋める字
-        Full,
-        /// 横書きの位置の全角の句読点 (升目の左下)
-        Low,
-        /// 半角の句読点 (升目の下の中央)
-        Mid,
-        /// 縦書き用の位置の句読点 (升目の右上)
-        High,
-        /// 升目の左下から、下の境を 4 画素越えて払う読点
-        Hang,
-        /// 上下に並ぶ 2 つの点 (コロン)
-        Colon,
-        /// 字の無い升目
-        Blank,
-        /// 升目の上と下に 1 つずつある点 (升目の周期の半分の間隔で並ぶ点線)
-        Dots,
-        /// 升目を横切る罫
-        Rule,
-    }
-    use Glyph::{Blank, Colon, Dots, Full, Hang, High, Low, Mid, Rule};
-
-    /// 幅 20・高さ 20 の升目を上から並べた列を、幅 40 のページの x 10 から描く。ページの上に 10 行の
-    /// 余白がある。升目の中の画素は、[`crate::vertical_marks`] の試験の列と同じ。
+    /// 幅 20・高さ 20 の升目を上から並べた列を、幅 40 のページの x 10 から描く。ページの上と下に
+    /// 10 行の余白がある。
     fn column(glyphs: &[Glyph], paper: u8, ink: u8) -> Plane {
-        let (width, height) = (40, 10 + 20 * glyphs.len() + 10);
-        let mut p = Plane::from_vec(width, height, vec![paper; width * height]);
-        let mut fill = |cell: usize, xs: Range<usize>, ys: Range<usize>| {
-            for y in ys {
-                let row = (10 + cell * 20 + y) * width + 10;
-                p.data[row + xs.start..row + xs.end].fill(ink);
-            }
-        };
-        for (cell, glyph) in glyphs.iter().enumerate() {
-            match glyph {
-                Full => fill(cell, 1..19, 2..19),
-                Low => fill(cell, 2..6, 13..17),
-                Mid => fill(cell, 8..11, 14..17),
-                High => fill(cell, 14..18, 2..6),
-                Hang => fill(cell, 2..6, 14..24),
-                Colon => {
-                    fill(cell, 8..11, 8..11);
-                    fill(cell, 8..11, 13..16);
-                }
-                Blank => {}
-                Dots => {
-                    fill(cell, 2..5, 3..6);
-                    fill(cell, 2..5, 13..16);
-                }
-                Rule => fill(cell, 0..20, 14..16),
-            }
-        }
-        p
-    }
-
-    /// ページの矩形 `(x の範囲, y の範囲)` を、値 `value` で塗る。
-    fn paint(page: &mut Plane, xs: Range<usize>, ys: Range<usize>, value: u8) {
-        for y in ys {
-            page.data[y * page.width + xs.start..y * page.width + xs.end].fill(value);
-        }
+        let size = (40, 10 + 20 * glyphs.len() + 10);
+        draw_column(glyphs, size, (10, 10), paper, ink)
     }
 
     /// 上から `cells` 個の升目のインクを囲む、検出の枠 (インクの外に 4 画素の余白)。
@@ -1127,41 +1072,6 @@ mod tests {
         let flat = Plane::from_vec(80, 140, vec![20; 80 * 140]);
         assert!(Local::new(&flat, frame, frame).is_none());
         assert!(find_gray(&flat, frame).is_none());
-    }
-
-    #[test]
-    fn pixels_away_from_the_ground_are_marked_above_its_unevenness() {
-        // 地 245、字 15 の枠。地でない画素の下限は、地と字の差 (230) の 1/16
-        let page = column(&[Full, Full, Full, Full, Low], 245, 15);
-        let marked = |page: &Plane, value: u8| {
-            let mut page = page.clone();
-            page.data[105 * 40 + 20] = value;
-            let local = Local::new(&page, frame_of(4), page.bounds()).unwrap();
-            (local.ink.at(20, 105) == 0, local.marked.at(20, 105) == 0)
-        };
-        assert_eq!(marked(&page, 245), (false, false));
-        assert_eq!(marked(&page, 232), (false, false));
-        assert_eq!(marked(&page, 230), (false, true));
-        assert_eq!(marked(&page, 131), (false, true));
-        assert_eq!(marked(&page, 129), (true, true));
-        // 地にむらがある枠 (1 行おきに 245 と 225) では、下限が、むら (20) の 2 倍に上がる。
-        // 地の明るさは、縁の画素の中央値の 225
-        let mut uneven = page.clone();
-        for y in (0..uneven.height).step_by(2) {
-            for x in 0..40 {
-                if uneven.at(x, y) == 245 {
-                    uneven.data[y * 40 + x] = 225;
-                }
-            }
-        }
-        assert_eq!(marked(&uneven, 215), (false, false));
-        assert_eq!(marked(&uneven, 187), (false, false));
-        assert_eq!(marked(&uneven, 185), (false, true));
-    }
-
-    /// 暗い画素をインクにした、ページの二値の画像。
-    fn binary_of(page: &Plane) -> Plane {
-        page.map(|v| if v < 128 { 0 } else { 255 })
     }
 
     /// [`arrange`] が返す行の枠。
