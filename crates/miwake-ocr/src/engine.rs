@@ -343,6 +343,28 @@ impl Engine {
         self.read(image, LineSource::Detect(self.detector.as_ref()), options)
     }
 
+    /// `roi` と画像が重なる範囲だけで行を検出して読む。重なりが空なら [`Error::InvalidArgument`]。
+    ///
+    /// 検出方式と倍率は、その範囲を切り出して [`Engine::recognize`] に渡したときと同じ。
+    /// 結果の幅・高さと、行とルビの矩形は、切り出す前の `image` を基準にする。
+    pub fn recognize_in(&self, image: &Image, roi: Rect, options: &Options) -> Result<OcrResult> {
+        let area = image
+            .bounds()
+            .intersection(&roi)
+            .ok_or_else(|| Error::invalid(format!("roi {roi} has no pixels inside the image")))?;
+        let mut page = self.recognize(&image.crop(area)?, options)?;
+        page.width = image.width();
+        page.height = image.height();
+        for line in &mut page.lines {
+            for rect in std::iter::once(&mut line.bbox).chain(&mut line.ruby) {
+                rect.x += area.x;
+                rect.y += area.y;
+            }
+        }
+        options.execution.check()?;
+        Ok(page)
+    }
+
     /// 渡した領域を、行の検出をせずに読む。1 つの領域を 1 行として読む。
     ///
     /// 行の位置を呼ぶ側が知っているとき (字幕の領域、UI のラベル、ほかの検出の結果) に使う。結果の
@@ -2566,6 +2588,29 @@ mod tests {
             .unwrap();
         assert!(prep.lines.is_empty() && prep.layout.lines.is_empty());
         assert_eq!(prep.orientation.used, Orientation::Mixed);
+    }
+
+    #[test]
+    fn recognize_in_detects_on_the_intersection_in_image_coordinates() {
+        let engine = tiny_engine();
+        let image = two_lines();
+        let options = Options::default();
+        let roi = Rect::new(5, 30, u32::MAX, u32::MAX);
+        let crop = image.crop(Rect::new(5, 30, 155, 34)).unwrap();
+        let mut expected = engine.recognize(&crop, &options).unwrap();
+        assert_eq!(expected.lines.len(), 1);
+        expected.width = 160;
+        expected.height = 64;
+        expected.lines[0].bbox.x += 5;
+        expected.lines[0].bbox.y += 30;
+        assert_eq!(
+            engine.recognize_in(&image, roi, &options).unwrap(),
+            expected
+        );
+        assert!(matches!(
+            engine.recognize_in(&image, Rect::new(160, 0, 1, 1), &options),
+            Err(Error::InvalidArgument { .. })
+        ));
     }
 
     #[test]
