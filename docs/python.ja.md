@@ -124,6 +124,17 @@ lime が続いた画素数を返す。最初の gray の手前まで数えると
 Pillow 画像なら `from miwake.pil import color_run_length` として
 `color_run_length(im, 20, 30, 100, "lime")` と呼べる。画面全体をコピーせず、必要な行だけを読む。
 
+点在する赤い画素を数えるには、次のように矩形と RGB の上下限を指定する。
+
+```python
+count = screen.count_color((10, 20, 5, 5), lower=(220, 0, 0), upper=(255, 60, 60))
+```
+
+各画素を `color_at` と同じ非乗算の 8 bit RGB に変換し、3 成分とも下限以上かつ上限以下なら
+1 個と数える。矩形は `Rect` または `(x, y, 幅, 高さ)` で、負の座標も組で渡せる。
+画像と重なる画素がなければ 0 を返す。Pillow の `miwake.pil.count_color(im, rect, lower, upper)`
+は画像と重なる部分だけを切り出して変換する。
+
 ## テンプレートマッチング
 
 | 呼び出し | 返すもの |

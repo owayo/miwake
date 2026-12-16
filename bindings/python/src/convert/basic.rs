@@ -348,6 +348,33 @@ pub(crate) fn color_name(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
     type_checked(v.extract::<String>(), v, name, "a color name")
 }
 
+pub(crate) fn sample_rect(v: &Bound<'_, PyAny>, name: &str) -> PyResult<(i32, i32, i32, i32)> {
+    let parts = items(v, name, "a Rect or an (x, y, width, height) tuple")?;
+    let [x, y, width, height] = parts.as_slice() else {
+        return Err(errors::invalid(
+            v.py(),
+            format!("{name} must have 4 values"),
+        ));
+    };
+    Ok((
+        i32(x, name)?,
+        i32(y, name)?,
+        i32(width, name)?,
+        i32(height, name)?,
+    ))
+}
+
+pub(crate) fn rgb8(v: &Bound<'_, PyAny>, name: &str) -> PyResult<[u8; 3]> {
+    let components = items(v, name, "an RGB triple")?;
+    let [r, g, b] = components.as_slice() else {
+        return Err(errors::invalid(
+            v.py(),
+            format!("{name} must have 3 channels"),
+        ));
+    };
+    Ok([u8(r, name)?, u8(g, name)?, u8(b, name)?])
+}
+
 /// Python の辞書の挿入順を、同距離の色を判定する順序として保つ。
 pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String, [u8; 3])>> {
     let colors = v
@@ -357,14 +384,8 @@ pub(crate) fn palette(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<(String,
         .iter()
         .map(|(key, value)| {
             let label = color_name(&key, "palette key")?;
-            let components = items(&value, name, "an RGB triple")?;
-            let [r, g, b] = components.as_slice() else {
-                return Err(errors::invalid(
-                    v.py(),
-                    format!("{name}[{label:?}] must have 3 channels"),
-                ));
-            };
-            Ok((label, [u8(r, name)?, u8(g, name)?, u8(b, name)?]))
+            let rgb = rgb8(&value, &format!("{name}[{label:?}]"))?;
+            Ok((label, rgb))
         })
         .collect()
 }

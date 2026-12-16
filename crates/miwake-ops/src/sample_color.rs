@@ -1,4 +1,4 @@
-//! 矩形内の平均色と、RGB 空間で最も近い色名を求める。
+//! 矩形内の平均色、近い色名、条件を満たす画素数を求める。
 
 use miwake_core::{Error, ErrorKind, Image, Rect, Result, SampleType};
 
@@ -48,6 +48,21 @@ fn quantize(value: u8, levels: u32) -> u8 {
     ((index * 255 + steps / 2) / steps) as u8
 }
 
+/// 画像と重なる部分だけを非乗算の 8 bit に変換する。チャネルの並びは元のまま。
+fn sample_region(
+    img: &Image,
+    (x, y, width, height): (i32, i32, i32, i32),
+) -> Result<Option<Image>> {
+    let (Some((x, w)), Some((y, h))) = (
+        clipped_axis(x, width, img.width()),
+        clipped_axis(y, height, img.height()),
+    ) else {
+        return Ok(None);
+    };
+    let region = img.crop(Rect::new(x, y, w, h))?;
+    depth(&unpremultiply(&region)?, SampleType::U8).map(Some)
+}
+
 fn sample(
     img: &Image,
     x: i32,
@@ -57,14 +72,10 @@ fn sample(
     levels: u32,
 ) -> Result<Option<[u8; 3]>> {
     check_levels(levels)?;
-    let (Some((x, w)), Some((y, h))) = (
-        clipped_axis(x, width, img.width()),
-        clipped_axis(y, height, img.height()),
-    ) else {
+    let Some(rgb) = sample_region(img, (x, y, width, height))? else {
         return Ok(None);
     };
-    let region = img.crop(Rect::new(x, y, w, h))?;
-    let rgb = depth(&unpremultiply(&region)?, SampleType::U8)?;
+    let (w, h) = (rgb.width(), rgb.height());
     let [r, g, b] = rgb.layout().rgb_indices().unwrap_or([0; 3]);
     let mut sums = [0u128; 3];
     for y in 0..h {
@@ -92,6 +103,34 @@ pub fn color_at(
 ) -> Result<String> {
     Ok(sample(img, x, y, width, height, levels)?
         .map_or_else(String::new, |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")))
+}
+
+/// 矩形内で RGB の全成分が下限以上かつ上限以下の画素数を返す。
+/// 座標と非乗算の 8 bit RGB への変換は [`color_at`] と同じ。画像外は数えない。
+pub fn count_color(
+    img: &Image,
+    rect: (i32, i32, i32, i32),
+    lower: [u8; 3],
+    upper: [u8; 3],
+) -> Result<u64> {
+    if (0..3).any(|c| lower[c] > upper[c]) {
+        return Err(Error::invalid(
+            "lower must not exceed upper in any RGB channel",
+        ));
+    }
+    let Some(rgb) = sample_region(img, rect)? else {
+        return Ok(0);
+    };
+    let indices = rgb.layout().rgb_indices().unwrap_or([0; 3]);
+    let mut count = 0u64;
+    for y in 0..rgb.height() {
+        for pixel in rgb.row(y).chunks_exact(rgb.channels()) {
+            if (0..3).all(|c| (lower[c]..=upper[c]).contains(&pixel[indices[c]])) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn nearest<S: AsRef<str>>(rgb: [u8; 3], palette: &[(S, [u8; 3])]) -> &str {

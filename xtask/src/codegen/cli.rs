@@ -209,16 +209,7 @@ fn op_option(op: &'static OpSpec, form: Option<&'static CliForm>) -> Result<OpOp
         Form::Value
     };
     for p in &params {
-        if matches!(
-            p.ty,
-            Ty::Image
-                | Ty::ImageList
-                | Ty::Mask
-                | Ty::Path
-                | Ty::Bytes
-                | Ty::Palette
-                | Ty::ColorName
-        ) {
+        if external(p.ty) || matches!(p.ty, Ty::Mask) {
             return Err(format!(
                 "{}: `{}` cannot be written on the command line",
                 op.name, p.name
@@ -452,12 +443,18 @@ fn setting_args(op: &'static OpSpec) -> Result<Vec<&'static Arg>, String> {
     Ok(out)
 }
 
-/// 設定のオプションにしない型。画像とファイルはコマンドの位置引数で渡し、パレットと色名は
-/// コマンドでは渡せない。
+/// 画像とファイルはコマンドの位置引数で渡す。色の取得に固有の型はコマンドでは渡せない。
 fn external(ty: Ty) -> bool {
     matches!(
         ty,
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName
+        Ty::Image
+            | Ty::ImageList
+            | Ty::Path
+            | Ty::Bytes
+            | Ty::Palette
+            | Ty::ColorName
+            | Ty::SampleRect
+            | Ty::Rgb8
     )
 }
 
@@ -562,7 +559,14 @@ fn type_label(ty: Ty, lang: Lang, ops_doc: &str) -> String {
             "`alpha`, `off` or an image file",
             "`alpha`、`off`、または画像ファイル",
         ),
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName => {
+        Ty::Image
+        | Ty::ImageList
+        | Ty::Path
+        | Ty::Bytes
+        | Ty::Palette
+        | Ty::ColorName
+        | Ty::SampleRect
+        | Ty::Rgb8 => {
             unreachable!("checked: not an option")
         }
     }

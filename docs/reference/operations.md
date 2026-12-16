@@ -24,7 +24,7 @@ A rectangle in pixels, `{"x": 10, "y": 20, "width": 30, "height": 40}`. The orig
 
 - Input and output: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
 - Geometry: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
-- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`color_run_length`](#color_run_length)
+- Pixel format and color: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`count_color`](#count_color), [`color_run_length`](#color_run_length)
 - Tone: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - Drawing: [`draw_rect`](#draw_rect)
 - Statistics: [`histogram`](#histogram), [`stats`](#stats)
@@ -418,6 +418,21 @@ In Rust, `width`, `height` are given together as `size` (`(i32, i32)`).
 | `levels` | integer | `256` | Levels per RGB channel, from 2 to 256. Round each averaged channel to the nearest equally spaced level. Range: 2 to 256. |
 | `palette` | ordered name to RGB mapping | omitted or null: the built-in 19 colors | Ordered color names and their RGB triples (0 to 255). |
 | `quiet` | boolean | `false` | Return an empty string if sampling fails. |
+
+### `count_color`
+
+Count pixels whose R, G and B values all lie within the inclusive bounds. Use straight 8-bit RGB as in color_at and ignore alpha. Each lower bound must be at most its upper bound.
+
+| | |
+|---|---|
+| Rust | `img.count_color(rect: (i32, i32, i32, i32), lower: [u8; 3], upper: [u8; 3]) -> Result<u64>` |
+| Pipeline | no |
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `rect` | signed rectangle | required | (x, y, width, height) in signed 32-bit pixels. Clip to the image. Python also accepts a Rect. |
+| `lower` | 8-bit RGB triple | required | Minimum (R, G, B), each from 0 to 255. |
+| `upper` | 8-bit RGB triple | required | Maximum (R, G, B), each from 0 to 255. |
 
 ### `color_run_length`
 

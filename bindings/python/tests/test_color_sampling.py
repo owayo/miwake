@@ -18,6 +18,78 @@ def test_region_mean_ignores_alpha_and_clips_in_view_coordinates() -> None:
     assert view.color_name_at(0, 0, height=-1, quiet=True) == ""
 
 
+def test_count_color_checks_individual_pixels() -> None:
+    """Four isolated red pixels and a uniform dark square have the same mean."""
+    pixels = np.zeros((5, 5, 3), dtype=np.uint8)
+    pixels[::4, ::4, 0] = 250
+    dots = mw.Image.from_buffer(pixels)
+    pixels[:, :, 0] = 40
+    dark = mw.Image.from_buffer(pixels)
+    for image, count in [(dots, 4), (dark, 0)]:
+        assert image.color_at(0, 0, width=5, height=5) == "#280000"
+        got = image.count_color((0, 0, 5, 5), lower=(220, 0, 0), upper=(250, 60, 60))
+        assert got == count
+
+
+def test_count_color_in_a_clipped_view() -> None:
+    """Apply all three inclusive bounds to each pixel, ignoring straight alpha."""
+    pixels = np.zeros((4, 6, 4), dtype=np.uint8)
+    pixels[1, 2:5, :3] = [[1, 2, 3], [10, 20, 30], [10, 21, 30]]
+    pixels[2, 2:5, :3] = [[0, 2, 3], [1, 2, 31], [5, 10, 15]]
+    view = mw.Image.from_buffer(pixels, layout="bgra").crop(2, 1, 3, 2)
+    lo, hi = (3, 2, 1), (30, 20, 10)
+    assert view.count_color((-1, -1, 5, 5), lo, hi) == 3
+    assert view.count_color(mw.Rect(1, 0, 2, 1), lo, hi) == 1
+    for rect in [(0, 0, 0, 1), (0, 0, 2, -1), (3, 0, 1, 1)]:
+        assert view.count_color(rect, lo, hi) == 0
+        with pytest.raises(mw.InvalidArgumentError, match="lower"):
+            view.count_color(rect, hi, lo)
+    with pytest.raises(mw.InvalidArgumentError, match="upper"):
+        view.count_color((0, 0, 1, 1), lo, (255, 256, 255))
+    with pytest.raises(TypeError, match="lower"):
+        view.count_color((0, 0, 1, 1), (True, 0, 0), hi)
+
+
+def test_count_color_converts_depth_and_premultiplied_alpha() -> None:
+    """Match the conversion of color_at before comparison."""
+    gray = mw.Image.from_buffer(np.array([[0.25]], dtype=np.float32))
+    assert gray.count_color((0, 0, 1, 1), (64,) * 3, (64,) * 3) == 1
+    data = np.array([[[32768, 0, 0, 32768]]], dtype=np.uint16)
+    image = mw.Image.from_buffer(data).with_premultiplied(True)
+    assert image.count_color((0, 0, 1, 1), (255, 0, 0), (255, 0, 0)) == 1
+
+
+def test_pillow_count_color_converts_unsupported_modes() -> None:
+    """Convert the clipped region of a CMYK image with Pillow."""
+    from miwake.pil import count_color
+    from PIL import Image
+
+    image = Image.new("CMYK", (4, 4), (0, 255, 255, 0))
+    assert count_color(image, (1, 2, 4, 4), (255, 0, 0), (255, 0, 0)) == 6
+    with pytest.raises(mw.InvalidArgumentError, match="lower"):
+        count_color(image, (4, 4, 1, 1), (1, 0, 0), (0, 0, 0))
+
+
+def test_pillow_count_color_copies_only_the_intersection(monkeypatch) -> None:
+    """Avoid a full-frame conversion and exclude off-image pixels."""
+    from miwake.pil import count_color
+    from PIL import Image
+
+    image = Image.new("RGBA", (100, 80), (250, 0, 0, 0))
+    sizes = []
+    original = Image.Image.tobytes
+
+    def record_size(im, *args, **kwargs):
+        sizes.append(im.size)
+        return original(im, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "tobytes", record_size)
+    lo, hi = (220, 0, 0), (255, 60, 60)
+    assert count_color(image, (-2, 78, 5, 5), lower=lo, upper=hi) == 6
+    assert count_color(image, (100, 80, 3, 3), (0,) * 3, (255,) * 3) == 0
+    assert sizes == [(3, 2)]
+
+
 def test_quantization_follows_the_floored_mean() -> None:
     """Round the region mean to the selected channel levels."""
     image = mw.Image.from_buffer(np.array([[127, 128]], dtype=np.uint8))

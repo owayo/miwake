@@ -98,6 +98,8 @@ impl Target {
             Ty::Bytes => "Vec<u8>",
             Ty::Palette => "Vec<(String, [u8; 3])>",
             Ty::ColorName => "String",
+            Ty::SampleRect => "(i32, i32, i32, i32)",
+            Ty::Rgb8 => "[u8; 3]",
         };
         self.path(declared)
     }

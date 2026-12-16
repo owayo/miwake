@@ -327,6 +327,20 @@ mod color_name_at {
     }
 }
 
+mod count_color {
+    pub(super) fn rect(value: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        value
+    }
+
+    pub(super) fn lower(value: [u8; 3]) -> [u8; 3] {
+        value
+    }
+
+    pub(super) fn upper(value: [u8; 3]) -> [u8; 3] {
+        value
+    }
+}
+
 mod color_run_length {
     pub(super) fn start(x: i32, y: i32) -> miwake_core::Result<(i32, i32)> {
         Ok((x, y))

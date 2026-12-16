@@ -360,6 +360,24 @@ pub trait ImageExt: super::sealed::Sealed {
         self.color_name_at_with(x, y, size, levels, palette, quiet)
     }
 
+    /// R、G、B のすべてが下限以上かつ上限以下の画素を数える。
+    ///
+    /// color_at と同じ非乗算の 8 bit RGB に変換し、アルファは比較しない。各成分の下限は上限以下にする。
+    ///
+    /// - `rect`: (x, y, 幅, 高さ)。各値は符号付き 32 bit の画素数。画像と重なる部分だけを調べる。Python では Rect も使える。
+    /// - `lower`: 下限 (R, G, B)。各値は 0〜255。
+    /// - `upper`: 上限 (R, G, B)。各値は 0〜255。
+    ///
+    /// 戻り値は条件に合う画素数。画像と重なる画素がなければ 0。
+    ///
+    /// 実装は [`miwake_ops::sample_color::count_color`]。
+    fn count_color(
+        &self,
+        rect: (i32, i32, i32, i32),
+        lower: [u8; 3],
+        upper: [u8; 3],
+    ) -> miwake_core::Result<u64>;
+
     /// 横一列を右に走査し、指定した色名が先頭から何画素続くか返す。
     ///
     /// 不一致の画素か指定した長さで止まる。invert を有効にすると指定色が初めて現れるまでを数える。画像外の画素の色名は空文字。
@@ -1015,6 +1033,15 @@ impl ImageExt for miwake_core::Image {
         quiet: bool,
     ) -> miwake_core::Result<String> {
         miwake_ops::sample_color::color_name_at(self, x, y, size, levels, palette, quiet)
+    }
+
+    fn count_color(
+        &self,
+        rect: (i32, i32, i32, i32),
+        lower: [u8; 3],
+        upper: [u8; 3],
+    ) -> miwake_core::Result<u64> {
+        miwake_ops::sample_color::count_color(self, rect, lower, upper)
     }
 
     fn color_run_length(

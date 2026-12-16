@@ -52,6 +52,7 @@ pub fn all() -> Vec<&'static OpSpec> {
         &color::MERGE,
         &color::COLOR_AT,
         &color::COLOR_NAME_AT,
+        &color::COUNT_COLOR,
         &color::COLOR_RUN_LENGTH,
         // 階調
         &tone::LEVELS,

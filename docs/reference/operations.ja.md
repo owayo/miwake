@@ -24,7 +24,7 @@
 
 - 入出力: [`open`](#open), [`decode`](#decode), [`save`](#save), [`encode`](#encode)
 - 幾何: [`crop`](#crop), [`copy`](#copy), [`pad`](#pad), [`trim`](#trim), [`flip_vertical`](#flip_vertical), [`flip_horizontal`](#flip_horizontal), [`rotate90`](#rotate90), [`resize`](#resize), [`vertical_join`](#vertical_join)
-- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`color_run_length`](#color_run_length)
+- 画素の形式と色: [`gray`](#gray), [`to`](#to), [`premultiply`](#premultiply), [`unpremultiply`](#unpremultiply), [`depth`](#depth), [`channel`](#channel), [`split`](#split), [`merge`](#merge), [`color_at`](#color_at), [`color_name_at`](#color_name_at), [`count_color`](#count_color), [`color_run_length`](#color_run_length)
 - 階調: [`levels`](#levels), [`gamma`](#gamma), [`brightness_contrast`](#brightness_contrast), [`curves`](#curves), [`auto_level`](#auto_level), [`contrast_stretch`](#contrast_stretch), [`normalize`](#normalize), [`invert`](#invert), [`threshold`](#threshold), [`posterize`](#posterize), [`lut`](#lut)
 - 描画: [`draw_rect`](#draw_rect)
 - 統計: [`histogram`](#histogram), [`stats`](#stats)
@@ -418,6 +418,21 @@ Rust では `width`、`height` をまとめて `size` (`(i32, i32)`) で渡す�
 | `levels` | 整数 | `256` | RGB 各チャネルの階調数 (2〜256)。平均を求めてから最も近い等間隔の階調値に丸める。範囲: 2 以上 256 以下。 |
 | `palette` | 色名から RGB への順序付き辞書 | 省略か null: 既定の19色 | 色名と RGB 値 (0〜255) の組を優先順に指定する。 |
 | `quiet` | 真偽値 | `false` | 色を取得できなかった場合は空文字を返す。 |
+
+### `count_color`
+
+R、G、B のすべてが下限以上かつ上限以下の画素を数える。color_at と同じ非乗算の 8 bit RGB に変換し、アルファは比較しない。各成分の下限は上限以下にする。
+
+| | |
+|---|---|
+| Rust | `img.count_color(rect: (i32, i32, i32, i32), lower: [u8; 3], upper: [u8; 3]) -> Result<u64>` |
+| Pipeline | 不可 |
+
+| 引数 | 型 | 既定 | 説明 |
+|---|---|---|---|
+| `rect` | 符号付きの矩形 | 必須 | (x, y, 幅, 高さ)。各値は符号付き 32 bit の画素数。画像と重なる部分だけを調べる。Python では Rect も使える。 |
+| `lower` | 8 bit RGB の組 | 必須 | 下限 (R, G, B)。各値は 0〜255。 |
+| `upper` | 8 bit RGB の組 | 必須 | 上限 (R, G, B)。各値は 0〜255。 |
 
 ### `color_run_length`
 

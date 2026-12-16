@@ -124,6 +124,18 @@ right, up to 100. To stop at the first gray pixel, use
 For a Pillow image, import `color_run_length` from `miwake.pil` and call
 `color_run_length(im, 20, 30, 100, "lime")`. Only the requested row segment is copied.
 
+Count scattered red pixels with inclusive RGB bounds on each pixel.
+
+```python
+count = screen.count_color((10, 20, 5, 5), lower=(220, 0, 0), upper=(255, 60, 60))
+```
+
+All three components must be in range after the same straight 8-bit RGB conversion
+as `color_at`. Pass a `Rect` or an `(x, y, width, height)` tuple. Tuples allow negative
+coordinates. Only pixels inside the image count. An empty intersection returns zero.
+For Pillow, `miwake.pil.count_color(im, rect, lower, upper)` copies and converts only
+the intersection.
+
 ## Template matching
 
 | Call | Returns |

@@ -1,14 +1,16 @@
-"""Row color sampling on Pillow images without copying the whole frame."""
+"""Color sampling on Pillow images without copying the whole frame."""
 
 from __future__ import annotations
 
 from operator import index
 from typing import TYPE_CHECKING
 
-from miwake._miwake import Image, InvalidArgumentError
+from miwake._miwake import Image, InvalidArgumentError, UnsupportedFormatError
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
+
+    from miwake import Rect
 
 
 # An off-image coordinate on any nonempty Image has the empty label.
@@ -22,6 +24,41 @@ def _coordinate(value: int) -> int:
     if not -(2**31) <= value < 2**31:
         raise InvalidArgumentError("coordinate is outside the signed 32-bit range")
     return value
+
+
+def count_color(
+    image: PillowImage,
+    rect: Rect | tuple[int, int, int, int],
+    lower: tuple[int, int, int],
+    upper: tuple[int, int, int],
+) -> int:
+    """Count pixels within inclusive RGB bounds, copying only the intersection.
+
+    Use the same signed (x, y, width, height) and straight 8-bit RGB values as
+    Image.count_color. Convert modes unsupported by Image.from_pil to RGB.
+
+    Returns:
+        The number of matching pixels, zero for an empty intersection.
+
+    Raises:
+        InvalidArgumentError: If the rectangle or bounds are invalid.
+
+    """
+    coords = tuple(map(_coordinate, rect))
+    if len(coords) != 4:
+        raise InvalidArgumentError("rect must have 4 values")
+    x, y, width, height = coords
+    left, top = max(0, x), max(0, y)
+    right, bottom = min(image.width, x + width), min(image.height, y + height)
+    if left >= right or top >= bottom:
+        # Still validate both RGB triples.
+        return _OUTSIDE.count_color((0, 0, 0, 0), lower, upper)
+    crop = image.crop((left, top, right, bottom))
+    try:
+        region = Image.from_pil(crop)
+    except UnsupportedFormatError:
+        region = Image.from_pil(crop.convert("RGB"))
+    return region.count_color((0, 0, region.width, region.height), lower, upper)
 
 
 def color_run_length(

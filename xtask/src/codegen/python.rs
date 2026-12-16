@@ -258,6 +258,8 @@ fn stub_base(ty: Ty) -> String {
         Ty::Bytes => "Buffer".into(),
         Ty::Palette => "dict[str, tuple[int, int, int]]".into(),
         Ty::ColorName => "str".into(),
+        Ty::SampleRect => "_RectLike".into(),
+        Ty::Rgb8 => "tuple[int, int, int]".into(),
     }
 }
 
@@ -284,6 +286,8 @@ fn converter(ty: Ty) -> String {
         Ty::Bytes => "convert::bytes".into(),
         Ty::Palette => "convert::palette".into(),
         Ty::ColorName => "convert::color_name".into(),
+        Ty::SampleRect => "convert::sample_rect".into(),
+        Ty::Rgb8 => "convert::rgb8".into(),
     }
 }
 
@@ -586,6 +590,7 @@ fn ret(op: &OpSpec) -> Result<Ret, String> {
         "()" => ("()", "None", "result"),
         "String" => ("String", "str", "result"),
         "u32" => ("u32", "int", "result"),
+        "u64" => ("u64", "int", "result"),
         "Vec<u8>" => (
             "Bound<'py, pyo3::types::PyBytes>",
             "bytes",
