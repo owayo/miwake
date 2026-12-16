@@ -8,7 +8,7 @@ use miwake_core::Rect;
 use crate::detector::tail::Local;
 use crate::layout::ruby::{ink_bounds, own_ink};
 use crate::plane::Plane;
-use crate::profile::{fold, glyph_pitches};
+use crate::profile::grid;
 use crate::result::Direction;
 
 /// 列の左右に付ける余白の、本文のインクの幅に対する割合 (分子, 分母)。左右それぞれの値。
@@ -29,31 +29,6 @@ enum Mark {
 struct Found {
     mark: Mark,
     ink: Rect,
-}
-
-/// 行ごとのインク量を升目の周期で畳む。複数の字で繰り返す余白が最も揃う周期と位相を採る。
-///
-/// `rows` は列の幅 `width` の中の、行ごとのインクの数。位相は `rows` の先頭から数えた、升目の境の
-/// 位置。インクの範囲が幅の 2 倍に満たない列と、字の間の余白がそろわない列は `None`。
-pub(crate) fn grid(rows: &[usize], width: usize) -> Option<(usize, usize)> {
-    let first = rows.iter().position(|&v| v > 0)?;
-    let last = rows.iter().rposition(|&v| v > 0)?;
-    if last - first < 2 * width {
-        return None;
-    }
-    let mut best = None;
-    let mut score = 0.0;
-    for pitch in glyph_pitches(width) {
-        let Some(fold) = fold(rows, first..last + 1, pitch, width / 2) else {
-            continue;
-        };
-        // 谷の浅い周期は、字の間の余白が揃っていない。
-        if fold.sharpness > score && fold.valley <= 1.8 * fold.mean {
-            score = fold.sharpness;
-            best = Some((pitch, fold.phase));
-        }
-    }
-    best
 }
 
 fn classify(binary: &Plane, ink: Rect, frame: Rect, pitch: usize) -> Option<Mark> {

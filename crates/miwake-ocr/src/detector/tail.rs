@@ -15,9 +15,8 @@ use miwake_core::{Image, Rect};
 use crate::binarize::otsu_threshold;
 use crate::layout::ruby::own_ink;
 use crate::plane::Plane;
-use crate::profile::fold;
+use crate::profile::{fold, grid};
 use crate::result::Direction;
-use crate::vertical_marks::grid;
 
 /// 升目に区切る列の、本文のインクの幅の範囲 (縦書きの行の入力を升目に区切る列と同じ)。
 const COLUMN_WIDTHS: std::ops::RangeInclusive<usize> = 8..=192;

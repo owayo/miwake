@@ -131,6 +131,31 @@ pub(crate) fn fold(
     })
 }
 
+/// 行ごとのインク量を升目の周期で畳む。複数の字で繰り返す余白が最も揃う周期と位相を採る。
+///
+/// `rows` は列の幅 `width` の中の、行ごとのインクの数。位相は `rows` の先頭から数えた、升目の境の
+/// 位置。インクの範囲が幅の 2 倍に満たない列と、字の間の余白がそろわない列は `None`。
+pub(crate) fn grid(rows: &[usize], width: usize) -> Option<(usize, usize)> {
+    let first = rows.iter().position(|&v| v > 0)?;
+    let last = rows.iter().rposition(|&v| v > 0)?;
+    if last - first < 2 * width {
+        return None;
+    }
+    let mut best = None;
+    let mut score = 0.0;
+    for pitch in glyph_pitches(width) {
+        let Some(fold) = fold(rows, first..last + 1, pitch, width / 2) else {
+            continue;
+        };
+        // 谷の浅い周期は、字の間の余白が揃っていない。
+        if fold.sharpness > score && fold.valley <= 1.8 * fold.mean {
+            score = fold.sharpness;
+            best = Some((pitch, fold.phase));
+        }
+    }
+    best
+}
+
 /// 上側の中央値 (小さい順に並べたときの、0 から数えて `len / 2` 番目)。`values` の並びは変わる。
 /// 空なら `None`。
 pub(crate) fn upper_median<T: Ord + Copy>(values: &mut [T]) -> Option<T> {
