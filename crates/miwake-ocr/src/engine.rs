@@ -6,7 +6,9 @@ use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
 use miwake_core::{Error, Execution, Image, Rect, Result, parallel};
-use miwake_nn::{ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor};
+use miwake_nn::{
+    ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor, Workspace,
+};
 
 use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
@@ -26,6 +28,7 @@ use crate::options::{Charset, Mode, Options};
 use crate::plane::Plane;
 use crate::result::{Detection, Direction, LineRegion, OcrResult, TextLine};
 use crate::spacing;
+use crate::workspaces::Workspaces;
 
 /// 幅によらず同時に認識する行の数。行の入力とモデルの実行が使うメモリ (行の幅に比例し、長い行で
 /// 数十 MB) を抱える数を抑える。短い行は、幅の合計が決まった量に収まる間、これより多く同時に
@@ -111,6 +114,11 @@ impl EngineOptions {
 /// 読み込みは重い (モデルの重みを展開する) ので、1 つを作って使い回す。`&Engine` は複数のスレッド
 /// から同時に使ってよい。
 ///
+/// エンジンは、行を読むのに使った認識モデルの作業領域を、次の行のために持ち続ける (行ごとに領域を
+/// 確保し直さない)。読み終えた後に抱える量は、合計で 40 MiB まで。それより大きい領域 (長い行を
+/// 読むのに要ったもの) は、読み終えたときに手放す。検出モデルの領域は、ページを読むたびに確保して
+/// 手放す。結果は、前に何を読んだかによらない。
+///
 /// ```no_run
 /// use miwake_ocr::{Engine, Options};
 ///
@@ -130,6 +138,8 @@ pub struct Engine {
     detector: Option<crate::detector::Detector>,
     /// 認識モデルを読んだファイル。
     model_path: Option<PathBuf>,
+    /// 認識モデルの作業領域の置き場 (行の間で使い回す)。
+    workspaces: Workspaces,
 }
 
 impl Engine {
@@ -276,6 +286,7 @@ impl Engine {
             dictionary: None,
             detector: None,
             model_path: None,
+            workspaces: Workspaces::default(),
         })
     }
 
@@ -834,6 +845,9 @@ impl Engine {
 
     /// 行を読む。行末の小さい字まで延ばした行 ([`PreparedLine::unextended`]) は、延ばす前の枠でも
     /// 読み、返す側を決める ([`settle`])。
+    ///
+    /// 行を読む間、認識モデルの作業領域を置き場から 1 つ借り、この行の入力 (読み方ごとの入力と、
+    /// 延ばす前の枠の入力) の実行で使い回す。読み終えたら (失敗したときも) 置き場に戻る。
     fn read_line(
         &self,
         line: &PreparedLine,
@@ -842,13 +856,25 @@ impl Engine {
         mask: Option<&[bool]>,
         record: bool,
     ) -> Result<LineTrace> {
+        let shorter_inputs = line.unextended.iter().flat_map(|shorter| &shorter.inputs);
+        let largest = line
+            .inputs
+            .iter()
+            .chain(shorter_inputs)
+            .map(|input| input.data().len())
+            .max()
+            .unwrap_or(0);
+        let mut lease = self.workspaces.lease(largest);
+        let workspace = lease.workspace();
         let whole = (line.rect, line.inputs.as_slice());
-        let extended = self.read_inputs(line, whole, kana_page, options, mask, record)?;
+        let extended =
+            self.read_inputs(line, whole, kana_page, options, mask, record, workspace)?;
         let Some(shorter) = &line.unextended else {
             return Ok(extended);
         };
         let part = (shorter.rect, shorter.inputs.as_slice());
-        let unextended = self.read_inputs(line, part, kana_page, options, mask, record)?;
+        let unextended =
+            self.read_inputs(line, part, kana_page, options, mask, record, workspace)?;
         Ok(settle(extended, unextended, shorter.cut))
     }
 
@@ -860,7 +886,8 @@ impl Engine {
     /// 小書きの仮名に直すのは、行が 1 つだけのページ (`kana_page`) の、下寄りの 1 文字の行だけ。
     ///
     /// 中断と期限は、モデルの実行の中で確かめる。モデルの出力 (`outputs`) は、`record` のときだけ
-    /// 残す (行ごとに最大で数十 MB ある)。
+    /// 残す (行ごとに最大で数十 MB ある)。残さない出力の領域は、復号の後で作業領域 `workspace` に
+    /// 返し、次の実行に回す。
     ///
     /// 読むのは、行 `line` の矩形 `rect` と、その入力 `inputs` (行の全体か、延ばす前の部分)。
     fn read_inputs(
@@ -871,6 +898,7 @@ impl Engine {
         options: &Options,
         mask: Option<&[bool]>,
         record: bool,
+        workspace: &mut Workspace,
     ) -> Result<LineTrace> {
         let run = run_options(&options.execution);
         let decode_options = DecodeOptions {
@@ -887,11 +915,13 @@ impl Engine {
         let mut decodes = Vec::with_capacity(inputs.len());
         let mut frames = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let output = self.model.run(input, &run)?;
+            let output = self.model.run_with(input, &run, workspace)?;
             frames.push(decode::frame_count(&output));
             decodes.push(decode::decode(&output, &self.classes, decode_options));
             if record {
                 outputs.push(output);
+            } else {
+                workspace.recycle(output);
             }
         }
         let (voted, vote) = vote(&decodes);
@@ -2920,5 +2950,148 @@ mod tests {
                 assert_eq!(b.text, a.text);
             }
         }
+    }
+
+    /// 呼んだスレッドだけで読む設定 (行は順に読むので、作業領域を 1 つだけ使う)。
+    fn serial() -> Options {
+        Options {
+            execution: Execution {
+                parallelism: Parallelism::Serial,
+                ..Execution::default()
+            },
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn lines_reuse_one_workspace_and_a_second_page_allocates_nothing() {
+        use crate::workspaces::KEEP_BYTES;
+
+        // 同じ幅の 2 行。1 行目で確保した領域を、2 行目と、次のページの行が使う
+        let image = two_lines();
+        let fresh = tiny_engine().recognize(&image, &serial()).unwrap();
+        assert!(fresh.lines.len() >= 2);
+        let engine = tiny_engine();
+        assert_eq!(engine.workspaces.idle(), (0, 0));
+        let first = engine.recognize(&image, &serial()).unwrap();
+        let (count, bytes) = engine.workspaces.idle();
+        assert_eq!(count, 1);
+        assert!(bytes > 0 && bytes <= KEEP_BYTES);
+        let allocated = engine.workspaces.allocated();
+        assert!(allocated > 0);
+        let second = engine.recognize(&image, &serial()).unwrap();
+        assert_eq!(engine.workspaces.allocated(), allocated);
+        assert_eq!(engine.workspaces.idle(), (count, bytes));
+        // 結果は、作業領域をまだ持たないエンジンで読んだものと同じ
+        assert_eq!(first, fresh);
+        assert_eq!(second, fresh);
+        // 領域を渡して読むときも、1 行だけを読むときも、同じ置き場を使う
+        let regions = [LineRegion::new(Rect::new(0, 0, 160, 32))];
+        let given = engine.recognize_lines(&image, &regions, &serial()).unwrap();
+        let alone = tiny_engine()
+            .recognize_lines(&image, &regions, &serial())
+            .unwrap();
+        assert_eq!(given, alone);
+        assert_eq!(engine.workspaces.idle().0, 1);
+    }
+
+    #[test]
+    fn a_page_reads_the_same_whatever_the_workspaces_held_before() {
+        use crate::workspaces::KEEP_BYTES;
+
+        // 幅の違う 6 行のページと、幅のそろった 2 行のページを、同じエンジンで交互に読む。並列でも
+        // 直列でも、作業領域をまだ持たないエンジンで読んだ結果と同じ
+        let pages = [six_lines(), two_lines(), pale_bars()];
+        let fresh: Vec<_> = pages
+            .iter()
+            .map(|page| tiny_engine().recognize(page, &serial()).unwrap())
+            .collect();
+        let engine = tiny_engine();
+        for round in 0..3 {
+            for (page, want) in pages.iter().zip(&fresh) {
+                let options = if round % 2 == 0 {
+                    Options::default()
+                } else {
+                    serial()
+                };
+                assert_eq!(&engine.recognize(page, &options).unwrap(), want);
+                assert!(engine.workspaces.idle().1 <= KEEP_BYTES);
+            }
+        }
+        // 読み方ごとの入力 (3 つ) と、診断の記録も、置き場の作業領域で読む
+        let accurate = Options {
+            mode: Mode::Accurate,
+            ..serial()
+        };
+        let want = tiny_engine().recognize(&pages[0], &accurate).unwrap();
+        assert_eq!(engine.recognize(&pages[0], &accurate).unwrap(), want);
+        let prep = engine.prepare(&pages[0], &accurate).unwrap();
+        let traced = engine.trace_line(&prep, 0, &accurate).unwrap();
+        // 記録に残した出力は作業領域に返さない (記録が持ち続ける)
+        assert_eq!(traced.outputs.len(), 3);
+        assert!(engine.workspaces.idle().1 <= KEEP_BYTES);
+    }
+
+    #[test]
+    fn threads_that_share_an_engine_read_the_same_pages() {
+        use crate::workspaces::KEEP_BYTES;
+
+        // 1 つのエンジンで、4 つのスレッドが違うページを繰り返し読む (置き場を同時に使う)
+        let pages = [six_lines(), two_lines(), pale_bars(), two_panels()];
+        let fresh: Vec<_> = pages
+            .iter()
+            .map(|page| tiny_engine().recognize(page, &serial()).unwrap())
+            .collect();
+        let engine = tiny_engine();
+        std::thread::scope(|scope| {
+            for start in 0..pages.len() {
+                let (engine, pages, fresh) = (&engine, &pages, &fresh);
+                scope.spawn(move || {
+                    for round in 0..6 {
+                        let i = (start + round) % pages.len();
+                        let options = if round % 2 == 0 {
+                            serial()
+                        } else {
+                            Options::default()
+                        };
+                        assert_eq!(engine.recognize(&pages[i], &options).unwrap(), fresh[i]);
+                        assert!(engine.workspaces.idle().1 <= KEEP_BYTES);
+                    }
+                });
+            }
+        });
+        assert!(engine.workspaces.idle().1 <= KEEP_BYTES);
+    }
+
+    #[test]
+    fn a_cancelled_line_returns_its_workspace_and_the_next_read_succeeds() {
+        let image = two_lines();
+        let engine = tiny_engine();
+        let want = engine.recognize(&image, &serial()).unwrap();
+        let held = engine.workspaces.idle();
+        // 行の認識の途中で中断しても、作業領域は置き場に戻り、次の読みに使える
+        let prep = engine.prepare(&image, &serial()).unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let cancelled = Options {
+            execution: Execution {
+                cancel: Some(cancel),
+                parallelism: Parallelism::Serial,
+                ..Execution::default()
+            },
+            ..Options::default()
+        };
+        let line = &prep.lines[0];
+        let page = kana::Page {
+            width: prep.width,
+            height: prep.height,
+            lines: Some(prep.lines.len()),
+        };
+        let error = engine
+            .read_line(line, page, &cancelled, None, false)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(engine.workspaces.idle(), held);
+        assert_eq!(engine.recognize(&image, &serial()).unwrap(), want);
     }
 }
