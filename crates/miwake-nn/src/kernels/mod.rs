@@ -130,4 +130,16 @@ impl SharedOut {
         // SAFETY: 範囲は確かめた。重ならないことは呼び出し側が約束する。
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
     }
+
+    /// `start` 番目の要素へのポインタ。`[start, start + span)` が出力の中にあることを確かめる。
+    ///
+    /// 参照を作らないので、範囲の中に、ほかのタスクが書く要素が挟まっていてもよい (行をまたぐ区画の、
+    /// ほかの列)。ポインタを通して読み書きしてよいのは、[`SharedOut::slice`] と同じく、この
+    /// タスクの区画の要素だけ。AVX2 の行列の積が使う。
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn ptr(&self, start: usize, span: usize) -> *mut f32 {
+        assert!(start <= self.len && span <= self.len - start);
+        // SAFETY: start は出力の中 (上で確かめた)。
+        unsafe { self.ptr.add(start) }
+    }
 }
