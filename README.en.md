@@ -41,22 +41,22 @@
 
 We measured OCR on 23 screenshots and on 605 individual lines cropped from those screens. Times are medians with four CPU threads.
 
-| Task | miwake 26.12.112 | PaddleOCR 3.8.0 |
+| Task | miwake 26.12.115 | PaddleOCR 3.8.0 |
 |---|---:|---:|
-| Detect and recognize all lines on a screen | 1.67 s/screen | 2.64 s/screen |
-| Recognize one cropped line | 40.8 ms/line | 98.3 ms/line |
+| Detect and recognize all lines on a screen | 0.81 s/screen | 2.44 s/screen |
+| Recognize one cropped line | 21.0 ms/line | 59.4 ms/line |
 
-Both libraries used PP-OCRv6 small for detection and PP-OCRv6 medium for recognition. miwake's classifier is fine-tuned for Japanese kanji. The full-screen runs returned 789 lines for miwake and 757 for PaddleOCR. The second row isolates recognition by giving both libraries identical crops.
+Both libraries used PP-OCRv6 small for detection and PP-OCRv6 medium for recognition. miwake's classifier is fine-tuned for Japanese kanji. The full-screen runs returned 786 lines for miwake and 757 for PaddleOCR. The second row isolates recognition by giving both libraries identical crops.
 
 ### Full-screen template matching
 
 We cropped templates from 19 screens at 1,280×720 and searched the entire screen after JPEG compression. All three implementations used normalized correlation with a threshold of 0.8. A result counted as correct only if the best match landed at the exact original coordinates. Times are medians per search with four CPU threads.
 
-| Template | Correct (all three) | miwake 26.12.112 | OpenCV 4.14.0 | OpenCV 5.1.0 |
+| Template | Correct (all three) | miwake 26.12.115 | OpenCV 4.14.0 | OpenCV 5.1.0 |
 |---|---:|---:|---:|---:|
-| 32×32 | 54 / 59 | 4.99 ms | 35.80 ms | 27.34 ms |
-| 64×64 | 63 / 69 | 5.63 ms | 42.83 ms | 30.99 ms |
-| Overall | 117 / 128 (91.4%) | 5.30 ms | 41.83 ms | 30.42 ms |
+| 32×32 | 54 / 59 | 3.37 ms | 33.32 ms | 23.71 ms |
+| 64×64 | 63 / 69 | 3.84 ms | 40.04 ms | 27.46 ms |
+| Overall | 117 / 128 (91.4%) | 3.69 ms | 39.28 ms | 26.72 ms |
 
 ### Small-template accuracy and speed
 
@@ -75,7 +75,7 @@ At these sizes, miwake's `auto` uses the maximum absolute channel difference. No
 <details>
 <summary>Hardware and measurement procedure</summary>
 
-- We used Python 3.12.14 on Windows 11 x64 with a Ryzen 7 5700X and a release build of miwake's Python extension. For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs. We excluded model loading, image loading, cropping and input conversion.
+- We used Python 3.12.14 on Windows 11 x64 with a Ryzen 7 5700X. The OCR and full-screen matching tables compare the PyPI build of miwake 26.12.115 with the other libraries, all measured under the same conditions on December 16, 2026. The small-template table compares a release build of the miwake 26.12.112 Python extension with OpenCV, measured on December 12, 2026. For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs. We excluded model loading, image loading, cropping and input conversion.
 - OCR used 19 screens at 1,280×720 and two each at 1,136×640 and 960×640. We reused the engines and passed one screen at a time to `OcrEngine.recognize` and `PaddleOCR.predict`. For recognition alone, we expanded each annotated box by 2 px on all sides and passed one crop at a time to `recognize_line` and `TextRecognition.predict`.
 - PaddleOCR used PaddlePaddle 3.2.2 with oneDNN. We capped the long side at 1,280 px for detection and set the recognition batch size to six for full screens. We disabled document orientation, text line orientation and document unwarping.
 - We took full-screen templates from the center of each screen and the centers of its four quadrants. We excluded repeated patches and patches where the square root of the mean of the three channel variances was at most 2. We encoded each search image as JPEG with Pillow 13.0.0 (quality 80, 4:2:0).
