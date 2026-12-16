@@ -1,5 +1,6 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
+mod bars;
 mod columns;
 mod merged;
 mod order;
@@ -328,6 +329,11 @@ fn without_ruby(
 /// 後の枠を含む) が重なる列は、延ばさない。ただし、重なる枠が、行末の字だけを囲む枠 1 つのときは
 /// 延ばし、その枠の行は、行のまま残して、列と組にする ([`EndMark`]。外すかは読みで決める)。延ばした
 /// 列の候補には、延ばす前の枠 (ルビを切った後、延ばす前。[`Candidate::unextended`]) を付ける。
+///
+/// 横書きの行の枠は、行の端の横棒 (「一」「ー」) まで延ばす ([`bars::find`])。ルビの枠、縦書きの行、
+/// 列と組にした行末の字だけを囲む枠は、延ばさない。棒や、延ばした枠が新しく囲む範囲が、ほかの
+/// 行の枠に重なる側も、延ばさない (先頭と行末は、別々に決める)。延ばした行の候補にも、延ばす前の
+/// 枠を付ける。
 fn arrange(
     bounds: &[Rect],
     gray: &Plane,
@@ -450,9 +456,37 @@ fn arrange(
             _ => continue,
         };
         let cut = u64::from(tail.mark().y) < rects[i].bottom();
-        shorter[i] = Some((rects[i], cut));
+        shorter[i] = Some((rects[i], cut, None));
         rects[i] = tail.frame;
         pairs.extend(mark.map(|(j, reading)| (i, j, tail.mark(), reading)));
+    }
+    // 横書きの行の端の横棒 (「一」「ー」)。検出が行の枠に入れなかった棒まで、枠を延ばす
+    // ([`bars::find`])。ルビの枠と、縦書きの行は延ばさない。列と組にした、行末の句読点だけを囲む
+    // 枠も延ばさない (その枠を単独で読んだ文字列で、列にまとめるかを決める)。棒や、新しく囲む
+    // 範囲が、ほかの行の枠 (検出の枠と、ここまでに延ばした枠) に重なる側も延ばさない (先に延ばした
+    // 行が棒を取る)。延ばした行にも、延ばす前の枠を残す。延ばした先が横棒の字かは、両方の枠を
+    // 読んで確かめる
+    for i in 0..bounds.len() {
+        let end_mark = pairs.iter().any(|&(_, mark, ..)| mark == i);
+        if dirs[i] != Direction::Horizontal
+            || owners[i].is_some()
+            || shorter[i].is_some()
+            || end_mark
+        {
+            continue;
+        }
+        let taken = |r: Rect| {
+            (0..bounds.len()).any(|j| {
+                j != i
+                    && [bounds[j], rects[j]]
+                        .iter()
+                        .any(|other| other.intersection(&r).is_some())
+            })
+        };
+        if let Some(stretch) = bars::find(gray, rects[i], taken) {
+            shorter[i] = Some((rects[i], stretch.ends.cut(), Some(stretch.ends)));
+            rects[i] = stretch.frame;
+        }
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
     let order = order::reading_order(bounds, &dirs, &owners);
@@ -484,10 +518,11 @@ fn arrange(
                 vec![]
             },
             normalized: None,
-            unextended: shorter[i].map(|(rect, cut)| Shorter {
+            unextended: shorter[i].map(|(rect, cut, bars)| Shorter {
                 rect,
                 normalized: None,
                 cut,
+                bars,
             }),
         })
         .collect();
@@ -528,6 +563,7 @@ fn arrange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Bar, Bars};
     use crate::testutil::{binary_of, paint};
     use miwake_core::PixelFormat;
     use std::ops::Range;
@@ -1380,6 +1416,25 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_of_an_end_mark_is_not_stretched_to_a_bar_beside_it() {
+        // 高さ 40 の升目の字を 4 つ積んだ列 (x 32..68) と、次の升目の左下の、高さ 8 の行末の字
+        // (x 32..40、y 206..214)。字の左の、列の枠の外に、横棒 (字から 2 画素、長さ 8、太さ 2) が
+        // ある。字だけを囲む枠は横長で、向きは横書きになる
+        let mut page = Plane::from_vec(80, 240, vec![245; 80 * 240]);
+        for cell in 0..4 {
+            paint(&mut page, 32..68, 24 + 40 * cell..58 + 40 * cell, 15);
+        }
+        paint(&mut page, 32..40, 206..214, 15);
+        paint(&mut page, 22..30, 209..211, 15);
+        let (body, mark) = (Rect::new(30, 16, 46, 170), Rect::new(31, 200, 32, 20));
+        let lines = arrange(&[body, mark], &page, &binary_of(&page), true);
+        // 字の枠は、列と組になり、検出の枠のまま (横棒まで延ばさない)
+        assert_eq!(pairs(&lines), [(Rect::new(30, 16, 46, 206), mark)]);
+        assert_eq!(lines.candidates[1].direction, Direction::Horizontal);
+        assert_eq!(lines.candidates[1].unextended, None);
+    }
+
+    #[test]
     fn a_partial_frame_needs_an_identifiable_mark() {
         // 輪郭から句読点と判別できない島。検出の枠が、行末の字 (x 12..16、y 103..107) の縁を切るか、字に
         // 重ならない。どちらも組にせず、延ばす範囲に重なるので、列も延ばさない
@@ -1492,6 +1547,51 @@ mod tests {
         assert_eq!(lines.layout.lines, [body, wide]);
         assert_eq!(lines.candidates[1].ruby, [ruby]);
         assert!(lines.end_marks.is_empty());
+    }
+
+    #[test]
+    fn a_horizontal_line_is_stretched_to_a_bar_beside_it_and_keeps_its_frame() {
+        // 高さ 14 の字が 3 つの行 (x = 80..126、y = 20..34) と、その左の横棒 (x = 64..77)
+        let mut page = Plane::from_vec(200, 60, vec![230; 200 * 60]);
+        for k in 0..3 {
+            paint(&mut page, 80 + 16 * k..94 + 16 * k, 20..34, 30);
+        }
+        paint(&mut page, 64..77, 26..28, 30);
+        let binary = binary_of(&page);
+        let frame = Rect::new(77, 17, 52, 20);
+        let lines = arrange(&[frame], &page, &binary, false);
+        let line = &lines.candidates[0];
+        assert_eq!(line.rect, Rect::new(61, 17, 68, 20));
+        let shorter = line.unextended.as_ref().unwrap();
+        assert_eq!((shorter.rect, shorter.cut), (frame, false));
+        assert_eq!(
+            shorter.bars,
+            Some(Bars {
+                leading: Some(Bar::Outside),
+                trailing: None
+            })
+        );
+        // 棒が、ほかの行の枠に入っていれば、延ばさない (その枠の行が棒を読む)
+        let other = Rect::new(60, 22, 18, 10);
+        let lines = arrange(&[frame, other], &page, &binary, false);
+        let kept: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert!(kept.contains(&frame) && kept.contains(&other));
+        assert!(lines.candidates.iter().all(|c| c.unextended.is_none()));
+        // 縦書きの列は、横棒では延ばさない
+        let mut column = Plane::from_vec(60, 200, vec![230; 60 * 200]);
+        for k in 0..5 {
+            paint(&mut column, 20..34, 40 + 16 * k..54 + 16 * k, 30);
+        }
+        paint(&mut column, 4..17, 80..82, 30);
+        let binary = binary_of(&column);
+        let lines = arrange(&[Rect::new(17, 37, 20, 84)], &column, &binary, false);
+        assert_eq!(lines.candidates[0].direction, Direction::Vertical);
+        assert!(
+            lines.candidates[0]
+                .unextended
+                .as_ref()
+                .is_none_or(|s| s.bars.is_none())
+        );
     }
 
     #[test]

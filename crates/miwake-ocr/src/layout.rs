@@ -61,9 +61,10 @@ pub(crate) struct Candidate {
     pub ruby: Vec<Rect>,
     /// ページのグレーではインクが分かれない行の、行ごとに作り直した入力面 (明るい地に暗い文字)。
     pub normalized: Option<Plane>,
-    /// 行末の小さい字まで延ばした縦書きの行の、延ばす前の行。延ばした先が句読点かを、読みで
-    /// 確かめるために残す (延ばした枠の読みが、延ばす前の枠の読みの行末に句読点を 1 字足したもので
-    /// なければ、延ばす前の行を返す)。
+    /// 枠の外の字まで延ばした行の、延ばす前の行。縦書きの行は、行末の小さい字 (句読点) まで、
+    /// 横書きの行は、行の端の横棒 (「一」「ー」) まで延ばす。延ばした先の字を、読みで確かめるために
+    /// 残す (延ばした枠の読みが、延ばす前の枠の読みの、延ばした端に、その字を足したものと認められ
+    /// なければ、延ばす前の行を返す。決まりは [`crate::diagnostics::Extension`])。
     pub unextended: Option<Shorter>,
 }
 
@@ -73,8 +74,37 @@ pub(crate) struct Shorter {
     pub rect: Rect,
     /// 延ばす前の矩形から作った入力面 ([`Candidate::normalized`] と同じ作り方)。
     pub normalized: Option<Plane>,
-    /// 延ばす前の矩形の下端が、行末の字を切っていたか (字の一部が、延ばす前の矩形の中にある)。
+    /// 延ばす前の矩形の端が、延ばした先の字を切っていたか (字の一部が、延ばす前の矩形の中にある)。
+    /// 横書きの行は、どちらかの側の棒を切っていたか ([`Bars::cut`])。
     pub cut: bool,
+    /// 横書きの行の、横棒まで延ばした側。縦書きの行末まで延ばした行は `None`。
+    pub bars: Option<Bars>,
+}
+
+/// 横書きの行の、端の横棒まで延ばした側。延ばしていない側は `None`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bars {
+    /// 行の先頭 (左) の横棒。
+    pub leading: Option<Bar>,
+    /// 行末 (右) の横棒。
+    pub trailing: Option<Bar>,
+}
+
+/// 行の枠を延ばした先の横棒が、延ばす前の枠のどこにあったか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bar {
+    /// 延ばす前の枠の外。延ばす前の枠の読みに、棒は出ない。
+    Outside,
+    /// 延ばす前の枠が切っていた (棒の一部が、延ばす前の枠の中にある)。延ばす前の枠の読みの、その
+    /// 側の端に、切れた棒が 1 字 (記号か、横棒の字) として出ることがある。
+    Cut,
+}
+
+impl Bars {
+    /// 延ばす前の枠が、どちらかの側の棒を切っていたか。
+    pub(crate) fn cut(&self) -> bool {
+        [self.leading, self.trailing].contains(&Some(Bar::Cut))
+    }
 }
 
 impl Candidate {
