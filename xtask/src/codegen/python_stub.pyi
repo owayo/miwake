@@ -1,5 +1,5 @@
 #@MARK@
-# 元は xtask/src/ops/ の操作の宣言と、xtask/src/codegen/python.rs に書いた手書きの部分。
+# 元は xtask/src/ops/ の操作の宣言と、xtask/src/codegen/python_stub.pyi に書いた手書きの部分。
 
 """Type stubs of the extension module miwake._miwake (imported as miwake)."""
 

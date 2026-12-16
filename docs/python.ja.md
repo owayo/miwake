@@ -327,7 +327,9 @@ miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ご�
 
 操作のメソッド (`bindings/python/src/generated/ops.rs`) と型スタブ
 (`bindings/python/python/miwake/_miwake.pyi`) は、`cargo xtask codegen` が操作の宣言から生成する。
-手で書き換えない。試験は共有の [適合試験](../conformance/README.md) を回し、スタブと拡張の
+手で書き換えない。型スタブのうち、手で書くクラス (`Image` の属性、`Rect`、`Match` など) の宣言は、
+ひな形の `xtask/src/codegen/python_stub.pyi` に書き、docstring を `bindings/python/src/` の doc
+コメントと同じにする。試験は共有の [適合試験](../conformance/README.md) を回し、スタブと拡張の
 食い違いも確かめる。
 
 [mise](https://mise.jdx.dev) を使う場合 (Python、uv、maturin の版は `mise.toml` で固定している):
