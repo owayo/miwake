@@ -442,6 +442,7 @@ fn wire_base(ty: Ty) -> String {
         Ty::F64 => "f64".into(),
         Ty::F64List => "Vec<f64>".into(),
         Ty::Points => "Vec<(f64, f64)>".into(),
+        Ty::PixelPoint => "(u64, u64)".into(),
         Ty::Rect => "super::RectV1".into(),
         Ty::Channels => "super::ChannelsV1".into(),
         Ty::Enum(e) => e.wire.into(),

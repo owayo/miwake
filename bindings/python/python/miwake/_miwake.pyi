@@ -725,6 +725,32 @@ class Image:
         Returns:
             The new image.
         """
+    def draw_circle(
+        self,
+        center: tuple[int, int],
+        radius: int,
+        color: Sequence[float],
+        *,
+        thickness: int = 1,
+    ) -> Image:
+        """Draw a circle with its outline inside the radius.
+
+        Replace pixels at distances greater than radius minus thickness and at most
+        radius from the center. A thickness of at least the radius fills the disk. Clip
+        at the image edges without moving the center.
+
+        Args:
+            center: Nonnegative pixel coordinates (x, y), such as a match's
+                center_pixel.
+            radius: Outer radius. Unit: pixels. Range: at least 1.
+            color: Color, with the rules of `fill` of `pad`. Values are written as they
+                are, so give premultiplied values to a premultiplied image. Unit:
+                normalized (0 to 1).
+            thickness: Line width. Unit: pixels. Range: at least 1. Defaults to 1.
+
+        Returns:
+            The new image.
+        """
     def histogram(self, *, bins: int = 256) -> Histogram:
         """Count a histogram per channel.
 
@@ -1740,6 +1766,32 @@ class Pipeline:
         Args:
             rect: Rectangle to draw. An empty one is an error. A Rect or an (x, y,
                 width, height) tuple.
+            color: Color, with the rules of `fill` of `pad`. Values are written as they
+                are, so give premultiplied values to a premultiplied image. Unit:
+                normalized (0 to 1).
+            thickness: Line width. Unit: pixels. Range: at least 1. Defaults to 1.
+
+        Returns:
+            A new Pipeline with the operation appended.
+        """
+    def draw_circle(
+        self,
+        center: tuple[int, int],
+        radius: int,
+        color: Sequence[float],
+        *,
+        thickness: int = 1,
+    ) -> Pipeline:
+        """Draw a circle with its outline inside the radius.
+
+        Replace pixels at distances greater than radius minus thickness and at most
+        radius from the center. A thickness of at least the radius fills the disk. Clip
+        at the image edges without moving the center.
+
+        Args:
+            center: Nonnegative pixel coordinates (x, y), such as a match's
+                center_pixel.
+            radius: Outer radius. Unit: pixels. Range: at least 1.
             color: Color, with the rules of `fill` of `pad`. Values are written as they
                 are, so give premultiplied values to a premultiplied image. Unit:
                 normalized (0 to 1).

@@ -513,6 +513,24 @@ mod draw_rect {
     }
 }
 
+mod draw_circle {
+    pub(super) fn center(value: (u64, u64)) -> (u64, u64) {
+        value
+    }
+
+    pub(super) fn radius(value: u32) -> u32 {
+        value
+    }
+
+    pub(super) fn color(value: Vec<f64>) -> Vec<f64> {
+        value
+    }
+
+    pub(super) fn thickness(value: u32) -> u32 {
+        value
+    }
+}
+
 mod histogram {
     pub(super) fn bins(value: usize) -> usize {
         value

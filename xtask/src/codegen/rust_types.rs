@@ -83,6 +83,7 @@ impl Target {
             Ty::F64 => "f64",
             Ty::F64List => "Vec<f64>",
             Ty::Points => "Vec<(f64, f64)>",
+            Ty::PixelPoint => "(u64, u64)",
             Ty::Rect => "miwake_core::Rect",
             Ty::Channels => "miwake_ops::Channels",
             Ty::Enum(e) => e.rust,

@@ -68,6 +68,7 @@ pub fn all() -> Vec<&'static OpSpec> {
         &tone::LUT,
         // 描画
         &draw::DRAW_RECT,
+        &draw::DRAW_CIRCLE,
         // 統計
         &stats::HISTOGRAM,
         &stats::STATS,

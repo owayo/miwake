@@ -161,6 +161,7 @@ fn ty_rs(ty: Ty) -> String {
         Ty::F64List => "Ty::F64List".to_string(),
         Ty::Points => "Ty::Points".to_string(),
         Ty::Rect => "Ty::Rect".to_string(),
+        Ty::PixelPoint => "Ty::PixelPoint".to_string(),
         Ty::Channels => "Ty::Channels".to_string(),
         Ty::Enum(e) => format!(
             "Ty::Enum(&[{}])",

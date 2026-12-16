@@ -209,6 +209,19 @@ fn value_schema(ty: Ty, range: Option<Range>) -> J {
                 ]),
             ),
         ]),
+        Ty::PixelPoint => J::obj([
+            ("type", J::s("array")),
+            (
+                "items",
+                J::obj([
+                    ("type", J::s("integer")),
+                    ("minimum", J::Int(0)),
+                    ("maximum", J::Num(u64::MAX.to_string())),
+                ]),
+            ),
+            ("minItems", J::Int(2)),
+            ("maxItems", J::Int(2)),
+        ]),
         Ty::Rect => reference("rect"),
         Ty::Channels => reference("channels"),
         Ty::Enum(e) => reference(e.name),

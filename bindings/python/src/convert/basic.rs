@@ -348,6 +348,17 @@ pub(crate) fn color_name(v: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
     type_checked(v.extract::<String>(), v, name, "a color name")
 }
 
+pub(crate) fn pixel_point(v: &Bound<'_, PyAny>, name: &str) -> PyResult<(u64, u64)> {
+    let parts = items(v, name, "an (x, y) pair")?;
+    let [x, y] = parts.as_slice() else {
+        return Err(errors::invalid(
+            v.py(),
+            format!("{name} must have 2 values (x, y)"),
+        ));
+    };
+    Ok((u64(x, name)?, u64(y, name)?))
+}
+
 pub(crate) fn sample_rect(v: &Bound<'_, PyAny>, name: &str) -> PyResult<(i32, i32, i32, i32)> {
     let parts = items(v, name, "a Rect or an (x, y, width, height) tuple")?;
     let [x, y, width, height] = parts.as_slice() else {

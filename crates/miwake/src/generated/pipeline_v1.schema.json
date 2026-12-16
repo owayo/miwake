@@ -95,6 +95,9 @@
         },
         {
           "$ref": "#/$defs/op_draw_rect"
+        },
+        {
+          "$ref": "#/$defs/op_draw_circle"
         }
       ]
     },
@@ -735,6 +738,53 @@
       "required": [
         "op",
         "rect",
+        "color"
+      ],
+      "additionalProperties": false
+    },
+    "op_draw_circle": {
+      "description": "Draw a circle with its outline inside the radius. Replace pixels at distances greater than radius minus thickness and at most radius from the center. A thickness of at least the radius fills the disk. Clip at the image edges without moving the center.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "draw_circle"
+        },
+        "center": {
+          "description": "Nonnegative pixel coordinates (x, y), such as a match's center_pixel.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "radius": {
+          "description": "Outer radius. Unit: pixels.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "color": {
+          "description": "Color, with the rules of `fill` of `pad`. Values are written as they are, so give premultiplied values to a premultiplied image. Unit: normalized (0 to 1).",
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "thickness": {
+          "description": "Line width. Unit: pixels.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 1
+        }
+      },
+      "required": [
+        "op",
+        "center",
+        "radius",
         "color"
       ],
       "additionalProperties": false

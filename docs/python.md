@@ -156,6 +156,20 @@ Use `hit.center_pixel` for integer click coordinates. It gives
 `(hit.x + hit.width // 2, hit.y + hit.height // 2)` in the searched image, including
 the offset of an `roi` passed to `find` or `find_all`.
 
+Mark a match on an RGB image with a circle.
+
+```python
+hit = screen.find(template, threshold=0.95)
+if hit is not None:
+    marked = screen.draw_circle(hit.center_pixel, 12, (1.0, 0.0, 0.0), thickness=3)
+    marked.save("marked.png")
+```
+
+The original image stays unchanged. In this example the red pixels are more than 9
+and at most 12 pixels from the center. Radius and thickness are positive integers.
+Thickness defaults to 1 and fills the disk when it reaches or exceeds the radius.
+Colors replace pixels as in `draw_rect`. Clipping at the image edges keeps the center fixed.
+
 ## Text recognition
 
 The wheel ships without OCR models. Run this once in the same Python environment to download the matching models and install them where `OcrEngine()` looks for them.

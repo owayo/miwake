@@ -1351,6 +1351,43 @@ impl crate::image::PyImage {
         Ok(crate::image::PyImage::new(result))
     }
 
+    /// Draw a circle with its outline inside the radius.
+    ///
+    /// Replace pixels at distances greater than radius minus thickness and at most
+    /// radius from the center. A thickness of at least the radius fills the disk. Clip
+    /// at the image edges without moving the center.
+    ///
+    /// Args:
+    ///     center: Nonnegative pixel coordinates (x, y), such as a match's
+    ///         center_pixel.
+    ///     radius: Outer radius. Unit: pixels. Range: at least 1.
+    ///     color: Color, with the rules of `fill` of `pad`. Values are written as they
+    ///         are, so give premultiplied values to a premultiplied image. Unit:
+    ///         normalized (0 to 1).
+    ///     thickness: Line width. Unit: pixels. Range: at least 1. Defaults to 1.
+    ///
+    /// Returns:
+    ///     The new image.
+    #[pyo3(signature = (center, radius, color, *, thickness = Kw::omitted()), text_signature = "($self, center, radius, color, *, thickness=1)")]
+    fn draw_circle<'py>(
+        &self,
+        py: Python<'py>,
+        center: &Bound<'py, PyAny>,
+        radius: &Bound<'py, PyAny>,
+        color: &Bound<'py, PyAny>,
+        thickness: Kw<'py>,
+    ) -> PyResult<crate::image::PyImage> {
+        let center = convert::pixel_point(center, "center")?;
+        let radius = convert::u32(radius, "radius")?;
+        let color = convert::f64_list(color, "color")?;
+        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        let receiver = self.image();
+        let result = run::compute(py, || {
+            miwake::ops::draw::draw_circle(receiver, center, radius, &color, thickness)
+        })?;
+        Ok(crate::image::PyImage::new(result))
+    }
+
     /// Count a histogram per channel.
     ///
     /// 0 to 1 (normalized) is split into `bins` equal bins; with u8 and 256 bins, the
@@ -2251,6 +2288,43 @@ impl crate::pipeline::PyPipeline {
         let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
         Ok(self.then(miwake::Op::DrawRect {
             rect,
+            color,
+            thickness,
+        }))
+    }
+
+    /// Draw a circle with its outline inside the radius.
+    ///
+    /// Replace pixels at distances greater than radius minus thickness and at most
+    /// radius from the center. A thickness of at least the radius fills the disk. Clip
+    /// at the image edges without moving the center.
+    ///
+    /// Args:
+    ///     center: Nonnegative pixel coordinates (x, y), such as a match's
+    ///         center_pixel.
+    ///     radius: Outer radius. Unit: pixels. Range: at least 1.
+    ///     color: Color, with the rules of `fill` of `pad`. Values are written as they
+    ///         are, so give premultiplied values to a premultiplied image. Unit:
+    ///         normalized (0 to 1).
+    ///     thickness: Line width. Unit: pixels. Range: at least 1. Defaults to 1.
+    ///
+    /// Returns:
+    ///     A new Pipeline with the operation appended.
+    #[pyo3(signature = (center, radius, color, *, thickness = Kw::omitted()), text_signature = "($self, center, radius, color, *, thickness=1)")]
+    fn draw_circle<'py>(
+        &self,
+        center: &Bound<'py, PyAny>,
+        radius: &Bound<'py, PyAny>,
+        color: &Bound<'py, PyAny>,
+        thickness: Kw<'py>,
+    ) -> PyResult<crate::pipeline::PyPipeline> {
+        let center = convert::pixel_point(center, "center")?;
+        let radius = convert::u32(radius, "radius")?;
+        let color = convert::f64_list(color, "color")?;
+        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        Ok(self.then(miwake::Op::DrawCircle {
+            center,
+            radius,
             color,
             thickness,
         }))

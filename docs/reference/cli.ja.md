@@ -91,6 +91,7 @@ miwake convert in.png out.webp --pipeline recipe.json --gray
 | [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | 各チャネルを levels 段に減らす。 |
 | [`--lut`](#--lut) | `TABLE...` | 0〜1 を等間隔に標本化した対応表を当てる (2 項目以上。間は線形補間)。 |
 | [`--draw-rect`](#--draw-rect) | `X,Y,WIDTH,HEIGHT,COLOR...` | 矩形の枠を、矩形の内側に thickness 画素の太さで描く (幅か高さの半分以上なら塗りつぶす)。 |
+| [`--draw-circle`](#--draw-circle) | `X,Y,RADIUS,COLOR...` | 円の輪郭を半径の内側に描く。 |
 | `--pipeline` | `FILE` | Pipeline の JSON ファイル (版 1) の操作を当てる。 |
 
 #### `--crop`
@@ -392,6 +393,21 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 | `thickness` (名前でだけ) | 整数 | `1` | 線の太さ。単位: 画素。範囲: 1 以上。 |
 
 例: `--draw-rect 10,10,50,30,1,0,0,thickness=2` は `{"op": "draw_rect", "rect": {"x": 10, "y": 10, "width": 50, "height": 30}, "color": [1, 0, 0], "thickness": 2}` と同じ。
+
+#### `--draw-circle`
+
+円の輪郭を半径の内側に描く。中心からの距離が「半径から線幅を引いた値」より大きく半径以下の画素を置き換える。線幅が半径以上なら円を塗りつぶす。中心を動かさず、画像の外にはみ出す部分だけを切り捨てる。[リファレンス](operations.ja.md#draw_circle)
+
+`--draw-circle X,Y,RADIUS,COLOR...`
+
+| 引数 | 値 | 既定 | 説明 |
+|---|---|---|---|
+| `center` | `x,y` | 必須 | 中心の画素の座標 (x, y)。どちらも非負の整数。照合結果の center_pixel をそのまま使える。 |
+| `radius` | 整数 | 必須 | 外側の半径。単位: 画素。範囲: 1 以上。 |
+| `color` | 数の列 | 必須 | 色。規則は pad の fill と同じ。値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。単位: 正規化した値 (0〜1)。 |
+| `thickness` (名前でだけ) | 整数 | `1` | 線の太さ。単位: 画素。範囲: 1 以上。 |
+
+例: `--draw-circle 30,20,12,1,0,0,thickness=3` は `{"op": "draw_circle", "center": [30, 20], "radius": 12, "color": [1, 0, 0], "thickness": 3}` と同じ。
 
 ### 出力の設定
 
