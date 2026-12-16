@@ -60,22 +60,22 @@ We cropped templates from 19 screens at 1,280×720 and searched the entire scree
 
 ### Small-template accuracy and speed
 
-We searched 96×96 RGB regions from 77 screenshots for square templates 1, 2, 4, 8 or 16 pixels across. Of the 1,427 cases, 1,245 required a correct location. The remaining 182 required rejecting a region after a brightness shift left no candidate within the color tolerance. Each library used one thread.
+We searched 96×96 RGB regions from 77 screenshots for square templates 1, 2, 4, 8 or 16 pixels across. Of the 1,448 cases, 1,267 required a correct location. The remaining 181 required rejecting a region after a brightness shift left no candidate within the color tolerance. Each library used one thread.
 
 | Method | Correct locations | Correct rejections | Overall accuracy | Median per search |
 |---|---:|---:|---:|---:|
-| miwake 26.12.112 `auto` | 1,241 / 1,245 | 182 / 182 | 99.72% | 0.232 ms |
-| OpenCV 4.14.0 `TM_CCOEFF_NORMED` | 897 / 1,245 | 0 / 182 | 62.86% | 0.255 ms |
-| OpenCV 5.1.0 `TM_CCOEFF_NORMED` | 897 / 1,245 | 0 / 182 | 62.86% | 0.267 ms |
-| OpenCV 4.14.0 `TM_SQDIFF` | 1,242 / 1,245 | 178 / 182 | 99.51% | 0.290 ms |
-| OpenCV 5.1.0 `TM_SQDIFF` | 1,242 / 1,245 | 178 / 182 | 99.51% | 0.281 ms |
+| miwake 26.12.115 `auto` | 1,259 / 1,267 | 181 / 181 | 99.45% | 0.022 ms |
+| OpenCV 4.14.0 `TM_CCOEFF_NORMED` | 906 / 1,267 | 0 / 181 | 62.57% | 0.249 ms |
+| OpenCV 5.1.0 `TM_CCOEFF_NORMED` | 906 / 1,267 | 0 / 181 | 62.57% | 0.263 ms |
+| OpenCV 4.14.0 `TM_SQDIFF` | 1,261 / 1,267 | 177 / 181 | 99.31% | 0.289 ms |
+| OpenCV 5.1.0 `TM_SQDIFF` | 1,261 / 1,267 | 177 / 181 | 99.31% | 0.280 ms |
 
 At these sizes, miwake's `auto` uses the maximum absolute channel difference. Normalized correlation can remain high after a brightness shift, which puts it at a disadvantage when a color change should count as a mismatch. [Thresholds and results by case](docs/python.md#small-template-results)
 
 <details>
 <summary>Hardware and measurement procedure</summary>
 
-- We used Python 3.12.14 on Windows 11 x64 with a Ryzen 7 5700X. The OCR and full-screen matching tables compare the PyPI build of miwake 26.12.115 with the other libraries, all measured under the same conditions on December 16, 2026. The small-template table compares a release build of the miwake 26.12.112 Python extension with OpenCV, measured on December 12, 2026. For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs. We excluded model loading, image loading, cropping and input conversion.
+- We used Python 3.12.14 on Windows 11 x64 with a Ryzen 7 5700X. Every table compares the PyPI build of miwake 26.12.115 with the other libraries, all measured under the same conditions on December 16, 2026. For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs. We excluded model loading, image loading, cropping and input conversion.
 - OCR used 19 screens at 1,280×720 and two each at 1,136×640 and 960×640. We reused the engines and passed one screen at a time to `OcrEngine.recognize` and `PaddleOCR.predict`. For recognition alone, we expanded each annotated box by 2 px on all sides and passed one crop at a time to `recognize_line` and `TextRecognition.predict`.
 - PaddleOCR used PaddlePaddle 3.2.2 with oneDNN. We capped the long side at 1,280 px for detection and set the recognition batch size to six for full screens. We disabled document orientation, text line orientation and document unwarping.
 - We took full-screen templates from the center of each screen and the centers of its four quadrants. We excluded repeated patches and patches where the square root of the mean of the three channel variances was at most 2. We encoded each search image as JPEG with Pillow 13.0.0 (quality 80, 4:2:0).
