@@ -117,6 +117,7 @@ mod ruby;
 mod spacing;
 mod vertical_marks;
 mod width;
+mod workspaces;
 
 pub use dictionary::Dictionary;
 pub use engine::{DetectorChoice, Engine, EngineOptions};
