@@ -299,12 +299,7 @@ fn inplace_source(graph: &Graph, index: usize, shapes: &[Vec<usize>]) -> Option<
 mod tests {
     use super::*;
     use crate::op::{Binary, Unary};
-    use crate::testutil::{graph, node};
-
-    fn validated(mut graph: Graph) -> Graph {
-        graph.validate().unwrap();
-        graph
-    }
+    use crate::testutil::{graph, node, validated};
 
     fn plan(graph: &Graph, shapes: &[&[usize]]) -> Plan {
         let shapes: Vec<Vec<usize>> = shapes.iter().map(|s| s.to_vec()).collect();

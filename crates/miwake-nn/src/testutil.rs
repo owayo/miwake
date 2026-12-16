@@ -78,3 +78,9 @@ pub(crate) fn graph(values: &[&[usize]], tensors: Vec<Constant>, nodes: Vec<Node
         last_use: Vec::new(),
     }
 }
+
+/// 読み込みと同じ検証 (寿命と詰めた右辺の選択を含む) を済ませたグラフ。
+pub(crate) fn validated(mut graph: Graph) -> Graph {
+    graph.validate().unwrap();
+    graph
+}

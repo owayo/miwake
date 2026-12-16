@@ -740,7 +740,7 @@ mod tests {
     use crate::graph::Constant;
     use crate::kernels::testutil::{fast_kernels, lcg, same_bits};
     use crate::op::{Activation, Binary, Conv2d, Pool2d, PoolKind, Unary};
-    use crate::testutil::{constant, graph, halves, node};
+    use crate::testutil::{constant, graph, halves, node, validated};
 
     const PARALLELISMS: [Parallelism; 2] = [Parallelism::Auto, Parallelism::Serial];
 
@@ -752,12 +752,6 @@ mod tests {
     /// 形 `shape` の、`[-1, 1)` の決まった値の入力。
     fn input(shape: &[usize], seed: u32) -> Tensor {
         Tensor::from_parts(shape.to_vec(), lcg(seed, shape.iter().product()))
-    }
-
-    /// 読み込みと同じ検証 (寿命と詰めた右辺の選択を含む) を済ませたグラフ。
-    fn validated(mut graph: Graph) -> Graph {
-        graph.validate().unwrap();
-        graph
     }
 
     /// 並列の指定だけを変えて実行する。
