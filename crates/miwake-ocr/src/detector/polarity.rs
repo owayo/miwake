@@ -26,13 +26,10 @@
 
 use miwake_core::Rect;
 
-use super::tail::Local;
 use crate::Direction;
-use crate::layout::ruby;
-use crate::plane::Plane;
-
-/// 枠の四辺を囲むかを見る、縁の帯の太さ (外側からの行と列の数)。縦書きの行の入力と同じ。
-const GROUND_BAND: usize = 2;
+use crate::frame_ink::{Local, surrounded};
+use crate::plane::{Plane, ink_bounds};
+use crate::ruby;
 
 /// 枠ごとの、字のインクの見方。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -208,7 +205,7 @@ fn reversed(
         return None;
     }
     let ink = cropped(&local.ink, window, frame);
-    let bounds = ruby::ink_bounds(&ink, ink.bounds());
+    let bounds = ink_bounds(&ink, ink.bounds());
     let inked = ink.data.iter().filter(|&&v| v == 0).count();
     let strokes = 2 * inked < bounds.area() as usize;
     (strokes && glyph_line(&inner(&ink, direction), direction)).then_some(local)
@@ -538,30 +535,6 @@ fn cropped(source: &Plane, area: Rect, rect: Rect) -> Plane {
     Plane::from_vec(width, height, data)
 }
 
-/// 二値の画像 `binary` のインクが、矩形 `rect` を囲むか。矩形の四辺のどれでも、外側から
-/// [`GROUND_BAND`] 本の行と列のどれもが、画素の半分を超えてインクなら真。
-fn surrounded(binary: &Plane, rect: Rect) -> bool {
-    let xs = rect.x as usize..rect.right() as usize;
-    let ys = rect.y as usize..rect.bottom() as usize;
-    if xs.len() < 2 * GROUND_BAND || ys.len() < 2 * GROUND_BAND {
-        return false;
-    }
-    let row = |y: usize| {
-        binary.row(y)[xs.clone()]
-            .iter()
-            .filter(|&&v| v == 0)
-            .count()
-    };
-    let column = |x: usize| ys.clone().filter(|&y| binary.at(x, y) == 0).count();
-    let most = |inked: usize, pixels: usize| 2 * inked > pixels;
-    (0..GROUND_BAND).all(|k| {
-        most(row(ys.start + k), xs.len())
-            && most(row(ys.end - 1 - k), xs.len())
-            && most(column(xs.start + k), ys.len())
-            && most(column(xs.end - 1 - k), ys.len())
-    })
-}
-
 /// 枠 `frame` の四辺のどれでも、縁の画素の半分を超えて、枠の中の明暗 `local` で地の明るさ (地の
 /// むらの内。[`Local`] の地でない画素の外) にあるか。
 fn sides_agree(local: &Local, frame: Rect) -> bool {
@@ -582,7 +555,7 @@ fn sides_agree(local: &Local, frame: Rect) -> bool {
 /// 行。インクの無い列) で区切られた 2 つ以上のかたまりに分かれ、長手に、インクの太さの 2 倍 (字 2 つ
 /// 分) を超えて広がるなら真。
 fn glyph_line(ink: &Plane, direction: Direction) -> bool {
-    let bounds = ruby::ink_bounds(ink, ink.bounds());
+    let bounds = ink_bounds(ink, ink.bounds());
     let xs = bounds.x as usize..bounds.right() as usize;
     let ys = bounds.y as usize..bounds.bottom() as usize;
     match direction {
@@ -704,7 +677,7 @@ mod tests {
             // 分け直したインクは、字の縦画だけ
             let ink = cropped(&local.ink, window, frame);
             assert_eq!(
-                ruby::ink_bounds(&ink, ink.bounds()),
+                ink_bounds(&ink, ink.bounds()),
                 Rect::new(4, 4, 142, 16),
                 "{dark_panel}"
             );

@@ -5,18 +5,14 @@ use std::ops::Range;
 
 use miwake_core::Rect;
 
-use crate::detector::tail::Local;
-use crate::layout::ruby::{ink_bounds, own_ink};
-use crate::plane::Plane;
+use crate::frame_ink::{Local, surrounded};
+use crate::plane::{Plane, ink_bounds};
 use crate::profile::grid;
 use crate::result::Direction;
+use crate::ruby::own_ink;
 
 /// 列の左右に付ける余白の、本文のインクの幅に対する割合 (分子, 分母)。左右それぞれの値。
 const SIDE_MARGIN: (usize, usize) = (1, 2);
-/// 二値の画像のインクが行を囲むか ([`surrounded`]) を確かめる、矩形の縁の帯の太さ (画素)。小さい
-/// 字の外側の画 (12 px の「囲」「図」) は、字に詰めた矩形の四辺を 1 画素の線で通ることがある。
-/// 行を囲む地は、画より太い帯になる。
-const GROUND_BAND: usize = 2;
 
 #[derive(Clone, Copy)]
 enum Mark {
@@ -312,35 +308,6 @@ pub(crate) fn normalize(gray: &Plane, binary: &Plane, rect: Rect) -> Option<Plan
         plane
     } else {
         padded(&plane, kept, Padding::default(), 0)
-    })
-}
-
-/// 二値の画像 `binary` のインクが、行の矩形 `rect` を囲むか。矩形の四辺のどれでも、外側から
-/// [`GROUND_BAND`] 本の行と列のどれもが、画素の半分を超えてインクなら真。
-///
-/// 地は行のまわりにあるので、地をインクにした二値の画像では、四辺のどれもがインクになる。字の
-/// インクに詰めた矩形でも、列の脇の辺 (縦書きは左右) の多くが字のインクになることはある。四辺の
-/// どれもが字のインクで埋まる矩形 (四辺が画で埋まる字に詰めた矩形、太い罫線で囲んだセル) は、
-/// ほかの条件で見分ける ([`reversed_ink`])。
-fn surrounded(binary: &Plane, rect: Rect) -> bool {
-    let xs = rect.x as usize..rect.right() as usize;
-    let ys = rect.y as usize..rect.bottom() as usize;
-    if xs.len() < 2 * GROUND_BAND || ys.len() < 2 * GROUND_BAND {
-        return false;
-    }
-    let row = |y: usize| {
-        binary.row(y)[xs.clone()]
-            .iter()
-            .filter(|&&v| v == 0)
-            .count()
-    };
-    let column = |x: usize| ys.clone().filter(|&y| binary.at(x, y) == 0).count();
-    let most = |inked: usize, pixels: usize| 2 * inked > pixels;
-    (0..GROUND_BAND).all(|k| {
-        most(row(ys.start + k), xs.len())
-            && most(row(ys.end - 1 - k), xs.len())
-            && most(column(xs.start + k), ys.len())
-            && most(column(xs.end - 1 - k), ys.len())
     })
 }
 

@@ -19,8 +19,9 @@ use miwake_core::{Image, Rect, Result};
 
 use crate::Direction;
 use crate::diagnostics::{Inversion, LineMethod, LineOrigin, PanelRefinement, RubySplit};
-use crate::layout::{Candidate, Lines, ruby};
+use crate::layout::{Candidate, Lines};
 use crate::plane::Plane;
+use crate::ruby;
 use geometry::overlaps_half_of_smaller;
 use planes::BandPlanes;
 use rows::{PanelInk, ink_rows};

@@ -11,11 +11,13 @@ use std::iter::once;
 
 use miwake_core::{Image, Rect};
 
-use super::tail::{Local, Tint, border};
+use super::tail::Tint;
 use super::without_ruby;
 use crate::Direction;
-use crate::layout::ruby::{self, Measured};
-use crate::plane::Plane;
+use crate::frame_ink::Local;
+use crate::geometry::border;
+use crate::plane::{Plane, ink_bounds};
+use crate::ruby::{self, Measured};
 
 /// 検出の枠を、ルビで切った結果。
 pub(super) struct Cut {
@@ -64,7 +66,7 @@ pub(super) fn cut(
     // 枠 k の面で、矩形 a と b が、同じインクの画素を持つか
     let share_ink = |k: usize, a: &Rect, b: &Rect| {
         let shared = a.intersection(b);
-        shared.is_some_and(|r| !ruby::ink_bounds(planes[k], r).is_empty())
+        shared.is_some_and(|r| !ink_bounds(planes[k], r).is_empty())
     };
     let found: Vec<Option<Rect>> = (0..n)
         .map(|i| {

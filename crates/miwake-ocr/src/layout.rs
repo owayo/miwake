@@ -3,7 +3,6 @@
 //!
 //! 二値の画像は 0 が前景 (文字)、255 が背景。規則と定数は旧エンジンと同じ。
 
-pub(crate) mod ruby;
 pub(crate) mod ruled_columns;
 mod rules;
 pub(crate) mod vertical_panels;
@@ -12,17 +11,18 @@ use std::ops::Range;
 
 use miwake_core::{Image, Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
-use ruby::{can_attach, ink_bounds, is_ruby_thickness_in_pixels, parents};
 
 use crate::binarize::Ink;
 use crate::diagnostics::{
     EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
 };
-use crate::plane::Plane;
+use crate::geometry::union;
+use crate::plane::{Plane, ink_bounds};
 use crate::profile::{
     column_counts, extent, fold, glyph_pitches, has_multiple_text_rows, runs, upper_median,
 };
 use crate::result::{Direction, LineRegion};
+use crate::ruby::{can_attach, is_ruby_thickness_in_pixels, parents};
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
 const VERTICAL_ASPECT: f32 = 1.5;
@@ -563,15 +563,6 @@ fn is_filled_surface(binary: &Plane, bounds: Rect, direction: Direction) -> bool
 /// 連結成分のマスク。二値の画像の前景 (0) を 255、背景を 0 にする。
 fn ink_mask(binary: &Plane) -> Result<Image> {
     binary.map(|v| if v == 0 { 255 } else { 0 }).to_image()
-}
-
-/// 2 つの矩形を囲む最小の矩形。画像の中の、空でない矩形に使う。
-fn union(a: Rect, b: Rect) -> Rect {
-    let x = a.x.min(b.x);
-    let y = a.y.min(b.y);
-    let right = (a.x + a.width).max(b.x + b.width);
-    let bottom = (a.y + a.height).max(b.y + b.height);
-    Rect::new(x, y, right - x, bottom - y)
 }
 
 /// ページが 1 字しか入らない枠 (縦横比が 1/[`GLYPH_FRAME_ASPECT`] から [`GLYPH_FRAME_ASPECT`]) か。
@@ -2788,16 +2779,6 @@ mod tests {
         assert!(!is_glyph_frame(81, 40) && !is_glyph_frame(40, 81));
         // 高さや幅の無いページは枠ではない
         assert!(!is_glyph_frame(40, 0) && !is_glyph_frame(0, 40) && !is_glyph_frame(0, 0));
-    }
-
-    #[test]
-    fn the_union_encloses_both_rectangles() {
-        let (a, b) = (Rect::new(10, 5, 30, 5), Rect::new(0, 15, 20, 20));
-        assert_eq!(union(a, b), Rect::new(0, 5, 40, 30));
-        assert_eq!(union(b, a), union(a, b));
-        assert_eq!(union(a, a), a);
-        // 含まれる矩形は足しても変わらない
-        assert_eq!(union(a, Rect::new(12, 6, 3, 2)), a);
     }
 
     /// 大きさ `size` の字を `left` から `count` 字 (送りは `size + 2`) 並べた、上端 `top` の行の、字の

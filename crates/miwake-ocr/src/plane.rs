@@ -84,6 +84,31 @@ pub(crate) fn value_at_rank(histogram: &[usize; 256], rank: usize) -> Option<u8>
         .map(|value| value as u8)
 }
 
+/// 面 `plane` の矩形 `rect` の中で、インク (値が 0 の画素) を囲む最小の矩形。`rect` のうち面の
+/// 中にある部分だけを見る。インクが無ければ空の矩形 (`Rect::default()`)。
+pub(crate) fn ink_bounds(plane: &Plane, rect: Rect) -> Rect {
+    let Some(rect) = rect.intersection(&plane.bounds()) else {
+        return Rect::default();
+    };
+    let (mut left, mut top) = (u32::MAX, u32::MAX);
+    let (mut right, mut bottom) = (0, 0);
+    for y in rect.y..rect.y + rect.height {
+        let row = &plane.row(y as usize)[rect.x as usize..rect.right() as usize];
+        if let Some(first) = row.iter().position(|&v| v == 0) {
+            let last = row.iter().rposition(|&v| v == 0).unwrap();
+            left = left.min(rect.x + first as u32);
+            right = right.max(rect.x + last as u32 + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if top == u32::MAX {
+        Rect::default()
+    } else {
+        Rect::new(left, top, right - left, bottom - top)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

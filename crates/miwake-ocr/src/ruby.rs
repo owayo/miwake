@@ -2,34 +2,11 @@
 
 use std::ops::Range;
 
-use crate::plane::Plane;
+use crate::geometry::union;
+use crate::plane::{Plane, ink_bounds};
 use crate::profile::runs;
 use crate::result::Direction;
 use miwake_core::Rect;
-
-/// 射影による行や列にはページ端まで余白がある。親子の照合だけに使うインクの範囲。
-pub(crate) fn ink_bounds(plane: &Plane, rect: Rect) -> Rect {
-    let Some(rect) = rect.intersection(&plane.bounds()) else {
-        return Rect::default();
-    };
-    let (mut left, mut top) = (u32::MAX, u32::MAX);
-    let (mut right, mut bottom) = (0, 0);
-    for y in rect.y..rect.y + rect.height {
-        let row = &plane.row(y as usize)[rect.x as usize..rect.right() as usize];
-        if let Some(first) = row.iter().position(|&v| v == 0) {
-            let last = row.iter().rposition(|&v| v == 0).unwrap();
-            left = left.min(rect.x + first as u32);
-            right = right.max(rect.x + last as u32 + 1);
-            top = top.min(y);
-            bottom = y + 1;
-        }
-    }
-    if top == u32::MAX {
-        Rect::default()
-    } else {
-        Rect::new(left, top, right - left, bottom - top)
-    }
-}
 
 /// 学習した検出の枠 `rect` の中で、その行自身のインクが占める範囲。インクが無ければ空の矩形。
 ///
@@ -311,7 +288,7 @@ pub(crate) fn glyphs(
     if chosen[first..=last].contains(&false) || !glyphs.iter().any(long) {
         return None;
     }
-    let ruby = glyphs.iter().copied().reduce(super::union)?;
+    let ruby = glyphs.iter().copied().reduce(union)?;
     attaches(ruby, own, direction, (2, 5)).then_some(ruby)
 }
 

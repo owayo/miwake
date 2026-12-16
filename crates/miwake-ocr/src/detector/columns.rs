@@ -38,8 +38,8 @@ use miwake_core::Rect;
 
 use super::order;
 use crate::Direction;
-use crate::layout::ruby;
 use crate::plane::Plane;
+use crate::ruby;
 
 /// 字送り (上下に続く字の升目の中心の間隔) の、2 つの升目の高さの平均に対する上限 (分子, 分母)。
 const PITCH: (u64, u64) = (3, 2);
