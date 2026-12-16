@@ -2,7 +2,7 @@
 //!
 //! どれも不変で、`==` で値を比べ、pickle できる (`__reduce__` はクラスとコンストラクタの引数を
 //! 返す)。構造体とメソッドの doc コメントは Python の docstring になるので英語で書き、型スタブ
-//! (`xtask/src/codegen/python.rs` が生成する) の docstring と同じにする (試験で確かめる)。
+//! (ひな形の `xtask/src/codegen/python_stub.pyi` に書く) の docstring と同じにする (試験で確かめる)。
 
 use miwake::{ChannelStats, Histogram, Match, Rect};
 use pyo3::prelude::*;

@@ -272,8 +272,8 @@ miwake convert in.png out.webp --pipeline recipe.json --gray
 
 | 引数 | 値 | 既定 | 説明 |
 |---|---|---|---|
-| `brightness` | 数 | `0` | 明るさ。範囲: -1〜1。 |
-| `contrast` | 数 | `0` | コントラスト。範囲: -1〜1。 |
+| `brightness` | 数 | `0` | 明るさ。範囲: -1 以上 1 以下。 |
+| `contrast` | 数 | `0` | コントラスト。範囲: -1 以上 1 以下。 |
 | `channels` | [チャネル](#channels) | `color` | 変える対象のチャネル。"color" (色のチャネル。アルファは変えない)、"all"、"alpha"、"gray"、r・g・b・a・y の組み合わせ ("r" は RGB でも BGR でも赤)、またはメモリ上のチャネル番号のビットマスク。 |
 
 例: `--brightness-contrast 0.1,0.2` は `{"op": "brightness_contrast", "brightness": 0.1, "contrast": 0.2}` と同じ。
@@ -414,8 +414,8 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 | オプション | 値 | 既定 | 説明 |
 |---|---|---|---|
 | `--format FORMAT` | `png`、`jpeg`、`webp`、`bmp` ([`file_format`](operations.ja.md#file_format)) | ファイルの拡張子から決める | ファイルの形式。 |
-| `--quality QUALITY` | 整数 | 90 | JPEG の品質。ほかの形式では使わない。範囲: 1〜100。 |
-| `--compression COMPRESSION` | 整数 | 符号化器の既定 (6 相当) | PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。範囲: 0〜9。 |
+| `--quality QUALITY` | 整数 | 90 | JPEG の品質。ほかの形式では使わない。範囲: 1 以上 100 以下。 |
+| `--compression COMPRESSION` | 整数 | 符号化器の既定 (6 相当) | PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。範囲: 0 以上 9 以下。 |
 
 ### 出力
 

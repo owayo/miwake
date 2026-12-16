@@ -2,10 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Lang, MARK, bound_number, lit_json, ret_ty, signature_args, signature_ty};
+use super::{Lang, MARK, append_unit_and_range, lit_json, ret_ty, signature_args, signature_ty};
 use crate::spec::{
-    Arg, Bound, Category, EnumSpec, Facade, OpSpec, Param, Presence, Range, Receiver, Ty,
-    short_type,
+    Arg, Category, EnumSpec, Facade, OpSpec, Param, Presence, Receiver, Ty, short_type,
 };
 
 /// リファレンスを作る。
@@ -360,61 +359,8 @@ fn param_description(p: &Param, lang: Lang) -> String {
             .unwrap(),
         }
     }
-    if let Some(unit) = p.unit {
-        match lang {
-            Lang::En => write!(s, " Unit: {}.", unit.label().en).unwrap(),
-            Lang::Ja => write!(s, "単位: {}。", unit.label().ja).unwrap(),
-        }
-    }
-    if let Some(range) = p.range {
-        match lang {
-            Lang::En => write!(s, " Range: {}.", range_label(range, lang)).unwrap(),
-            Lang::Ja => write!(s, "範囲: {}。", range_label(range, lang)).unwrap(),
-        }
-    }
+    append_unit_and_range(&mut s, p, lang);
     s
-}
-
-fn range_label(r: Range, lang: Lang) -> String {
-    let n = bound_number;
-    match (lang, r.min, r.max) {
-        (Lang::En, Some(Bound::Incl(a)), Some(Bound::Incl(b))) => format!("{} to {}", n(a), n(b)),
-        (Lang::En, min, max) => {
-            let mut parts = Vec::new();
-            match min {
-                Some(Bound::Incl(a)) => parts.push(format!("≥ {}", n(a))),
-                Some(Bound::Excl(a)) => parts.push(format!("> {}", n(a))),
-                None => {}
-            }
-            match max {
-                Some(Bound::Incl(b)) => parts.push(format!("≤ {}", n(b))),
-                Some(Bound::Excl(b)) => parts.push(format!("< {}", n(b))),
-                None => {}
-            }
-            parts.join(" and ")
-        }
-        (Lang::Ja, min, max) => {
-            let mut s = String::new();
-            match min {
-                Some(Bound::Incl(a)) => write!(s, "{} 以上", n(a)).unwrap(),
-                Some(Bound::Excl(a)) => write!(s, "{} より大きく", n(a)).unwrap(),
-                None => {}
-            }
-            if min.is_some() && max.is_some() {
-                s.push(' ');
-            }
-            match max {
-                Some(Bound::Incl(b)) => write!(s, "{} 以下", n(b)).unwrap(),
-                Some(Bound::Excl(b)) => write!(s, "{} 未満", n(b)).unwrap(),
-                None => {}
-            }
-            if s.ends_with("大きく") {
-                s.truncate(s.len() - "く".len());
-                s.push('い');
-            }
-            s
-        }
-    }
 }
 
 #[cfg(test)]

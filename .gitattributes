@@ -9,3 +9,5 @@ conformance/expected.json linguist-generated=true
 conformance/images/*.png binary
 install_ocr_model.bat text eol=crlf
 install_ocr_model.sh text eol=lf
+# 型スタブのひな形。`include_str!` は改行を直さないので、どの環境でも LF で取り出す
+xtask/src/codegen/python_stub.pyi text eol=lf

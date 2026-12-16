@@ -11,11 +11,14 @@ mod rust;
 mod rust_types;
 mod schema;
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::spec::{Arg, Build, EnumSpec, Lit, OpSpec, Presence, RustTy, Ty, short_type};
+use crate::spec::{
+    Arg, Bound, Build, EnumSpec, Lit, OpSpec, Param, Presence, Range, RustTy, Ty, short_type,
+};
 use rust_types::Target;
 
 /// 生成したファイル。
@@ -264,6 +267,61 @@ pub fn bound_number(v: f64) -> String {
     }
 }
 
+/// 範囲の説明 (操作のリファレンス、コマンドのリファレンスと `--help`)。
+///
+/// 両端を含む範囲は、英語では `a to b`、日本語では `a 以上 b 以下` と書く。そのほかは、英語は
+/// 不等号を ` and ` でつなぎ、日本語は「以上」「より大きい」「以下」「未満」で書く。日本語で下の端の
+/// 後に上の端が続くときは、「より大きく」でつなぐ。
+pub fn range_label(r: Range, lang: Lang) -> String {
+    let n = bound_number;
+    let (low, high) = match lang {
+        Lang::En => {
+            if let (Some(Bound::Incl(a)), Some(Bound::Incl(b))) = (r.min, r.max) {
+                return format!("{} to {}", n(a), n(b));
+            }
+            let low = r.min.map(|bound| match bound {
+                Bound::Incl(a) => format!("≥ {}", n(a)),
+                Bound::Excl(a) => format!("> {}", n(a)),
+            });
+            let high = r.max.map(|bound| match bound {
+                Bound::Incl(b) => format!("≤ {}", n(b)),
+                Bound::Excl(b) => format!("< {}", n(b)),
+            });
+            (low, high)
+        }
+        Lang::Ja => {
+            let low = r.min.map(|bound| match bound {
+                Bound::Incl(a) => format!("{} 以上", n(a)),
+                Bound::Excl(a) if r.max.is_some() => format!("{} より大きく", n(a)),
+                Bound::Excl(a) => format!("{} より大きい", n(a)),
+            });
+            let high = r.max.map(|bound| match bound {
+                Bound::Incl(b) => format!("{} 以下", n(b)),
+                Bound::Excl(b) => format!("{} 未満", n(b)),
+            });
+            (low, high)
+        }
+    };
+    let parts: Vec<String> = low.into_iter().chain(high).collect();
+    parts.join(lang.text(" and ", " "))
+}
+
+/// param の説明 `s` の後ろに、単位と範囲を足す。
+pub fn append_unit_and_range(s: &mut String, p: &Param, lang: Lang) {
+    if let Some(unit) = p.unit {
+        match lang {
+            Lang::En => write!(s, " Unit: {}.", unit.label().en).unwrap(),
+            Lang::Ja => write!(s, "単位: {}。", unit.label().ja).unwrap(),
+        }
+    }
+    if let Some(range) = p.range {
+        match lang {
+            Lang::En => write!(s, " Range: {}.", range_label(range, lang)).unwrap(),
+            Lang::Ja => write!(s, "範囲: {}。", range_label(range, lang)).unwrap(),
+        }
+    }
+}
+
 /// 操作のリファレンスに載せる facade の引数の型。
 fn signature_ty(ty: RustTy) -> String {
     short_type(&facade_ty(ty))
@@ -314,4 +372,101 @@ pub fn split_first_sentence(text: &str) -> (&str, &str) {
         }
     }
     (text, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::param;
+    use crate::spec::{Unit, above, at_least, between, doc};
+
+    #[test]
+    fn ranges_name_whether_each_end_is_included() {
+        use Bound::{Excl, Incl};
+        let range = |min, max| Range { min, max };
+        // (範囲, 英語, 日本語)
+        let cases = [
+            (
+                range(Some(Incl(2.0)), Some(Incl(256.0))),
+                "2 to 256",
+                "2 以上 256 以下",
+            ),
+            (
+                range(Some(Incl(-1.0)), Some(Incl(1.0))),
+                "-1 to 1",
+                "-1 以上 1 以下",
+            ),
+            (
+                range(Some(Excl(0.0)), Some(Incl(1.0))),
+                "> 0 and ≤ 1",
+                "0 より大きく 1 以下",
+            ),
+            (
+                range(Some(Incl(0.0)), Some(Excl(1.0))),
+                "≥ 0 and < 1",
+                "0 以上 1 未満",
+            ),
+            (
+                range(Some(Excl(0.0)), Some(Excl(1.0))),
+                "> 0 and < 1",
+                "0 より大きく 1 未満",
+            ),
+            (range(Some(Incl(0.0)), None), "≥ 0", "0 以上"),
+            (range(Some(Excl(0.0)), None), "> 0", "0 より大きい"),
+            (range(None, Some(Incl(1.0))), "≤ 1", "1 以下"),
+            (range(None, Some(Excl(0.5))), "< 0.5", "0.5 未満"),
+        ];
+        for (r, en, ja) in cases {
+            assert_eq!(range_label(r, Lang::En), en);
+            assert_eq!(range_label(r, Lang::Ja), ja);
+        }
+        // 宣言が使う 3 つの形 (`at_least`、`above`、`between`)
+        let declared = [
+            (at_least(1.0), "≥ 1", "1 以上"),
+            (above(0.0), "> 0", "0 より大きい"),
+            (between(0.0, 9.0), "0 to 9", "0 以上 9 以下"),
+        ];
+        for (r, en, ja) in declared {
+            let r = r.expect("the helpers return a range");
+            assert_eq!(range_label(r, Lang::En), en);
+            assert_eq!(range_label(r, Lang::Ja), ja);
+        }
+    }
+
+    #[test]
+    fn the_unit_and_the_range_follow_the_description() {
+        let described = |p: &Param, lang: Lang| {
+            let mut s = lang.pick(p.doc).to_string();
+            append_unit_and_range(&mut s, p, lang);
+            s
+        };
+        let plain = param("p", Ty::F64, Presence::Required, doc("P.", "P。"));
+        assert_eq!(described(&plain, Lang::En), "P.");
+        assert_eq!(described(&plain, Lang::Ja), "P。");
+        let both = Param {
+            unit: Some(Unit::Pixel),
+            range: between(1.0, 100.0),
+            ..plain
+        };
+        assert_eq!(
+            described(&both, Lang::En),
+            "P. Unit: pixels. Range: 1 to 100."
+        );
+        assert_eq!(
+            described(&both, Lang::Ja),
+            "P。単位: 画素。範囲: 1 以上 100 以下。"
+        );
+        let unit = Param {
+            unit: Some(Unit::Second),
+            ..plain
+        };
+        assert_eq!(described(&unit, Lang::En), "P. Unit: seconds.");
+        assert_eq!(described(&unit, Lang::Ja), "P。単位: 秒。");
+        let range = Param {
+            range: above(0.0),
+            ..plain
+        };
+        assert_eq!(described(&range, Lang::En), "P. Range: > 0.");
+        assert_eq!(described(&range, Lang::Ja), "P。範囲: 0 より大きい。");
+    }
 }
