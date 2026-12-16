@@ -15,6 +15,7 @@
 
 use std::cmp::Ordering;
 
+use super::log_sum_exp;
 use crate::classes::Classes;
 use crate::diagnostics::Decoded;
 
@@ -316,18 +317,6 @@ fn log_softmax(frame: &[f32], lp: &mut [f64]) {
             _ => f64::NEG_INFINITY,
         };
     }
-}
-
-/// `ln(exp(a) + exp(b))`。
-fn log_sum_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let max = a.max(b);
-    max + ((a - max).exp() + (b - max).exp()).ln()
 }
 
 #[cfg(test)]

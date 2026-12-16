@@ -25,6 +25,7 @@
 //!
 //! 確信度は、選んだ文字の確率の、余白でないフレームの平均。
 
+use super::log_sum_exp;
 use crate::classes::Classes;
 use crate::diagnostics::Decoded;
 
@@ -172,18 +173,6 @@ fn single_run(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
         );
     }
     log_sum_exp(open, closed)
-}
-
-/// `ln(exp(a) + exp(b))`。
-fn log_sum_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let max = a.max(b);
-    max + ((a - max).exp() + (b - max).exp()).ln()
 }
 
 #[cfg(test)]
