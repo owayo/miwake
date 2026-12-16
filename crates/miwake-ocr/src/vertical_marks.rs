@@ -425,64 +425,17 @@ fn line_plane_with(gray: &Plane, binary: &Plane, rect: Rect) -> Option<Plane> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 升目の中の字。
-    #[derive(Clone, Copy)]
-    enum Glyph {
-        /// 升目を埋める字
-        Full,
-        /// 升目を埋める字の輪郭 (線幅 2 の箱。画でできた字)
-        Frame,
-        /// 縦書き用の字形の句読点 (升目の右上)
-        Dot,
-        /// 横書きの位置の句読点 (升目の左下)
-        Low,
-        /// 縦書き用の字形の始めかぎかっこ (升目の下半分にある横長の字。右上に角)
-        Bracket,
-    }
-    use Glyph::{Bracket, Dot, Frame, Full, Low};
+    use crate::testutil::Glyph::{Bracket, Frame, Full, High as Dot, Low};
+    use crate::testutil::{Glyph, binary_of, boxed, draw_column, on_page};
 
     /// 幅 20、升目の高さ 20 の縦書きの列を、幅 `width` の面の `left` から描く。升目の境は 20 行ごと。
     fn column_at(glyphs: &[Glyph], width: usize, left: usize, paper: u8, ink: u8) -> Plane {
-        let mut p = Plane::from_vec(
-            width,
-            20 * glyphs.len(),
-            vec![paper; width * 20 * glyphs.len()],
-        );
-        let mut fill = |cell: usize, xs: Range<usize>, ys: Range<usize>| {
-            for y in ys {
-                let row = (cell * 20 + y) * width + left;
-                p.data[row + xs.start..row + xs.end].fill(ink);
-            }
-        };
-        for (cell, glyph) in glyphs.iter().enumerate() {
-            match glyph {
-                Full => fill(cell, 1..19, 2..19),
-                Frame => {
-                    fill(cell, 1..19, 2..4);
-                    fill(cell, 1..19, 17..19);
-                    fill(cell, 1..3, 4..17);
-                    fill(cell, 17..19, 4..17);
-                }
-                Dot => fill(cell, 14..18, 2..6),
-                Low => fill(cell, 2..6, 13..17),
-                Bracket => {
-                    fill(cell, 3..17, 10..12);
-                    fill(cell, 15..17, 10..18);
-                }
-            }
-        }
-        p
+        draw_column(glyphs, (width, 20 * glyphs.len()), (left, 0), paper, ink)
     }
 
     /// 明るい地 (245) に暗い字 (15) の、幅 20 の列。
     fn column(glyphs: &[Glyph]) -> Plane {
         column_at(glyphs, 20, 0, 245, 15)
-    }
-
-    /// 暗い画素をインクにした二値の面。
-    fn mask(p: &Plane) -> Plane {
-        p.map(|v| if v < 128 { 0 } else { 255 })
     }
 
     fn count(p: &Plane, value: u8) -> usize {
@@ -492,21 +445,21 @@ mod tests {
     #[test]
     fn a_vertical_dot_moves_to_the_horizontal_position_only_on_the_model_input() {
         let image = column(&[Full, Full, Full, Dot, Full, Full]);
-        let changed = normalize(&image, &mask(&image), image.bounds()).unwrap();
+        let changed = normalize(&image, &binary_of(&image), image.bounds()).unwrap();
         assert_eq!((changed.width, changed.height), (20, 120));
         assert_eq!(changed.at(15, 63), 245);
         assert_eq!(image.at(15, 63), 15);
         assert_eq!(changed.at(4, 74), 15);
         assert_eq!(&changed.data[..20 * 60], &image.data[..20 * 60]);
         let stacked = column(&[Full, Full, Full, Low, Full, Full]);
-        assert!(normalize(&stacked, &mask(&stacked), stacked.bounds()).is_none());
+        assert!(normalize(&stacked, &binary_of(&stacked), stacked.bounds()).is_none());
     }
 
     #[test]
     fn marks_in_end_cells_cut_by_the_rect_are_rewritten_in_whole_cells() {
         // 行頭の始めかぎかっこと、行末の句点。ページの高さの列では、どちらの升目も 1 字分ある
         let image = column(&[Bracket, Full, Full, Full, Full, Dot]);
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         let whole = normalize(&image, &binary, image.bounds()).unwrap();
         assert_eq!((whole.width, whole.height), (20, 120));
         // かっこは升目の中心で回り (縦の画が 3〜16 行目)、句点は左下へ動く。画素は欠けない
@@ -527,7 +480,7 @@ mod tests {
         for y in 104..108 {
             lower.data[y * 20 + 14..y * 20 + 18].fill(15);
         }
-        let short = normalize(&lower, &mask(&lower), Rect::new(0, 0, 20, 118)).unwrap();
+        let short = normalize(&lower, &binary_of(&lower), Rect::new(0, 0, 20, 118)).unwrap();
         assert_eq!((short.height, short.at(4, 118)), (120, 15));
         assert_eq!(count(&short, 15), count(&lower, 15));
         // 地の色は、矩形のインクでない画素から決める (暗い地に明るい字でも、地の色で補う)
@@ -545,7 +498,7 @@ mod tests {
     fn end_cells_without_a_mark_keep_the_rows_of_the_rect() {
         // 直す字は 4 つ目の升目だけ。両端の升目は 18 行と 19 行で 1 字分に足りないが、面は矩形のまま
         let image = column(&[Full, Full, Full, Dot, Full, Full]);
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         let whole = normalize(&image, &binary, image.bounds()).unwrap();
         let ink = ink_bounds(&binary, image.bounds());
         assert_eq!((ink.y, ink.bottom()), (2, 119));
@@ -559,7 +512,7 @@ mod tests {
         for y in 12..16 {
             low.data[y * 20 + 14..y * 20 + 18].fill(15);
         }
-        assert!(normalize(&low, &mask(&low), Rect::new(0, 12, 20, 108)).is_none());
+        assert!(normalize(&low, &binary_of(&low), Rect::new(0, 12, 20, 108)).is_none());
     }
 
     #[test]
@@ -567,7 +520,7 @@ mod tests {
         // 2 字と句点の列。矩形がインクぎりぎりだと、高さは幅の 3 倍に足りない (44 < 54)。字のある
         // 升目が 3 つあるので、升目に区切って句点を動かす
         let image = column(&[Full, Full, Dot]);
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         let ink = ink_bounds(&binary, image.bounds());
         assert_eq!((ink.y, ink.height, ink.width), (2, 44, 18));
         let cut = normalize(&image, &binary, Rect::new(0, 2, 20, 44)).unwrap();
@@ -575,7 +528,7 @@ mod tests {
         assert_eq!(count(&cut, 15), count(&image, 15));
         // 1 字と句点の列は、字の間が 1 つしか無いので、区切らない
         let two = column(&[Full, Dot]);
-        assert!(normalize(&two, &mask(&two), two.bounds()).is_none());
+        assert!(normalize(&two, &binary_of(&two), two.bounds()).is_none());
     }
 
     #[test]
@@ -584,7 +537,7 @@ mod tests {
         // 足りず、行末に句読点も無いので、区切らない (字が少ない列は、字の中の空きを字の間と
         // 取り違えやすく、離れた画をかっこと見て回してしまう)
         let image = column(&[Bracket, Full, Full]);
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         assert!(normalize(&image, &binary, image.bounds()).is_some());
         let ink = ink_bounds(&binary, image.bounds());
         assert_eq!((ink.y, ink.height), (10, 49));
@@ -596,7 +549,7 @@ mod tests {
                 image.data[y * 20 + xs.start..y * 20 + xs.end].fill(15);
             }
         }
-        assert!(normalize(&image, &mask(&image), image.bounds()).is_none());
+        assert!(normalize(&image, &binary_of(&image), image.bounds()).is_none());
     }
 
     #[test]
@@ -608,7 +561,7 @@ mod tests {
         for y in 107..111 {
             image.data[y * 20 + 14..y * 20 + 18].fill(15);
         }
-        let moved = normalize(&image, &mask(&image), image.bounds()).unwrap();
+        let moved = normalize(&image, &binary_of(&image), image.bounds()).unwrap();
         assert_eq!(
             (moved.height, moved.at(4, 116), moved.at(4, 119)),
             (120, 15, 15)
@@ -620,7 +573,7 @@ mod tests {
         for y in 102..106 {
             image.data[y * 20 + 11..y * 20 + 15].fill(15);
         }
-        let moved = normalize(&image, &mask(&image), image.bounds()).unwrap();
+        let moved = normalize(&image, &binary_of(&image), image.bounds()).unwrap();
         assert_eq!(
             (moved.at(1, 114), moved.at(4, 114), moved.at(5, 114)),
             (15, 15, 245)
@@ -642,9 +595,9 @@ mod tests {
             outside.data[y * 40 + 32] = 15;
         }
         let rect = Rect::new(9, 0, 22, 120);
-        let plane = line_plane(&inside, &mask(&inside), rect).unwrap();
+        let plane = line_plane(&inside, &binary_of(&inside), rect).unwrap();
         assert_eq!(plane.width, 22 + 10 + 8);
-        let other = line_plane(&outside, &mask(&outside), rect).unwrap();
+        let other = line_plane(&outside, &binary_of(&outside), rect).unwrap();
         assert_eq!((other.width, &other.data), (plane.width, &plane.data));
     }
 
@@ -652,7 +605,7 @@ mod tests {
     fn a_vertical_line_gets_side_margins_of_half_the_body_width() {
         // インクぎりぎりの列 (幅 18)。左右に 9 画素ずつ、地の色の余白が付く
         let image = column(&[Full; 6]);
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         let plane = line_plane(&image, &binary, Rect::new(1, 0, 18, 120)).unwrap();
         assert_eq!((plane.width, plane.height), (36, 120));
         for y in 0..120 {
@@ -673,13 +626,13 @@ mod tests {
         );
         // 余白が足りている矩形は、面を作らない。直す字があれば、矩形と同じ幅の面になる
         let wide = column_at(&[Full; 6], 40, 10, 245, 15);
-        assert!(line_plane(&wide, &mask(&wide), wide.bounds()).is_none());
+        assert!(line_plane(&wide, &binary_of(&wide), wide.bounds()).is_none());
         let wide = column_at(&[Full, Full, Dot, Full, Full, Full], 40, 10, 245, 15);
-        let plane = line_plane(&wide, &mask(&wide), wide.bounds()).unwrap();
+        let plane = line_plane(&wide, &binary_of(&wide), wide.bounds()).unwrap();
         assert_eq!((plane.width, plane.height, plane.at(14, 54)), (40, 120, 15));
         // 直した字と余白は、同じ面に入る
         let marked = column(&[Full, Full, Dot, Full, Full, Full]);
-        let plane = line_plane(&marked, &mask(&marked), Rect::new(1, 0, 18, 120)).unwrap();
+        let plane = line_plane(&marked, &binary_of(&marked), Rect::new(1, 0, 18, 120)).unwrap();
         assert_eq!(
             (plane.width, plane.at(9 + 3, 54), plane.at(9 + 14, 43)),
             (36, 15, 245)
@@ -704,7 +657,7 @@ mod tests {
         for y in 24..76 {
             image.data[y * 30 + 21..y * 30 + 29].fill(15);
         }
-        let binary = mask(&image);
+        let binary = binary_of(&image);
         let body = own_ink(&binary, image.bounds(), Direction::Vertical);
         assert_eq!((body.x, body.width), (1, 18));
         let plane = line_plane(&image, &binary, image.bounds()).unwrap();
@@ -715,44 +668,9 @@ mod tests {
         }
     }
 
-    /// 幅 `width`・高さ `height`、地 `ground` のページの (`x`, `y`) に、面 `panel` を置く。
-    fn on_page(
-        panel: &Plane,
-        (width, height): (usize, usize),
-        ground: u8,
-        (x, y): (usize, usize),
-    ) -> Plane {
-        let mut page = Plane::from_vec(width, height, vec![ground; width * height]);
-        for row in 0..panel.height {
-            let start = (y + row) * width + x;
-            page.data[start..start + panel.width].copy_from_slice(panel.row(row));
-        }
-        page
-    }
-
     /// 明るい画素をインクにした二値の面。
     fn light_ink(p: &Plane) -> Plane {
         p.map(|v| if v > 128 { 0 } else { 255 })
-    }
-
-    /// 幅 `width`・高さ `height` の矩形いっぱいの、線幅 `stroke` の箱の字 (地 245、画 15)。`name` は
-    /// 口・日・目・田 (日と田は中ほどに横棒、目は横棒が 2 本、田は縦棒も)。
-    fn boxed(name: char, width: usize, height: usize, stroke: usize) -> Plane {
-        let bars = match name {
-            '日' | '田' => vec![(height - stroke) / 2],
-            '目' => vec![height / 3 - stroke / 2, 2 * height / 3 - stroke / 2],
-            _ => vec![],
-        };
-        let pole = (name == '田').then_some((width - stroke) / 2);
-        let mut p = Plane::from_vec(width, height, vec![245; width * height]);
-        for (x, y) in (0..width).flat_map(|x| (0..height).map(move |y| (x, y))) {
-            let edge = x.min(y).min(width - 1 - x).min(height - 1 - y) < stroke;
-            let bar = bars.iter().any(|&bar| (bar..bar + stroke).contains(&y));
-            if edge || bar || pole.is_some_and(|pole| (pole..pole + stroke).contains(&x)) {
-                p.data[y * width + x] = 15;
-            }
-        }
-        p
     }
 
     /// 幅のそろった面 `glyphs` を、字間 `gap` (地 245) をはさんで上から積んだ面。
@@ -775,7 +693,7 @@ mod tests {
 
     /// 矩形いっぱいの面 `plane` を、ページの二値の画像 (暗い画素がインク) のまま作るか。
     fn kept(plane: &Plane) -> bool {
-        let binary = mask(plane);
+        let binary = binary_of(plane);
         let bounds = plane.bounds();
         line_plane(plane, &binary, bounds) == line_plane_with(plane, &binary, bounds)
     }
@@ -798,7 +716,7 @@ mod tests {
         let dark = panel(20, 235);
         let own = line_plane(&dark, &light_ink(&dark), rect).unwrap();
         let page = on_page(&dark, (80, 170), 250, (20, 20));
-        let plane = line_plane(&page, &mask(&page), on(rect)).unwrap();
+        let plane = line_plane(&page, &binary_of(&page), on(rect)).unwrap();
         assert_eq!(plane.data, own.data);
         // 読点 (矩形の x 17〜20、y 47〜50) は升目の左下へ動き、列の左右に、面の地の色の余白 (本文の
         // 幅 18 の半分から、矩形の中の 4 画素を引いた 5 画素) が付く
@@ -817,7 +735,7 @@ mod tests {
         // 暗いページ (20) の中の、明るい面 (245) に暗い字 (15) の列も同じ (明るい画素をインクにした
         // ページの二値の画像が、面の地をインクにする)
         let light = panel(245, 15);
-        let own = line_plane(&light, &mask(&light), rect).unwrap();
+        let own = line_plane(&light, &binary_of(&light), rect).unwrap();
         let page = on_page(&light, (80, 170), 20, (20, 20));
         let plane = line_plane(&page, &light_ink(&page), on(rect)).unwrap();
         assert_eq!(plane.data, own.data);
@@ -830,8 +748,8 @@ mod tests {
         }
         let own = line_plane(&touching, &light_ink(&touching), rect).unwrap();
         let page = on_page(&touching, (80, 170), 250, (20, 20));
-        assert!(surrounded(&mask(&page), on(rect)));
-        let plane = line_plane(&page, &mask(&page), on(rect)).unwrap();
+        assert!(surrounded(&binary_of(&page), on(rect)));
+        let plane = line_plane(&page, &binary_of(&page), on(rect)).unwrap();
         assert_eq!(plane.data, own.data);
         // 検出の枠が行末の句点を切って終わり、句点が矩形の下の縁にかかっても、同じに作る
         let ends = column_at(&[Frame, Frame, Frame, Frame, Frame, Dot], 40, 10, 20, 235);
@@ -839,12 +757,12 @@ mod tests {
         let cut = Rect::new(7, 0, 26, 110);
         let own = line_plane(&ends, &light_ink(&ends), cut).unwrap();
         let page = on_page(&ends, (80, 170), 250, (20, 20));
-        assert!(surrounded(&mask(&page), on(cut)));
-        let plane = line_plane(&page, &mask(&page), on(cut)).unwrap();
+        assert!(surrounded(&binary_of(&page), on(cut)));
+        let plane = line_plane(&page, &binary_of(&page), on(cut)).unwrap();
         assert_eq!(plane.data, own.data);
         // 字の無い面 (1 つの明るさだけの矩形) は、分け直せないので、ページの二値の画像のまま作る
         let blank = on_page(&panel(20, 20), (80, 170), 250, (20, 20));
-        let binary = mask(&blank);
+        let binary = binary_of(&blank);
         assert!(surrounded(&binary, on(rect)));
         let expected = line_plane_with(&blank, &binary, on(rect));
         assert_eq!(line_plane(&blank, &binary, on(rect)), expected);
@@ -856,7 +774,7 @@ mod tests {
         // 多い画が地に、字の穴がインクになるが、穴は 1 つのかたまりなので、ページの二値の画像のまま
         // 作る。左右に、地の色 (245) の余白が 6 画素ずつ付く
         let glyph = boxed('口', 12, 12, 2);
-        let binary = mask(&glyph);
+        let binary = binary_of(&glyph);
         assert!(surrounded(&binary, glyph.bounds()));
         assert!(kept(&glyph));
         let plane = line_plane(&glyph, &binary, glyph.bounds()).unwrap();
@@ -869,7 +787,7 @@ mod tests {
         // 「日」と「目」の穴は、2 つ、3 つに分かれる
         for name in ['日', '目'] {
             let glyph = boxed(name, 12, 16, 2);
-            assert!(surrounded(&mask(&glyph), glyph.bounds()));
+            assert!(surrounded(&binary_of(&glyph), glyph.bounds()));
             assert!(kept(&glyph));
         }
         // 太い罫線 (3 画素) で四方を囲んだセルの中の、縦の 3 字。罫線は行を囲むが、分け直すとセルの地が
@@ -880,7 +798,7 @@ mod tests {
                 cell.data[y * 30 + x] = 15;
             }
         }
-        assert!(surrounded(&mask(&cell), cell.bounds()));
+        assert!(surrounded(&binary_of(&cell), cell.bounds()));
         assert!(kept(&cell));
         assert!(!glyph_column(&split(&cell)));
         // 罫線の角を 2 画素ずつ落とすと (角丸の枠)、枠の外の紙が矩形の四隅にかかり、分け直したインクが
@@ -890,7 +808,7 @@ mod tests {
                 cell.data[y * 30 + x] = 245;
             }
         }
-        assert!(surrounded(&mask(&cell), cell.bounds()));
+        assert!(surrounded(&binary_of(&cell), cell.bounds()));
         assert!(glyph_column(&split(&cell)));
         assert!(kept(&cell));
         // 明暗が逆の面の列 (字が地の行で分かれ、字 2 つ分より高い) は、分け直したインクが字の列に見える
@@ -906,10 +824,10 @@ mod tests {
         let two = stacked(&[boxed('日', 12, 16, 2), boxed('目', 12, 16, 2)], 2);
         assert_eq!((two.width, two.height), (12, 34));
         let ink = split(&two);
-        assert!(surrounded(&mask(&two), two.bounds()) && glyph_column(&ink));
-        assert!(glyph_column(&mask(&two)));
+        assert!(surrounded(&binary_of(&two), two.bounds()) && glyph_column(&ink));
+        assert!(glyph_column(&binary_of(&two)));
         assert!(kept(&two));
-        let plane = line_plane(&two, &mask(&two), two.bounds()).unwrap();
+        let plane = line_plane(&two, &binary_of(&two), two.bounds()).unwrap();
         assert!((0..34).all(|y| plane.row(y)[..6].iter().all(|&v| v == 245)));
         // 「日目田」「日目田口」も、字間 1〜3 画素で同じ
         for gap in 1..=3 {
@@ -921,9 +839,9 @@ mod tests {
         // 幅の 2 倍に満たないので、ページの二値の画像のまま作る (左右に 5 画素の地の色の余白)
         let bold = boxed('日', 10, 16, 3);
         let ink = split(&bold);
-        assert!(surrounded(&mask(&bold), bold.bounds()) && glyph_column(&ink));
+        assert!(surrounded(&binary_of(&bold), bold.bounds()) && glyph_column(&ink));
         assert!(kept(&bold));
-        let plane = line_plane(&bold, &mask(&bold), bold.bounds()).unwrap();
+        let plane = line_plane(&bold, &binary_of(&bold), bold.bounds()).unwrap();
         assert_eq!(plane.width, 20);
         assert!((0..16).all(|y| plane.row(y)[..5].iter().all(|&v| v == 245)));
     }
@@ -941,13 +859,13 @@ mod tests {
             }
         }
         let ink = split(&cells);
-        assert!(surrounded(&mask(&cells), cells.bounds()) && glyph_column(&ink));
+        assert!(surrounded(&binary_of(&cells), cells.bounds()) && glyph_column(&ink));
         assert!(kept(&cells));
         // 線幅 2 の縦長の「目」(10 × 24。高さが幅の 2 倍を超える)。穴 3 つが字の列に見えるが、外接矩形の
         // 8 割を埋める
         let tall = boxed('目', 10, 24, 2);
         let ink = split(&tall);
-        assert!(surrounded(&mask(&tall), tall.bounds()) && glyph_column(&ink));
+        assert!(surrounded(&binary_of(&tall), tall.bounds()) && glyph_column(&ink));
         assert!(kept(&tall));
     }
 
@@ -960,29 +878,8 @@ mod tests {
         }
         assert_eq!(inner_rows(&p), 2..8);
         // 上端にも下端にも触れなければ、すべての行。インクの無い行が無ければ、空
-        assert_eq!(inner_rows(&mask(&column(&[Full; 3]))), 0..60);
+        assert_eq!(inner_rows(&binary_of(&column(&[Full; 3]))), 0..60);
         assert!(inner_rows(&Plane::from_vec(4, 10, vec![0; 40])).is_empty());
-    }
-
-    #[test]
-    fn ink_surrounds_a_line_only_with_a_band_on_every_side() {
-        // 字のインクに詰めた列 (幅 18) の左右の辺は、ほとんどが字のインク (120 画素のうち 102) だが、
-        // 上下の辺は升目の間を通る。ページの二値の画像のまま、字をインクとして面を作る
-        let image = column(&[Full; 6]);
-        assert!(!surrounded(&mask(&image), Rect::new(1, 0, 18, 120)));
-        // 地をインクにした二値の画像は、まわりに地のある矩形 (列の画像の四方に 5 画素の地を足した
-        // ページの全体) を囲む。字に詰めた矩形は、左右の辺のインクが足りないので、囲まない
-        let page = on_page(&image, (30, 130), 245, (5, 5));
-        let ground = mask(&page).map(|v| 255 - v);
-        assert!(surrounded(&ground, page.bounds()));
-        assert!(!surrounded(&ground, Rect::new(6, 5, 18, 120)));
-        // 帯の 2 倍に満たない矩形は、囲まない
-        assert!(!surrounded(&ground, Rect::new(0, 0, 3, 130)));
-        // 字に詰めた矩形の四辺を 1 画素の線で通る画 (小さい「口」の外側の画) は、行を囲まない。
-        // 2 画素の帯なら囲む
-        let ring = |stroke: usize| mask(&boxed('口', 12, 12, stroke));
-        assert!(!surrounded(&ring(1), Rect::new(0, 0, 12, 12)));
-        assert!(surrounded(&ring(2), Rect::new(0, 0, 12, 12)));
     }
 
     #[test]
