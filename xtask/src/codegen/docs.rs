@@ -311,6 +311,8 @@ fn type_label(ty: Ty, lang: Lang) -> String {
         Ty::Path => t("path", "パス"),
         Ty::Bytes => t("bytes", "バイト列"),
         Ty::ColorName => t("color name", "色名"),
+        Ty::SampleRect => t("signed rectangle", "符号付きの矩形"),
+        Ty::Rgb8 => t("8-bit RGB triple", "8 bit RGB の組"),
         Ty::Palette => t(
             "ordered name to RGB mapping",
             "色名から RGB への順序付き辞書",

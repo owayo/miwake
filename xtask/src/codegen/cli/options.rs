@@ -172,7 +172,14 @@ fn ty_rs(ty: Ty) -> String {
         ),
         Ty::Seconds => "Ty::Seconds".to_string(),
         Ty::Mask => "Ty::Mask".to_string(),
-        Ty::Image | Ty::ImageList | Ty::Path | Ty::Bytes | Ty::Palette | Ty::ColorName => {
+        Ty::Image
+        | Ty::ImageList
+        | Ty::Path
+        | Ty::Bytes
+        | Ty::Palette
+        | Ty::ColorName
+        | Ty::SampleRect
+        | Ty::Rgb8 => {
             unreachable!("checked: not an option")
         }
     }

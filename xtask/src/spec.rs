@@ -222,6 +222,10 @@ pub enum Ty {
     Palette,
     /// パレット内の色と照合する名前。Pipeline には載らない。
     ColorName,
+    /// 色の取得に使う符号付きの (x, y, width, height)。
+    SampleRect,
+    /// RGB 各 8 bit の組。
+    Rgb8,
 }
 
 impl Ty {
@@ -237,6 +241,8 @@ impl Ty {
                 | Ty::Seconds
                 | Ty::Palette
                 | Ty::ColorName
+                | Ty::SampleRect
+                | Ty::Rgb8
         )
     }
 }

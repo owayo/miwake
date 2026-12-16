@@ -230,6 +230,8 @@ if hit:
 screen.crop(x=0, y=0, width=640, height=480).gray().resize(width=320).save("out.png")
 ```
 
+赤い画素が点在する通知マークは、`screen.count_color((10, 20, 5, 5), lower=(220, 0, 0), upper=(255, 60, 60))` で調べられます。指定した 5×5 画素のうち、RGB の各値が範囲に入る画素数を返します。
+
 `center_pixel` はクリック位置などに使える整数座標です。NumPy 配列や Pillow の画像との受け渡し、複数テンプレートの検索、OCR エンジンの再利用は Python ガイドで説明しています。[Python ガイド](docs/python.ja.md)
 
 ### Rust

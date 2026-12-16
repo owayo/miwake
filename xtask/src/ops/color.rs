@@ -153,6 +153,68 @@ pub(crate) const COLOR_NAME_AT: OpSpec = OpSpec {
     ..COLOR_AT
 };
 
+pub(crate) const COUNT_COLOR: OpSpec = OpSpec {
+    name: "count_color",
+    doc: doc(
+        "Count pixels whose R, G and B values all lie within the inclusive bounds. Use straight 8-bit RGB as in color_at and ignore alpha. Each lower bound must be at most its upper bound.",
+        "R、G、B のすべてが下限以上かつ上限以下の画素を数える。color_at と同じ非乗算の 8 bit RGB に変換し、アルファは比較しない。各成分の下限は上限以下にする。",
+    ),
+    args: &[
+        single(
+            "rect",
+            RustTy::Copy("(i32, i32, i32, i32)"),
+            false,
+            &[param(
+                "rect",
+                Ty::SampleRect,
+                Presence::Required,
+                doc(
+                    "(x, y, width, height) in signed 32-bit pixels. Clip to the image. Python also accepts a Rect.",
+                    "(x, y, 幅, 高さ)。各値は符号付き 32 bit の画素数。画像と重なる部分だけを調べる。Python では Rect も使える。",
+                ),
+            )],
+        ),
+        single(
+            "lower",
+            RustTy::Copy("[u8; 3]"),
+            false,
+            &[param(
+                "lower",
+                Ty::Rgb8,
+                Presence::Required,
+                doc(
+                    "Minimum (R, G, B), each from 0 to 255.",
+                    "下限 (R, G, B)。各値は 0〜255。",
+                ),
+            )],
+        ),
+        single(
+            "upper",
+            RustTy::Copy("[u8; 3]"),
+            false,
+            &[param(
+                "upper",
+                Ty::Rgb8,
+                Presence::Required,
+                doc(
+                    "Maximum (R, G, B), each from 0 to 255.",
+                    "上限 (R, G, B)。各値は 0〜255。",
+                ),
+            )],
+        ),
+    ],
+    returns: Returns {
+        rust: "u64",
+        fallible: true,
+        doc: doc(
+            "Number of matching pixels, zero for an empty intersection.",
+            "条件に合う画素数。画像と重なる画素がなければ 0。",
+        ),
+    },
+    call: Call::Function("miwake_ops::sample_color::count_color"),
+    ..COLOR_AT
+};
+
 pub(crate) const COLOR_RUN_LENGTH: OpSpec = OpSpec {
     name: "color_run_length",
     doc: doc(

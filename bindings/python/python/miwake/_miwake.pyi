@@ -442,6 +442,26 @@ class Image:
         Returns:
             Color name, or an empty string for an empty region.
         """
+    def count_color(
+        self,
+        rect: _RectLike,
+        lower: tuple[int, int, int],
+        upper: tuple[int, int, int],
+    ) -> int:
+        """Count pixels whose R, G and B values all lie within the inclusive bounds.
+
+        Use straight 8-bit RGB as in color_at and ignore alpha. Each lower bound must
+        be at most its upper bound.
+
+        Args:
+            rect: (x, y, width, height) in signed 32-bit pixels. Clip to the image.
+                Python also accepts a Rect.
+            lower: Minimum (R, G, B), each from 0 to 255.
+            upper: Maximum (R, G, B), each from 0 to 255.
+
+        Returns:
+            Number of matching pixels, zero for an empty intersection.
+        """
     def color_run_length(
         self,
         x: int,

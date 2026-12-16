@@ -52,6 +52,25 @@ fn color_sampling_uses_the_default_palette_and_requested_levels() {
 }
 
 #[test]
+fn count_color_counts_scattered_pixels_within_inclusive_bounds() {
+    let img = Image::from_fn_u8(5, 5, Layout::Rgb, |x, y, c| {
+        if x % 4 == 0 && y % 4 == 0 && c == 0 {
+            250
+        } else {
+            0
+        }
+    })
+    .unwrap();
+    assert_eq!(img.color_at_with(0, 0, (5, 5), 256).unwrap(), "#280000");
+    let count = |rect| img.count_color(rect, [220, 0, 0], [250, 60, 60]).unwrap();
+    assert_eq!(count((0, 0, 5, 5)), 4);
+    assert_eq!(count((-1, 0, 5, 6)), 2);
+    assert_eq!(count((5, 0, 3, 5)), 0);
+    assert_eq!(count((i32::MIN, 0, i32::MAX, 1)), 0);
+    assert!(img.count_color((0, 0, 0, 0), [1, 2, 3], [3, 1, 3]).is_err());
+}
+
+#[test]
 fn geometry_methods_call_the_ops_functions() {
     for layout in Layout::ALL {
         let img = sample(layout);
