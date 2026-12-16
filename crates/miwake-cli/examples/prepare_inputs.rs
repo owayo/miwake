@@ -9,8 +9,7 @@
 //!   "regions": [{"bbox": {"x": 40, "y": 600, "width": 1200, "height": 48}}]}]
 //! ```
 
-#[allow(dead_code)]
-#[path = "../src/regions.rs"]
+#[path = "../src/regions/value.rs"]
 mod regions;
 
 use clap::Parser;
