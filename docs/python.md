@@ -221,10 +221,20 @@ The default `"ja"` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensi
 Use `charset="full"` for all model classes, for example when a name contains a rare kanji outside that list.
 The older `"jis"` uses a separate list that excludes spaces and some symbols, and disables beam search.
 
+`"ja"` also leaves out some old forms of kanji (kyūjitai): 95 of the forms that the Jōyō kanji table gives next to
+the current forms, such as 戰, 步 and 學. This keeps a small 戦 from being read as 戰. The list has the old forms
+that are confused with their current forms, and those that are still read as the current form without them.
+Old forms that look very different from the current form (龍, 澤, 國) stay available with `"ja"`.
+A character written in an excluded old form ([list](../crates/miwake-ocr/src/ja_old_forms.txt)) is usually read as
+its current form, but it can also become another character or be dropped; use `charset="full"` to keep the old
+forms available. `"jis"` keeps the old forms.
+
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
 keeps the listed characters in the selected `charset` and the CTC blank. It skips automatic spacing, the small-kana correction
 and dictionary corrections. Character widths are still normalized (narrow Latin letters, digits
 and punctuation, full-width katakana).
+An old form that `"ja"` leaves out is not selected even when `allowed_chars` lists it. To allow old forms,
+combine the list with `charset="full"`, as in `engine.recognize(image, charset="full", allowed_chars="挑戦戰")`.
 
 ### Reading given regions
 
