@@ -18,7 +18,7 @@ use crate::score::{
     AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, mean_square, mean_square_float,
     pixel_score, sad_score,
 };
-use crate::select::{Cand, offer_best};
+use crate::select::{Cand, Tie, offer_best};
 use crate::stop::Stop;
 use crate::window::{IntSample, RowSums};
 
@@ -279,7 +279,7 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
                 let c = Cand {
                     key,
                     score,
-                    tie: 0.0,
+                    tie: Tie::ZERO,
                     x: v.x,
                     y: v.y,
                     tpl: job.tpl,
@@ -452,7 +452,7 @@ impl<'a, 'm> Sink<'a, 'm> {
 
     /// [`Sink::put`] と同じ。`pixel` の同点を決める値 (差の二乗の平均) を呼び出し側が持っているときに使う。
     #[inline]
-    fn put_tied(&mut self, x: usize, y: usize, score: f64, tie: f64) {
+    fn put_tied(&mut self, x: usize, y: usize, score: f64, tie: Tie) {
         self.offer(x, y, score, Some(tie));
     }
 
@@ -468,7 +468,7 @@ impl<'a, 'm> Sink<'a, 'm> {
     /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` の同点を決める値で、`None` なら要るときにここで求める
     /// (結果に入りえない位置では求めない。[`Sink::wants`])。
     #[inline]
-    fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<f64>) {
+    fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<Tie>) {
         match self.job.mode {
             Mode::Map => {
                 let (xx, yy) = (x - self.xs, y - self.ys);
@@ -486,7 +486,7 @@ impl<'a, 'm> Sink<'a, 'm> {
                 let tie = match (self.job.metric, tie) {
                     (Metric::Pixel, Some(tie)) => tie,
                     (Metric::Pixel, None) => mean_square_at(self.job, x, y),
-                    _ => 0.0,
+                    _ => Tie::ZERO,
                 };
                 let c = Cand {
                     key,
@@ -719,7 +719,7 @@ fn sq_diff_win<S: Elem>(job: &Job<'_>, x0: usize, y: usize) -> u64 {
 
 /// 位置 (x, y) の、`pixel` の同点を決める値 (差の二乗の平均)。整数の画像だけ (`f32` の画像は、スコアと
 /// 一緒に求めた値を [`Sink::put_tied`] に渡す)。基準実装の経路では、基準実装の計算を使う。
-fn mean_square_at(job: &Job, x: usize, y: usize) -> f64 {
+fn mean_square_at(job: &Job, x: usize, y: usize) -> Tie {
     let prep = job.prep;
     if job.route == Route::Reference {
         return reference::mean_square_at(job.img, prep, x, y);
@@ -989,7 +989,7 @@ fn tile_int<S: Elem>(
                     let score = pixel_score(u64::from(diff), 255);
                     if diff == 0 {
                         let xx = errors.iter().position(|&v| v == 0).unwrap();
-                        sink.put_tied(xs + xx, y, score, 0.0);
+                        sink.put_tied(xs + xx, y, score, mean_square(0, &prep.ts));
                         counts.pruned = counts.positions - counts.evaluated;
                         break;
                     }

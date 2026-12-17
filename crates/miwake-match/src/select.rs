@@ -22,6 +22,38 @@ fn pace(work: &mut usize, n: usize, stop: &Stop<'_>) -> Result<()> {
     Ok(())
 }
 
+/// スコアが同じ候補の順を決める値 `sum / count` (小さいほど良い)。`pixel` の差の二乗の平均を表す。
+///
+/// 割らずに分子と分母のまま持ち、比べるときに掛け合わせる ([`Tie::cmp`])。整数の画像の平均を `f64` に
+/// 割ると、要素の数が違うテンプレートの間で、わずかに違う平均が同じ値に丸まることがある (65,535 要素の
+/// 589,815,000,002 と 65,536 要素の 589,824,000,002 は、どちらも 9,000,000.000030517578125 になる)。
+///
+/// 作るのは [`crate::score::mean_square`] (整数の画像) と [`crate::score::mean_square_float`] (`f32` の
+/// 画像)。`pixel` のほかの指標の候補は [`Tie::ZERO`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tie {
+    /// 整数の画像では、差の二乗和。`f32` の画像では、差の二乗の平均 (0 以上の `f64`、NaN は正の
+    /// 無限大に直したもの) のビット列。0 以上の `f64` は、ビット列を符号なしの整数として比べた順と
+    /// 値の順が同じ。
+    pub sum: u64,
+    /// 整数の画像では、足した要素の数 (1 以上)。`f32` の画像では 1。
+    pub count: u64,
+}
+
+impl Tie {
+    /// 値 0。`pixel` のほかの指標の候補と、差が 0 の候補。
+    pub(crate) const ZERO: Tie = Tie { sum: 0, count: 1 };
+
+    /// `sum / count` の小さい順。`sum` は 2⁶³ 以下、`count` は 2²⁸ 未満 (テンプレートの画素数の上限
+    /// 2²⁶ × 3 チャネル) なので、積は `u128` に収まる。`count` が 1 以上なので、有理数の大小と同じで、
+    /// 推移律を満たす。
+    #[inline]
+    pub(crate) fn cmp(&self, other: &Tie) -> Ordering {
+        (u128::from(self.sum) * u128::from(other.count))
+            .cmp(&(u128::from(other.sum) * u128::from(self.count)))
+    }
+}
+
 /// 検出の候補。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cand {
@@ -29,9 +61,8 @@ pub(crate) struct Cand {
     pub key: f64,
     /// 指標の値。
     pub score: f64,
-    /// スコアが同じ候補の順を決める値 (小さいほど良い)。`pixel` では差の二乗の平均
-    /// ([`crate::score::mean_square`])、ほかの指標では 0。NaN にはしない。
-    pub tie: f64,
+    /// スコアが同じ候補の順を決める値 (小さいほど良い)。`pixel` では差の二乗の平均、ほかの指標では 0。
+    pub tie: Tie,
     pub x: u32,
     pub y: u32,
     /// テンプレートの番号 (`Matcher` のとき)。
@@ -43,12 +74,13 @@ pub(crate) struct Cand {
 ///
 /// `tie` は `pixel` のほかの指標では 0 なので、ほかの指標どうしの順は位置だけで決まる。指標の違う
 /// 候補 (`Matcher` の `auto` が、テンプレートごとに `pixel` と `zncc` に分かれたとき) も、同じ
-/// 1 本の順に並ぶ (指標で比べ方を変えると、3 件の比較が循環しうる)。
+/// 1 本の順に並ぶ (指標で比べ方を変えると、3 件の比較が循環しうる)。1 回の探索の候補は、同じ画像の
+/// 上にあるので、整数の画像の値と `f32` の画像の値が混ざることはない。
 #[inline]
 pub(crate) fn order(a: &Cand, b: &Cand) -> Ordering {
     b.key
         .total_cmp(&a.key)
-        .then(a.tie.total_cmp(&b.tie))
+        .then(a.tie.cmp(&b.tie))
         .then(a.y.cmp(&b.y))
         .then(a.x.cmp(&b.x))
         .then(a.tpl.cmp(&b.tpl))
@@ -151,7 +183,7 @@ mod tests {
         Cand {
             key: score,
             score,
-            tie: 0.0,
+            tie: Tie::ZERO,
             x,
             y,
             tpl: 0,
@@ -205,25 +237,28 @@ mod tests {
     /// スコアが違えば、同点を決める値は順に関わらない。
     #[test]
     fn equal_scores_are_ordered_by_the_tie_value_before_position() {
-        let with = |score: f64, tie: f64, x: u32, y: u32, tpl: u32| Cand {
-            tie,
+        let with = |score: f64, (sum, count): (u64, u64), x: u32, y: u32, tpl: u32| Cand {
+            tie: Tie { sum, count },
             tpl,
             ..cand(score, x, y)
         };
-        let far = with(0.5, 1.0, 40, 9, 0);
-        let near = with(0.5, 2.0, 1, 3, 0);
-        let same_a = with(0.5, 2.0, 1, 3, 1);
-        let same_b = with(0.5, 2.0, 0, 4, 0);
-        let better = with(0.6, 9.0, 50, 50, 0);
+        // 同点を決める値は 1、2 (= 4/2 = 2/1)、9。分母が違っても、値が同じなら同じ順位
+        let far = with(0.5, (1, 1), 40, 9, 0);
+        let near = with(0.5, (4, 2), 1, 3, 0);
+        let same_a = with(0.5, (2, 1), 1, 3, 1);
+        let same_b = with(0.5, (6, 3), 0, 4, 0);
+        let better = with(0.6, (9, 1), 50, 50, 0);
+        // ほかの指標の候補 (値 0) は、同じスコアの中で先頭になる
+        let other = with(0.5, (0, 1), 60, 60, 2);
         let out = run(
-            vec![same_b, near, better, same_a, far],
-            &[(4, 4), (4, 4)],
+            vec![same_b, near, better, same_a, other, far],
+            &[(4, 4), (4, 4), (4, 4)],
             1.0,
             None,
         );
-        assert_eq!(out, vec![better, far, near, same_a, same_b]);
+        assert_eq!(out, vec![better, other, far, near, same_a, same_b]);
         // 3 件をどの順に比べても、同じ 1 本の順になる (推移律)
-        let all = [far, near, same_a, same_b, better];
+        let all = [far, near, same_a, same_b, better, other];
         for a in &all {
             for b in &all {
                 for c in &all {
@@ -234,6 +269,53 @@ mod tests {
                 assert_eq!(order(a, b), order(b, a).reverse());
             }
         }
+    }
+
+    /// 同点を決める値は、割らずに比べる。`f64` に割ると同じ値に丸まる 2 つの平均
+    /// (589,815,000,002 / 65,535 と 589,824,000,002 / 65,536) も、正しく大小が付く。
+    #[test]
+    fn tie_values_are_compared_without_rounding() {
+        let fewer = Tie {
+            sum: 589_815_000_002,
+            count: 65_535,
+        };
+        let more = Tie {
+            sum: 589_824_000_002,
+            count: 65_536,
+        };
+        assert_eq!(
+            fewer.sum as f64 / fewer.count as f64,
+            more.sum as f64 / more.count as f64
+        );
+        // 9,000,000 + 2/65,536 のほうが、9,000,000 + 2/65,535 より小さい
+        assert_eq!(more.cmp(&fewer), Ordering::Less);
+        assert_eq!(fewer.cmp(&more), Ordering::Greater);
+        assert_eq!(fewer.cmp(&fewer), Ordering::Equal);
+        // 取りうる最大の値どうしでも、積があふれない
+        let huge = Tie {
+            sum: 1 << 63,
+            count: (1 << 28) - 1,
+        };
+        assert_eq!(huge.cmp(&Tie::ZERO), Ordering::Greater);
+        assert_eq!(huge.cmp(&huge), Ordering::Equal);
+        // `f32` の画像の値 (0 以上の `f64` のビット列、分母 1) は、値の順に並ぶ
+        let float = |v: f64| Tie {
+            sum: v.to_bits(),
+            count: 1,
+        };
+        let values = [
+            0.0,
+            f64::MIN_POSITIVE,
+            1e-9,
+            0.5,
+            1.0,
+            3.5e10,
+            f64::INFINITY,
+        ];
+        for pair in values.windows(2) {
+            assert_eq!(float(pair[0]).cmp(&float(pair[1])), Ordering::Less);
+        }
+        assert_eq!(float(0.0), Tie::ZERO);
     }
 
     /// 中断と期限は、候補があっても、NMS をかけない場合 (`max_overlap` が 1 以上、`limit` が 0) でも効く。

@@ -246,14 +246,35 @@ fn element(img: &Image, x: usize, y: usize, channel: usize) -> (u64, f64) {
     }
 }
 
+/// 試験の側で持つ、同点を決める値 (差の二乗の平均)。整数の画像は二乗和と要素の数、`f32` の画像は
+/// 割った値。1 つの画像の上の値どうしだけを比べる。
+#[derive(Clone, Copy, Debug)]
+enum NaiveTie {
+    Ratio(u64, u64),
+    Mean(f64),
+}
+
+impl NaiveTie {
+    /// 小さい順。整数は、割らずに掛け合わせて比べる (本体の比較の関数は使わない)。
+    fn order(self, other: NaiveTie) -> std::cmp::Ordering {
+        match (self, other) {
+            (NaiveTie::Ratio(a, n), NaiveTie::Ratio(b, m)) => {
+                (u128::from(a) * u128::from(m)).cmp(&(u128::from(b) * u128::from(n)))
+            }
+            (NaiveTie::Mean(a), NaiveTie::Mean(b)) => a.total_cmp(&b),
+            _ => panic!("ties of an integer image and of a float image never meet"),
+        }
+    }
+}
+
 /// `pixel` でスコアが同じ位置の順を決める値 (差の二乗の平均) を、全位置について素朴に求めたもの
 /// (`opts.roi` の中、行優先)。指標が `pixel` に決まらないときは、すべて 0。
 ///
-/// 本体の計算 (基準実装の `mean_square_at`、探索の窓の計算、`score` の割り算) を使わず、画像の要素を
+/// 本体の計算 (基準実装の `mean_square_at`、探索の窓の計算、`score` の関数) を使わず、画像の要素を
 /// 直接読む。除くのは、マスクの外の画素 (整数は 0、`f32` は 0 以下) と、色でないチャネル (アルファ)。
-/// 整数は二乗和を整数で足してから、`f32` は `f64` で行優先・画像のチャネルの順に足してから、
-/// 足した要素の数で割る。
-fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<f64> {
+/// 整数は二乗和を整数で足して、足した要素の数と一緒に持つ。`f32` は `f64` で行優先・画像のチャネルの
+/// 順に足してから、足した要素の数で割る。
+fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<NaiveTie> {
     let area = match opts.roi {
         Some(r) => image.crop(r).unwrap(),
         None => image.clone(),
@@ -261,9 +282,15 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<f64> 
     let (tw, th) = (template.width() as usize, template.height() as usize);
     let nx = area.width() as usize - tw + 1;
     let ny = area.height() as usize - th + 1;
+    let float = area.sample_type() == SampleType::F32;
     let prep = prepared(&area, template, &opts.mask, opts.metric, opts.tolerance);
     if prep.resolve_metric(opts.metric) != Metric::Pixel {
-        return vec![0.0; nx * ny];
+        let zero = if float {
+            NaiveTie::Mean(0.0)
+        } else {
+            NaiveTie::Ratio(0, 1)
+        };
+        return vec![zero; nx * ny];
     }
     // 色のチャネルの組 (画像の中の位置、テンプレートの中の位置) を、画像の中の位置の順に
     let mut pairs: Vec<(usize, usize)> =
@@ -298,12 +325,12 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<f64> 
                     }
                 }
             }
-            let mean = if area.sample_type() == SampleType::F32 {
-                floats / count as f64
+            out.push(if float {
+                let mean = floats / count as f64;
+                NaiveTie::Mean(if mean.is_nan() { f64::INFINITY } else { mean })
             } else {
-                ints as f64 / count as f64
-            };
-            out.push(if mean.is_nan() { f64::INFINITY } else { mean });
+                NaiveTie::Ratio(ints, count)
+            });
         }
     }
     out
@@ -314,7 +341,7 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<f64> 
 /// 使わない)。
 fn naive(
     scores: &[f64],
-    ties: &[f64],
+    ties: &[NaiveTie],
     nx: usize,
     template: &Image,
     opts: &MatchOptions,
@@ -327,7 +354,7 @@ fn naive(
         .resolve(opts.metric)
         .unwrap()
         .map(|t| key_of(opts.metric, t));
-    let mut c: Vec<(f64, f64, u32, u32, f64)> = scores
+    let mut c: Vec<(f64, f64, u32, u32, NaiveTie)> = scores
         .iter()
         .zip(ties)
         .enumerate()
@@ -344,7 +371,7 @@ fn naive(
         .collect();
     c.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
-            .then(a.4.total_cmp(&b.4))
+            .then(a.4.order(b.4))
             .then(a.3.cmp(&b.3))
             .then(a.2.cmp(&b.2))
     });
@@ -356,7 +383,7 @@ fn naive(
             .collect();
     }
     let (w, h) = (template.width(), template.height());
-    let mut kept: Vec<(f64, f64, u32, u32, f64)> = Vec::new();
+    let mut kept: Vec<(f64, f64, u32, u32, NaiveTie)> = Vec::new();
     for cand in c {
         let r = Rect::new(cand.2, cand.3, w, h);
         if opts.max_overlap < 1.0
@@ -1193,6 +1220,70 @@ fn matcher_compares_ties_by_the_mean_square_across_templates() {
                     "{path:?} {metric:?}"
                 );
             }
+        }
+    }
+}
+
+/// 整数の画像の差の二乗の平均は、割って丸めずに比べる。
+///
+/// 探索する画像は 256×256 の `u16` のグレーで、全画素が 0。テンプレートは同じ大きさで、全画素が 3000、
+/// 2 画素だけ 3001 と 2999。最大の差はどちらのテンプレートでも 3001。
+///
+/// | テンプレート | 画素の数 | 二乗和 | 平均 |
+/// |---|---|---|---|
+/// | 0: 値が 3000 の 1 画素をマスクで除く | 65,535 | 589,815,000,002 | 9,000,000 + 2/65,535 |
+/// | 1: 全画素 | 65,536 | 589,824,000,002 | 9,000,000 + 2/65,536 |
+///
+/// 平均は 1 のほうが小さい。`f64` に割ると、どちらも 9000000.000030517578125 に丸まって、番号の小さい
+/// 0 が先になってしまう。
+#[test]
+fn matcher_compares_integer_means_without_rounding() {
+    let format = PixelFormat::new(SampleType::U16, Layout::Gray);
+    let packed =
+        |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+    let img = Image::from_packed(256, 256, format, &packed(&[0; 65_536])).unwrap();
+    let mut values = [3000u16; 65_536];
+    (values[0], values[1]) = (3001, 2999);
+    let template = Image::from_packed(256, 256, format, &packed(&values)).unwrap();
+    let mask =
+        Image::from_fn_u8(256, 256, Layout::Gray, |x, y, _| u8::from((x, y) != (2, 0))).unwrap();
+    let matcher = Matcher::new([
+        Template::new(template.clone()).with_mask(MaskMode::Image(mask)),
+        Template::new(template),
+    ])
+    .unwrap();
+    let score = (1.0f64 - 3001.0 / 65535.0).to_bits();
+    // `auto` も、コントラストの低いこのテンプレートを `pixel` に決める
+    for metric in [Metric::Pixel, Metric::Auto] {
+        for path in [Path::Reference, Path::Direct, Path::Auto] {
+            let opts = MatchOptions {
+                metric,
+                path,
+                ..MatchOptions::default()
+            };
+            let best = matcher.find(&img, &opts).unwrap();
+            assert_eq!(
+                hits(&best.into_iter().collect::<Vec<_>>()),
+                [(0, 0, score, 1)],
+                "{metric:?} {path:?}"
+            );
+            // 同じ位置なので、NMS は先の 1 件だけを残す
+            let kept = matcher.find_all(&img, &opts).unwrap();
+            assert_eq!(hits(&kept), [(0, 0, score, 1)], "{metric:?} {path:?}");
+            let every = matcher
+                .find_all(
+                    &img,
+                    &MatchOptions {
+                        max_overlap: 1.0,
+                        ..opts
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                hits(&every),
+                [(0, 0, score, 1), (0, 0, score, 0)],
+                "{metric:?} {path:?}"
+            );
         }
     }
 }
@@ -2152,7 +2243,7 @@ fn every_stage_checks_for_a_stop() {
     let cands = vec![Cand {
         key: 1.0,
         score: 1.0,
-        tie: 0.0,
+        tie: select::Tie::ZERO,
         x: 0,
         y: 0,
         tpl: 0,

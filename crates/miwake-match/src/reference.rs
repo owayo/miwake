@@ -9,6 +9,7 @@ use crate::prep::Prepared;
 use crate::score::{
     MAX_C, WStatsF, corr_score, float_score, mean_square, mean_square_float, pixel_score, sad_score,
 };
+use crate::select::Tie;
 
 /// 位置 (x, y) のスコア。
 pub(crate) fn score_at(img: &Image, prep: &Prepared, metric: Metric, x: usize, y: usize) -> f64 {
@@ -78,7 +79,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
 
 /// 位置 (x, y) の、差の二乗の平均。`pixel` でスコアが同じ位置の順を決める
 /// ([`crate::select::Cand::tie`])。マスクの内側の画素の、照合するチャネルだけを数える。
-pub(crate) fn mean_square_at(img: &Image, prep: &Prepared, x0: usize, y0: usize) -> f64 {
+pub(crate) fn mean_square_at(img: &Image, prep: &Prepared, x0: usize, y0: usize) -> Tie {
     if prep.sample == SampleType::F32 {
         return mean_square_float(float_stats_at(img, prep, x0, y0).ssd, &prep.tsf);
     }

@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::metric::Metric;
+use crate::select::Tie;
 
 /// チャネルごとの値を持つ配列の容量。実際に照合するのは最大 3 チャネル (RGB。アルファは照合しない)。
 pub(crate) const MAX_C: usize = 4;
@@ -174,23 +175,30 @@ pub(crate) fn pixel_score(diff: u64, max: u64) -> f64 {
 }
 
 /// `pixel` でスコアが同じ位置の順を決める値 (整数の画像): 差の二乗の平均。`ssd` は窓の中の、照合する
-/// 要素 (マスクの内側の画素の、照合するチャネル) の差の二乗和。二乗和と要素の数をどちらも `f64` に
-/// 直してから割る (どの経路もこの関数で求めるので、同じ二乗和からは同じビット列になる)。
+/// 要素 (マスクの内側の画素の、照合するチャネル) の差の二乗和で、要素の数 (画素の数 × チャネルの数) と
+/// 一緒に、割らずに持つ ([`Tie`])。
 ///
-/// 二乗和は `u64` に収まる (画素数の上限 2^26 × 3 チャネル × 65535² < 2^60)。2^53 を超える二乗和は
-/// `f64` に直すときに丸まるので、その大きさ (`u16` の大きなテンプレート) では、二乗和がわずかに違う
-/// 2 つの位置が同じ値になりうる。
+/// 二乗和は `u64` に収まる (画素数の上限 2²⁶ × 3 チャネル × 65535² < 2⁶⁰)。
 #[inline]
-pub(crate) fn mean_square(ssd: u64, t: &TStats) -> f64 {
-    ssd as f64 / (t.m * t.c as u64) as f64
+pub(crate) fn mean_square(ssd: u64, t: &TStats) -> Tie {
+    Tie {
+        sum: ssd,
+        count: t.m * t.c as u64,
+    }
 }
 
-/// [`mean_square`] の `f32` の画像の版。`ssd` は [`WStatsF::ssd`]。NaN (画像かテンプレートに NaN や
-/// 無限大がある) は正の無限大にして、どの有限の値よりも後ろにする。
+/// [`mean_square`] の `f32` の画像の版。`ssd` は [`WStatsF::ssd`] で、要素の数 (`f64`) で割った値を持つ。
+/// NaN (画像かテンプレートに NaN や無限大がある) は正の無限大にして、どの有限の値よりも後ろにする。
+/// 値は 0 以上なので、ビット列の大小が値の大小と同じになる ([`Tie::sum`])。
 #[inline]
-pub(crate) fn mean_square_float(ssd: f64, t: &TStatsF) -> f64 {
+pub(crate) fn mean_square_float(ssd: f64, t: &TStatsF) -> Tie {
     let mean = ssd / (t.m * t.c as f64);
-    if mean.is_nan() { f64::INFINITY } else { mean }
+    let mean = if mean.is_nan() { f64::INFINITY } else { mean };
+    Tie {
+        // 二乗和が -0.0 になることはないが、符号のビットが立っていると順が崩れるので落とす
+        sum: mean.abs().to_bits(),
+        count: 1,
+    }
 }
 
 /// テンプレートの統計 (`f32` の画像)。
