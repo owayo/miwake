@@ -743,7 +743,7 @@ Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`deadline` �
 |---|---|---|---|
 | `template` | 画像 | 必須 | 探すテンプレート。画像 (roi があればその範囲) より大きくてはいけない。 |
 | `metric` | [`metric`](#metric) | `"auto"` | 指標。 |
-| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
+| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
 | `tolerance` | 数 | `0.0` | exact で許す、要素ごとの差 (最大値に対する比。最大値は u8 が 255、u16 が 65535、f32 が 1)。差 / 最大値 ≤ tolerance なら一致 (tolerance × 最大値 を丸めない)。単位: 正規化した値 (0〜1)。範囲: 0 以上。 |
 | `roi` | [`rect`](#rect) | 省略か null: 画像全体 | 探す範囲。結果の座標は画像全体が基準。 |
 | `mask` | マスク | `"alpha"` | 照合に使うテンプレートの画素。"alpha" (アルファが 0 でない画素)、"off" (すべての画素)、またはテンプレートと同じ大きさのグレーの画像 (0 でない画素)。 |
@@ -765,7 +765,7 @@ Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`max_overlap
 |---|---|---|---|
 | `template` | 画像 | 必須 | 探すテンプレート。画像 (roi があればその範囲) より大きくてはいけない。 |
 | `metric` | [`metric`](#metric) | `"auto"` | 指標。 |
-| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
+| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
 | `tolerance` | 数 | `0.0` | exact で許す、要素ごとの差 (最大値に対する比。最大値は u8 が 255、u16 が 65535、f32 が 1)。差 / 最大値 ≤ tolerance なら一致 (tolerance × 最大値 を丸めない)。単位: 正規化した値 (0〜1)。範囲: 0 以上。 |
 | `roi` | [`rect`](#rect) | 省略か null: 画像全体 | 探す範囲。結果の座標は画像全体が基準。 |
 | `mask` | マスク | `"alpha"` | 照合に使うテンプレートの画素。"alpha" (アルファが 0 でない画素)、"off" (すべての画素)、またはテンプレートと同じ大きさのグレーの画像 (0 でない画素)。 |
@@ -870,6 +870,7 @@ resize で幅と高さの両方を指定したときの合わせ方。
 |---|---|
 | `auto` | 有効画素が256個以下、またはチャネル内の RMS コントラストが 2/255 以下なら pixel、それ以外は zncc。 |
 | `pixel` | 全画素・全色成分の最大絶対差を公称最大値で割り、1 から引いた値。スコアが同じ位置は、差の二乗の平均が小さいほうを先にする。 |
+| `pixel_rms` | 最大絶対差と、差の二乗平均平方根 (RMS) の 3 倍の、小さいほうを公称最大値で割り、1 から引いた値。少数の要素に差が集中していても、窓全体の二乗誤差が小さければ高いスコアになる。pixel より低くなることはなく、スコアが同じ位置の順は pixel と同じ。 |
 | `zncc` | 平均を引いた正規化相互相関 (OpenCV の TM_CCOEFF_NORMED)。-1〜1、大きいほど良い。 |
 | `ncc` | 正規化相互相関 (TM_CCORR_NORMED)。0〜1 (f32 の画像に負の値があれば -1〜1)、大きいほど良い。 |
 | `ssd` | 差の二乗和 (TM_SQDIFF)。小さいほど良い。 |

@@ -30,6 +30,7 @@ _Filter: TypeAlias = Literal[
 _Metric: TypeAlias = Literal[
     "auto",
     "pixel",
+    "pixel_rms",
     "zncc",
     "ncc",
     "ssd",
@@ -791,14 +792,14 @@ class Image:
         Args:
             template: Template to look for. It must not be larger than the image (or
                 `roi`).
-            metric: Metric. One of "auto", "pixel", "zncc", "ncc", "ssd", "ssd_normed",
-                "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV names such as
-                "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
+            metric: Metric. One of "auto", "pixel", "pixel_rms", "zncc", "ncc", "ssd",
+                "ssd_normed", "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV
+                names such as "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
-                0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto
-                uses the selected metric; the other metrics need a value. None: no
-                threshold: the best position is a match whatever its score.
+                0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
+                exact; auto uses the selected metric; the other metrics need a value.
+                None: no threshold: the best position is a match whatever its score.
             tolerance: Allowed difference per sample for `exact`, as a fraction of the
                 maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when
                 difference / maximum ≤ tolerance (tolerance × maximum is not rounded).
@@ -836,14 +837,14 @@ class Image:
         Args:
             template: Template to look for. It must not be larger than the image (or
                 `roi`).
-            metric: Metric. One of "auto", "pixel", "zncc", "ncc", "ssd", "ssd_normed",
-                "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV names such as
-                "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
+            metric: Metric. One of "auto", "pixel", "pixel_rms", "zncc", "ncc", "ssd",
+                "ssd_normed", "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV
+                names such as "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
-                0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto
-                uses the selected metric; the other metrics need a value. None: no
-                threshold: the best position is a match whatever its score.
+                0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
+                exact; auto uses the selected metric; the other metrics need a value.
+                None: no threshold: the best position is a match whatever its score.
             tolerance: Allowed difference per sample for `exact`, as a fraction of the
                 maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when
                 difference / maximum ≤ tolerance (tolerance × maximum is not rounded).
@@ -881,9 +882,9 @@ class Image:
         Args:
             template: Template to look for. It must not be larger than the image (or
                 `roi`).
-            metric: Metric. One of "auto", "pixel", "zncc", "ncc", "ssd", "ssd_normed",
-                "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV names such as
-                "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
+            metric: Metric. One of "auto", "pixel", "pixel_rms", "zncc", "ncc", "ssd",
+                "ssd_normed", "ccorr", "ccoeff", "sad", "sad_normed" or "exact". OpenCV
+                names such as "TM_CCOEFF_NORMED" are accepted too. Defaults to "auto".
             tolerance: Allowed difference per sample for `exact`, as a fraction of the
                 maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when
                 difference / maximum ≤ tolerance (tolerance × maximum is not rounded).
@@ -1276,11 +1277,11 @@ class Matcher:
     ) -> Match | None:
         """Find the best match among the templates.
 
-        Among equal scores, the smaller mean squared difference wins for the pixel
-        metric, then the topmost position, then the leftmost, then the lower template
-        index. Matches of other metrics count as a mean squared difference of 0: when
-        metric="auto" picks pixel for one template and zncc for another, a zncc match
-        comes before a pixel match of the same score unless that match is exact.
+        Among equal scores, the smaller mean squared difference wins for the pixel and
+        pixel_rms metrics, then the topmost position, then the leftmost, then the lower
+        template index. Matches of other metrics count as a mean squared difference of
+        0: when metric="auto" picks pixel for one template and zncc for another, a zncc
+        match comes before a pixel match of the same score unless that match is exact.
         Returns None when no position reaches the threshold; with threshold=None, the
         best position is always returned.
 
@@ -1290,9 +1291,9 @@ class Matcher:
                 Mutable buffers are copied before the search.
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
-                0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto
-                uses the selected metric; the other metrics need a value. None: no
-                threshold: the best position is a match whatever its score.
+                0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
+                exact; auto uses the selected metric; the other metrics need a value.
+                None: no threshold: the best position is a match whatever its score.
             roi: Area to search. Results are in the coordinates of the whole image. A
                 Rect or an (x, y, width, height) tuple. Omitted or None: the whole
                 image.
@@ -1327,9 +1328,9 @@ class Matcher:
                 Mutable buffers are copied before the search.
             threshold: Score a match must reach (at least for higher-is-better metrics,
                 at most for lower-is-better ones). Omitted: the default of the metric:
-                0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto
-                uses the selected metric; the other metrics need a value. None: no
-                threshold: the best position is a match whatever its score.
+                0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
+                exact; auto uses the selected metric; the other metrics need a value.
+                None: no threshold: the best position is a match whatever its score.
             roi: Area to search. Results are in the coordinates of the whole image. A
                 Rect or an (x, y, width, height) tuple. Omitted or None: the whole
                 image.

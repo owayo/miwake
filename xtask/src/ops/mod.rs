@@ -411,6 +411,20 @@ pub(crate) const METRIC: EnumSpec = EnumSpec {
             ),
         },
         Variant {
+            name: "pixel_rms",
+            rust: "PixelRms",
+            doc: doc(
+                "One minus the smaller of the largest absolute channel difference and three \
+                 times the root mean square (RMS) of the differences, divided by the sample \
+                 maximum. A few samples may differ more than the others when the squared error \
+                 of the whole window is small. Never lower than pixel, and ordered like pixel \
+                 among equal scores.",
+                "最大絶対差と、差の二乗平均平方根 (RMS) の 3 倍の、小さいほうを公称最大値で割り、1 から\
+                 引いた値。少数の要素に差が集中していても、窓全体の二乗誤差が小さければ高いスコアになる。\
+                 pixel より低くなることはなく、スコアが同じ位置の順は pixel と同じ。",
+            ),
+        },
+        Variant {
             name: "zncc",
             rust: "Zncc",
             doc: doc(

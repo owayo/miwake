@@ -742,7 +742,12 @@ fn keys_body<const C: usize, T: SumElem>(inp: &RowIn, s: &[T], q: &[T], wk: &mut
             }
         }
         Metric::Ccorr => key.copy_from_slice(ph),
-        Metric::Auto | Metric::Pixel | Metric::Sad | Metric::SadNormed | Metric::Exact => {
+        Metric::Auto
+        | Metric::Pixel
+        | Metric::PixelRms
+        | Metric::Sad
+        | Metric::SadNormed
+        | Metric::Exact => {
             unreachable!("not a correlation metric")
         }
     }

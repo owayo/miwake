@@ -604,6 +604,7 @@ pub(crate) static FIND: &[Setting] = &[
             ty: Ty::Enum(&[
                 "auto",
                 "pixel",
+                "pixel_rms",
                 "zncc",
                 "ncc",
                 "ssd",
@@ -621,7 +622,7 @@ pub(crate) static FIND: &[Setting] = &[
         all_only: false,
         value_name: "METRIC",
         help: "Metric [default: auto]",
-        long_help: "Metric.\n\nValue: auto, pixel, zncc, ncc, ssd, ssd_normed, ccorr, ccoeff, sad,\nsad_normed or exact. Default: auto.",
+        long_help: "Metric.\n\nValue: auto, pixel, pixel_rms, zncc, ncc, ssd, ssd_normed, ccorr, ccoeff,\nsad, sad_normed or exact. Default: auto.",
     },
     Setting {
         param: Param {
@@ -634,7 +635,7 @@ pub(crate) static FIND: &[Setting] = &[
         all_only: false,
         value_name: "THRESHOLD",
         help: "Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones)",
-        long_help: "Score a match must reach (at least for higher-is-better metrics, at most for\nlower-is-better ones).\n\nValue: number or none. Default: the default of the metric: 0.8 for zncc, ncc\nand sad_normed, 0.95 for pixel, 1 for exact; auto uses the selected metric;\nthe other metrics need a value; none: no threshold: the best position is a\nmatch whatever its score.",
+        long_help: "Score a match must reach (at least for higher-is-better metrics, at most for\nlower-is-better ones).\n\nValue: number or none. Default: the default of the metric: 0.8 for zncc, ncc\nand sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the\nselected metric; the other metrics need a value; none: no threshold: the\nbest position is a match whatever its score.",
     },
     Setting {
         param: Param {
@@ -864,6 +865,7 @@ impl crate::syntax::FromVal for miwake::matching::Metric {
         match v {
             crate::syntax::Val::Name("auto") => miwake::matching::Metric::Auto,
             crate::syntax::Val::Name("pixel") => miwake::matching::Metric::Pixel,
+            crate::syntax::Val::Name("pixel_rms") => miwake::matching::Metric::PixelRms,
             crate::syntax::Val::Name("zncc") => miwake::matching::Metric::Zncc,
             crate::syntax::Val::Name("ncc") => miwake::matching::Metric::Ncc,
             crate::syntax::Val::Name("ssd") => miwake::matching::Metric::Ssd,

@@ -49,6 +49,8 @@ out.save("out.png")
 
 The default `auto` metric uses the largest channel difference for templates with up to 256 visible pixels or very low contrast. The default score threshold of 0.95 permits a difference of up to 12 per channel for 8-bit images. Among positions with the same largest difference, the one with the smaller mean squared difference wins. Other templates use zero-mean normalized cross-correlation (threshold 0.8). Use `metric="zncc"` to request correlation explicitly.
 
+`metric="pixel_rms"` scores a position by the smaller of the largest channel difference and three times the root mean square (RMS) of the differences. Its default threshold is also 0.95. For 8-bit images it matches positions where every channel differs by at most 12, and positions whose RMS difference is at most 4.25. Use it when a few pixels may exceed the tolerance, such as an anti-aliased edge that moved slightly when the screen was redrawn. A different glyph or icon still fails, because its large differences add up. `auto` never selects this metric.
+
 ### Small-template results
 
 We searched 96×96 RGB regions from 77 screenshots across 13 collections for square templates 1, 2, 4, 8 or 16 pixels across. The table shows correct results by case. OpenCV 4.14.0 and 5.1.0 had the same counts in every category.
