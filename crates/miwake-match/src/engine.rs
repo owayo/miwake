@@ -847,46 +847,6 @@ fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32
     }
 }
 
-/// 窓 (マスクなしの `u8`) の、要素の差の絶対値の最大と、差の二乗和。`x0` は窓の左上の要素の位置。
-///
-/// 行ごとにまとめて計算する (要素ごとに打ち切らないので、内側のループが SIMD になる)。次のどちらかに
-/// なった行で打ち切って `None` を返す。
-///
-/// - そこまでの最大が `limit` を超えた。
-/// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
-///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
-#[inline]
-fn max_and_squares_u8(
-    job: &Job<'_>,
-    x0: usize,
-    y: usize,
-    limit: u8,
-    enough: u64,
-) -> Option<(u8, u64)> {
-    // 二乗和を `u32` で足せる要素の数 (255² × 32768 < 2³²)
-    const RUN: usize = 1 << 15;
-    let prep = job.prep;
-    let row_len = prep.row_len();
-    let (mut largest, mut total) = (0u8, 0u64);
-    for (dy, target) in prep.t8.chunks_exact(row_len).enumerate() {
-        let row = &job.img.row((y + dy) as u32)[x0..x0 + row_len];
-        for (row, target) in row.chunks(RUN).zip(target.chunks(RUN)) {
-            let (mut high, mut squares) = (0u8, 0u32);
-            for (&a, &b) in row.iter().zip(target) {
-                let diff = a.abs_diff(b);
-                high = high.max(diff);
-                squares += u32::from(diff) * u32::from(diff);
-            }
-            largest = largest.max(high);
-            total += u64::from(squares);
-        }
-        if largest > limit || (largest == limit && total >= enough) {
-            return None;
-        }
-    }
-    Some((largest, total))
-}
-
 /// 5 画素以上のマスクなしの 8 ビット画像で、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
 /// 二乗和が最も小さい、走査順で最初の位置) を探す。
 ///
@@ -932,7 +892,8 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
                 continue;
             }
             let limit = best_limit.min(255) as u8;
-            if let Some((diff, squares)) = max_and_squares_u8(job, start, y, limit, enough) {
+            let window = win_u8(job, start, y);
+            if let Some((diff, squares)) = kernels::max_squares_win(&window, limit, enough) {
                 counts.evaluated += 1;
                 let score = pixel_score(u64::from(diff), 255);
                 sink.put_tied(x, y, score, mean_square(squares, &prep.ts));
