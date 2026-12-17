@@ -869,7 +869,7 @@ Template matching metric. With several channels, one score sums all channels.
 | Value | Description |
 |---|---|
 | `auto` | Uses pixel for up to 256 visible pixels or per-channel RMS contrast up to 2/255, otherwise zncc. |
-| `pixel` | One minus the largest absolute channel difference divided by the sample maximum. |
+| `pixel` | One minus the largest absolute channel difference divided by the sample maximum. Among positions with the same score, the one with the smaller mean squared difference comes first. |
 | `zncc` | Zero-mean normalized cross-correlation (OpenCV's TM_CCOEFF_NORMED), -1 to 1, higher is better. |
 | `ncc` | Normalized cross-correlation (TM_CCORR_NORMED), 0 to 1 (-1 to 1 when an f32 image has negative values), higher is better. |
 | `ssd` | Sum of squared differences (TM_SQDIFF), lower is better. |

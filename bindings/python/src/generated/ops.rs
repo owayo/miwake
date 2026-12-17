@@ -2371,8 +2371,9 @@ impl crate::matching::PyMatcher {
 
     /// Find the best match among the templates.
     ///
-    /// Among equal scores, the topmost position wins, then the leftmost, then the
-    /// lower template index. Returns None when no position reaches the threshold; with
+    /// Among equal scores, the smaller mean squared difference wins for the pixel
+    /// metric, then the topmost position, then the leftmost, then the lower template
+    /// index. Returns None when no position reaches the threshold; with
     /// threshold=None, the best position is always returned.
     ///
     /// Args:

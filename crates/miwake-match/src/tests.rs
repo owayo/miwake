@@ -912,6 +912,323 @@ fn pixel_best_keeps_the_first_tie_across_tiles_and_includes_the_threshold() {
     }
 }
 
+/// 同点の試験の画像とテンプレート。画像は 200 で埋め、`blocks` の各位置 (左上) に、色の要素がすべて 100 の、
+/// テンプレートと同じ大きさの塊を置く。塊の色の要素には、先頭 (行優先、画素の中はチャネルの順) から
+/// `bumps` の値を足す。アルファは、画像が 7、テンプレートが 255 (照合には入らない)。
+fn blocks_u8(
+    (w, h): (u32, u32),
+    layout: Layout,
+    side: u32,
+    blocks: &[((u32, u32), &[u8])],
+) -> (Image, Image) {
+    let cpp = layout.channels();
+    let alpha = layout.alpha_index();
+    let mut bytes = vec![200u8; (w * h) as usize * cpp];
+    if let Some(a) = alpha {
+        bytes.chunks_exact_mut(cpp).for_each(|px| px[a] = 7);
+    }
+    for &((bx, by), bumps) in blocks {
+        let mut bump = bumps.iter();
+        for y in by..by + side {
+            for x in bx..bx + side {
+                let px = &mut bytes[(y * w + x) as usize * cpp..][..cpp];
+                for (c, v) in px.iter_mut().enumerate() {
+                    if Some(c) != alpha {
+                        *v = 100 + bump.next().copied().unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    let image = Image::from_packed(w, h, PixelFormat::new(SampleType::U8, layout), &bytes).unwrap();
+    let template = Image::from_fn_u8(
+        side,
+        side,
+        layout,
+        |_, _, c| {
+            if Some(c) == alpha { 255 } else { 100 }
+        },
+    )
+    .unwrap();
+    (image, template)
+}
+
+/// `u8` の画像を、値を 257 倍した `u16` の画像にする (差の比も同点もそのまま残る)。
+fn scaled_u16(img: &Image) -> Image {
+    let mut out = Vec::new();
+    for y in 0..img.height() {
+        for &v in img.row(y) {
+            out.extend_from_slice(&(u16::from(v) * 257).to_ne_bytes());
+        }
+    }
+    let format = img.format().with_sample(SampleType::U16);
+    Image::from_packed(img.width(), img.height(), format, &out).unwrap()
+}
+
+/// `pixel` でスコア (最大の要素差) が同じ位置は、差の二乗の平均が小さい順に並ぶ。後ろの位置でも、
+/// 別のタイルの位置でも、平均が小さければ先になる。平均も同じなら y → x の順。
+///
+/// 塊 A と C の差は [3, 3] (絶対値の和 6、二乗和 18)、塊 B の差は [3, 2, 2] (絶対値の和 7、二乗和 17)。
+/// 絶対値の和で決めるなら A が先、二乗で決めるなら B が先になる。型 (`u8`・`u16`・`f32`)、並び、
+/// テンプレートの大きさ (4 画素以下と 5 画素以上で、探索の経路が違う)、経路、スレッドの数によらない。
+#[test]
+fn pixel_ties_go_to_the_smaller_mean_square() {
+    const A: &[u8] = &[3, 3];
+    const B: &[u8] = &[3, 2, 2];
+    // A・B・C の位置。B が、A と同じ行の後ろ、別のタイルの後ろの行、A より前のタイルにある場合
+    let places = [
+        [(3, 2), (40, 2), (60, 2)],
+        [(3, 2), (300, 20), (10, 20)],
+        [(300, 20), (3, 2), (60, 2)],
+    ];
+    let pools = [1, 4].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    for (layout, side) in [
+        (Layout::Gray, 2),
+        (Layout::Gray, 3),
+        (Layout::Rgb, 1),
+        (Layout::Rgb, 2),
+        (Layout::Rgba, 1),
+        (Layout::Bgra, 3),
+    ] {
+        for [a, b, c] in places {
+            let (img8, t8) = blocks_u8((330, 40), layout, side, &[(a, A), (b, B), (c, A)]);
+            for (img, t) in [
+                (scaled_u16(&img8), scaled_u16(&t8)),
+                (to_f32(&img8), to_f32(&t8)),
+                (img8, t8),
+            ] {
+                // どの塊も、最大の差は 3 階調
+                let score = match img.sample_type() {
+                    SampleType::F32 => {
+                        1.0 - (f64::from(103.0f32 / 255.0) - f64::from(100.0f32 / 255.0)).abs()
+                    }
+                    _ => 1.0 - 3.0 / 255.0,
+                };
+                let mut rest = [a, c];
+                rest.sort_by_key(|&(x, y)| (y, x));
+                let want: Vec<Hit> = [b, rest[0], rest[1]]
+                    .iter()
+                    .map(|&(x, y)| (x, y, score.to_bits(), 0))
+                    .collect();
+                for path in [Path::Reference, Path::Direct, Path::Auto, Path::Pruned] {
+                    for roi in [None, Some(Rect::new(1, 1, 328, 38))] {
+                        for pool in &pools {
+                            let label = format!(
+                                "{layout:?} side={side} {:?} {path:?} roi={roi:?} threads={}",
+                                img.sample_type(),
+                                pool.current_num_threads()
+                            );
+                            let opts = MatchOptions {
+                                metric: Metric::Pixel,
+                                threshold: Threshold::Value(score),
+                                max_overlap: 1.0,
+                                roi,
+                                path,
+                                ..MatchOptions::default()
+                            };
+                            let (best, all, report) = pool.install(|| {
+                                let (best, report) = find_with_report(&img, &t, &opts).unwrap();
+                                (best, find_all(&img, &t, &opts).unwrap(), report)
+                            });
+                            assert_eq!(hits(&all), want, "{label}");
+                            assert_eq!(
+                                hits(&best.into_iter().collect::<Vec<_>>()),
+                                want[..1],
+                                "{label}"
+                            );
+                            assert_eq!(
+                                report.evaluated + report.pruned,
+                                report.positions,
+                                "{label}"
+                            );
+                            // `auto` は、この大きさでは `pixel` に決まる (既定のしきい値は 0.95)
+                            let auto = MatchOptions {
+                                roi,
+                                path,
+                                ..MatchOptions::default()
+                            };
+                            let best = pool.install(|| find(&img, &t, &auto).unwrap());
+                            assert_eq!(
+                                hits(&best.into_iter().collect::<Vec<_>>()),
+                                want[..1],
+                                "{label}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// NMS は、スコアが同じなら差の二乗の平均が小さい位置を先に確定し、それと重なる位置を落とす。
+#[test]
+fn pixel_nms_keeps_the_tie_with_the_smaller_mean_square() {
+    // (3, 1) から幅 5・高さ 4 が値 100 の領域。左端の列の 2 画素と、右端の列の 1 画素だけが 103。
+    // x=3 の窓 (領域の列 0〜3) は 103 を 2 つ、x=4 の窓 (列 1〜4) は 1 つ含む。最大の差はどちらも 3
+    let img = Image::from_fn_u8(12, 6, Layout::Gray, |x, y, _| {
+        match (x as i32 - 3, y as i32 - 1) {
+            (0, 0) | (0, 1) | (4, 0) => 103,
+            (0..5, 0..4) => 100,
+            _ => 200,
+        }
+    })
+    .unwrap();
+    let t = Image::from_fn_u8(4, 4, Layout::Gray, |_, _, _| 100).unwrap();
+    let score = 1.0f64 - 3.0 / 255.0;
+    for path in [Path::Reference, Path::Direct, Path::Auto] {
+        let opts = MatchOptions {
+            metric: Metric::Pixel,
+            threshold: Threshold::Value(score),
+            path,
+            ..MatchOptions::default()
+        };
+        // 2 つの窓の IoU は 12 / 20 で、既定の上限 0.3 を超える
+        let kept = find_all(&img, &t, &opts).unwrap();
+        assert_eq!(hits(&kept), [(4, 1, score.to_bits(), 0)], "{path:?}");
+        let best = find(&img, &t, &opts).unwrap();
+        assert_eq!(
+            hits(&best.into_iter().collect::<Vec<_>>()),
+            hits(&kept),
+            "{path:?}"
+        );
+        let every = find_all(
+            &img,
+            &t,
+            &MatchOptions {
+                max_overlap: 1.0,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hits(&every),
+            [(4, 1, score.to_bits(), 0), (3, 1, score.to_bits(), 0)],
+            "{path:?}"
+        );
+    }
+}
+
+/// 複数のテンプレートをまたいでも、スコアが同じなら差の二乗の平均で比べる (二乗和そのものではない)。
+/// 平均の分母は、マスクの内側の画素の数 × 照合するチャネルの数。
+///
+/// | テンプレート | 要素の数 | 候補の差 | 二乗和 | 平均 |
+/// |---|---|---|---|---|
+/// | 0: 2×2、右下をマスクで除く | 3 | [3, 0, 0] | 9 | 3 |
+/// | 1: 2×2 | 4 | [3, 1, 1, 0] | 11 | 2.75 |
+/// | 2: 4×4 | 16 | [3, 3, 0, …] | 18 | 1.125 |
+///
+/// 二乗和の順は 0・1・2、平均の順は 2・1・0。マスクで除いた画素を分母に入れると、0 の平均が 2.25 に
+/// なって 1 より先になる。
+#[test]
+fn matcher_compares_ties_by_the_mean_square_across_templates() {
+    let mut bytes = vec![250u8; 30 * 8];
+    let mut put = |x: usize, y: usize, v: u8| bytes[y * 30 + x] = v;
+    // 0 の塊 (値 50)。右下はマスクの外なので、大きく違ってよい
+    for (x, y, v) in [(2, 1, 53), (3, 1, 50), (2, 2, 50), (3, 2, 250)] {
+        put(x, y, v);
+    }
+    // 1 の塊 (値 100)
+    for (x, y, v) in [(10, 1, 103), (11, 1, 101), (10, 2, 101), (11, 2, 100)] {
+        put(x, y, v);
+    }
+    // 2 の塊 (値 150)
+    for y in 2..6 {
+        for x in 20..24 {
+            put(
+                x,
+                y,
+                if (x, y) == (20, 2) || (x, y) == (21, 2) {
+                    153
+                } else {
+                    150
+                },
+            );
+        }
+    }
+    let img = Image::from_packed(
+        30,
+        8,
+        PixelFormat::new(SampleType::U8, Layout::Gray),
+        &bytes,
+    )
+    .unwrap();
+    let flat =
+        |side: u32, v: u8| Image::from_fn_u8(side, side, Layout::Gray, move |_, _, _| v).unwrap();
+    let mask = Image::from_fn_u8(2, 2, Layout::Gray, |x, y, _| u8::from((x, y) != (1, 1))).unwrap();
+    let matcher = Matcher::new([
+        Template::new(flat(2, 50)).with_mask(MaskMode::Image(mask)),
+        Template::new(flat(2, 100)),
+        Template::new(flat(4, 150)),
+    ])
+    .unwrap();
+    let score = 1.0f64 - 3.0 / 255.0;
+    let want = [
+        (20, 2, score.to_bits(), 2),
+        (10, 1, score.to_bits(), 1),
+        (2, 1, score.to_bits(), 0),
+    ];
+    for path in [Path::Reference, Path::Direct, Path::Auto] {
+        // `auto` も、3 つとも `pixel` に決まる (既定のしきい値 0.95 は、差 3 を通す)
+        for metric in [Metric::Pixel, Metric::Auto] {
+            let opts = MatchOptions {
+                metric,
+                max_overlap: 1.0,
+                path,
+                ..MatchOptions::default()
+            };
+            // 2 回目は、準備済みのテンプレートを使い回す
+            for _ in 0..2 {
+                let all = matcher.find_all(&img, &opts).unwrap();
+                assert_eq!(hits(&all), want, "{path:?} {metric:?}");
+                let best = matcher.find(&img, &opts).unwrap();
+                assert_eq!(
+                    hits(&best.into_iter().collect::<Vec<_>>()),
+                    want[..1],
+                    "{path:?} {metric:?}"
+                );
+            }
+        }
+    }
+}
+
+/// 0 でない同点が大量にある入力 (平坦な色に 1 階調の雑音) でも、どの経路も、素朴に選んだ結果と一致する。
+/// テンプレートは 2 要素だけ大きくずらすので、ほとんどの位置で最大の差が同じになり、差の二乗の平均で
+/// 順が決まる。幅はタイルの境 (256) をまたぐ。
+#[test]
+fn pixel_many_noisy_ties_match_naive() {
+    let mut rng = Rng(31);
+    for layout in [Layout::Gray, Layout::Rgb, Layout::Bgra] {
+        let cpp = layout.channels();
+        let (w, h) = (530u32, 40u32);
+        let bytes: Vec<u8> = (0..(w * h) as usize * cpp)
+            .map(|i| {
+                if Some(i % cpp) == layout.alpha_index() {
+                    255
+                } else {
+                    100 + rng.below(2) as u8
+                }
+            })
+            .collect();
+        let img =
+            Image::from_packed(w, h, PixelFormat::new(SampleType::U8, layout), &bytes).unwrap();
+        for (tw, th) in [(1u32, 1u32), (2, 2), (3, 2), (8, 8)] {
+            let t = cut(&img, Rect::new(400, 21, tw, th), &mut rng, 2);
+            let base = MatchOptions {
+                metric: Metric::Pixel,
+                limit: Some(7),
+                ..MatchOptions::default()
+            };
+            check_all_paths(&img, &t, &base, &[None]);
+        }
+    }
+}
+
 /// 同じスコアの一致が多数あるとき、どの経路も最初の位置 (y → x) を返し、同じ件数を返す
 /// (枝刈りの 2 段目・3 段目の同点の扱い)。
 #[test]
