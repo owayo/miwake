@@ -30,7 +30,7 @@ fn pace(work: &mut usize, n: usize, stop: &Stop<'_>) -> Result<()> {
 ///
 /// 作るのは [`crate::score::mean_square`] (整数の画像) と [`crate::score::mean_square_float`] (`f32` の
 /// 画像)。`pixel` のほかの指標の候補は [`Tie::ZERO`]。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Tie {
     /// 整数の画像では、差の二乗和。`f32` の画像では、差の二乗の平均 (0 以上の `f64`、NaN は正の
     /// 無限大に直したもの) のビット列。0 以上の `f64` は、ビット列を符号なしの整数として比べた順と
@@ -53,6 +53,15 @@ impl Tie {
             .cmp(&(u128::from(other.sum) * u128::from(self.count)))
     }
 }
+
+/// 値が同じなら等しい (4/2 と 2/1 は等しい)。[`Tie::cmp`] が `Equal` を返すことと同じ。
+impl PartialEq for Tie {
+    fn eq(&self, other: &Tie) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Tie {}
 
 /// 検出の候補。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,6 +300,11 @@ mod tests {
         assert_eq!(more.cmp(&fewer), Ordering::Less);
         assert_eq!(fewer.cmp(&more), Ordering::Greater);
         assert_eq!(fewer.cmp(&fewer), Ordering::Equal);
+        assert_ne!(fewer, more);
+        // 等しいかどうかも値で決まる (分子と分母の組が違ってもよい)
+        assert_eq!(Tie { sum: 4, count: 2 }, Tie { sum: 2, count: 1 });
+        assert_eq!(Tie { sum: 0, count: 7 }, Tie::ZERO);
+        assert_ne!(Tie { sum: 1, count: 7 }, Tie::ZERO);
         // 取りうる最大の値どうしでも、積があふれない
         let huge = Tie {
             sum: 1 << 63,

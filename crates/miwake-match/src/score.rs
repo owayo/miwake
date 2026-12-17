@@ -340,6 +340,34 @@ mod tests {
         assert_eq!(k.load(), -4.25);
     }
 
+    /// `f32` の画像の同点を決める値は、二乗和を要素の数で割った値の順に並ぶ。NaN は正の無限大と同じに
+    /// なり、どの有限の値よりも後ろ。符号のビットは落とす (-0.0 は 0 と同じ)。
+    #[test]
+    fn float_ties_order_by_value_and_put_nan_last() {
+        let t = TStatsF {
+            c: 3,
+            m: 4.0,
+            mean: [0.0; MAX_C],
+            var_sum: 0.0,
+            q_total: 0.0,
+        };
+        let tie = |ssd: f64| mean_square_float(ssd, &t);
+        assert_eq!(tie(0.0), Tie::ZERO);
+        assert_eq!(tie(-0.0), Tie::ZERO);
+        assert_eq!(tie(6.0).sum, 0.5f64.to_bits());
+        assert_eq!(tie(6.0).count, 1);
+        let ordered = [0.0, 1e-300, 6.0, 12.0, 1e300, f64::INFINITY];
+        for pair in ordered.windows(2) {
+            assert_eq!(tie(pair[0]).cmp(&tie(pair[1])), std::cmp::Ordering::Less);
+        }
+        assert_eq!(tie(f64::NAN), tie(f64::INFINITY));
+        assert_eq!(tie(f64::NAN).sum, f64::INFINITY.to_bits());
+        // 整数の画像の値は、二乗和と要素の数をそのまま持つ
+        let ints = TStats::new(3, 4, [0; MAX_C], [0; MAX_C], 255);
+        let exact = mean_square(18, &ints);
+        assert_eq!((exact.sum, exact.count), (18, 12));
+    }
+
     #[test]
     fn zncc_is_monotone_in_numerator() {
         let (di, dt) = (12_345i128, 67_890i128);
