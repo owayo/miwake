@@ -53,7 +53,7 @@ The default `auto` metric uses the largest channel difference for templates with
 
 We searched 96×96 RGB regions from 77 screenshots across 13 collections for square templates 1, 2, 4, 8 or 16 pixels across. The table shows correct results by case. OpenCV 4.14.0 and 5.1.0 had the same counts in every category.
 
-| Case | Cases | miwake 26.12.115 `auto` | OpenCV normalized correlation | OpenCV squared difference |
+| Case | Cases | miwake 26.12.117 `auto` | OpenCV normalized correlation | OpenCV squared difference |
 |---|---:|---:|---:|---:|
 | Unique location in the source frame | 610 | 610 | 564 | 610 |
 | Repeated identical patches, any exact location accepted | 544 | 544 | 244 | 544 |
