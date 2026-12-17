@@ -195,6 +195,102 @@ mod tests {
         assert_eq!(trace.result.text, "漢");
     }
 
+    /// blank、「挑」、新字体の「戦」、その旧字体の「戰」、形の似た別の字の「載」のクラスの表と、
+    /// 出力 (フレームごとに 5 つの値) を文字集合ごとに復号する関数。
+    fn old_form_classes() -> Classes {
+        classes(&["挑", "戦", "戰", "載"])
+    }
+
+    fn read(values: &[f32], charset: crate::Charset) -> DecodeTrace {
+        let classes = old_form_classes();
+        let out = output(values.to_vec(), values.len() / 5, 5);
+        decode(&out, &classes, options(classes.mask(charset)))
+    }
+
+    #[test]
+    fn japanese_reads_the_new_form_where_its_old_form_scores_higher() {
+        // 「挑」の後のフレームで、旧字体の「戰」が新字体の「戦」を少し上回る (小さい字の「戦」の
+        // 画像で起きる)。日本語の文字集合は旧字体を選ばないので、新字体が残る
+        let values = [
+            0.02, 0.96, 0.01, 0.01, 0.00, // 挑
+            0.90, 0.04, 0.03, 0.03, 0.00, // blank
+            0.04, 0.02, 0.44, 0.50, 0.00, // 戰 が 戦 より高い
+        ];
+        for charset in [crate::Charset::Full, crate::Charset::Jis] {
+            let trace = read(&values, charset);
+            assert_eq!(trace.decoder, Decoder::Greedy);
+            assert_eq!(trace.result.text, "挑戰", "{charset:?}");
+        }
+        let japanese = read(&values, crate::Charset::Japanese);
+        assert_eq!(japanese.decoder, Decoder::Greedy);
+        assert_eq!(japanese.result.text, "挑戦");
+        // 確信度は、選んだクラスの値の平均
+        assert!((japanese.result.confidence - (0.96 + 0.90 + 0.44) / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn without_the_old_form_the_next_class_wins_even_when_it_is_not_the_new_form() {
+        // 旧字体の次に値が大きいのが別の字なら、その字になる
+        let other = [
+            0.02, 0.96, 0.01, 0.01, 0.00, // 挑
+            0.02, 0.00, 0.08, 0.60, 0.30, // 戰、載、戦 の順
+        ];
+        assert_eq!(read(&other, crate::Charset::Full).result.text, "挑戰");
+        assert_eq!(read(&other, crate::Charset::Japanese).result.text, "挑載");
+        // 次が blank なら、その字は欠ける
+        let blank = [
+            0.02, 0.96, 0.01, 0.01, 0.00, // 挑
+            0.30, 0.00, 0.10, 0.60, 0.00, // 戰、blank、戦 の順
+        ];
+        assert_eq!(read(&blank, crate::Charset::Full).result.text, "挑戰");
+        assert_eq!(read(&blank, crate::Charset::Japanese).result.text, "挑");
+    }
+
+    #[test]
+    fn frames_split_between_the_two_forms_become_one_character() {
+        // 1 文字のフレームが、新字体と旧字体のクラスに分かれた出力。全部のクラスを使うと、クラスが
+        // 替わる所で 2 文字になる。日本語の文字集合では、同じクラスの連続なので 1 文字になる
+        let split = [
+            0.05, 0.00, 0.90, 0.05, 0.00, // 戦
+            0.05, 0.00, 0.40, 0.55, 0.00, // 戰 が 戦 より高い
+        ];
+        assert_eq!(read(&split, crate::Charset::Full).result.text, "戦戰");
+        assert_eq!(read(&split, crate::Charset::Japanese).result.text, "戦");
+        // blank をはさむ 2 文字は、2 文字のまま
+        let two = [
+            0.05, 0.00, 0.90, 0.05, 0.00, // 戦
+            0.90, 0.00, 0.05, 0.05, 0.00, // blank
+            0.05, 0.00, 0.40, 0.55, 0.00, // 戰 が 戦 より高い
+        ];
+        assert_eq!(read(&two, crate::Charset::Full).result.text, "戦戰");
+        assert_eq!(read(&two, crate::Charset::Japanese).result.text, "戦戦");
+    }
+
+    #[test]
+    fn the_frame_votes_and_beam_search_skip_the_old_form() {
+        // どのフレームでも blank が最大の行は、フレームを通した集計で決める。旧字体への支持が
+        // いちばん多くても、日本語の文字集合では新字体を返す
+        let votes = [0.40, 0.00, 0.28, 0.32, 0.00].repeat(2);
+        let full = read(&votes, crate::Charset::Full);
+        assert_eq!(
+            (full.decoder, full.result.text.as_str()),
+            (Decoder::Tla, "戰")
+        );
+        let japanese = read(&votes, crate::Charset::Japanese);
+        assert_eq!(japanese.decoder, Decoder::Tla);
+        assert_eq!(japanese.result.text, "戦");
+        // 確信度の低い行には、同じ候補でビーム探索を試す
+        let weak = [0.01, 0.20, 0.38, 0.41, 0.00];
+        let full = read(&weak, crate::Charset::Full);
+        assert_eq!(full.greedy.text, "戰");
+        assert!(full.beam.is_some());
+        let japanese = read(&weak, crate::Charset::Japanese);
+        assert_eq!(japanese.greedy.text, "戦");
+        let searched = japanese.beam.expect("beam search was tried");
+        assert!(!searched.text.contains('戰'));
+        assert!(!japanese.result.text.contains('戰'));
+    }
+
     #[test]
     fn a_line_without_text_stays_empty() {
         // どのフレームも blank が最大で、文字への支持は小さい。集計の候補 ('b') は、空の文字列より

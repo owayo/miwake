@@ -515,6 +515,8 @@ To install from a mirror, set `MIWAKE_OCR_RELEASE_URL` to the HTTPS or local `fi
 
 The default `--charset ja` limits decoding to Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces. Kanji shared with Chinese remain available. Use `--charset full` for all model classes. The older `--charset jis` uses a separate list that excludes spaces and some symbols, and disables beam search.
 
+`ja` also leaves out some old forms of kanji (kyūjitai): 95 of the forms that the Jōyō kanji table gives next to the current forms, such as 戰, 步 and 學. This keeps a small 戦 from being read as 戰. The list (`crates/miwake-ocr/src/ja_old_forms.txt`) has the old forms that are confused with their current forms, and those that are still read as the current form without them. Old forms that look very different from the current form (龍, 澤, 國) stay available with `ja`. A character written in an excluded old form is usually read as its current form, but it can also become another character or be dropped; use `--charset full` to keep the old forms available. `jis` keeps the old forms.
+
 Read a file or standard input (`-`). The models are read from `--model-dir`, or from `MIWAKE_MODEL_DIR`, or from the platform's user data directory under `miwake/models`. When the directory has a default set (`miwake-ocr-default.txt`, written by the model installer), its recognition model, line detector and detector scale are used. Without a set, the recognition model is `miwake-ocr-ja.mwk`, and lines are found by projection and connected components, even when the directory has a detector file. A set that cannot be read, or that names a missing or broken model, is an error.
 
 | Option | Line detection |

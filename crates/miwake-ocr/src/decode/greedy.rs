@@ -128,6 +128,24 @@ mod tests {
     }
 
     #[test]
+    fn masking_a_class_that_is_never_the_maximum_changes_nothing() {
+        // 'c' (ID 3) は、どのフレームでも最大にならない。選べなくしても、文字列・区間・確信度は同じ
+        let table = classes(&["a", "b", "c"]);
+        let data = [
+            0.1, 0.6, 0.1, 0.2, // a
+            0.1, 0.5, 0.1, 0.3, // a
+            0.7, 0.1, 0.0, 0.2, // blank
+            0.1, 0.1, 0.5, 0.3, // b
+        ];
+        let all = decode(&data, 4, &table, None);
+        let masked = decode(&data, 4, &table, Some(&[true, true, true, false]));
+        assert_eq!(all.text, "ab");
+        assert_eq!(masked.text, all.text);
+        assert_eq!(spans(&masked.spans), spans(&all.spans));
+        assert_eq!(masked.confidence.to_bits(), all.confidence.to_bits());
+    }
+
+    #[test]
     fn ties_take_the_smaller_id_and_non_finite_values_are_ignored() {
         let table = classes(&["a", "b"]);
         assert_eq!(decode(&[0.0, 2.0, 2.0], 3, &table, None).text, "a");

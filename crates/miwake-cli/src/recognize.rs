@@ -105,7 +105,7 @@ pub(crate) fn command() -> Command {
                 .long("charset")
                 .value_parser(["ja", "full", "jis"])
                 .default_value(Charset::default().name())
-                .help("Character set for decoding (ja keeps Japanese, English letters, numbers, symbols and spaces)"),
+                .help("Character set for decoding (ja keeps Japanese, English letters, numbers, symbols and spaces, and leaves out the old kanji forms that are confused with their current forms or are read as them anyway, so a character in such a form may be misread or dropped; full allows every class of the model)"),
         )
         .arg(
             Arg::new("ruby")

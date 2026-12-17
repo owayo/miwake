@@ -2064,6 +2064,75 @@ mod tests {
     }
 
     #[test]
+    fn japanese_reads_the_new_form_and_full_and_jis_keep_the_old_form() {
+        // 国旗の代わりに旧字体の「戰」、空白の代わりに新字体の「戦」を読むエンジン。残りの 2 つの
+        // クラスは、日本語と JIS のどちらの文字集合にも無い字にして、「戰」を選べないフレームで
+        // 比べるのを blank と「戦」だけにする
+        let engine = relabeled(&[(1, "汉"), (2, "한"), (3, "戰"), (4, "戦")]);
+        let image = two_panels();
+        // 貪欲な復号の結果を比べる (ビーム探索は、下で別に確かめる)
+        let read = |charset, allowed_chars: Option<&str>| {
+            let options = Options {
+                charset,
+                allowed_chars: allowed_chars.map(str::to_owned),
+                beam_width: 1,
+                ..Options::default()
+            };
+            let lines = traces(&engine, &image, &options);
+            lines
+                .iter()
+                .map(|line| line.voted.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // モデルの全部のクラスと、JIS の文字集合は、旧字体をそのまま読む
+        for charset in [Charset::Full, Charset::Jis] {
+            assert_eq!(read(charset, None), ["戰戦戰", "戰", "戦"], "{charset:?}");
+        }
+        // 日本語の文字集合 (既定) は旧字体を選ばない。「戰」を読んでいたフレームは、新字体の「戦」に
+        // なる
+        assert_eq!(Options::default().charset, Charset::Japanese);
+        assert_eq!(read(Charset::Japanese, None), ["戦", "戦", "戦"]);
+        // 文字を指定しても、旧字体は選ばない。旧字体を選ぶには、全部のクラスを使う文字集合と合わせる
+        assert_eq!(read(Charset::Japanese, Some("戦戰")), ["戦", "戦", "戦"]);
+        assert_eq!(read(Charset::Full, Some("戦戰")), ["戰戦戰", "戰", "戦"]);
+        // 旧字体だけを指定すると、日本語の文字集合では選べる字が無く、どの行の読みも空になる
+        // (`recognize` は、読みが空の行を返さない)
+        assert_eq!(read(Charset::Japanese, Some("戰")), ["", "", ""]);
+        let only_old = Options {
+            allowed_chars: Some("戰".into()),
+            ..Options::default()
+        };
+        assert!(
+            engine
+                .recognize(&image, &only_old)
+                .unwrap()
+                .lines
+                .is_empty()
+        );
+
+        // 読み方を替えても、確信度の低い行にビーム探索を試しても、旧字体は出ない
+        for mode in [Mode::Auto, Mode::Accurate] {
+            let options = Options {
+                mode,
+                ..Options::default()
+            };
+            let mut searched = 0;
+            for line in traces(&engine, &image, &options) {
+                assert!(!line.voted.text.contains('戰'), "{mode:?}");
+                for read in &line.decodes {
+                    assert!(!read.greedy.text.contains('戰'), "{mode:?}");
+                    assert!(!read.result.text.contains('戰'), "{mode:?}");
+                    if let Some(beam) = &read.beam {
+                        searched += 1;
+                        assert!(!beam.text.contains('戰'), "{mode:?}");
+                    }
+                }
+            }
+            assert!(searched > 0, "{mode:?}: beam search was tried");
+        }
+    }
+
+    #[test]
     fn explicit_allowlists_and_legacy_jis_still_disable_beam_search() {
         let engine = tiny_engine();
         let image = two_panels();
