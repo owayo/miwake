@@ -29,17 +29,26 @@ pub(crate) struct Cand {
     pub key: f64,
     /// 指標の値。
     pub score: f64,
+    /// スコアが同じ候補の順を決める値 (小さいほど良い)。`pixel` では差の二乗の平均
+    /// ([`crate::score::mean_square`])、ほかの指標では 0。NaN にはしない。
+    pub tie: f64,
     pub x: u32,
     pub y: u32,
     /// テンプレートの番号 (`Matcher` のとき)。
     pub tpl: u32,
 }
 
-/// 良い順。同点は y の小さい順、次に x の小さい順、次にテンプレートの番号の小さい順。
+/// 良い順。同点は [`Cand::tie`] の小さい順、次に y の小さい順、次に x の小さい順、次にテンプレートの
+/// 番号の小さい順。
+///
+/// `tie` は `pixel` のほかの指標では 0 なので、ほかの指標どうしの順は位置だけで決まる。指標の違う
+/// 候補 (`Matcher` の `auto` が、テンプレートごとに `pixel` と `zncc` に分かれたとき) も、同じ
+/// 1 本の順に並ぶ (指標で比べ方を変えると、3 件の比較が循環しうる)。
 #[inline]
 pub(crate) fn order(a: &Cand, b: &Cand) -> Ordering {
     b.key
         .total_cmp(&a.key)
+        .then(a.tie.total_cmp(&b.tie))
         .then(a.y.cmp(&b.y))
         .then(a.x.cmp(&b.x))
         .then(a.tpl.cmp(&b.tpl))
@@ -142,6 +151,7 @@ mod tests {
         Cand {
             key: score,
             score,
+            tie: 0.0,
             x,
             y,
             tpl: 0,
@@ -189,6 +199,41 @@ mod tests {
             out.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>(),
             vec![(1, 3), (40, 3), (2, 9)]
         );
+    }
+
+    /// スコアが同じなら、同点を決める値の小さい順。その値も同じなら位置の順、次にテンプレートの番号の順。
+    /// スコアが違えば、同点を決める値は順に関わらない。
+    #[test]
+    fn equal_scores_are_ordered_by_the_tie_value_before_position() {
+        let with = |score: f64, tie: f64, x: u32, y: u32, tpl: u32| Cand {
+            tie,
+            tpl,
+            ..cand(score, x, y)
+        };
+        let far = with(0.5, 1.0, 40, 9, 0);
+        let near = with(0.5, 2.0, 1, 3, 0);
+        let same_a = with(0.5, 2.0, 1, 3, 1);
+        let same_b = with(0.5, 2.0, 0, 4, 0);
+        let better = with(0.6, 9.0, 50, 50, 0);
+        let out = run(
+            vec![same_b, near, better, same_a, far],
+            &[(4, 4), (4, 4)],
+            1.0,
+            None,
+        );
+        assert_eq!(out, vec![better, far, near, same_a, same_b]);
+        // 3 件をどの順に比べても、同じ 1 本の順になる (推移律)
+        let all = [far, near, same_a, same_b, better];
+        for a in &all {
+            for b in &all {
+                for c in &all {
+                    if order(a, b).is_lt() && order(b, c).is_lt() {
+                        assert!(order(a, c).is_lt());
+                    }
+                }
+                assert_eq!(order(a, b), order(b, a).reverse());
+            }
+        }
     }
 
     /// 中断と期限は、候補があっても、NMS をかけない場合 (`max_overlap` が 1 以上、`limit` が 0) でも効く。

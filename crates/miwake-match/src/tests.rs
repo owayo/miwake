@@ -236,37 +236,127 @@ fn reference_scores(image: &Image, template: &Image, opts: &MatchOptions) -> (Ve
     (reference::score_map(&area, &prep, opts.metric), nx)
 }
 
-/// 基準実装の全スコア ([`reference_scores`]) から、素朴に選んだ結果。
-fn naive(scores: &[f64], nx: usize, template: &Image, opts: &MatchOptions, best: bool) -> Vec<Hit> {
+/// 画像の 1 要素を、型ごとの値のまま読む (整数はそのまま、`f32` は `f64` に直す)。
+fn element(img: &Image, x: usize, y: usize, channel: usize) -> (u64, f64) {
+    let k = x * img.channels() + channel;
+    match img.sample_type() {
+        SampleType::U8 => (u64::from(img.row(y as u32)[k]), 0.0),
+        SampleType::U16 => (u64::from(img.row_u16(y as u32)[k]), 0.0),
+        SampleType::F32 => (0, f64::from(img.row_f32(y as u32)[k])),
+    }
+}
+
+/// `pixel` でスコアが同じ位置の順を決める値 (差の二乗の平均) を、全位置について素朴に求めたもの
+/// (`opts.roi` の中、行優先)。指標が `pixel` に決まらないときは、すべて 0。
+///
+/// 本体の計算 (基準実装の `mean_square_at`、探索の窓の計算、`score` の割り算) を使わず、画像の要素を
+/// 直接読む。除くのは、マスクの外の画素 (整数は 0、`f32` は 0 以下) と、色でないチャネル (アルファ)。
+/// 整数は二乗和を整数で足してから、`f32` は `f64` で行優先・画像のチャネルの順に足してから、
+/// 足した要素の数で割る。
+fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<f64> {
+    let area = match opts.roi {
+        Some(r) => image.crop(r).unwrap(),
+        None => image.clone(),
+    };
+    let (tw, th) = (template.width() as usize, template.height() as usize);
+    let nx = area.width() as usize - tw + 1;
+    let ny = area.height() as usize - th + 1;
+    let prep = prepared(&area, template, &opts.mask, opts.metric, opts.tolerance);
+    if prep.resolve_metric(opts.metric) != Metric::Pixel {
+        return vec![0.0; nx * ny];
+    }
+    // 色のチャネルの組 (画像の中の位置、テンプレートの中の位置) を、画像の中の位置の順に
+    let mut pairs: Vec<(usize, usize)> =
+        match (area.layout().rgb_indices(), template.layout().rgb_indices()) {
+            (Some(i), Some(t)) => (0..3).map(|k| (i[k], t[k])).collect(),
+            _ => vec![(0, 0)],
+        };
+    pairs.sort_unstable();
+    let source = match &opts.mask {
+        MaskMode::Off => None,
+        MaskMode::Alpha => template.layout().alpha_index().map(|a| (template, a)),
+        MaskMode::Image(mask) => Some((mask, 0)),
+    };
+    let kept = |x: usize, y: usize| {
+        source.is_none_or(|(img, channel)| {
+            let (int, float) = element(img, x, y, channel);
+            int != 0 || float > 0.0
+        })
+    };
+    let mut out = Vec::with_capacity(nx * ny);
+    for y in 0..ny {
+        for x in 0..nx {
+            let (mut ints, mut floats, mut count) = (0u64, 0.0f64, 0u64);
+            for ty in 0..th {
+                for tx in (0..tw).filter(|&tx| kept(tx, ty)) {
+                    for &(ic, tc) in &pairs {
+                        let (ai, af) = element(&area, x + tx, y + ty, ic);
+                        let (bi, bf) = element(template, tx, ty, tc);
+                        ints += ai.abs_diff(bi).pow(2);
+                        floats += (af - bf) * (af - bf);
+                        count += 1;
+                    }
+                }
+            }
+            let mean = if area.sample_type() == SampleType::F32 {
+                floats / count as f64
+            } else {
+                ints as f64 / count as f64
+            };
+            out.push(if mean.is_nan() { f64::INFINITY } else { mean });
+        }
+    }
+    out
+}
+
+/// 基準実装の全スコア ([`reference_scores`]) と、同点を決める値 ([`naive_ties`]) から、素朴に選んだ結果。
+/// 並べ方は、スコアの良い順、同点を決める値の小さい順、y の小さい順、x の小さい順 (本体の比較の関数は
+/// 使わない)。
+fn naive(
+    scores: &[f64],
+    ties: &[f64],
+    nx: usize,
+    template: &Image,
+    opts: &MatchOptions,
+    best: bool,
+) -> Vec<Hit> {
+    assert_eq!(scores.len(), ties.len());
     let (ox, oy) = opts.roi.map_or((0, 0), |r| (r.x, r.y));
     let thr = opts
         .threshold
         .resolve(opts.metric)
         .unwrap()
         .map(|t| key_of(opts.metric, t));
-    let mut c: Vec<(f64, f64, u32, u32)> = scores
+    let mut c: Vec<(f64, f64, u32, u32, f64)> = scores
         .iter()
+        .zip(ties)
         .enumerate()
-        .map(|(i, &s)| {
+        .map(|(i, (&s, &tie))| {
             (
                 key_of(opts.metric, s),
                 s,
                 (i % nx) as u32 + ox,
                 (i / nx) as u32 + oy,
+                tie,
             )
         })
         .filter(|&(k, ..)| thr.is_none_or(|t| k >= t))
         .collect();
-    c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.3.cmp(&b.3)).then(a.2.cmp(&b.2)));
+    c.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.4.total_cmp(&b.4))
+            .then(a.3.cmp(&b.3))
+            .then(a.2.cmp(&b.2))
+    });
     if best {
         return c
             .first()
-            .map(|&(_, s, x, y)| (x, y, s.to_bits(), 0))
+            .map(|&(_, s, x, y, _)| (x, y, s.to_bits(), 0))
             .into_iter()
             .collect();
     }
     let (w, h) = (template.width(), template.height());
-    let mut kept: Vec<(f64, f64, u32, u32)> = Vec::new();
+    let mut kept: Vec<(f64, f64, u32, u32, f64)> = Vec::new();
     for cand in c {
         let r = Rect::new(cand.2, cand.3, w, h);
         if opts.max_overlap < 1.0
@@ -285,7 +375,7 @@ fn naive(scores: &[f64], nx: usize, template: &Image, opts: &MatchOptions, best:
         kept.clear();
     }
     kept.iter()
-        .map(|&(_, s, x, y)| (x, y, s.to_bits(), 0))
+        .map(|&(_, s, x, y, _)| (x, y, s.to_bits(), 0))
         .collect()
 }
 
@@ -314,6 +404,7 @@ fn check_all_paths(image: &Image, template: &Image, base: &MatchOptions, blocks:
         paths.push((Path::Pruned, b));
     }
     let (scores, nx) = reference_scores(image, template, base);
+    let ties = naive_ties(image, template, base);
     let ths = thresholds(&scores, base.metric);
     let mut threshold_set: Vec<Threshold> = ths.iter().map(|&t| Threshold::Value(t)).collect();
     threshold_set.push(Threshold::Off);
@@ -322,11 +413,11 @@ fn check_all_paths(image: &Image, template: &Image, base: &MatchOptions, blocks:
             threshold: th,
             ..base.clone()
         };
-        let want_best = naive(&scores, nx, template, &opts, true);
+        let want_best = naive(&scores, &ties, nx, template, &opts, true);
         let want_all = if th == Threshold::Off {
             None
         } else {
-            Some(naive(&scores, nx, template, &opts, false))
+            Some(naive(&scores, &ties, nx, template, &opts, false))
         };
         for &(path, block) in &paths {
             let o = MatchOptions {
@@ -1744,6 +1835,7 @@ fn every_stage_checks_for_a_stop() {
     let cands = vec![Cand {
         key: 1.0,
         score: 1.0,
+        tie: 0.0,
         x: 0,
         y: 0,
         tpl: 0,

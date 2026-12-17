@@ -6,7 +6,9 @@ use miwake_core::{Image, SampleType};
 
 use crate::metric::Metric;
 use crate::prep::Prepared;
-use crate::score::{MAX_C, WStatsF, corr_score, float_score, pixel_score, sad_score};
+use crate::score::{
+    MAX_C, WStatsF, corr_score, float_score, mean_square, mean_square_float, pixel_score, sad_score,
+};
 
 /// 位置 (x, y) のスコア。
 pub(crate) fn score_at(img: &Image, prep: &Prepared, metric: Metric, x: usize, y: usize) -> f64 {
@@ -72,6 +74,29 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
         }
         _ => corr_score(metric, p, &s, q, &prep.ts),
     }
+}
+
+/// 位置 (x, y) の、差の二乗の平均。`pixel` でスコアが同じ位置の順を決める
+/// ([`crate::select::Cand::tie`])。マスクの内側の画素の、照合するチャネルだけを数える。
+pub(crate) fn mean_square_at(img: &Image, prep: &Prepared, x0: usize, y0: usize) -> f64 {
+    if prep.sample == SampleType::F32 {
+        return mean_square_float(float_stats_at(img, prep, x0, y0).ssd, &prep.tsf);
+    }
+    let mut ssd = 0u64;
+    for ty in 0..prep.h {
+        for tx in 0..prep.w {
+            let px = ty * prep.w + tx;
+            if prep.mask[px] == 0 {
+                continue;
+            }
+            for &slot in &prep.act {
+                let iv = int_value(img, prep.sample, x0 + tx, y0 + ty, prep.cpp, slot);
+                let d = iv.abs_diff(tpl_value(prep, px, slot));
+                ssd += d * d;
+            }
+        }
+    }
+    mean_square(ssd, &prep.ts)
 }
 
 /// `f32` の画像の 1 位置の統計。直接計算の経路もこれを使う。
