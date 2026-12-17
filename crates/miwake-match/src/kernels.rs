@@ -198,6 +198,20 @@ fn max_squares_block<const N: usize>(a: &[u8; N], b: &[u8; N]) -> (u8, u32) {
     (largest, squares)
 }
 
+/// `row` の先頭の `N` 要素と `head` の、差の絶対値の和。`row` は `N` 要素以上あること。`N` が固定なので、
+/// ループが SIMD になる (8 と 16 で使う)。
+///
+/// `pixel_rms` の探索が、窓の全体を読む前に、1 行目の先頭だけで窓を捨てられるかを確かめるのに使う。
+#[inline(always)]
+pub(crate) fn sad_head<const N: usize>(row: &[u8], head: &[u8; N]) -> u32 {
+    let row: &[u8; N] = row.first_chunk().expect("a row of at least N elements");
+    let mut total = 0;
+    for i in 0..N {
+        total += u32::from(row[i].abs_diff(head[i]));
+    }
+    total
+}
+
 /// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和。行を 1 つ足すたびに、そこまでの最大と
 /// 二乗和を `stop` に渡し、`true` が返ったら打ち切って `None` を返す。
 ///
@@ -668,6 +682,23 @@ mod tests {
             max_squares_win(&w, 255, u64::MAX),
             Some((255, 65_025 * 70_000))
         );
+    }
+
+    /// 先頭の `N` 要素だけを足す。その後ろの差は数えない。
+    #[test]
+    fn sad_head_adds_the_first_elements_only() {
+        let mut row = [10u8; 40];
+        let mut wide = [10u8; 16];
+        // 先頭の 8 要素の中に差 7、16 要素の中に差 250、その後ろに差 190
+        (row[3], row[15], row[16]) = (17, 255, 200);
+        wide[15] = 5;
+        assert_eq!(sad_head(&row, &wide), 7 + 250);
+        assert_eq!(sad_head(&row[..16], &wide), 7 + 250);
+        let narrow: [u8; 8] = wide[..8].try_into().unwrap();
+        assert_eq!(sad_head(&row, &narrow), 7);
+        assert_eq!(sad_head(&[10; 16], &[10; 16]), 0);
+        assert_eq!(sad_head(&[255; 16], &[0; 16]), 16 * 255);
+        assert_eq!(sad_head(&[0; 8], &[255; 8]), 8 * 255);
     }
 
     #[test]

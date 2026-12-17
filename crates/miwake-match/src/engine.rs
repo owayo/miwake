@@ -833,6 +833,10 @@ fn difference_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
 struct RmsLimits {
     diff: u64,
     squares: u64,
+    /// 窓の 1 行目の先頭の 16 要素の、差の絶対値の和の上限 ([`head_sum_limit`])。
+    wide: u64,
+    /// 同じく、先頭の 8 要素の和の上限。
+    narrow: u64,
 }
 
 impl RmsLimits {
@@ -840,14 +844,26 @@ impl RmsLimits {
     const NONE: RmsLimits = RmsLimits {
         diff: u64::MAX,
         squares: u64::MAX,
+        wide: u64::MAX,
+        narrow: u64::MAX,
     };
+
+    /// 要素の差の最大の上限 `diff` と、差の二乗和の上限 `squares` から作る。
+    fn new(diff: u64, squares: u64) -> RmsLimits {
+        RmsLimits {
+            diff,
+            squares,
+            wide: head_sum_limit(diff, squares, 16),
+            narrow: head_sum_limit(diff, squares, 8),
+        }
+    }
 
     /// キーが `bar` に届きうる窓の上限。どの窓も届かないなら `None`。
     fn of(ts: &TStats, bar: f64) -> Option<RmsLimits> {
-        Some(RmsLimits {
-            diff: difference_limit(Metric::Pixel, ts, bar)?,
-            squares: squares_limit(ts, bar)?,
-        })
+        Some(RmsLimits::new(
+            difference_limit(Metric::Pixel, ts, bar)?,
+            squares_limit(ts, bar)?,
+        ))
     }
 
     /// 要素の差の最大 `diff` と差の二乗和 `squares` が、どちらも上限を超えているか。窓の一部だけの値
@@ -855,6 +871,68 @@ impl RmsLimits {
     #[inline]
     fn exclude(self, diff: u64, squares: u64) -> bool {
         diff > self.diff && squares > self.squares
+    }
+
+    /// 要素の差の最大がこの値を超える窓は、二乗和を求めなくても捨てられる。差の二乗和は、最大の差の
+    /// 二乗以上なので、最大の差が `squares` の平方根 (切り捨て) を超えれば、二乗和も上限を超える。
+    #[inline]
+    fn reach(self) -> u64 {
+        self.diff.max(self.squares.isqrt())
+    }
+}
+
+/// 窓の中の `count` 個の要素の、差の絶対値の和の上限。和がこれを超える窓は、要素の差の最大が `diff` を
+/// 超え、差の二乗和も `squares` を超える ([`RmsLimits::exclude`] が成り立つ)。
+///
+/// `count` 個の要素の差の絶対値の和を A とすると、その中の最大の差は A / count 以上で、二乗和は
+/// A² / count 以上 (コーシー・シュワルツの不等式)。だから `A > count × diff` かつ `A² > count × squares`
+/// なら、どちらの上限も超える。返すのは、この 2 つをまとめた `max(count × diff, ⌊√(count × squares)⌋)`。
+/// その `count` 個の差がすべて同じなら、その `count` 個だけで求めた最大の差と二乗和を
+/// [`RmsLimits::exclude`] に渡したときと、ちょうど同じ判定になる。差が少数の要素に集まっていると
+/// 捨てられないことがあり、そういう窓は行ごとの判定に進む。
+fn head_sum_limit(diff: u64, squares: u64, count: u64) -> u64 {
+    count
+        .saturating_mul(diff)
+        .max(count.saturating_mul(squares).isqrt())
+}
+
+/// マスクなしの `u8` のテンプレートの、1 行目の先頭の要素。`pixel_rms` の探索が、窓の全体を読む前に、
+/// 窓の 1 行目の先頭との差の絶対値の和だけで窓を捨てられるかを確かめるのに使う ([`head_sum_limit`])。
+#[derive(Clone, Copy)]
+enum Head<'a> {
+    /// 1 行が 16 要素以上のテンプレートの、先頭の 16 要素。
+    Wide(&'a [u8; 16]),
+    /// 1 行が 8 要素以上 16 要素未満のテンプレートの、先頭の 8 要素。
+    Narrow(&'a [u8; 8]),
+    /// 1 行が 8 要素に満たない。先頭の要素では確かめない。
+    Short,
+}
+
+impl<'a> Head<'a> {
+    #[inline]
+    fn of(prep: &'a Prepared) -> Head<'a> {
+        let row_len = prep.row_len();
+        if row_len >= 16
+            && let Some(head) = prep.t8.first_chunk()
+        {
+            Head::Wide(head)
+        } else if row_len >= 8
+            && let Some(head) = prep.t8.first_chunk()
+        {
+            Head::Narrow(head)
+        } else {
+            Head::Short
+        }
+    }
+
+    /// 窓の 1 行目 `row` (窓の左端から右) の先頭だけで、この窓を捨てられるか。
+    #[inline(always)]
+    fn excludes(self, row: &[u8], limits: RmsLimits) -> bool {
+        match self {
+            Head::Wide(head) => u64::from(kernels::sad_head(row, head)) > limits.wide,
+            Head::Narrow(head) => u64::from(kernels::sad_head(row, head)) > limits.narrow,
+            Head::Short => false,
+        }
     }
 }
 
@@ -928,13 +1006,17 @@ fn max_squares_any<S: Elem>(
 }
 
 /// `pixel_rms` の位置 (x, y) を評価して、スコアと同点を決める値を返す。`limits` を両方超えた窓は `None`。
-/// マスクなしの `u8` は、行ごとにまとめて計算するカーネルを使う。
+/// マスクなしの `u8` は、行ごとにまとめて計算するカーネルを使う。その前に、1 行目の先頭だけで捨てられる
+/// 窓を捨てる ([`Head`])。
 #[inline]
 fn eval_rms<S: Elem>(job: &Job<'_>, x: usize, y: usize, limits: RmsLimits) -> Option<(f64, Tie)> {
     let prep = job.prep;
     let x0 = x * prep.cpp;
     let (diff, squares) = if prep.sample == SampleType::U8 && prep.bmask.is_none() {
         let window = win_u8(job, x0, y);
+        if Head::of(prep).excludes(window.img, limits) {
+            return None;
+        }
         let (diff, squares) =
             kernels::max_squares_win_both(&window, limits.diff.min(255) as u8, limits.squares)?;
         (u64::from(diff), squares)
@@ -1052,7 +1134,8 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
 /// (同じスコアの中では差の二乗の平均が最も小さい、走査順で最初の位置) を探す。
 ///
 /// 暫定の最良のスコアに届かない窓を捨てる。届かないのは、要素の差の最大も、差の二乗和も、そのスコアに
-/// 届く上限 ([`RmsLimits`]) を超える窓。先に両端の 2 要素だけで確かめ、残った窓は行ごとに確かめる。
+/// 届く上限 ([`RmsLimits`]) を超える窓。先に窓の一部 (1 行目の先頭の 16 要素か 8 要素の、差の絶対値の和
+/// ([`Head`])。1 行が 8 要素に満たなければ、両端の 2 要素) だけで確かめ、残った窓は行ごとに確かめる。
 /// 上限は、しきい値・ほかのタイルの最良・このタイルの最良が入った共有の下限から決める (等号を含むので、
 /// 同じスコアの窓は残り、差の二乗の平均で比べる)。
 fn best_pixel_rms_u8(
@@ -1070,6 +1153,7 @@ fn best_pixel_rms_u8(
     };
     let mut limits = RmsLimits::NONE;
     let mut shared = f64::NEG_INFINITY;
+    let head = Head::of(prep);
     // 共有の下限が上がっていたら、上限を決め直す。どの窓も届かなくなったら `false`
     let refresh = |limits: &mut RmsLimits, shared: &mut f64| {
         let key = bar.load();
@@ -1093,9 +1177,16 @@ fn best_pixel_rms_u8(
         let tail = prep.t8[prep.t8.len() - 1];
         for x in xs..xs + tw {
             let start = x * prep.cpp;
-            let first = u64::from(row[start].abs_diff(prep.t8[0]));
-            let second = u64::from(last[start + end].abs_diff(tail));
-            if limits.exclude(first.max(second), first * first + second * second) {
+            // 窓の一部だけで先に確かめる。1 行目の先頭の 16 要素か 8 要素の、差の絶対値の和。1 行が 8 要素に
+            // 満たなければ、両端の 2 要素。二乗和の上限は要素の数に比例するので、2 要素だけでは大きい
+            // テンプレートの窓をほとんど捨てられない
+            if let Head::Short = head {
+                let first = u64::from(row[start].abs_diff(prep.t8[0]));
+                let second = u64::from(last[start + end].abs_diff(tail));
+                if limits.exclude(first.max(second), first * first + second * second) {
+                    continue;
+                }
+            } else if head.excludes(&row[start..], limits) {
                 continue;
             }
             let window = win_u8(job, start, y);
@@ -1182,20 +1273,31 @@ fn tile_int<S: Elem>(
         let y = ys + yy;
         job.check()?;
         if dense_rms {
-            // 行の全位置の、最大の差と二乗和をまとめて求めてから、位置ごとにスコアを出す。キーに届かない
-            // 位置 (最大の差も二乗和も上限を超える) では、スコアを計算しない
+            // 行の全位置の最大の差をまとめて求める。キーに届きうる位置がある行だけ、二乗和もまとめて求めて、
+            // 位置ごとにスコアを出す。キーに届かない位置 (最大の差も二乗和も上限を超える) では、スコアを
+            // 計算しない
             counts.simd = Some(SimdLevel::Scalar);
-            let (mut errors, mut squares) = ([0u8; TILE_W], [0u32; TILE_W]);
-            let (errors, squares) = (&mut errors[..tw], &mut squares[..tw]);
+            let mut errors = [0u8; TILE_W];
+            let errors = &mut errors[..tw];
             if prep.cpp == 1 {
                 pixel_row_u8::<1>(job, xs, y, errors);
-                squares_row_u8::<1>(job, xs, y, squares);
             } else {
                 pixel_row_u8::<3>(job, xs, y, errors);
-                squares_row_u8::<3>(job, xs, y, squares);
             }
             counts.evaluated += tw as u64;
-            if let Some(limits) = rms_limits(scr, &prep.ts, bar.load()) {
+            // 最大の差が `reach` を超える位置は、二乗和も上限を超える。そういう位置しか無い行では、
+            // 二乗和を求めない
+            let lowest = u64::from(*errors.iter().min().unwrap());
+            if let Some(limits) = rms_limits(scr, &prep.ts, bar.load())
+                && lowest <= limits.reach()
+            {
+                let mut squares = [0u32; TILE_W];
+                let squares = &mut squares[..tw];
+                if prep.cpp == 1 {
+                    squares_row_u8::<1>(job, xs, y, squares);
+                } else {
+                    squares_row_u8::<3>(job, xs, y, squares);
+                }
                 for (xx, (&diff, &total)) in errors.iter().zip(squares.iter()).enumerate() {
                     let (diff, total) = (u64::from(diff), u64::from(total));
                     if !limits.exclude(diff, total) {
@@ -1481,4 +1583,120 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
         ..Counts::default()
     };
     Ok(sink.finish(t, counts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RmsLimits, head_sum_limit};
+
+    /// 最大の差が `reach` を超える窓は、差の二乗和が最小 (1 要素だけが違うときの D²) でも、どちらの上限も
+    /// 超える。`reach` 以下の窓は、二乗和が最小なら捨てられない。
+    #[test]
+    fn rms_reach_is_the_largest_difference_that_can_still_pass() {
+        let squares = [
+            0u64,
+            1,
+            143,
+            144,
+            145,
+            216,
+            3_468,
+            13_872,
+            65_025,
+            4_294_836_225,
+            u64::MAX,
+        ];
+        let differences = [
+            0u64, 1, 11, 12, 13, 14, 15, 58, 59, 117, 118, 254, 255, 256, 65_534, 65_535,
+        ];
+        for diff in [0u64, 1, 12, 13, 254, 255, 65_535, u64::MAX] {
+            for squares in squares {
+                let limits = RmsLimits::new(diff, squares);
+                for d in differences {
+                    assert_eq!(
+                        limits.exclude(d, d * d),
+                        d > limits.reach(),
+                        "diff={diff} squares={squares} d={d}"
+                    );
+                }
+            }
+        }
+        assert_eq!(RmsLimits::NONE.reach(), u64::MAX);
+        assert_eq!(RmsLimits::new(u64::MAX, u64::MAX), RmsLimits::NONE);
+        // 2×2 の RGB (12 要素) の既定のしきい値: 最大の差は 12 まで、二乗和は 216 まで
+        assert_eq!(RmsLimits::new(12, 216).reach(), 14);
+    }
+
+    /// 窓の先頭の要素の差の絶対値の和が上限を超えるなら、その要素だけで、最大の差も二乗和も上限を超える
+    /// (捨ててよい窓だけを捨てる)。その要素の差がすべて同じなら、その要素だけの最大の差と二乗和で
+    /// 決めたときと同じ判定になる。
+    #[test]
+    fn head_sum_limit_excludes_only_windows_over_both_limits() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut excluded = 0;
+        for round in 0..40_000 {
+            let count = if round % 2 == 0 { 16 } else { 8 };
+            // 上限は、小さい値から、8 ビットの窓では超えられない値まで
+            let diff = next(300);
+            let squares = match next(4) {
+                0 => next(400),
+                1 => next(20_000),
+                2 => next(300_000),
+                _ => next(2_000_000),
+            };
+            let limits = RmsLimits::new(diff, squares);
+            let limit = head_sum_limit(diff, squares, count);
+            assert_eq!(
+                limit,
+                if count == 16 {
+                    limits.wide
+                } else {
+                    limits.narrow
+                }
+            );
+            // 差は、全要素が同じ、少数の要素だけ大きい、ばらばら、の 3 通り
+            let spread = next(3);
+            let base = next(256);
+            let differences: Vec<u64> = (0..count)
+                .map(|i| match spread {
+                    0 => base,
+                    1 if i < 2 => base,
+                    1 => next(4),
+                    _ => next(base + 1),
+                })
+                .collect();
+            let sum: u64 = differences.iter().sum();
+            let largest = *differences.iter().max().unwrap();
+            let total: u64 = differences.iter().map(|d| d * d).sum();
+            if sum > limit {
+                excluded += 1;
+                assert!(
+                    limits.exclude(largest, total),
+                    "{differences:?} diff={diff} squares={squares}"
+                );
+            }
+            if spread == 0 {
+                assert_eq!(
+                    sum > limit,
+                    limits.exclude(largest, total),
+                    "{differences:?} diff={diff} squares={squares}"
+                );
+            }
+        }
+        // 捨てる組も、捨てない組も、十分に通っている
+        assert!((1_000..39_000).contains(&excluded), "excluded={excluded}");
+        // 上限が無ければ、どの窓も捨てない (255 × 16 = 4,080 が和の最大)
+        assert_eq!(head_sum_limit(u64::MAX, u64::MAX, 16), u64::MAX);
+        assert!(head_sum_limit(u64::MAX, 0, 16) >= 4_080);
+        assert!(head_sum_limit(0, u64::MAX, 16) >= 4_080);
+        // 16×16 の RGB (768 要素) の既定のしきい値: 最大の差は 12 まで、二乗和は 13,872 まで
+        assert_eq!(head_sum_limit(12, 13_872, 16), 471);
+        assert_eq!(head_sum_limit(12, 13_872, 8), 333);
+    }
 }
