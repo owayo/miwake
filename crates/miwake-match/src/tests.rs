@@ -1575,6 +1575,130 @@ fn pixel_rms_differs_from_pixel_on_a_two_by_two_color_template() {
     }
 }
 
+/// 1 行が 8 要素以上のテンプレートでは、探索は窓の 1 行目の先頭 (16 要素か 8 要素) の差の絶対値の和を
+/// 先に見て、最大の差も二乗和も上限を超えると分かる窓を捨てる。次の塊を置いて、式から求めたスコアの順と
+/// 比べる。
+///
+/// | 塊 | 差 | 先頭だけで分かること |
+/// |---|---|---|
+/// | head spike | 先頭の 1 要素が 41 | 差が 1 要素に集まっていて、和では捨てられない |
+/// | tail spike | 末尾に近い 1 要素が 39 | 差が無い |
+/// | head heavy | 先頭の 16 要素がすべて 30 | 既定のしきい値では、和が上限を超える (捨てる) |
+/// | head light | 先頭の 15 要素が 14 | しきい値によって、捨てたり残したりする |
+/// | body heavy | 先頭の 1 要素と、17 個目からの 16 要素が 15 | 和は上限以内 (全体では落ちることがある) |
+///
+/// 1 行の要素の数は、16×16 のグレーが 16、8×8 の RGB が 24 (どちらも先頭の 16 要素を見る)、8×8 のグレーが
+/// 8、4×4 の RGB が 12 (どちらも先頭の 8 要素を見る)。しきい値を下げると、既定のしきい値で捨てていた塊も、
+/// スコアの順に並ぶ。塊を置く場所を回して、走査の順とタイルの前後を変える。
+#[test]
+fn pixel_rms_checks_the_head_of_a_wide_template() {
+    const HEAD_SPIKE: &[u8] = &[41];
+    const HEAD_HEAVY: &[u8] = &[30; 16];
+    const HEAD_LIGHT: &[u8] = &[14; 15];
+    let body_heavy = [vec![15u8], vec![0; 15], vec![15; 16]].concat();
+    let spots = [(3, 2), (40, 2), (300, 20), (60, 22), (120, 5)];
+    let pools = [1, 4].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    for (layout, side) in [
+        (Layout::Gray, 16),
+        (Layout::Rgb, 8),
+        (Layout::Gray, 8),
+        (Layout::Rgb, 4),
+    ] {
+        let n = (side * side) as usize * layout.channels();
+        let tail_spike = [vec![0u8; n - 20], vec![39]].concat();
+        for turn in 0..spots.len() {
+            let place = |i: usize| spots[(i + turn) % spots.len()];
+            let blocks: [((u32, u32), &[u8]); 5] = [
+                (place(0), HEAD_SPIKE),
+                (place(1), &tail_spike),
+                (place(2), HEAD_HEAVY),
+                (place(3), HEAD_LIGHT),
+                (place(4), &body_heavy),
+            ];
+            let (img, t) = blocks_u8((330, 40), layout, side, &blocks);
+            // スコアは式から求める。どの塊もスコアが違うので、順はスコアだけで決まる
+            let mut scored: Vec<Hit> = blocks
+                .iter()
+                .map(|&((x, y), bumps)| (x, y, rms_score(bumps, n, 255.0).to_bits(), 0))
+                .collect();
+            scored.sort_by(|a, b| f64::from_bits(b.2).total_cmp(&f64::from_bits(a.2)));
+            assert!(scored.windows(2).all(|pair| pair[0].2 != pair[1].2));
+            let want = |threshold: f64| -> Vec<Hit> {
+                scored
+                    .iter()
+                    .filter(|hit| f64::from_bits(hit.2) >= threshold)
+                    .copied()
+                    .collect()
+            };
+            // 既定のしきい値で head heavy は通らず、0.85 まで下げると 5 つとも通る
+            assert!(want(0.95).len() < want(0.85).len());
+            assert_eq!(want(0.85).len(), 5);
+            for path in [Path::Reference, Path::Direct, Path::Auto] {
+                for pool in &pools {
+                    for threshold in [0.95, 0.94, 0.85] {
+                        let label = format!(
+                            "{layout:?} side={side} turn={turn} {path:?} threads={} threshold={threshold}",
+                            pool.current_num_threads()
+                        );
+                        let opts = MatchOptions {
+                            metric: Metric::PixelRms,
+                            threshold: Threshold::Value(threshold),
+                            max_overlap: 1.0,
+                            path,
+                            ..MatchOptions::default()
+                        };
+                        let (best, all, report) = pool.install(|| {
+                            let (best, report) = find_with_report(&img, &t, &opts).unwrap();
+                            (best, find_all(&img, &t, &opts).unwrap(), report)
+                        });
+                        let want = want(threshold);
+                        assert_eq!(hits(&all), want, "{label}");
+                        assert_eq!(
+                            hits(&best.into_iter().collect::<Vec<_>>()),
+                            want[..want.len().min(1)],
+                            "{label}"
+                        );
+                        assert_eq!(
+                            report.evaluated + report.pruned,
+                            report.positions,
+                            "{label}"
+                        );
+                        // 最後まで計算するのは、しきい値に届く塊の位置だけ (基準実装の経路は全位置)
+                        if path == Path::Reference {
+                            assert_eq!(report.evaluated, report.positions, "{label}");
+                        } else {
+                            let most = want.len() as u64;
+                            assert!(
+                                (most.min(1)..=most).contains(&report.evaluated),
+                                "{label} evaluated={}",
+                                report.evaluated
+                            );
+                        }
+                    }
+                    // しきい値なしでも、最良は変わらない
+                    let off = MatchOptions {
+                        metric: Metric::PixelRms,
+                        threshold: Threshold::Off,
+                        path,
+                        ..MatchOptions::default()
+                    };
+                    let best = pool.install(|| find(&img, &t, &off).unwrap());
+                    assert_eq!(
+                        hits(&best.into_iter().collect::<Vec<_>>()),
+                        scored[..1],
+                        "{layout:?} side={side} turn={turn} {path:?} off"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `auto` は、小さいテンプレートと低コントラストのテンプレートを `pixel` に決める (`pixel_rms` は、
 /// 名前で指定したときだけ使う)。
 #[test]
