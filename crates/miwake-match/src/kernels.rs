@@ -185,6 +185,80 @@ fn within_win_scalar(w: &Win, tol: u8) -> bool {
     (0..w.h).all(|ty| within_u8_scalar(w.row(ty), w.trow(ty), w.mrow(ty), tol))
 }
 
+/// `N` 要素の塊の、差の絶対値の最大と、差の二乗和。`N` が固定なので、ループが SIMD になる。
+/// 二乗和は `u32` に収まること (`N` は 16 以下で使う)。
+#[inline(always)]
+fn max_squares_block<const N: usize>(a: &[u8; N], b: &[u8; N]) -> (u8, u32) {
+    let mut diff = [0u8; N];
+    for i in 0..N {
+        diff[i] = a[i].abs_diff(b[i]);
+    }
+    let largest = diff.iter().fold(0, |top, &d| top.max(d));
+    let squares = diff.iter().map(|&d| u32::from(d) * u32::from(d)).sum();
+    (largest, squares)
+}
+
+/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和。
+///
+/// 行ごとに、16 要素の塊、残りは 8 要素と 4 要素の塊、最後に 1 要素ずつの順で計算する。要素ごとには
+/// 打ち切らず、次のどちらかになった行で打ち切って `None` を返す。
+///
+/// - そこまでの最大が `limit` を超えた。
+/// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
+///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
+///
+/// 16×16 の RGB の窓 (1 行 48 要素) を最後まで読むのに、1 要素ずつ足す形は 2.5 倍、要素ごとに打ち切る
+/// 走査と二乗和の走査に分ける形は 10 倍かかった。4×4 と 8×8 は、端数を 1 要素ずつ足すと 2 倍かかった。
+#[inline]
+pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u64)> {
+    debug_assert!(w.mask.is_none());
+    let (mut largest, mut total) = (0u8, 0u64);
+    for ty in 0..w.h {
+        let (blocks, rest) = w.row(ty).as_chunks::<16>();
+        let (target_blocks, target_rest) = w.trow(ty).as_chunks::<16>();
+        // 16 要素の塊は、最大をレーンごとに持ち、行の終わりにまとめる
+        let mut high = [0u8; 16];
+        for (a, b) in blocks.iter().zip(target_blocks) {
+            let mut diff = [0u8; 16];
+            for i in 0..16 {
+                diff[i] = a[i].abs_diff(b[i]);
+                high[i] = high[i].max(diff[i]);
+            }
+            let squares: u32 = diff.iter().map(|&d| u32::from(d) * u32::from(d)).sum();
+            total += u64::from(squares);
+        }
+        largest = high.iter().fold(largest, |top, &v| top.max(v));
+        if !rest.is_empty() {
+            // 16 要素に満たない残り。二乗和は `u32` に収まる (255² × 15)
+            let mut squares = 0;
+            let (eights, rest) = rest.as_chunks::<8>();
+            let (target_eights, target_rest) = target_rest.as_chunks::<8>();
+            for (a, b) in eights.iter().zip(target_eights) {
+                let (top, sum) = max_squares_block(a, b);
+                largest = largest.max(top);
+                squares += sum;
+            }
+            let (fours, rest) = rest.as_chunks::<4>();
+            let (target_fours, target_rest) = target_rest.as_chunks::<4>();
+            for (a, b) in fours.iter().zip(target_fours) {
+                let (top, sum) = max_squares_block(a, b);
+                largest = largest.max(top);
+                squares += sum;
+            }
+            for (&a, &b) in rest.iter().zip(target_rest) {
+                let diff = a.abs_diff(b);
+                largest = largest.max(diff);
+                squares += u32::from(diff) * u32::from(diff);
+            }
+            total += u64::from(squares);
+        }
+        if largest > limit || (largest == limit && total >= enough) {
+            return None;
+        }
+    }
+    Some((largest, total))
+}
+
 pub(crate) fn dot_u16(a: &[u16], b: &[u16]) -> u64 {
     a.iter().zip(b).map(|(&x, &y)| x as u64 * y as u64).sum()
 }
@@ -475,6 +549,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`max_squares_win`] は、要素を 1 つずつ見た値と同じ最大と二乗和を返す。行の長さは、16・8・4 要素の
+    /// 塊と 1 要素ずつの残りの、どの組み合わせも通す。
+    ///
+    /// 打ち切りは行の終わりで決まる: その行までの最大が `limit` を超えたとき、または、その行までの最大が
+    /// `limit` と同じで、その行までの二乗和が `enough` 以上のとき。
+    #[test]
+    fn max_squares_win_matches_the_elements_one_by_one() {
+        let mut seed = 11u64;
+        for rl in [
+            1usize, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 20, 23, 24, 31, 33, 48, 100,
+        ] {
+            for h in [1usize, 2, 5] {
+                // 差の大きさを変える: 0 か 1 だけ、小さい差、どの値も
+                for spread in [2u8, 16, 255] {
+                    let stride = rl + (seed as usize % 5);
+                    let mut values = |len: usize| -> Vec<u8> {
+                        (0..len)
+                            .map(|_| 100 + lcg(&mut seed) % spread.min(155))
+                            .collect()
+                    };
+                    let img = values((h - 1) * stride + rl);
+                    let tpl = values(h * rl);
+                    let w = Win {
+                        img: &img,
+                        stride,
+                        tpl: &tpl,
+                        mask: None,
+                        rl,
+                        h,
+                    };
+                    // 行ごとの、そこまでの最大と二乗和
+                    let mut rows = Vec::new();
+                    let (mut largest, mut total) = (0u8, 0u64);
+                    for ty in 0..h {
+                        for i in 0..rl {
+                            let diff = img[ty * stride + i].abs_diff(tpl[ty * rl + i]);
+                            largest = largest.max(diff);
+                            total += u64::from(diff) * u64::from(diff);
+                        }
+                        rows.push((largest, total));
+                    }
+                    let whole = (largest, total);
+                    assert_eq!(max_squares_win(&w, 255, u64::MAX), Some(whole));
+                    for limit in [
+                        largest,
+                        largest.saturating_sub(1),
+                        largest.saturating_add(1),
+                    ] {
+                        for enough in [0, total, total + 1, total / 2, u64::MAX] {
+                            let cut = rows
+                                .iter()
+                                .any(|&(top, sum)| top > limit || (top == limit && sum >= enough));
+                            assert_eq!(
+                                max_squares_win(&w, limit, enough),
+                                (!cut).then_some(whole),
+                                "rl={rl} h={h} spread={spread} limit={limit} enough={enough}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 二乗和は、`u32` を超えても足せる (255² × 70,000 要素)
+        let (a, b) = (vec![255u8; 70_000], vec![0u8; 70_000]);
+        let w = Win {
+            img: &a,
+            stride: 35_000,
+            tpl: &b,
+            mask: None,
+            rl: 35_000,
+            h: 2,
+        };
+        assert_eq!(
+            max_squares_win(&w, 255, u64::MAX),
+            Some((255, 65_025 * 70_000))
+        );
     }
 
     #[test]

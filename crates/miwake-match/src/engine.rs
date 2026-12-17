@@ -15,9 +15,10 @@ use crate::metric::Metric;
 use crate::prep::Prepared;
 use crate::reference;
 use crate::score::{
-    AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, pixel_score, sad_score,
+    AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, mean_square, mean_square_float,
+    pixel_score, sad_score,
 };
-use crate::select::{Cand, offer_best};
+use crate::select::{Cand, Tie, offer_best};
 use crate::stop::Stop;
 use crate::window::{IntSample, RowSums};
 
@@ -274,9 +275,11 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
         if let Some(score) = eval_int::<u8>(job, x, y, &v.s, v.q, u64::MAX, &mut counts.simd) {
             let key = key_of(job.metric, score);
             if job.thr_key.is_none_or(|t| key >= t) {
+                // この経路は積和の指標だけなので、同点を決める値は 0
                 let c = Cand {
                     key,
                     score,
+                    tie: Tie::ZERO,
                     x: v.x,
                     y: v.y,
                     tpl: job.tpl,
@@ -444,6 +447,28 @@ impl<'a, 'm> Sink<'a, 'm> {
 
     #[inline]
     fn put(&mut self, x: usize, y: usize, score: f64) {
+        self.offer(x, y, score, None);
+    }
+
+    /// [`Sink::put`] と同じ。`pixel` の同点を決める値 (差の二乗の平均) を呼び出し側が持っているときに使う。
+    #[inline]
+    fn put_tied(&mut self, x: usize, y: usize, score: f64, tie: Tie) {
+        self.offer(x, y, score, Some(tie));
+    }
+
+    /// このスコアの位置が、結果に入りうるかどうか (`Best` と `All` のとき)。しきい値に届かない位置と、
+    /// `Best` でこのタイルの暫定の最良よりスコアが低い位置 (同点を決める値によらず負ける) は入らない。
+    #[inline]
+    fn wants(&self, score: f64) -> bool {
+        let key = key_of(self.job.metric, score);
+        self.job.thr_key.is_none_or(|t| key >= t)
+            && !(self.job.mode == Mode::Best && self.best.is_some_and(|b| key < b.key))
+    }
+
+    /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` の同点を決める値で、`None` なら要るときにここで求める
+    /// (結果に入りえない位置では求めない。[`Sink::wants`])。
+    #[inline]
+    fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<Tie>) {
         match self.job.mode {
             Mode::Map => {
                 let (xx, yy) = (x - self.xs, y - self.ys);
@@ -454,13 +479,19 @@ impl<'a, 'm> Sink<'a, 'm> {
                 }
             }
             Mode::Best | Mode::All => {
-                let key = key_of(self.job.metric, score);
-                if !self.job.thr_key.is_none_or(|t| key >= t) {
+                if !self.wants(score) {
                     return;
                 }
+                let key = key_of(self.job.metric, score);
+                let tie = match (self.job.metric, tie) {
+                    (Metric::Pixel, Some(tie)) => tie,
+                    (Metric::Pixel, None) => mean_square_at(self.job, x, y),
+                    _ => Tie::ZERO,
+                };
                 let c = Cand {
                     key,
                     score,
+                    tie,
                     x: x as u32,
                     y: y as u32,
                     tpl: self.job.tpl,
@@ -649,6 +680,59 @@ fn max_diff_win<S: Elem>(job: &Job<'_>, x0: usize, y: usize, limit: u64) -> Opti
     Some(largest)
 }
 
+/// 窓の中の、要素の差の二乗和。[`max_diff_win`] と同じ要素 (マスクがあれば、マスクの内側の画素の、
+/// 照合するチャネル) を足す。`x0` は窓の左上の要素の位置。
+fn sq_diff_win<S: Elem>(job: &Job<'_>, x0: usize, y: usize) -> u64 {
+    let prep = job.prep;
+    let square = |a: S, b: S| {
+        let diff = a.get().abs_diff(b.get());
+        diff * diff
+    };
+    let row_len = prep.row_len();
+    let template = S::template(prep);
+    if prep.bmask.is_none() {
+        let mut total = 0;
+        for (dy, target) in template.chunks_exact(row_len).enumerate() {
+            let row = &S::row(job.img, y + dy)[x0..x0 + row_len];
+            total += row
+                .iter()
+                .zip(target)
+                .map(|(&a, &b)| square(a, b))
+                .sum::<u64>();
+        }
+        return total;
+    }
+    let mut total = 0;
+    for (dy, runs) in prep.runs.iter().enumerate() {
+        let row = S::row(job.img, y + dy);
+        for &(left, right) in runs {
+            for dx in left..right {
+                for &channel in &prep.act {
+                    let k = dx * prep.cpp + channel;
+                    total += square(row[x0 + k], template[dy * row_len + k]);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// 位置 (x, y) の、`pixel` の同点を決める値 (差の二乗の平均)。整数の画像だけ (`f32` の画像は、スコアと
+/// 一緒に求めた値を [`Sink::put_tied`] に渡す)。基準実装の経路では、基準実装の計算を使う。
+fn mean_square_at(job: &Job, x: usize, y: usize) -> Tie {
+    let prep = job.prep;
+    if job.route == Route::Reference {
+        return reference::mean_square_at(job.img, prep, x, y);
+    }
+    let x0 = x * prep.cpp;
+    let ssd = match prep.sample {
+        SampleType::U8 => sq_diff_win::<u8>(job, x0, y),
+        SampleType::U16 => sq_diff_win::<u16>(job, x0, y),
+        SampleType::F32 => unreachable!("float tiles pass the value they already have"),
+    };
+    mean_square(ssd, &prep.ts)
+}
+
 /// 位置 (x, y) を厳密に評価する。`s` はチャネルごとの窓の和、`q` は二乗和の全チャネルの合計
 /// (積和の指標のときだけ使う)。差 (`sad`・`sad_normed` は差の絶対値の和、`pixel` は要素の差の最大) が
 /// `difference_limit` を超えた時点で打ち切ったら `None`。
@@ -743,8 +827,31 @@ fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]
     }
 }
 
-/// 5 画素以上のマスクなしの 8 ビット画像で、最大の要素差が最も小さい位置を探す。
-/// 各行を左から右に走査するため、タイル内では同点の候補を省ける。
+/// 出力の行 `y` の、`x` から並ぶ `sums.len()` 個の位置について、要素の差の二乗和を `sums` に足す。
+/// [`pixel_row_u8`] と同じ並べ方で、隣り合う位置をまとめて計算する。1 位置の和は `u32` に収まること
+/// (4 画素以下のテンプレートで使う)。
+fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32]) {
+    let p = job.prep;
+    for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
+        let row = job.img.row((y + dy) as u32);
+        for (dx, color) in template_row.as_chunks::<C>().0.iter().enumerate() {
+            let start = (x + dx) * C;
+            let pixels = row[start..start + sums.len() * C].as_chunks::<C>().0;
+            for (total, sample) in sums.iter_mut().zip(pixels) {
+                for c in 0..C {
+                    let diff = u32::from(color[c].abs_diff(sample[c]));
+                    *total += diff * diff;
+                }
+            }
+        }
+    }
+}
+
+/// 5 画素以上のマスクなしの 8 ビット画像で、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
+/// 二乗和が最も小さい、走査順で最初の位置) を探す。
+///
+/// 暫定の最良に勝てない窓は、途中で打ち切る。勝てないのは、最大の差が暫定の最良を超える窓と、
+/// 最大の差が同じで二乗和が暫定の最良以上の窓 (このタイルの暫定の最良は、いつも走査順で前にある)。
 fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -> Result<TileOut> {
     let Tile { xs, ys, tw, th, .. } = t;
     let prep = job.prep;
@@ -753,7 +860,9 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
         simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
+    // 候補になる差の上限と、差がその上限と同じ窓が勝つのに要る二乗和 (これより小さいこと)
     let mut best_limit = u64::MAX;
+    let mut enough = u64::MAX;
     let mut shared = f64::NEG_INFINITY;
     'rows: for y in ys..ys + th {
         job.check()?;
@@ -763,7 +872,11 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
             let Some(limit) = difference_limit(Metric::Pixel, &prep.ts, key) else {
                 break;
             };
-            best_limit = best_limit.min(limit);
+            // しきい値か他のタイルの最良で上限が下がったら、その差の窓はこのタイルではまだ比べていない
+            if limit < best_limit {
+                best_limit = limit;
+                enough = u64::MAX;
+            }
             shared = key;
         }
         // 両端の要素を先に調べ、残った窓だけを厳密に評価する。
@@ -778,13 +891,18 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
             {
                 continue;
             }
-            if let Some(diff) = max_diff_win::<u8>(job, start, y, best_limit) {
+            let limit = best_limit.min(255) as u8;
+            let window = win_u8(job, start, y);
+            if let Some((diff, squares)) = kernels::max_squares_win(&window, limit, enough) {
                 counts.evaluated += 1;
-                sink.put(x, y, pixel_score(diff, 255));
+                let score = pixel_score(u64::from(diff), 255);
+                sink.put_tied(x, y, score, mean_square(squares, &prep.ts));
+                // 差が 0 の位置は二乗和も 0 で、後ろの位置はこれに勝てない
                 if diff == 0 {
                     break 'rows;
                 }
-                best_limit = diff - 1;
+                best_limit = u64::from(diff);
+                enough = squares;
             }
         }
     }
@@ -854,18 +972,51 @@ fn tile_int<S: Elem>(
                 pixel_row_u8::<3>(job, xs, y, errors);
             }
             counts.evaluated += tw as u64;
-            if job.mode == Mode::Best {
-                // 最小の差を持つ左端の位置だけでよい。完全一致なら残りの行も省ける。
-                let diff = *errors.iter().min().unwrap();
-                let xx = errors.iter().position(|&v| v == diff).unwrap();
-                sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
-                if diff == 0 {
-                    counts.pruned = counts.positions - counts.evaluated;
-                    break;
+            let row_squares = |squares: &mut [u32]| {
+                if prep.cpp == 1 {
+                    squares_row_u8::<1>(job, xs, y, squares);
+                } else {
+                    squares_row_u8::<3>(job, xs, y, squares);
                 }
-            } else {
-                for (xx, &diff) in errors.iter().enumerate() {
-                    sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+            };
+            let mut squares = [0; TILE_W];
+            let squares = &mut squares[..tw];
+            match job.mode {
+                Mode::Best => {
+                    // この行で最良になりうるのは、最小の差を持つ位置だけ。差が 0 なら左端で決まり、
+                    // 残りの行も省ける
+                    let diff = *errors.iter().min().unwrap();
+                    let score = pixel_score(u64::from(diff), 255);
+                    if diff == 0 {
+                        let xx = errors.iter().position(|&v| v == 0).unwrap();
+                        sink.put_tied(xs + xx, y, score, mean_square(0, &prep.ts));
+                        counts.pruned = counts.positions - counts.evaluated;
+                        break;
+                    }
+                    // 0 でなければ、同じ差の位置のうち、差の二乗和が最小の左端。しきい値か、このタイルの
+                    // 暫定の最良に届かない行では、二乗和を求めない
+                    if sink.wants(score) {
+                        row_squares(squares);
+                        let (xx, total) = (0..tw)
+                            .filter(|&xx| errors[xx] == diff)
+                            .map(|xx| (xx, squares[xx]))
+                            .min_by_key(|&(xx, total)| (total, xx))
+                            .expect("the row has its smallest difference somewhere");
+                        let tie = mean_square(u64::from(total), &prep.ts);
+                        sink.put_tied(xs + xx, y, score, tie);
+                    }
+                }
+                Mode::All => {
+                    row_squares(squares);
+                    for (xx, (&diff, &total)) in errors.iter().zip(squares.iter()).enumerate() {
+                        let tie = mean_square(u64::from(total), &prep.ts);
+                        sink.put_tied(xs + xx, y, pixel_score(u64::from(diff), 255), tie);
+                    }
+                }
+                Mode::Map => {
+                    for (xx, &diff) in errors.iter().enumerate() {
+                        sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+                    }
                 }
             }
             continue;
@@ -1044,7 +1195,12 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
         for xx in 0..tw {
             let x = xs + xx;
             let w = reference::float_stats_at(job.img, prep, x, y);
-            sink.put(x, y, float_score(job.metric, &w, &prep.tsf, prep.tol_f));
+            let score = float_score(job.metric, &w, &prep.tsf, prep.tol_f);
+            if job.metric == Metric::Pixel {
+                sink.put_tied(x, y, score, mean_square_float(w.ssd, &prep.tsf));
+            } else {
+                sink.put(x, y, score);
+            }
         }
     }
     let n = (tw * th) as u64;

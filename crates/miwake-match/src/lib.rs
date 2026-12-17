@@ -3,6 +3,18 @@
 //! 結果は、全位置のスコアを定義どおりに計算する基準実装と同じになる。`u8` と `u16` の画像では
 //! 座標・順序・スコアのビット列まで一致する。速さは、上界で捨てられる位置を計算しないことで得る。
 //!
+//! # 一致の順
+//!
+//! 一致は良い順に並ぶ。スコアが同じ一致は、次の順に並べる。
+//!
+//! 1. [`Metric::Pixel`] の一致は、差の二乗の平均 (照合する全要素の差の二乗和を、要素の数で割った値) が
+//!    小さいもの。ほかの指標の一致は、この値を 0 とする。整数の画像では、割って丸めた値ではなく、
+//!    正確な値どうしを比べる (要素の数が違うテンプレートの間でも、わずかな差で順が決まる)。
+//! 2. 位置が上のもの、次に左のもの。
+//! 3. テンプレートの番号が小さいもの ([`Matcher`] のとき)。
+//!
+//! [`find`] は、この順で最初の 1 件を返す (`limit` が 0 でない [`find_all`] の先頭と同じ)。
+//!
 //! ```no_run
 //! use miwake_core::Image;
 //! use miwake_match::{MatchOptions, Threshold, find, find_all};
@@ -296,8 +308,13 @@ impl Matcher {
         &self.templates
     }
 
-    /// 全テンプレートの中の最良の 1 件。スコアが同じなら、位置が上のもの、次に左のもの。位置も同じなら、
+    /// 全テンプレートの中の最良の 1 件。スコアが同じなら、`pixel` では差の二乗の平均が小さいもの
+    /// ([クレートの説明](crate#一致の順))、次に位置が上のもの、次に左のもの。位置も同じなら、
     /// テンプレートの番号が小さい方。`opts.mask` は使わない。
+    ///
+    /// `auto` はテンプレートごとに指標を決めるので、`pixel` と `zncc` の一致が混ざることがある。
+    /// そのときも同じ順で、スコアが同じなら、差の二乗の平均を 0 とする `zncc` の一致が先になる
+    /// (`pixel` の一致の差が 0 なら、位置で決まる)。
     pub fn find(&self, image: &Image, opts: &MatchOptions) -> Result<Option<Match>> {
         Ok(self.best(image, opts, false)?.0)
     }
@@ -404,7 +421,8 @@ impl Matcher {
     }
 }
 
-/// 最良の 1 件。しきい値を満たす位置が無ければ `None`。
+/// 最良の 1 件。しきい値を満たす位置が無ければ `None`。スコアが同じ位置からの選び方は、
+/// [クレートの説明](crate#一致の順) のとおり。
 pub fn find(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Option<Match>> {
     Ok(find_with_report(image, template, opts)?.0)
 }
@@ -427,7 +445,8 @@ pub fn find_with_report(
     Ok((m, report))
 }
 
-/// しきい値を満たす全件を NMS にかけ、良い順に並べたもの。
+/// しきい値を満たす全件を NMS にかけ、良い順に並べたもの。NMS も同じ順 ([クレートの説明](crate#一致の順))
+/// で確定していく。
 pub fn find_all(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Vec<Match>> {
     Ok(find_all_with_report(image, template, opts)?.0)
 }

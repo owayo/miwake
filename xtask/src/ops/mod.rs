@@ -403,8 +403,11 @@ pub(crate) const METRIC: EnumSpec = EnumSpec {
             name: "pixel",
             rust: "Pixel",
             doc: doc(
-                "One minus the largest absolute channel difference divided by the sample maximum.",
-                "全画素・全色成分の最大絶対差を公称最大値で割り、1 から引いた値。",
+                "One minus the largest absolute channel difference divided by the sample maximum. \
+                 Among positions with the same score, the one with the smaller mean squared \
+                 difference comes first.",
+                "全画素・全色成分の最大絶対差を公称最大値で割り、1 から引いた値。スコアが同じ位置は、\
+                 差の二乗の平均が小さいほうを先にする。",
             ),
         },
         Variant {

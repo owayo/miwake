@@ -47,7 +47,7 @@ out = (screen.crop(x=100, y=80, width=640, height=360)
 out.save("out.png")
 ```
 
-The default `auto` metric uses the largest channel difference for templates with up to 256 visible pixels or very low contrast. The default score threshold of 0.95 permits a difference of up to 12 per channel for 8-bit images. Other templates use zero-mean normalized cross-correlation (threshold 0.8). Use `metric="zncc"` to request correlation explicitly.
+The default `auto` metric uses the largest channel difference for templates with up to 256 visible pixels or very low contrast. The default score threshold of 0.95 permits a difference of up to 12 per channel for 8-bit images. Among positions with the same largest difference, the one with the smaller mean squared difference wins. Other templates use zero-mean normalized cross-correlation (threshold 0.8). Use `metric="zncc"` to request correlation explicitly.
 
 ### Small-template results
 

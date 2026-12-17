@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::metric::Metric;
+use crate::select::Tie;
 
 /// チャネルごとの値を持つ配列の容量。実際に照合するのは最大 3 チャネル (RGB。アルファは照合しない)。
 pub(crate) const MAX_C: usize = 4;
@@ -173,6 +174,33 @@ pub(crate) fn pixel_score(diff: u64, max: u64) -> f64 {
     1.0 - diff as f64 / max as f64
 }
 
+/// `pixel` でスコアが同じ位置の順を決める値 (整数の画像): 差の二乗の平均。`ssd` は窓の中の、照合する
+/// 要素 (マスクの内側の画素の、照合するチャネル) の差の二乗和で、要素の数 (画素の数 × チャネルの数) と
+/// 一緒に、割らずに持つ ([`Tie`])。
+///
+/// 二乗和は `u64` に収まる (画素数の上限 2²⁶ × 3 チャネル × 65535² < 2⁶⁰)。
+#[inline]
+pub(crate) fn mean_square(ssd: u64, t: &TStats) -> Tie {
+    Tie {
+        sum: ssd,
+        count: t.m * t.c as u64,
+    }
+}
+
+/// [`mean_square`] の `f32` の画像の版。`ssd` は [`WStatsF::ssd`] で、要素の数 (`f64`) で割った値を持つ。
+/// NaN (画像かテンプレートに NaN や無限大がある) は正の無限大にして、どの有限の値よりも後ろにする。
+/// 値は 0 以上なので、ビット列の大小が値の大小と同じになる ([`Tie::sum`])。
+#[inline]
+pub(crate) fn mean_square_float(ssd: f64, t: &TStatsF) -> Tie {
+    let mean = ssd / (t.m * t.c as f64);
+    let mean = if mean.is_nan() { f64::INFINITY } else { mean };
+    Tie {
+        // 二乗和が -0.0 になることはないが、符号のビットが立っていると順が崩れるので落とす
+        sum: mean.abs().to_bits(),
+        count: 1,
+    }
+}
+
 /// テンプレートの統計 (`f32` の画像)。
 #[derive(Clone, Debug)]
 pub(crate) struct TStatsF {
@@ -310,6 +338,34 @@ mod tests {
         assert_eq!(k.load(), -5.0);
         k.fetch_max(-4.25);
         assert_eq!(k.load(), -4.25);
+    }
+
+    /// `f32` の画像の同点を決める値は、二乗和を要素の数で割った値の順に並ぶ。NaN は正の無限大と同じに
+    /// なり、どの有限の値よりも後ろ。符号のビットは落とす (-0.0 は 0 と同じ)。
+    #[test]
+    fn float_ties_order_by_value_and_put_nan_last() {
+        let t = TStatsF {
+            c: 3,
+            m: 4.0,
+            mean: [0.0; MAX_C],
+            var_sum: 0.0,
+            q_total: 0.0,
+        };
+        let tie = |ssd: f64| mean_square_float(ssd, &t);
+        assert_eq!(tie(0.0), Tie::ZERO);
+        assert_eq!(tie(-0.0), Tie::ZERO);
+        assert_eq!(tie(6.0).sum, 0.5f64.to_bits());
+        assert_eq!(tie(6.0).count, 1);
+        let ordered = [0.0, 1e-300, 6.0, 12.0, 1e300, f64::INFINITY];
+        for pair in ordered.windows(2) {
+            assert_eq!(tie(pair[0]).cmp(&tie(pair[1])), std::cmp::Ordering::Less);
+        }
+        assert_eq!(tie(f64::NAN), tie(f64::INFINITY));
+        assert_eq!(tie(f64::NAN).sum, f64::INFINITY.to_bits());
+        // 整数の画像の値は、二乗和と要素の数をそのまま持つ
+        let ints = TStats::new(3, 4, [0; MAX_C], [0; MAX_C], 255);
+        let exact = mean_square(18, &ints);
+        assert_eq!((exact.sum, exact.count), (18, 12));
     }
 
     #[test]
