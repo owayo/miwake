@@ -456,8 +456,17 @@ impl<'a, 'm> Sink<'a, 'm> {
         self.offer(x, y, score, Some(tie));
     }
 
+    /// このスコアの位置が、結果に入りうるかどうか (`Best` と `All` のとき)。しきい値に届かない位置と、
+    /// `Best` でこのタイルの暫定の最良よりスコアが低い位置 (同点を決める値によらず負ける) は入らない。
+    #[inline]
+    fn wants(&self, score: f64) -> bool {
+        let key = key_of(self.job.metric, score);
+        self.job.thr_key.is_none_or(|t| key >= t)
+            && !(self.job.mode == Mode::Best && self.best.is_some_and(|b| key < b.key))
+    }
+
     /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` の同点を決める値で、`None` なら要るときにここで求める
-    /// (しきい値に届かない位置と、`Best` で暫定の最良よりスコアが低い位置では求めない)。
+    /// (結果に入りえない位置では求めない。[`Sink::wants`])。
     #[inline]
     fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<f64>) {
         match self.job.mode {
@@ -470,14 +479,10 @@ impl<'a, 'm> Sink<'a, 'm> {
                 }
             }
             Mode::Best | Mode::All => {
+                if !self.wants(score) {
+                    return;
+                }
                 let key = key_of(self.job.metric, score);
-                if !self.job.thr_key.is_none_or(|t| key >= t) {
-                    return;
-                }
-                // スコアが暫定の最良より低ければ、同点を決める値によらず負ける
-                if self.job.mode == Mode::Best && self.best.is_some_and(|b| key < b.key) {
-                    return;
-                }
                 let tie = match (self.job.metric, tie) {
                     (Metric::Pixel, Some(tie)) => tie,
                     (Metric::Pixel, None) => mean_square_at(self.job, x, y),
@@ -822,9 +827,71 @@ fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]
     }
 }
 
-/// 5 画素以上のマスクなしの 8 ビット画像で、最大の要素差が最も小さい位置を探す。
-/// 暫定の最良より差が大きい位置は、途中で打ち切る。差が同じ位置は、差の二乗の平均で比べる
-/// ([`Sink::offer`]) ので、最後まで計算する。
+/// 出力の行 `y` の、`x` から並ぶ `sums.len()` 個の位置について、要素の差の二乗和を `sums` に足す。
+/// [`pixel_row_u8`] と同じ並べ方で、隣り合う位置をまとめて計算する。1 位置の和は `u32` に収まること
+/// (4 画素以下のテンプレートで使う)。
+fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32]) {
+    let p = job.prep;
+    for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
+        let row = job.img.row((y + dy) as u32);
+        for (dx, color) in template_row.as_chunks::<C>().0.iter().enumerate() {
+            let start = (x + dx) * C;
+            let pixels = row[start..start + sums.len() * C].as_chunks::<C>().0;
+            for (total, sample) in sums.iter_mut().zip(pixels) {
+                for c in 0..C {
+                    let diff = u32::from(color[c].abs_diff(sample[c]));
+                    *total += diff * diff;
+                }
+            }
+        }
+    }
+}
+
+/// 窓 (マスクなしの `u8`) の、要素の差の絶対値の最大と、差の二乗和。`x0` は窓の左上の要素の位置。
+///
+/// 行ごとにまとめて計算する (要素ごとに打ち切らないので、内側のループが SIMD になる)。次のどちらかに
+/// なった行で打ち切って `None` を返す。
+///
+/// - そこまでの最大が `limit` を超えた。
+/// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
+///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
+#[inline]
+fn max_and_squares_u8(
+    job: &Job<'_>,
+    x0: usize,
+    y: usize,
+    limit: u8,
+    enough: u64,
+) -> Option<(u8, u64)> {
+    // 二乗和を `u32` で足せる要素の数 (255² × 32768 < 2³²)
+    const RUN: usize = 1 << 15;
+    let prep = job.prep;
+    let row_len = prep.row_len();
+    let (mut largest, mut total) = (0u8, 0u64);
+    for (dy, target) in prep.t8.chunks_exact(row_len).enumerate() {
+        let row = &job.img.row((y + dy) as u32)[x0..x0 + row_len];
+        for (row, target) in row.chunks(RUN).zip(target.chunks(RUN)) {
+            let (mut high, mut squares) = (0u8, 0u32);
+            for (&a, &b) in row.iter().zip(target) {
+                let diff = a.abs_diff(b);
+                high = high.max(diff);
+                squares += u32::from(diff) * u32::from(diff);
+            }
+            largest = largest.max(high);
+            total += u64::from(squares);
+        }
+        if largest > limit || (largest == limit && total >= enough) {
+            return None;
+        }
+    }
+    Some((largest, total))
+}
+
+/// 5 画素以上のマスクなしの 8 ビット画像で、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
+/// 二乗和が最も小さい、走査順で最初の位置) を探す。
+///
+/// 暫定の最良に勝てない窓は、途中で打ち切る。勝てないのは、最大の差が暫定の最良を超える窓と、
+/// 最大の差が同じで二乗和が暫定の最良以上の窓 (このタイルの暫定の最良は、いつも走査順で前にある)。
 fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -> Result<TileOut> {
     let Tile { xs, ys, tw, th, .. } = t;
     let prep = job.prep;
@@ -833,7 +900,9 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
         simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
+    // 候補になる差の上限と、差がその上限と同じ窓が勝つのに要る二乗和 (これより小さいこと)
     let mut best_limit = u64::MAX;
+    let mut enough = u64::MAX;
     let mut shared = f64::NEG_INFINITY;
     'rows: for y in ys..ys + th {
         job.check()?;
@@ -843,7 +912,11 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
             let Some(limit) = difference_limit(Metric::Pixel, &prep.ts, key) else {
                 break;
             };
-            best_limit = best_limit.min(limit);
+            // しきい値か他のタイルの最良で上限が下がったら、その差の窓はこのタイルではまだ比べていない
+            if limit < best_limit {
+                best_limit = limit;
+                enough = u64::MAX;
+            }
             shared = key;
         }
         // 両端の要素を先に調べ、残った窓だけを厳密に評価する。
@@ -858,15 +931,17 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
             {
                 continue;
             }
-            if let Some(diff) = max_diff_win::<u8>(job, start, y, best_limit) {
+            let limit = best_limit.min(255) as u8;
+            if let Some((diff, squares)) = max_and_squares_u8(job, start, y, limit, enough) {
                 counts.evaluated += 1;
-                sink.put(x, y, pixel_score(diff, 255));
-                // 差が 0 の位置は差の二乗の平均も 0 で、後ろの位置はこれに勝てない。差が同じ位置は、
-                // 差の二乗の平均で勝ちうるので残す
+                let score = pixel_score(u64::from(diff), 255);
+                sink.put_tied(x, y, score, mean_square(squares, &prep.ts));
+                // 差が 0 の位置は二乗和も 0 で、後ろの位置はこれに勝てない
                 if diff == 0 {
                     break 'rows;
                 }
-                best_limit = diff;
+                best_limit = u64::from(diff);
+                enough = squares;
             }
         }
     }
@@ -936,23 +1011,51 @@ fn tile_int<S: Elem>(
                 pixel_row_u8::<3>(job, xs, y, errors);
             }
             counts.evaluated += tw as u64;
-            if job.mode == Mode::Best {
-                // この行で最良になりうるのは、最小の差を持つ位置だけ。差が 0 なら左端で決まり、残りの行も
-                // 省ける。0 でなければ、差の二乗の平均で比べるので、同じ差の位置をすべて出す
-                let diff = *errors.iter().min().unwrap();
-                let score = pixel_score(u64::from(diff), 255);
-                if diff == 0 {
-                    let xx = errors.iter().position(|&v| v == 0).unwrap();
-                    sink.put(xs + xx, y, score);
-                    counts.pruned = counts.positions - counts.evaluated;
-                    break;
+            let row_squares = |squares: &mut [u32]| {
+                if prep.cpp == 1 {
+                    squares_row_u8::<1>(job, xs, y, squares);
+                } else {
+                    squares_row_u8::<3>(job, xs, y, squares);
                 }
-                for (xx, _) in errors.iter().enumerate().filter(|&(_, &v)| v == diff) {
-                    sink.put(xs + xx, y, score);
+            };
+            let mut squares = [0; TILE_W];
+            let squares = &mut squares[..tw];
+            match job.mode {
+                Mode::Best => {
+                    // この行で最良になりうるのは、最小の差を持つ位置だけ。差が 0 なら左端で決まり、
+                    // 残りの行も省ける
+                    let diff = *errors.iter().min().unwrap();
+                    let score = pixel_score(u64::from(diff), 255);
+                    if diff == 0 {
+                        let xx = errors.iter().position(|&v| v == 0).unwrap();
+                        sink.put_tied(xs + xx, y, score, 0.0);
+                        counts.pruned = counts.positions - counts.evaluated;
+                        break;
+                    }
+                    // 0 でなければ、同じ差の位置のうち、差の二乗和が最小の左端。しきい値か、このタイルの
+                    // 暫定の最良に届かない行では、二乗和を求めない
+                    if sink.wants(score) {
+                        row_squares(squares);
+                        let (xx, total) = (0..tw)
+                            .filter(|&xx| errors[xx] == diff)
+                            .map(|xx| (xx, squares[xx]))
+                            .min_by_key(|&(xx, total)| (total, xx))
+                            .expect("the row has its smallest difference somewhere");
+                        let tie = mean_square(u64::from(total), &prep.ts);
+                        sink.put_tied(xs + xx, y, score, tie);
+                    }
                 }
-            } else {
-                for (xx, &diff) in errors.iter().enumerate() {
-                    sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+                Mode::All => {
+                    row_squares(squares);
+                    for (xx, (&diff, &total)) in errors.iter().zip(squares.iter()).enumerate() {
+                        let tie = mean_square(u64::from(total), &prep.ts);
+                        sink.put_tied(xs + xx, y, pixel_score(u64::from(diff), 255), tie);
+                    }
+                }
+                Mode::Map => {
+                    for (xx, &diff) in errors.iter().enumerate() {
+                        sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
+                    }
                 }
             }
             continue;
