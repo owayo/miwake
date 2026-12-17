@@ -3,7 +3,10 @@
 //! ```text
 //! cargo run --release -p miwake-match --example bench_ties
 //! MIWAKE_THREADS=1 cargo run --release -p miwake-match --example bench_ties
+//! cargo run --release -p miwake-match --example bench_ties -- pixel_rms
 //! ```
+//!
+//! 引数は指標の名前 (既定は `auto`)。
 //!
 //! 画像は、平坦な色に 1 階調の雑音を足したもの。`pixel` (小さなテンプレートで `auto` が選ぶ指標) は、
 //! 最大の差が同じ位置を差の二乗の平均で比べるので、同点の位置を最後まで計算する。いちばん重くなるのは、
@@ -17,7 +20,7 @@
 use std::time::Instant;
 
 use miwake_core::{Image, Layout, PixelFormat, Rect, SampleType};
-use miwake_match::{MatchOptions, find_with_report};
+use miwake_match::{MatchOptions, Metric, find_with_report};
 
 struct Rng(u64);
 
@@ -39,8 +42,11 @@ fn noise(rng: &mut Rng, w: u32, h: u32, base: u8, spread: u64) -> Image {
 }
 
 /// 1 回温めてから `rounds` 回測り、最小の時間 (ミリ秒) と最後の報告を返す。
-fn measure(image: &Image, template: &Image, rounds: usize) -> (f64, String) {
-    let opts = MatchOptions::default();
+fn measure(image: &Image, template: &Image, metric: Metric, rounds: usize) -> (f64, String) {
+    let opts = MatchOptions {
+        metric,
+        ..MatchOptions::default()
+    };
     let mut best = f64::MAX;
     let mut line = String::new();
     for round in 0..=rounds {
@@ -63,6 +69,11 @@ fn measure(image: &Image, template: &Image, rounds: usize) -> (f64, String) {
 }
 
 fn main() {
+    let metric = match std::env::args().nth(1) {
+        Some(name) => Metric::parse(&name).expect("a metric name"),
+        None => Metric::Auto,
+    };
+    println!("metric {}", metric.name());
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     for (w, h, rounds) in [(96u32, 96u32, 200usize), (1280, 720, 5)] {
         let flat = noise(&mut rng, w, h, 100, 2);
@@ -76,7 +87,7 @@ fn main() {
                 ("busy", &busy, busy.crop(middle).unwrap().copy()),
             ];
             for (name, image, template) in cases {
-                let (ms, line) = measure(image, &template, rounds);
+                let (ms, line) = measure(image, &template, metric, rounds);
                 println!("{n:>2}x{n:<2} {name:5} {ms:>9.4} ms  {line}");
             }
         }

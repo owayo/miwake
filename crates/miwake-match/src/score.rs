@@ -135,7 +135,12 @@ pub(crate) fn corr_score(metric: Metric, p: u64, s: &[u64; MAX_C], q: u64, t: &T
         Metric::Ssd => ssd_from(p, q, t.q_total) as f64,
         Metric::SsdNormed => ssd_normed_from(ssd_from(p, q, t.q_total), q, t.q_total),
         Metric::Ccorr => p as f64,
-        Metric::Auto | Metric::Pixel | Metric::Sad | Metric::SadNormed | Metric::Exact => {
+        Metric::Auto
+        | Metric::Pixel
+        | Metric::PixelRms
+        | Metric::Sad
+        | Metric::SadNormed
+        | Metric::Exact => {
             unreachable!("not a correlation metric")
         }
     }
@@ -174,7 +179,51 @@ pub(crate) fn pixel_score(diff: u64, max: u64) -> f64 {
     1.0 - diff as f64 / max as f64
 }
 
-/// `pixel` でスコアが同じ位置の順を決める値 (整数の画像): 差の二乗の平均。`ssd` は窓の中の、照合する
+/// 差の RMS の 3 倍 (整数の画像)。`ssd` は窓の中の、照合する要素の差の二乗和。二乗和と要素の数を `f64` に
+/// 直してから割り、平方根を取り、3 を掛ける (演算の順は固定)。
+#[inline]
+fn rms3(ssd: u64, t: &TStats) -> f64 {
+    3.0 * (ssd as f64 / (t.m * t.c as u64) as f64).sqrt()
+}
+
+/// `pixel_rms` のスコアの、RMS の側 `1 - 3√(Q/n) / L` (整数の画像)。二乗和について単調に減る
+/// (同じ値が続くことはある)。探索の打ち切りの上限を、この値がキーに届く最大の二乗和として決める。
+#[inline]
+pub(crate) fn rms_side_score(ssd: u64, t: &TStats) -> f64 {
+    1.0 - rms3(ssd, t) / t.max as f64
+}
+
+/// `pixel_rms` のスコア (整数の画像) `1 - min(D, 3√(Q/n)) / L`。`diff` (D) は要素の差の絶対値の最大、
+/// `ssd` (Q) は差の二乗和、n は照合する要素の数、L はサンプルの最大値。
+///
+/// `D²n ≤ 9Q` なら、3√(Q/n) は D 以上なので、[`pixel_score`] をそのまま返す (整数で正確に比べるので、
+/// このときは `pixel` と同じビット列になる)。そうでないときも D との小さいほうを取る。3√(Q/n) を
+/// `f64` で計算すると、丸めで D をわずかに上回ることがあるため (`u16` の大きなテンプレート)。こうして、
+/// どの入力でも [`pixel_score`] 以上になる。
+///
+/// 値は、[`pixel_score`] か [`rms_side_score`] のどちらかと同じビット列で、2 つの大きいほうを超えない
+/// (`x ↦ 1 - x / L` は単調なので)。大きいほうと同じとは限らない。`D²n ≤ 9Q` で [`pixel_score`] を返す
+/// ときに、`f64` で計算した 3√(Q/n) が丸めで D をわずかに下回り、[`rms_side_score`] のほうが大きく
+/// なることがある (D = 203、Q = 82,418、n = 18 は等号で、3√(Q/n) は 202.99999999999997 になる)。
+/// 探索の打ち切り (`engine` の `RmsLimits`) が使うのは、「大きいほうを超えない」だけ。
+#[inline]
+pub(crate) fn pixel_rms_score(diff: u64, ssd: u64, t: &TStats) -> f64 {
+    let n = u128::from(t.m * t.c as u64);
+    if u128::from(diff) * u128::from(diff) * n <= 9 * u128::from(ssd) {
+        return pixel_score(diff, t.max);
+    }
+    1.0 - (diff as f64).min(rms3(ssd, t)) / t.max as f64
+}
+
+/// [`pixel_rms_score`] の `f32` の画像の版。`max_abs` は差の絶対値の最大、`ssd` は差の二乗和
+/// ([`WStatsF`])。最大値は 1。差に NaN があると `max_abs` は正の無限大、`ssd` は NaN で、`min` は
+/// NaN でないほうを返すので、`pixel` と同じ負の無限大になる。
+#[inline]
+pub(crate) fn pixel_rms_score_float(max_abs: f64, ssd: f64, t: &TStatsF) -> f64 {
+    1.0 - max_abs.min(3.0 * (ssd / (t.m * t.c as f64)).sqrt())
+}
+
+/// `pixel` と `pixel_rms` でスコアが同じ位置の順を決める値 (整数の画像): 差の二乗の平均。`ssd` は窓の中の、照合する
 /// 要素 (マスクの内側の画素の、照合するチャネル) の差の二乗和で、要素の数 (画素の数 × チャネルの数) と
 /// 一緒に、割らずに持つ ([`Tie`])。
 ///
@@ -238,6 +287,7 @@ pub(crate) fn float_score(metric: Metric, w: &WStatsF, t: &TStatsF, tolerance: f
     match metric {
         Metric::Auto => unreachable!("auto metric must be resolved"),
         Metric::Pixel => 1.0 - w.max_abs,
+        Metric::PixelRms => pixel_rms_score_float(w.max_abs, w.ssd, t),
         Metric::Zncc => {
             let den = (w.var_sum * t.var_sum).sqrt();
             if den > 0.0 && w.var_sum > 0.0 {
@@ -366,6 +416,125 @@ mod tests {
         let ints = TStats::new(3, 4, [0; MAX_C], [0; MAX_C], 255);
         let exact = mean_square(18, &ints);
         assert_eq!((exact.sum, exact.count), (18, 12));
+    }
+
+    /// `pixel_rms` のスコアは `1 - min(D, 3√(Q/n)) / L`。`D²n ≤ 9Q` なら `pixel` と同じビット列で、
+    /// そうでなければ RMS の側の値。どちらの枝でも `pixel` のスコア以上になる。
+    #[test]
+    fn pixel_rms_score_takes_the_smaller_difference() {
+        let stats = |m: u64, max: u64| TStats::new(1, m, [0; MAX_C], [0; MAX_C], max);
+        let gray = stats(16, 255);
+        // 等号 (D²n = 9Q): 9 要素で、1 要素だけ 5 違う。`pixel` と同じ
+        let nine = stats(9, 255);
+        assert_eq!(
+            pixel_rms_score(5, 25, &nine).to_bits(),
+            pixel_score(5, 255).to_bits()
+        );
+        // D²n < 9Q: 16 要素がすべて 4 違う (RMS は 4 で、その 3 倍は最大の差より大きい)。`pixel` と同じ
+        assert_eq!(
+            pixel_rms_score(4, 256, &gray).to_bits(),
+            pixel_score(4, 255).to_bits()
+        );
+        // D²n > 9Q: 16 要素のうち 1 要素だけ 12 違う。RMS は 3 で、有効な差は 9
+        assert_eq!(
+            pixel_rms_score(12, 144, &gray).to_bits(),
+            (1.0f64 - 9.0 / 255.0).to_bits()
+        );
+        assert_eq!(
+            rms_side_score(144, &gray).to_bits(),
+            (1.0f64 - 9.0 / 255.0).to_bits()
+        );
+        // 既定のしきい値 0.95 の境: 1 要素だけ 17 違うと、3√(289/16) = 12.75 でちょうど 0.95。
+        // もう 1 要素が 1 違うと、届かない
+        assert_eq!(pixel_rms_score(17, 289, &gray), 0.95);
+        assert!(pixel_rms_score(17, 290, &gray) < 0.95);
+        assert_eq!(pixel_rms_score(0, 0, &gray), 1.0);
+        // 要素が 9 個以下なら、いつも `pixel` と同じ (Q ≥ D² なので D²n ≤ 9Q)
+        for n in 1..=9u64 {
+            for diff in [0u64, 1, 12, 13, 255] {
+                // 二乗和が最小 (1 要素だけ違う) でも、最大 (全要素が違う) でも
+                for ssd in [diff * diff, diff * diff * n] {
+                    assert_eq!(
+                        pixel_rms_score(diff, ssd, &stats(n, 255)).to_bits(),
+                        pixel_score(diff, 255).to_bits(),
+                        "n={n} diff={diff} ssd={ssd}"
+                    );
+                }
+            }
+        }
+        // どの組でも、`pixel` のスコア以上で、`pixel` か RMS の側のどちらかの値になる (だから、2 つの
+        // 大きいほうを超えない。探索の打ち切りは、これに頼る)
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..20_000 {
+            let (m, max) = (1 + next(300), if next(2) == 0 { 255 } else { 65_535 });
+            let t = stats(m, max);
+            let diff = next(max + 1);
+            // 二乗和は、D² (1 要素だけ違う) から D²m (全要素が違う) まで
+            let ssd = diff * diff * (1 + next(m));
+            let score = pixel_rms_score(diff, ssd, &t);
+            let (pixel, rms) = (pixel_score(diff, max), rms_side_score(ssd, &t));
+            assert!(score >= pixel, "m={m} diff={diff} ssd={ssd}");
+            assert!(
+                score == pixel || score == rms,
+                "m={m} diff={diff} ssd={ssd}"
+            );
+        }
+        // 等号 (D²n = 9Q) の丸め: 18 要素のうち 2 要素が 203 違う。`f64` で計算した 3√(Q/n) は D のすぐ下の
+        // 値になり、RMS の側のスコアのほうが大きくなるが、整数で比べて `pixel` のスコアを返す
+        let eighteen = stats(18, 255);
+        assert_eq!(203 * 203 * 18, 9 * 82_418);
+        assert!(rms3(82_418, &eighteen) < 203.0);
+        assert!(rms_side_score(82_418, &eighteen) > pixel_score(203, 255));
+        assert_eq!(
+            pixel_rms_score(203, 82_418, &eighteen).to_bits(),
+            pixel_score(203, 255).to_bits()
+        );
+        // 丸めの境: 整数の比較では RMS の側 (D²n > 9Q) だが、`f64` で計算した 3√(Q/n) は D のすぐ上の
+        // 値になる。D との小さいほうを取るので、`pixel` と同じスコアになる (下回らない)
+        let (n, diff) = ((1u64 << 25) - 1, 65_527u64);
+        let ssd = (diff * diff * n - 4) / 9;
+        assert!(u128::from(diff * diff) * u128::from(n) > 9 * u128::from(ssd));
+        let big = stats(n, 65_535);
+        assert!(rms3(ssd, &big) > diff as f64);
+        assert_eq!(
+            pixel_rms_score(diff, ssd, &big).to_bits(),
+            pixel_score(diff, 65_535).to_bits()
+        );
+    }
+
+    /// `f32` の画像の `pixel_rms`。最大値は 1 で、公称の範囲の外の値も切り詰めない。差に NaN があれば、
+    /// `pixel` と同じ負の無限大。
+    #[test]
+    fn pixel_rms_score_float_follows_the_same_formula() {
+        let t = TStatsF {
+            c: 1,
+            m: 16.0,
+            mean: [0.0; MAX_C],
+            var_sum: 0.0,
+            q_total: 0.0,
+        };
+        // 1 要素だけ 0.5 違う: RMS は 0.125、有効な差は 0.375
+        assert_eq!(pixel_rms_score_float(0.5, 0.25, &t), 1.0 - 0.375);
+        // 全要素が 0.25 違う: RMS の 3 倍 (0.75) より最大の差 (0.25) が小さい
+        assert_eq!(pixel_rms_score_float(0.25, 1.0, &t), 0.75);
+        // 範囲の外: 1 要素だけ 8 違う (有効な差は 6)。スコアは負になる
+        assert_eq!(pixel_rms_score_float(8.0, 64.0, &t), 1.0 - 6.0);
+        assert_eq!(pixel_rms_score_float(0.0, 0.0, &t), 1.0);
+        // 差に NaN がある窓は、最大の差が正の無限大、二乗和が NaN になる
+        assert_eq!(
+            pixel_rms_score_float(f64::INFINITY, f64::NAN, &t),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            pixel_rms_score_float(f64::INFINITY, f64::INFINITY, &t),
+            f64::NEG_INFINITY
+        );
     }
 
     #[test]

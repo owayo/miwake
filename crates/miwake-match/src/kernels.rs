@@ -198,19 +198,15 @@ fn max_squares_block<const N: usize>(a: &[u8; N], b: &[u8; N]) -> (u8, u32) {
     (largest, squares)
 }
 
-/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和。
+/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和。行を 1 つ足すたびに、そこまでの最大と
+/// 二乗和を `stop` に渡し、`true` が返ったら打ち切って `None` を返す。
 ///
 /// 行ごとに、16 要素の塊、残りは 8 要素と 4 要素の塊、最後に 1 要素ずつの順で計算する。要素ごとには
-/// 打ち切らず、次のどちらかになった行で打ち切って `None` を返す。
-///
-/// - そこまでの最大が `limit` を超えた。
-/// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
-///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
-///
-/// 16×16 の RGB の窓 (1 行 48 要素) を最後まで読むのに、1 要素ずつ足す形は 2.5 倍、要素ごとに打ち切る
-/// 走査と二乗和の走査に分ける形は 10 倍かかった。4×4 と 8×8 は、端数を 1 要素ずつ足すと 2 倍かかった。
-#[inline]
-pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u64)> {
+/// 打ち切らない。16×16 の RGB の窓 (1 行 48 要素) を最後まで読むのに、1 要素ずつ足す形は 2.5 倍、
+/// 要素ごとに打ち切る走査と二乗和の走査に分ける形は 10 倍かかった。4×4 と 8×8 は、端数を 1 要素ずつ
+/// 足すと 2 倍かかった。
+#[inline(always)]
+fn max_squares_rows(w: &Win, stop: impl Fn(u8, u64) -> bool) -> Option<(u8, u64)> {
     debug_assert!(w.mask.is_none());
     let (mut largest, mut total) = (0u8, 0u64);
     for ty in 0..w.h {
@@ -252,11 +248,31 @@ pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u6
             }
             total += u64::from(squares);
         }
-        if largest > limit || (largest == limit && total >= enough) {
+        if stop(largest, total) {
             return None;
         }
     }
     Some((largest, total))
+}
+
+/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和 (`pixel` 用)。次のどちらかになった行で
+/// 打ち切って `None` を返す。
+///
+/// - そこまでの最大が `limit` を超えた。
+/// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
+///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
+#[inline]
+pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u64)> {
+    max_squares_rows(w, |largest, total| {
+        largest > limit || (largest == limit && total >= enough)
+    })
+}
+
+/// [`max_squares_win`] の `pixel_rms` 用。そこまでの最大が `diff` を超え、かつ、そこまでの二乗和が
+/// `squares` を超えた行で打ち切って `None` を返す (どちらかが上限以内なら、最後まで計算する)。
+#[inline]
+pub(crate) fn max_squares_win_both(w: &Win, diff: u8, squares: u64) -> Option<(u8, u64)> {
+    max_squares_rows(w, |largest, total| largest > diff && total > squares)
 }
 
 pub(crate) fn dot_u16(a: &[u16], b: &[u16]) -> u64 {
@@ -613,6 +629,31 @@ mod tests {
                 }
             }
         }
+        // `pixel_rms` 用の打ち切り: その行までの最大が上限を超え、かつ二乗和も上限を超えたときだけ
+        let (img, tpl) = (vec![10u8; 3 * 20], {
+            let mut tpl = vec![10u8; 3 * 20];
+            // 1 行目に差 7 が 1 つ (二乗和 49)、3 行目に差 20 が 1 つ (二乗和 449)
+            (tpl[5], tpl[2 * 20 + 9]) = (17, 30);
+            tpl
+        });
+        let w = Win {
+            img: &img,
+            stride: 20,
+            tpl: &tpl,
+            mask: None,
+            rl: 20,
+            h: 3,
+        };
+        let whole = Some((20, 449));
+        // どちらかが上限以内なら、最後まで計算する (等号は上限以内)
+        assert_eq!(max_squares_win_both(&w, 20, 0), whole);
+        assert_eq!(max_squares_win_both(&w, 0, 449), whole);
+        assert_eq!(max_squares_win_both(&w, 255, u64::MAX), whole);
+        // 1 行目で両方を超える
+        assert_eq!(max_squares_win_both(&w, 6, 48), None);
+        // 1 行目は二乗和が上限以内 (49)、3 行目で両方を超える
+        assert_eq!(max_squares_win_both(&w, 6, 49), None);
+        assert_eq!(max_squares_win_both(&w, 19, 448), None);
         // 二乗和は、`u32` を超えても足せる (255² × 70,000 要素)
         let (a, b) = (vec![255u8; 70_000], vec![0u8; 70_000]);
         let w = Win {

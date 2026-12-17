@@ -7,7 +7,7 @@
 //!
 //! 一致は良い順に並ぶ。スコアが同じ一致は、次の順に並べる。
 //!
-//! 1. [`Metric::Pixel`] の一致は、差の二乗の平均 (照合する全要素の差の二乗和を、要素の数で割った値) が
+//! 1. [`Metric::Pixel`] と [`Metric::PixelRms`] の一致は、差の二乗の平均 (照合する全要素の差の二乗和を、要素の数で割った値) が
 //!    小さいもの。ほかの指標の一致は、この値を 0 とする。整数の画像では、割って丸めた値ではなく、
 //!    正確な値どうしを比べる (要素の数が違うテンプレートの間でも、わずかな差で順が決まる)。
 //! 2. 位置が上のもの、次に左のもの。
@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miwake_core::simd::SimdLevel;
-use miwake_core::{Cancel, Error, Image, Rect, Result};
+use miwake_core::{Cancel, Error, Image, Rect, Result, SampleType};
 
 use crate::bound::BlockPlan;
 use crate::cache::{PreparedCache, TemplateData};
@@ -308,8 +308,8 @@ impl Matcher {
         &self.templates
     }
 
-    /// 全テンプレートの中の最良の 1 件。スコアが同じなら、`pixel` では差の二乗の平均が小さいもの
-    /// ([クレートの説明](crate#一致の順))、次に位置が上のもの、次に左のもの。位置も同じなら、
+    /// 全テンプレートの中の最良の 1 件。スコアが同じなら、`pixel` と `pixel_rms` では差の二乗の平均が
+    /// 小さいもの ([クレートの説明](crate#一致の順))、次に位置が上のもの、次に左のもの。位置も同じなら、
     /// テンプレートの番号が小さい方。`opts.mask` は使わない。
     ///
     /// `auto` はテンプレートごとに指標を決めるので、`pixel` と `zncc` の一致が混ざることがある。
@@ -581,6 +581,18 @@ fn search(
     } else {
         None
     };
+    // 照合する要素が 9 個以下の整数の画像では、`pixel_rms` のスコアは `pixel` と同じビット列になる
+    // (D を差の最大、Q を二乗和、n を要素の数とすると、D²n ≤ 9D² ≤ 9Q)。同点の順も同じなので、
+    // 速い経路では `pixel` として探す。基準実装の経路は、定義の式のまま計算する
+    let run_as = if metric == Metric::PixelRms
+        && route != Route::Reference
+        && prep.sample != SampleType::F32
+        && prep.m() * prep.c() as u64 <= 9
+    {
+        Metric::Pixel
+    } else {
+        metric
+    };
     let kernels = Kernels::select();
     let edges = if mode == Mode::Map && opts.path == Path::Auto && metric.is_correlation() {
         edge_map::TemplateEdges::new(prep, stop)?
@@ -591,7 +603,7 @@ fn search(
         map_edges: edges.as_ref(),
         img: &area,
         prep,
-        metric,
+        metric: run_as,
         thr_key,
         mode,
         route,

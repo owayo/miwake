@@ -445,8 +445,8 @@ miwake find screen.png icon.png --threshold 0.9 --all --json
 
 | Option | Value | Default | Description |
 |---|---|---|---|
-| `--metric METRIC` | `auto`, `pixel`, `zncc`, `ncc`, `ssd`, `ssd_normed`, `ccorr`, `ccoeff`, `sad`, `sad_normed` or `exact` ([`metric`](operations.md#metric)) | `auto` | Metric. |
-| `--threshold THRESHOLD` | number or `none` | the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto uses the selected metric; the other metrics need a value; `none`: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). |
+| `--metric METRIC` | `auto`, `pixel`, `pixel_rms`, `zncc`, `ncc`, `ssd`, `ssd_normed`, `ccorr`, `ccoeff`, `sad`, `sad_normed` or `exact` ([`metric`](operations.md#metric)) | `auto` | Metric. |
+| `--threshold THRESHOLD` | number or `none` | the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; `none`: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). |
 | `--tolerance TOLERANCE` | number | `0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `--roi X,Y,WIDTH,HEIGHT` | `x,y,width,height` | the whole image | Area to search. Results are in the coordinates of the whole image. |
 | `--mask MASK` | `alpha`, `off` or an image file | `alpha` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |

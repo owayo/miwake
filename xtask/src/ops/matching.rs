@@ -36,9 +36,9 @@ const METRIC_P: Param = Param {
 const THRESHOLD_STATES: TriState = TriState {
     rust: "miwake_match::Threshold",
     omitted: doc(
-        "the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto uses the selected metric; the other \
+        "the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other \
          metrics need a value",
-        "指標の既定。zncc、ncc、sad_normed は 0.8、pixel は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る",
+        "指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る",
     ),
     omitted_rust: "miwake_match::Threshold::Default",
     null: doc(

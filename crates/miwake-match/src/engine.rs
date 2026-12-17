@@ -16,7 +16,7 @@ use crate::prep::Prepared;
 use crate::reference;
 use crate::score::{
     AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, mean_square, mean_square_float,
-    pixel_score, sad_score,
+    pixel_rms_score, pixel_score, rms_side_score, sad_score,
 };
 use crate::select::{Cand, Tie, offer_best};
 use crate::stop::Stop;
@@ -152,6 +152,21 @@ struct Scratch {
     surv: Vec<Surv>,
     /// `sad` の打ち切りの上限の控え (bar のビット列、上限)。
     difference_cache: Option<(u64, Option<u64>)>,
+    /// `pixel_rms` の打ち切りの上限の控え (bar のビット列、上限)。
+    rms_cache: Option<(u64, Option<RmsLimits>)>,
+}
+
+/// `pixel_rms` の窓がキー `bar` に届きうる上限 ([`RmsLimits::of`])。同じ `bar` の間は控えを返す
+/// (二分探索をやり直さない)。控えは 1 回の探索の中だけで使う ([`Scratch`] は探索ごとに作る)。
+fn rms_limits(scr: &mut Scratch, ts: &TStats, bar: f64) -> Option<RmsLimits> {
+    match scr.rms_cache {
+        Some((bits, limits)) if bits == bar.to_bits() => limits,
+        _ => {
+            let limits = RmsLimits::of(ts, bar);
+            scr.rms_cache = Some((bar.to_bits(), limits));
+            limits
+        }
+    }
 }
 
 /// 出力の範囲をタイルに分ける。列は [`TILE_W`] ごと、行はスレッドあたり 4 枚以上になる高さで分ける。
@@ -450,7 +465,8 @@ impl<'a, 'm> Sink<'a, 'm> {
         self.offer(x, y, score, None);
     }
 
-    /// [`Sink::put`] と同じ。`pixel` の同点を決める値 (差の二乗の平均) を呼び出し側が持っているときに使う。
+    /// [`Sink::put`] と同じ。`pixel` と `pixel_rms` の同点を決める値 (差の二乗の平均) を呼び出し側が
+    /// 持っているときに使う。
     #[inline]
     fn put_tied(&mut self, x: usize, y: usize, score: f64, tie: Tie) {
         self.offer(x, y, score, Some(tie));
@@ -465,8 +481,8 @@ impl<'a, 'm> Sink<'a, 'm> {
             && !(self.job.mode == Mode::Best && self.best.is_some_and(|b| key < b.key))
     }
 
-    /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` の同点を決める値で、`None` なら要るときにここで求める
-    /// (結果に入りえない位置では求めない。[`Sink::wants`])。
+    /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` と `pixel_rms` の同点を決める値で、`None` なら要る
+    /// ときにここで求める (結果に入りえない位置では求めない。[`Sink::wants`])。
     #[inline]
     fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<Tie>) {
         match self.job.mode {
@@ -484,8 +500,8 @@ impl<'a, 'm> Sink<'a, 'm> {
                 }
                 let key = key_of(self.job.metric, score);
                 let tie = match (self.job.metric, tie) {
-                    (Metric::Pixel, Some(tie)) => tie,
-                    (Metric::Pixel, None) => mean_square_at(self.job, x, y),
+                    (Metric::Pixel | Metric::PixelRms, Some(tie)) => tie,
+                    (Metric::Pixel | Metric::PixelRms, None) => mean_square_at(self.job, x, y),
                     _ => Tie::ZERO,
                 };
                 let c = Cand {
@@ -717,8 +733,8 @@ fn sq_diff_win<S: Elem>(job: &Job<'_>, x0: usize, y: usize) -> u64 {
     total
 }
 
-/// 位置 (x, y) の、`pixel` の同点を決める値 (差の二乗の平均)。整数の画像だけ (`f32` の画像は、スコアと
-/// 一緒に求めた値を [`Sink::put_tied`] に渡す)。基準実装の経路では、基準実装の計算を使う。
+/// 位置 (x, y) の、`pixel` と `pixel_rms` の同点を決める値 (差の二乗の平均)。整数の画像だけ (`f32` の
+/// 画像は、スコアと一緒に求めた値を [`Sink::put_tied`] に渡す)。基準実装の経路では、基準実装の計算を使う。
 fn mean_square_at(job: &Job, x: usize, y: usize) -> Tie {
     let prep = job.prep;
     if job.route == Route::Reference {
@@ -760,6 +776,7 @@ fn eval_int<S: Elem>(
         }
         Metric::Pixel => max_diff_win::<S>(job, x0, y, difference_limit)
             .map(|diff| pixel_score(diff, prep.ts.max)),
+        Metric::PixelRms => unreachable!("pixel_rms windows are evaluated by eval_rms"),
         Metric::Exact => Some(if S::within_win(job, x0, y) { 1.0 } else { 0.0 }),
         _ => Some(corr_score(
             job.metric,
@@ -807,6 +824,127 @@ fn difference_limit(metric: Metric, ts: &TStats, bar: f64) -> Option<u64> {
         }
     }
     Some(lo)
+}
+
+/// `pixel_rms` の窓を捨てる上限。要素の差の最大が `diff` を超え、かつ差の二乗和が `squares` を超える窓は、
+/// キーに届かない ([`pixel_rms_score`] は、[`pixel_score`] と [`rms_side_score`] の大きいほうを超えない
+/// ので)。どちらかが上限以内の窓は、スコアを計算してから決める (上限以内でも、キーに届くとは限らない)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RmsLimits {
+    diff: u64,
+    squares: u64,
+}
+
+impl RmsLimits {
+    /// どの窓も捨てない。
+    const NONE: RmsLimits = RmsLimits {
+        diff: u64::MAX,
+        squares: u64::MAX,
+    };
+
+    /// キーが `bar` に届きうる窓の上限。どの窓も届かないなら `None`。
+    fn of(ts: &TStats, bar: f64) -> Option<RmsLimits> {
+        Some(RmsLimits {
+            diff: difference_limit(Metric::Pixel, ts, bar)?,
+            squares: squares_limit(ts, bar)?,
+        })
+    }
+
+    /// 要素の差の最大 `diff` と差の二乗和 `squares` が、どちらも上限を超えているか。窓の一部だけの値
+    /// (どちらも、要素を足すほど大きくなる) で超えていれば、窓全体でも超える。
+    #[inline]
+    fn exclude(self, diff: u64, squares: u64) -> bool {
+        diff > self.diff && squares > self.squares
+    }
+}
+
+/// [`rms_side_score`] がキー `bar` に届く、差の二乗和の最大。どの二乗和でも届くなら `u64::MAX`、
+/// 二乗和が 0 でも届かないなら `None` ([`difference_limit`] と同じ決め方で、同じ演算の順のスコアを
+/// 二分探索する。逆算した実数を切り捨てない)。
+fn squares_limit(ts: &TStats, bar: f64) -> Option<u64> {
+    if bar == f64::NEG_INFINITY {
+        return Some(u64::MAX);
+    }
+    let ok = |squares: u64| rms_side_score(squares, ts) >= bar;
+    let largest = ts.m * ts.c as u64 * ts.max * ts.max;
+    if !ok(0) {
+        return None;
+    }
+    if ok(largest) {
+        return Some(u64::MAX);
+    }
+    // ok(lo) かつ !ok(hi) を保つ二分探索 (スコアは二乗和について単調に減る)
+    let (mut lo, mut hi) = (0u64, largest);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+/// 窓の中の、要素の差の絶対値の最大と、差の二乗和 (`pixel_rms` 用。整数の画像のどの形式でも使える)。
+/// [`max_diff_win`] と同じ要素を見る。行ごとに確かめて、最大も二乗和も `limits` を超えていたら、
+/// キーに届かないので打ち切って `None`。
+fn max_squares_any<S: Elem>(
+    job: &Job<'_>,
+    x0: usize,
+    y: usize,
+    limits: RmsLimits,
+) -> Option<(u64, u64)> {
+    let prep = job.prep;
+    let row_len = prep.row_len();
+    let template = S::template(prep);
+    let (mut largest, mut total) = (0u64, 0u64);
+    for dy in 0..prep.h {
+        let row = &S::row(job.img, y + dy)[x0..x0 + row_len];
+        let target = &template[dy * row_len..(dy + 1) * row_len];
+        if prep.bmask.is_none() {
+            for (&a, &b) in row.iter().zip(target) {
+                let diff = a.get().abs_diff(b.get());
+                largest = largest.max(diff);
+                total += diff * diff;
+            }
+        } else {
+            for &(left, right) in &prep.runs[dy] {
+                for dx in left..right {
+                    for &channel in &prep.act {
+                        let k = dx * prep.cpp + channel;
+                        let diff = row[k].get().abs_diff(target[k].get());
+                        largest = largest.max(diff);
+                        total += diff * diff;
+                    }
+                }
+            }
+        }
+        if limits.exclude(largest, total) {
+            return None;
+        }
+    }
+    Some((largest, total))
+}
+
+/// `pixel_rms` の位置 (x, y) を評価して、スコアと同点を決める値を返す。`limits` を両方超えた窓は `None`。
+/// マスクなしの `u8` は、行ごとにまとめて計算するカーネルを使う。
+#[inline]
+fn eval_rms<S: Elem>(job: &Job<'_>, x: usize, y: usize, limits: RmsLimits) -> Option<(f64, Tie)> {
+    let prep = job.prep;
+    let x0 = x * prep.cpp;
+    let (diff, squares) = if prep.sample == SampleType::U8 && prep.bmask.is_none() {
+        let window = win_u8(job, x0, y);
+        let (diff, squares) =
+            kernels::max_squares_win_both(&window, limits.diff.min(255) as u8, limits.squares)?;
+        (u64::from(diff), squares)
+    } else {
+        max_squares_any::<S>(job, x0, y, limits)?
+    };
+    Some((
+        pixel_rms_score(diff, squares, &prep.ts),
+        mean_square(squares, &prep.ts),
+    ))
 }
 
 /// 出力の行 `y` の、`x` から並ぶ `errors.len()` 個の位置について、要素の差の絶対値の最大を `errors` に
@@ -910,6 +1048,80 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
     Ok(sink.finish(t, counts))
 }
 
+/// [`best_pixels_u8`] の `pixel_rms` の版。5 画素以上のマスクなしの 8 ビット画像で、スコアが最も高い位置
+/// (同じスコアの中では差の二乗の平均が最も小さい、走査順で最初の位置) を探す。
+///
+/// 暫定の最良のスコアに届かない窓を捨てる。届かないのは、要素の差の最大も、差の二乗和も、そのスコアに
+/// 届く上限 ([`RmsLimits`]) を超える窓。先に両端の 2 要素だけで確かめ、残った窓は行ごとに確かめる。
+/// 上限は、しきい値・ほかのタイルの最良・このタイルの最良が入った共有の下限から決める (等号を含むので、
+/// 同じスコアの窓は残り、差の二乗の平均で比べる)。
+fn best_pixel_rms_u8(
+    job: &Job,
+    bar: &AtomicKey,
+    t: Tile,
+    mut sink: Sink<'_, '_>,
+) -> Result<TileOut> {
+    let Tile { xs, ys, tw, th, .. } = t;
+    let prep = job.prep;
+    let mut counts = Counts {
+        positions: (tw * th) as u64,
+        simd: Some(SimdLevel::Scalar),
+        ..Counts::default()
+    };
+    let mut limits = RmsLimits::NONE;
+    let mut shared = f64::NEG_INFINITY;
+    // 共有の下限が上がっていたら、上限を決め直す。どの窓も届かなくなったら `false`
+    let refresh = |limits: &mut RmsLimits, shared: &mut f64| {
+        let key = bar.load();
+        if key > *shared {
+            let Some(found) = RmsLimits::of(&prep.ts, key) else {
+                return false;
+            };
+            *limits = found;
+            *shared = key;
+        }
+        true
+    };
+    'rows: for y in ys..ys + th {
+        job.check()?;
+        if !refresh(&mut limits, &mut shared) {
+            break;
+        }
+        let row = job.img.row(y as u32);
+        let last = job.img.row((y + prep.h - 1) as u32);
+        let end = prep.row_len() - 1;
+        let tail = prep.t8[prep.t8.len() - 1];
+        for x in xs..xs + tw {
+            let start = x * prep.cpp;
+            let first = u64::from(row[start].abs_diff(prep.t8[0]));
+            let second = u64::from(last[start + end].abs_diff(tail));
+            if limits.exclude(first.max(second), first * first + second * second) {
+                continue;
+            }
+            let window = win_u8(job, start, y);
+            let limit = limits.diff.min(255) as u8;
+            let Some((diff, squares)) =
+                kernels::max_squares_win_both(&window, limit, limits.squares)
+            else {
+                continue;
+            };
+            counts.evaluated += 1;
+            let score = pixel_rms_score(u64::from(diff), squares, &prep.ts);
+            sink.put_tied(x, y, score, mean_square(squares, &prep.ts));
+            // 差が 0 の位置はスコアが 1 で、二乗和も 0。後ろの位置はこれに勝てない
+            if diff == 0 {
+                break 'rows;
+            }
+            // この候補が暫定の最良になっていれば、共有の下限が上がっている
+            if !refresh(&mut limits, &mut shared) {
+                break 'rows;
+            }
+        }
+    }
+    counts.pruned = counts.positions - counts.evaluated;
+    Ok(sink.finish(t, counts))
+}
+
 fn tile_int<S: Elem>(
     job: &Job,
     bar: &AtomicKey,
@@ -950,18 +1162,55 @@ fn tile_int<S: Elem>(
     let mut kth = f64::NEG_INFINITY;
     let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
-    let plain_pixels = job.route == Route::Direct
-        && job.metric == Metric::Pixel
+    let plain_u8 = job.route == Route::Direct
         && prep.sample == SampleType::U8
         && prep.bmask.is_none()
         && matches!(prep.cpp, 1 | 3);
-    if plain_pixels && job.mode == Mode::Best && prep.w * prep.h > 4 {
-        return best_pixels_u8(job, bar, t, sink);
+    let plain_pixels = plain_u8 && job.metric == Metric::Pixel;
+    let small = prep.w * prep.h <= 4;
+    if plain_u8 && job.mode == Mode::Best && !small {
+        match job.metric {
+            Metric::Pixel => return best_pixels_u8(job, bar, t, sink),
+            Metric::PixelRms => return best_pixel_rms_u8(job, bar, t, sink),
+            _ => {}
+        }
     }
-    let dense_pixels = plain_pixels && (job.mode == Mode::Map || prep.w * prep.h <= 4);
+    let dense_pixels = plain_pixels && (job.mode == Mode::Map || small);
+    // `pixel_rms` の 4 画素以下のテンプレート (`Map` は、位置ごとに計算する下の経路を通す)
+    let dense_rms = plain_u8 && job.metric == Metric::PixelRms && small && job.mode != Mode::Map;
     for yy in 0..th {
         let y = ys + yy;
         job.check()?;
+        if dense_rms {
+            // 行の全位置の、最大の差と二乗和をまとめて求めてから、位置ごとにスコアを出す。キーに届かない
+            // 位置 (最大の差も二乗和も上限を超える) では、スコアを計算しない
+            counts.simd = Some(SimdLevel::Scalar);
+            let (mut errors, mut squares) = ([0u8; TILE_W], [0u32; TILE_W]);
+            let (errors, squares) = (&mut errors[..tw], &mut squares[..tw]);
+            if prep.cpp == 1 {
+                pixel_row_u8::<1>(job, xs, y, errors);
+                squares_row_u8::<1>(job, xs, y, squares);
+            } else {
+                pixel_row_u8::<3>(job, xs, y, errors);
+                squares_row_u8::<3>(job, xs, y, squares);
+            }
+            counts.evaluated += tw as u64;
+            if let Some(limits) = rms_limits(scr, &prep.ts, bar.load()) {
+                for (xx, (&diff, &total)) in errors.iter().zip(squares.iter()).enumerate() {
+                    let (diff, total) = (u64::from(diff), u64::from(total));
+                    if !limits.exclude(diff, total) {
+                        let score = pixel_rms_score(diff, total, &prep.ts);
+                        sink.put_tied(xs + xx, y, score, mean_square(total, &prep.ts));
+                    }
+                }
+            }
+            // 差が 0 の位置があれば、その左端がこの行までの最良で、残りの行も省ける
+            if job.mode == Mode::Best && errors.contains(&0) {
+                counts.pruned = counts.positions - counts.evaluated;
+                break;
+            }
+            continue;
+        }
         if dense_pixels {
             counts.simd = Some(SimdLevel::Scalar);
             let mut errors = [0; TILE_W];
@@ -1051,6 +1300,27 @@ fn tile_int<S: Elem>(
             Route::Direct => {
                 for xx in 0..tw {
                     let x = xs + xx;
+                    if job.metric == Metric::PixelRms {
+                        // `Map` は全位置のスコアを出すので、打ち切らない
+                        let limits = if job.mode == Mode::Map {
+                            Some(RmsLimits::NONE)
+                        } else {
+                            rms_limits(scr, &prep.ts, bar.load())
+                        };
+                        let Some(limits) = limits else {
+                            counts.pruned += 1;
+                            continue;
+                        };
+                        counts.simd = Some(SimdLevel::Scalar);
+                        match eval_rms::<S>(job, x, y, limits) {
+                            Some((score, tie)) => {
+                                counts.evaluated += 1;
+                                sink.put_tied(x, y, score, tie);
+                            }
+                            None => counts.pruned += 1,
+                        }
+                        continue;
+                    }
                     let (s, q) = if corr { scr.sums.at(c, xx) } else { (zero, 0) };
                     let limit = if job.mode == Mode::Map || corr || job.metric == Metric::Exact {
                         Some(u64::MAX)
@@ -1196,7 +1466,7 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
             let x = xs + xx;
             let w = reference::float_stats_at(job.img, prep, x, y);
             let score = float_score(job.metric, &w, &prep.tsf, prep.tol_f);
-            if job.metric == Metric::Pixel {
+            if matches!(job.metric, Metric::Pixel | Metric::PixelRms) {
                 sink.put_tied(x, y, score, mean_square_float(w.ssd, &prep.tsf));
             } else {
                 sink.put(x, y, score);

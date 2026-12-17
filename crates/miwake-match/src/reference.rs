@@ -7,7 +7,8 @@ use miwake_core::{Image, SampleType};
 use crate::metric::Metric;
 use crate::prep::Prepared;
 use crate::score::{
-    MAX_C, WStatsF, corr_score, float_score, mean_square, mean_square_float, pixel_score, sad_score,
+    MAX_C, WStatsF, corr_score, float_score, mean_square, mean_square_float, pixel_rms_score,
+    pixel_score, sad_score,
 };
 use crate::select::Tie;
 
@@ -44,6 +45,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
     let mut s = [0u64; MAX_C];
     let mut q = 0u64;
     let mut sad = 0u64;
+    let mut ssd = 0u64;
     let mut max_abs = 0u64;
     for ty in 0..prep.h {
         for tx in 0..prep.w {
@@ -59,12 +61,14 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
                 q += iv * iv;
                 let d = iv.abs_diff(tv);
                 sad += d;
+                ssd += d * d;
                 max_abs = max_abs.max(d);
             }
         }
     }
     match metric {
         Metric::Pixel => pixel_score(max_abs, prep.ts.max),
+        Metric::PixelRms => pixel_rms_score(max_abs, ssd, &prep.ts),
         Metric::Sad | Metric::SadNormed => sad_score(metric, sad, &prep.ts),
         Metric::Exact => {
             if max_abs <= prep.tol_int {
@@ -77,7 +81,7 @@ fn int_score_at(img: &Image, prep: &Prepared, metric: Metric, x0: usize, y0: usi
     }
 }
 
-/// 位置 (x, y) の、差の二乗の平均。`pixel` でスコアが同じ位置の順を決める
+/// 位置 (x, y) の、差の二乗の平均。`pixel` と `pixel_rms` でスコアが同じ位置の順を決める
 /// ([`crate::select::Cand::tie`])。マスクの内側の画素の、照合するチャネルだけを数える。
 pub(crate) fn mean_square_at(img: &Image, prep: &Prepared, x0: usize, y0: usize) -> Tie {
     if prep.sample == SampleType::F32 {

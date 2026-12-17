@@ -9,8 +9,11 @@ use miwake_core::{Error, Result};
 ///
 /// 各指標の説明にある範囲は、サンプルが公称の範囲 (`u8` は 0〜255、`u16` は 0〜65535、`f32` は 0〜1)
 /// にあるときのもの。整数の画像はいつもこの範囲にある。`f32` の画像は負の値や 1 を超える値も持てて、
-/// そのときも有限の値なら定義の式どおりに計算し、スコアを公称の範囲に切り詰めない。範囲が広がるのは次の 3 つ。
+/// そのときも有限の値なら定義の式どおりに計算し、スコアを公称の範囲に切り詰めない。範囲が広がるのは次の 5 つ。
 ///
+/// - `pixel`: 公称の範囲では 0〜1。差の絶対値が 1 を超えうるので、0 より小さくなりうる (1 を超える
+///   ことはない)。
+/// - `pixel_rms`: `pixel` と同じ (公称の範囲では 0〜1。0 より小さくなりうるが、1 を超えることはない)。
 /// - `ncc`: 積和が負になりうるので、符号つきの -1〜1 になる (負の相関を 0 にしない)。
 /// - `ccorr`: 負になりうる。
 /// - `sad_normed`: 差の絶対値が 1 を超えうるので、0 より小さくなりうる (1 を超えることはない)。
@@ -29,6 +32,22 @@ pub enum Metric {
     /// 平均 (照合する全要素の差の二乗和を、要素の数で割った値) が小さいほうを先にする。それも同じなら
     /// 位置の順 (上、次に左)。しきい値と比べるのはスコアだけ。
     Pixel,
+    /// 最大のチャネル差と、差の二乗平均平方根 (RMS) の 3 倍の、小さいほうを公称最大値で割り、1 から
+    /// 引いた類似度。少数の要素に差が集中していても、窓全体の二乗誤差が小さければ高いスコアになる。
+    ///
+    /// D を最大のチャネル差、Q を差の二乗和、n を照合する要素の数 (マスクの内側の画素の数 × 照合する
+    /// チャネルの数)、L を公称最大値とすると、スコアは `1 - min(D, 3√(Q/n)) / L`。[`Metric::Pixel`] の
+    /// スコア `1 - D / L` より低くなることはない。整数の画像では、`D²n ≤ 9Q` (整数で正確に比べる) なら
+    /// `Pixel` と同じビット列になる。照合する要素が 9 個以下なら、いつもそうなる (`Q ≥ D²` なので)。
+    ///
+    /// しきい値 t を通るのは、全要素の差が許容差 `(1 - t)L` 以内の位置 (`Pixel` と同じ) と、RMS が
+    /// 許容差の 1/3 以内の位置。後者の二乗誤差は、全要素が許容差だけ違うときの 1/9 以下で、許容差を
+    /// 超える要素は全体の 1/9 より少ない。許容差を少し超える要素が輪郭などに少数あるだけの位置
+    /// (描き直しでアンチエイリアスの縁がわずかに動いた、など) を一致とみなすための指標。差の大きい
+    /// 要素がまとまっている位置 (図柄や数字が違う) は、二乗誤差が大きくなるので通らない。
+    ///
+    /// スコアが同じ位置の順は `Pixel` と同じ (差の二乗の平均が小さいほうが先、次に位置の順)。
+    PixelRms,
     /// 平均を引いた正規化相互相関 (OpenCV の `TM_CCOEFF_NORMED`)。-1〜1、大きいほど良い。
     /// 窓の分散が 0 なら 0。テンプレートの分散が 0 なら定義できないのでエラー。
     Zncc,
@@ -57,9 +76,10 @@ pub enum Metric {
 
 impl Metric {
     /// すべての指標。
-    pub const ALL: [Metric; 11] = [
+    pub const ALL: [Metric; 12] = [
         Metric::Auto,
         Metric::Pixel,
+        Metric::PixelRms,
         Metric::Zncc,
         Metric::Ncc,
         Metric::Ssd,
@@ -76,6 +96,7 @@ impl Metric {
         match self {
             Metric::Auto => "auto",
             Metric::Pixel => "pixel",
+            Metric::PixelRms => "pixel_rms",
             Metric::Zncc => "zncc",
             Metric::Ncc => "ncc",
             Metric::Ssd => "ssd",
@@ -95,6 +116,7 @@ impl Metric {
         match key {
             "auto" => Ok(Metric::Auto),
             "pixel" => Ok(Metric::Pixel),
+            "pixel_rms" => Ok(Metric::PixelRms),
             "zncc" | "ccoeff_normed" => Ok(Metric::Zncc),
             "ncc" | "ccorr_normed" => Ok(Metric::Ncc),
             "ssd" | "sqdiff" => Ok(Metric::Ssd),
@@ -105,7 +127,7 @@ impl Metric {
             "sad_normed" => Ok(Metric::SadNormed),
             "exact" => Ok(Metric::Exact),
             _ => Err(Error::invalid(format!(
-                "unknown metric {name:?} (expected one of auto, pixel, zncc, ncc, ssd, ssd_normed, ccorr, ccoeff, sad, sad_normed, exact)"
+                "unknown metric {name:?} (expected one of auto, pixel, pixel_rms, zncc, ncc, ssd, ssd_normed, ccorr, ccoeff, sad, sad_normed, exact)"
             ))),
         }
     }
@@ -120,7 +142,7 @@ impl Metric {
     pub const fn default_threshold(self) -> Option<f64> {
         match self {
             Metric::Zncc | Metric::Ncc | Metric::SadNormed => Some(0.8),
-            Metric::Pixel => Some(0.95),
+            Metric::Pixel | Metric::PixelRms => Some(0.95),
             Metric::Exact => Some(1.0),
             _ => None,
         }

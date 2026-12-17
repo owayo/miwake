@@ -267,8 +267,8 @@ impl NaiveTie {
     }
 }
 
-/// `pixel` でスコアが同じ位置の順を決める値 (差の二乗の平均) を、全位置について素朴に求めたもの
-/// (`opts.roi` の中、行優先)。指標が `pixel` に決まらないときは、すべて 0。
+/// `pixel` と `pixel_rms` でスコアが同じ位置の順を決める値 (差の二乗の平均) を、全位置について素朴に
+/// 求めたもの (`opts.roi` の中、行優先)。指標がそのどちらにも決まらないときは、すべて 0。
 ///
 /// 本体の計算 (基準実装の `mean_square_at`、探索の窓の計算、`score` の関数) を使わず、画像の要素を
 /// 直接読む。除くのは、マスクの外の画素 (整数は 0、`f32` は 0 以下) と、色でないチャネル (アルファ)。
@@ -284,7 +284,8 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<Naive
     let ny = area.height() as usize - th + 1;
     let float = area.sample_type() == SampleType::F32;
     let prep = prepared(&area, template, &opts.mask, opts.metric, opts.tolerance);
-    if prep.resolve_metric(opts.metric) != Metric::Pixel {
+    let resolved = prep.resolve_metric(opts.metric);
+    if !matches!(resolved, Metric::Pixel | Metric::PixelRms) {
         let zero = if float {
             NaiveTie::Mean(0.0)
         } else {
@@ -1288,6 +1289,313 @@ fn matcher_compares_integer_means_without_rounding() {
     }
 }
 
+/// `pixel_rms` のスコアを、本体の関数を使わずに式から求める: `1 - min(D, 3√(Q/n)) / L`。
+/// `diffs` は窓の要素の差 (0 でないものだけでよい)、`n` は照合する要素の数。
+fn rms_score(diffs: &[u8], n: usize, max: f64) -> f64 {
+    let largest = f64::from(diffs.iter().copied().max().unwrap_or(0));
+    let squares: f64 = diffs.iter().map(|&d| f64::from(d) * f64::from(d)).sum();
+    1.0 - largest.min(3.0 * (squares / n as f64).sqrt()) / max
+}
+
+/// `pixel_rms` は、全要素の差が許容差以内の位置に加えて、差の RMS が許容差の 1/3 以内の位置も通す。
+/// 4×4 のグレーのテンプレート (16 要素、すべて 100) に対して、既定のしきい値 0.95 で次の塊を置く。
+///
+/// | 塊 | 差 | 最大の差 | 3 × RMS | スコア | `pixel` | `pixel_rms` |
+/// |---|---|---|---|---|---|---|
+/// | both | 1 要素が 6 | 6 | 4.5 | 1 - 4.5/255 | 通る | 通る |
+/// | flat | 全要素が 12 | 12 | 36 | 1 - 12/255 | 通る | 通る |
+/// | peak | 1 要素が 17 | 17 | 12.75 | 0.95 | 通らない | 通る (ちょうど) |
+/// | over | 1 要素が 17、1 要素が 1 | 17 | 12.77 | 0.9499 | 通らない | 通らない |
+///
+/// 並びはスコアの高い順 (both、flat、peak)。型 (`u8`・`u16`)、経路、スレッドの数、ROI によらない。
+/// `f32` の画像は、値を割るときの丸めでしきい値ちょうどの塊が動くので、経路どうしの一致だけを見る。
+#[test]
+fn pixel_rms_accepts_by_either_difference() {
+    const BOTH: &[u8] = &[6];
+    const FLAT: &[u8] = &[12; 16];
+    const PEAK: &[u8] = &[17];
+    const OVER: &[u8] = &[17, 1];
+    // 後ろのタイルにある塊ほどスコアが高い並びと、その逆
+    let places = [
+        [(300, 20), (40, 20), (3, 2), (60, 2)],
+        [(3, 2), (40, 2), (300, 20), (310, 30)],
+    ];
+    let pools = [1, 4].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    for [both, flat, peak, over] in places {
+        let (img8, t8) = blocks_u8(
+            (330, 40),
+            Layout::Gray,
+            4,
+            &[(both, BOTH), (flat, FLAT), (peak, PEAK), (over, OVER)],
+        );
+        // スコアは式から求める。差も最大値も 257 倍になる `u16` でも、同じ値になる
+        let hit =
+            |(x, y): (u32, u32), diffs: &[u8]| (x, y, rms_score(diffs, 16, 255.0).to_bits(), 0);
+        assert_eq!(rms_score(PEAK, 16, 255.0), 0.95);
+        assert!(rms_score(OVER, 16, 255.0) < 0.95);
+        let want_rms = [hit(both, BOTH), hit(flat, FLAT), hit(peak, PEAK)];
+        let pixel = |(x, y): (u32, u32), diff: f64| (x, y, (1.0 - diff / 255.0).to_bits(), 0);
+        let want_pixel = [pixel(both, 6.0), pixel(flat, 12.0)];
+        for (img, t) in [
+            (scaled_u16(&img8), scaled_u16(&t8)),
+            (img8.clone(), t8.clone()),
+        ] {
+            for path in [Path::Reference, Path::Direct, Path::Auto, Path::Pruned] {
+                for roi in [None, Some(Rect::new(1, 1, 328, 38))] {
+                    for pool in &pools {
+                        let label = format!(
+                            "{:?} {path:?} roi={roi:?} threads={}",
+                            img.sample_type(),
+                            pool.current_num_threads()
+                        );
+                        let opts = MatchOptions {
+                            metric: Metric::PixelRms,
+                            max_overlap: 1.0,
+                            roi,
+                            path,
+                            ..MatchOptions::default()
+                        };
+                        let (best, all, report) = pool.install(|| {
+                            let (best, report) = find_with_report(&img, &t, &opts).unwrap();
+                            (best, find_all(&img, &t, &opts).unwrap(), report)
+                        });
+                        assert_eq!(hits(&all), want_rms, "{label}");
+                        assert_eq!(
+                            hits(&best.into_iter().collect::<Vec<_>>()),
+                            want_rms[..1],
+                            "{label}"
+                        );
+                        assert_eq!(
+                            report.evaluated + report.pruned,
+                            report.positions,
+                            "{label}"
+                        );
+                        // しきい値をスコアのすぐ上にすると、ちょうどの塊が外れる。すぐ下なら残る
+                        let at = |threshold: f64| {
+                            let opts = MatchOptions {
+                                threshold: Threshold::Value(threshold),
+                                ..opts.clone()
+                            };
+                            pool.install(|| find_all(&img, &t, &opts).unwrap().len())
+                        };
+                        assert_eq!(at(0.95f64.next_up()), 2, "{label}");
+                        assert_eq!(at(0.95f64.next_down()), 3, "{label}");
+                        // しきい値なしなら、最良は変わらず、全位置が候補になる
+                        let off = MatchOptions {
+                            threshold: Threshold::Off,
+                            ..opts.clone()
+                        };
+                        let best = pool.install(|| find(&img, &t, &off).unwrap());
+                        assert_eq!(
+                            hits(&best.into_iter().collect::<Vec<_>>()),
+                            want_rms[..1],
+                            "{label}"
+                        );
+                        // `pixel` は、最大の差が 12 を超える塊を通さない
+                        let strict = MatchOptions {
+                            metric: Metric::Pixel,
+                            ..opts
+                        };
+                        let all = pool.install(|| find_all(&img, &t, &strict).unwrap());
+                        assert_eq!(hits(&all), want_pixel, "{label}");
+                    }
+                }
+            }
+        }
+        // `f32`: どの経路も、基準実装と同じ結果 (座標、順、スコアのビット列)
+        let (img, t) = (to_f32(&img8), to_f32(&t8));
+        let run = |path: Path| {
+            let opts = MatchOptions {
+                metric: Metric::PixelRms,
+                threshold: Threshold::Value(0.94),
+                max_overlap: 1.0,
+                path,
+                ..MatchOptions::default()
+            };
+            hits(&find_all(&img, &t, &opts).unwrap())
+        };
+        let reference = run(Path::Reference);
+        assert_eq!(
+            reference.len(),
+            4,
+            "the threshold 0.94 lets all four blocks pass"
+        );
+        for path in [Path::Direct, Path::Auto, Path::Pruned] {
+            assert_eq!(run(path), reference, "f32 {path:?}");
+        }
+    }
+}
+
+/// `pixel_rms` は、先に見つけた位置より最大の差が大きい位置でも、スコアが高ければ選ぶ。スコアが同じなら、
+/// 差の二乗の平均が小さい位置を選ぶ。8×8 のグレーのテンプレート (64 要素) で確かめる。
+///
+/// | 塊 | 差 | 最大の差 | 3 × RMS | 有効な差 | 二乗の平均 |
+/// |---|---|---|---|---|---|
+/// | dense | 全要素が 3 | 3 | 9 | 3 | 9 |
+/// | spike | 1 要素が 5 | 5 | 1.875 | 1.875 | 25/64 |
+/// | equal | 4 要素が 4 | 4 | 3 | 3 | 1 |
+///
+/// spike は dense より最大の差が大きいが、スコアは高い。equal は dense と同じスコアで、差の二乗の
+/// 平均が小さい。塊の順 (走査順) を入れ替えても、並びは spike、equal、dense。
+#[test]
+fn pixel_rms_prefers_the_higher_score_then_the_smaller_mean_square() {
+    const DENSE: &[u8] = &[3; 64];
+    const SPIKE: &[u8] = &[5];
+    const EQUAL: &[u8] = &[4; 4];
+    assert_eq!(rms_score(EQUAL, 64, 255.0), rms_score(DENSE, 64, 255.0));
+    assert!(rms_score(SPIKE, 64, 255.0) > rms_score(DENSE, 64, 255.0));
+    let spots = [(3, 2), (60, 2), (300, 20)];
+    // dense・spike・equal を、3 つの場所に置く並べ方をすべて試す
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        let [dense, spike, equal] = order.map(|i| spots[i]);
+        let (img, t) = blocks_u8(
+            (330, 40),
+            Layout::Gray,
+            8,
+            &[(dense, DENSE), (spike, SPIKE), (equal, EQUAL)],
+        );
+        let hit =
+            |(x, y): (u32, u32), diffs: &[u8]| (x, y, rms_score(diffs, 64, 255.0).to_bits(), 0);
+        let want = [hit(spike, SPIKE), hit(equal, EQUAL), hit(dense, DENSE)];
+        for path in [Path::Reference, Path::Direct, Path::Auto] {
+            let opts = MatchOptions {
+                metric: Metric::PixelRms,
+                max_overlap: 1.0,
+                path,
+                ..MatchOptions::default()
+            };
+            let (best, report) = find_with_report(&img, &t, &opts).unwrap();
+            assert_eq!(
+                hits(&best.into_iter().collect::<Vec<_>>()),
+                want[..1],
+                "{order:?} {path:?}"
+            );
+            assert_eq!(report.evaluated + report.pruned, report.positions);
+            assert_eq!(
+                hits(&find_all(&img, &t, &opts).unwrap()),
+                want,
+                "{order:?} {path:?}"
+            );
+        }
+    }
+}
+
+/// 4 画素以下のテンプレートでも、照合する要素が 10 個以上あれば、`pixel_rms` は `pixel` と違う結果に
+/// なりうる。2×2 の RGB (12 要素) で、全要素が 12 違う窓より、1 要素だけ 13 違う窓が上になる
+/// (有効な差は 3√(169/12) ≈ 11.26)。`pixel` は後者を通さない。
+#[test]
+fn pixel_rms_differs_from_pixel_on_a_two_by_two_color_template() {
+    const FLAT: &[u8] = &[12; 12];
+    const PEAK: &[u8] = &[13];
+    for (flat, peak) in [
+        ((3, 2), (40, 2)),
+        ((40, 2), (3, 2)),
+        ((3, 2), (300, 20)),
+        ((300, 20), (3, 2)),
+    ] {
+        for layout in [Layout::Rgb, Layout::Bgra] {
+            let (img, t) = blocks_u8((330, 40), layout, 2, &[(flat, FLAT), (peak, PEAK)]);
+            let hit =
+                |(x, y): (u32, u32), diffs: &[u8]| (x, y, rms_score(diffs, 12, 255.0).to_bits(), 0);
+            let want = [hit(peak, PEAK), hit(flat, FLAT)];
+            assert!(
+                want[0].2 != want[1].2 && rms_score(PEAK, 12, 255.0) > rms_score(FLAT, 12, 255.0)
+            );
+            for path in [Path::Reference, Path::Direct, Path::Auto] {
+                let opts = MatchOptions {
+                    metric: Metric::PixelRms,
+                    max_overlap: 1.0,
+                    path,
+                    ..MatchOptions::default()
+                };
+                let label = format!("{layout:?} {path:?} flat={flat:?} peak={peak:?}");
+                let (best, report) = find_with_report(&img, &t, &opts).unwrap();
+                assert_eq!(
+                    hits(&best.into_iter().collect::<Vec<_>>()),
+                    want[..1],
+                    "{label}"
+                );
+                assert_eq!(
+                    report.evaluated + report.pruned,
+                    report.positions,
+                    "{label}"
+                );
+                assert_eq!(hits(&find_all(&img, &t, &opts).unwrap()), want, "{label}");
+                let strict = MatchOptions {
+                    metric: Metric::Pixel,
+                    ..opts
+                };
+                let only = hits(&find_all(&img, &t, &strict).unwrap());
+                assert_eq!(
+                    only,
+                    [(flat.0, flat.1, (1.0f64 - 12.0 / 255.0).to_bits(), 0)],
+                    "{label}"
+                );
+            }
+        }
+    }
+    // 照合する要素が 9 個以下 (2×2 のグレーは 4 個、1×1 の RGB は 3 個) なら、`pixel` と同じ結果になる
+    for (layout, side) in [(Layout::Gray, 2), (Layout::Rgb, 1)] {
+        let (img, t) = blocks_u8(
+            (330, 40),
+            layout,
+            side,
+            &[((3, 2), &[12]), ((40, 2), &[13])],
+        );
+        for path in [Path::Reference, Path::Direct, Path::Auto] {
+            let run = |metric: Metric| {
+                let opts = MatchOptions {
+                    metric,
+                    max_overlap: 1.0,
+                    path,
+                    ..MatchOptions::default()
+                };
+                hits(&find_all(&img, &t, &opts).unwrap())
+            };
+            assert_eq!(
+                run(Metric::PixelRms),
+                run(Metric::Pixel),
+                "{layout:?} {path:?}"
+            );
+            assert_eq!(run(Metric::PixelRms).len(), 1);
+        }
+    }
+}
+
+/// `auto` は、小さいテンプレートと低コントラストのテンプレートを `pixel` に決める (`pixel_rms` は、
+/// 名前で指定したときだけ使う)。
+#[test]
+fn auto_still_resolves_small_templates_to_pixel() {
+    let mut rng = Rng(8);
+    let img = make_u8(&mut rng, 40, 30, Layout::Rgb, Kind::Noise);
+    for (w, h, want) in [
+        (16, 16, Metric::Pixel),
+        (16, 17, Metric::Zncc),
+        (4, 4, Metric::Pixel),
+    ] {
+        let t = img.crop(Rect::new(3, 3, w, h)).unwrap().copy();
+        let prep = prepared(&img, &t, &MaskMode::Alpha, Metric::Auto, 0.0);
+        assert_eq!(prep.resolve_metric(Metric::Auto), want, "{w}x{h}");
+    }
+    let flat = Image::from_fn_u8(20, 20, Layout::Rgb, |_, _, _| 90).unwrap();
+    let prep = prepared(&img, &flat, &MaskMode::Alpha, Metric::Auto, 0.0);
+    assert_eq!(prep.resolve_metric(Metric::Auto), Metric::Pixel);
+    assert_eq!(prep.resolve_metric(Metric::PixelRms), Metric::PixelRms);
+}
+
 /// 0 でない同点が大量にある入力 (平坦な色に 1 階調の雑音) でも、どの経路も、素朴に選んだ結果と一致する。
 /// テンプレートは 2 要素だけ大きくずらすので、ほとんどの位置で最大の差が同じになり、差の二乗の平均で
 /// 順が決まる。幅はタイルの境 (256) をまたぐ。
@@ -1310,12 +1618,15 @@ fn pixel_many_noisy_ties_match_naive() {
             Image::from_packed(w, h, PixelFormat::new(SampleType::U8, layout), &bytes).unwrap();
         for (tw, th) in [(1u32, 1u32), (2, 2), (3, 2), (8, 8)] {
             let t = cut(&img, Rect::new(400, 21, tw, th), &mut rng, 2);
-            let base = MatchOptions {
-                metric: Metric::Pixel,
-                limit: Some(7),
-                ..MatchOptions::default()
-            };
-            check_all_paths(&img, &t, &base, &[None]);
+            // `pixel_rms` では、大きくずらした 2 要素のぶん、RMS の側でスコアが決まる位置が多くなる
+            for metric in [Metric::Pixel, Metric::PixelRms] {
+                let base = MatchOptions {
+                    metric,
+                    limit: Some(7),
+                    ..MatchOptions::default()
+                };
+                check_all_paths(&img, &t, &base, &[None]);
+            }
         }
     }
 }
@@ -1400,7 +1711,7 @@ fn score_map_puts_every_tile_at_its_position() {
                 SampleType::U16 => (to_u16(&img8, &mut rng), to_u16(&t8, &mut rng)),
                 SampleType::F32 => (to_f32(&img8), to_f32(&t8)),
             };
-            for metric in [Metric::Zncc, Metric::Sad] {
+            for metric in [Metric::Zncc, Metric::Sad, Metric::PixelRms] {
                 for &roi in &rois {
                     check_score_map_tiles(&img, &t, metric, roi);
                 }
@@ -2080,7 +2391,13 @@ fn every_entry_point_stops_when_cancelled_or_out_of_time() {
         (Some(cancel), Some(Duration::ZERO), ErrorKind::Cancelled),
     ];
     for (img, t) in &cases {
-        for metric in [Metric::Zncc, Metric::Ncc, Metric::SadNormed] {
+        for metric in [
+            Metric::Zncc,
+            Metric::Ncc,
+            Metric::SadNormed,
+            Metric::Pixel,
+            Metric::PixelRms,
+        ] {
             for path in [Path::Auto, Path::Reference, Path::Direct, Path::Pruned] {
                 for roi in [
                     None,

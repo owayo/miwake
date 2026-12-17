@@ -127,12 +127,12 @@ const SEARCH_LAYOUT: Extra = Extra {
 
 /// Matcher の探索のメソッドの説明。
 const MATCHER_FIND_DOC: &str = "Find the best match among the templates. Among equal scores, the \
-     smaller mean squared difference wins for the pixel metric, then the topmost position, then \
-     the leftmost, then the lower template index. Matches of other metrics count as a mean \
-     squared difference of 0: when metric=\"auto\" picks pixel for one template and zncc for \
-     another, a zncc match comes before a pixel match of the same score unless that match is \
-     exact. Returns None when no position reaches the threshold; with threshold=None, the best \
-     position is always returned.";
+     smaller mean squared difference wins for the pixel and pixel_rms metrics, then the topmost \
+     position, then the leftmost, then the lower template index. Matches of other metrics count \
+     as a mean squared difference of 0: when metric=\"auto\" picks pixel for one template and \
+     zncc for another, a zncc match comes before a pixel match of the same score unless that \
+     match is exact. Returns None when no position reaches the threshold; with threshold=None, \
+     the best position is always returned.";
 
 const MATCHER_FIND_ALL_DOC: &str = "Find every match of every template that reaches the \
      threshold, remove overlaps across the templates with non-maximum suppression, and return \

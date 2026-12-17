@@ -743,7 +743,7 @@ In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `deadline` are given
 |---|---|---|---|
 | `template` | image | required | Template to look for. It must not be larger than the image (or `roi`). |
 | `metric` | [`metric`](#metric) | `"auto"` | Metric. |
-| `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
+| `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
 | `tolerance` | number | `0.0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `roi` | [`rect`](#rect) | omitted or null: the whole image | Area to search. Results are in the coordinates of the whole image. |
 | `mask` | mask | `"alpha"` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
@@ -765,7 +765,7 @@ In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `max_overlap`, `limi
 |---|---|---|---|
 | `template` | image | required | Template to look for. It must not be larger than the image (or `roi`). |
 | `metric` | [`metric`](#metric) | `"auto"` | Metric. |
-| `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
+| `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
 | `tolerance` | number | `0.0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `roi` | [`rect`](#rect) | omitted or null: the whole image | Area to search. Results are in the coordinates of the whole image. |
 | `mask` | mask | `"alpha"` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
@@ -870,6 +870,7 @@ Template matching metric. With several channels, one score sums all channels.
 |---|---|
 | `auto` | Uses pixel for up to 256 visible pixels or per-channel RMS contrast up to 2/255, otherwise zncc. |
 | `pixel` | One minus the largest absolute channel difference divided by the sample maximum. Among positions with the same score, the one with the smaller mean squared difference comes first. |
+| `pixel_rms` | One minus the smaller of the largest absolute channel difference and three times the root mean square (RMS) of the differences, divided by the sample maximum. A few samples may differ more than the others when the squared error of the whole window is small. Never lower than pixel, and ordered like pixel among equal scores. |
 | `zncc` | Zero-mean normalized cross-correlation (OpenCV's TM_CCOEFF_NORMED), -1 to 1, higher is better. |
 | `ncc` | Normalized cross-correlation (TM_CCORR_NORMED), 0 to 1 (-1 to 1 when an f32 image has negative values), higher is better. |
 | `ssd` | Sum of squared differences (TM_SQDIFF), lower is better. |
