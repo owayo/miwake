@@ -2637,6 +2637,46 @@ mod tests {
     }
 
     #[test]
+    fn a_small_dark_page_of_dense_text_gives_the_same_line_as_its_light_page() {
+        // 16 px の字 2 つを 12 px に縮めて (画の縁がにじむ) 並べた 36 × 22 の暗いページと、明暗を入れ替えた
+        // ページ。にじんだ画素まで数えると、明るい画素は外接矩形の半分以上を埋めるが、暗いページは
+        // 反転され、行の矩形 (字の高さに、上下の余白を足したもの) と入力が、明るいページと同じになる
+        let engine = tiny_engine();
+        let art: Vec<&[u8]> = include_str!("../tests/data/vertical-column-3.txt")
+            .lines()
+            .map(str::as_bytes)
+            .collect();
+        // 升目 k の字 (16 × 16) を 3 倍に広げ、4 × 4 の箱の平均で 12 × 12 に縮めたときの、画素 (x, y) の
+        // 被覆率 (16 分のいくつ)
+        let cover = |k: usize, x: usize, y: usize| {
+            (0..16)
+                .filter(|i| art[8 + 16 * k + (4 * y + i / 4) / 3][8 + (4 * x + i % 4) / 3] == b'#')
+                .count() as u32
+        };
+        let dark = Image::from_fn_u8(36, 22, Layout::Gray, |x, y, _| {
+            let (x, y) = (x as usize, y as usize);
+            if (6..30).contains(&x) && (5..17).contains(&y) {
+                (24 + 211 * cover((x - 6) / 12, (x - 6) % 12, y - 5) / 16) as u8
+            } else {
+                24
+            }
+        })
+        .unwrap();
+        let light = Image::from_fn_u8(36, 22, Layout::Gray, |x, y, _| {
+            255 - dark.row(y)[x as usize]
+        })
+        .unwrap();
+        let options = Options::default();
+        let a = engine.prepare(&light, &options).unwrap();
+        let b = engine.prepare(&dark, &options).unwrap();
+        assert!(!a.inversion.inverted && b.inversion.inverted);
+        assert_eq!((a.lines.len(), b.lines.len()), (1, 1));
+        assert!(a.lines[0].rect.y > 0 && a.lines[0].rect.height < 22);
+        assert_eq!(a.lines[0].rect, b.lines[0].rect);
+        assert_eq!(a.lines[0].inputs, b.lines[0].inputs);
+    }
+
+    #[test]
     fn blank_pages_have_no_lines() {
         let engine = tiny_engine();
         let blank = Image::from_fn_u8(96, 32, Layout::Gray, |_, _, _| 255).unwrap();

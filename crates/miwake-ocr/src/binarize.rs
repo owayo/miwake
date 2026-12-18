@@ -7,7 +7,7 @@ use miwake_ops::components::{Component, Connectivity, connected_components};
 
 use crate::diagnostics::{Binarization, BinarizeMethod, Inversion};
 use crate::plane::{Plane, value_at_rank};
-use crate::profile::has_multiple_text_rows;
+use crate::profile::{extent, has_multiple_text_rows, runs};
 
 /// 二値の画像の前景 (インク) が表すもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,9 +101,29 @@ const STROKE_FILL: f64 = 0.65;
 pub(crate) const STROKE_SOLIDITY: f64 = 0.75;
 /// 明るい面とみなす塗りの厚さの下限 (画素)。読めるラベルを載せる面はラベルの字 (高さ 8〜10 画素以上)
 /// より厚く、字の画は字の高さの 5 分の 1 ほどより太くならない。成分の画素だけでできた、この一辺の正方形
-/// が入る明るい成分だけを、面の候補として見る ([`has_stroke_components`])。判定に使う画像の上の画素の
+/// が入る明るい成分を、面の候補として見る ([`has_stroke_components`])。判定に使う画像の上の画素の
 /// 数で決め、ページの大きさには比例させない (余白を足しただけで、同じ字や面の扱いが変わらないように)。
+/// 画の縁のにじみで太って見える字を面にしないよう、面と決めるときは、芯 ([`Cores`]) だけでできた正方形
+/// か、面の形の外周 ([`SURFACE_OUTLINE`]) も求める。余白が狭く、この正方形の入らない面 (字の詰まった
+/// 札) は、別の条件で見る ([`TAG_HEIGHT`]・[`TAG_ASPECT`])。
 const SURFACE_SIDE: u32 = 5;
+/// 面の形とみなす外周の割合の下限 (分子, 分母)。芯の、行ごとの左右の端と列ごとの上下の端のうち、芯の
+/// 凸包の外周からの距離が 1 画素に満たないものの割合 ([`outline_follows_hull`])。面 (ボタン・札・帯) は、
+/// 角を丸めても、暗い字を載せても、外周が凸包にそろう。字は、画の間や字の間で、端が凸包から離れる。
+/// 縁が暗いかを決める割合 ([`border_is_dark`]) と同じ。
+const SURFACE_OUTLINE: (u32, u32) = (3, 4);
+/// 横に離れて並ぶ明るい面を、別々の面として見るときの、面の間の空きの下限 (分子, 分母)。明るい画素の
+/// 外接矩形の高さに対する、明るい画素の無い列の連なりの長さ ([`is_surface`])。1 行の字の並びの字間は、
+/// ふつう字の高さの半分に届かない。それより狭い空きで分けると、字が 1 つずつ面の形に見える。
+const SURFACE_SEPARATION: (usize, usize) = (1, 2);
+/// 字の詰まった札 (一辺 [`SURFACE_SIDE`] の正方形が入らない明るい面) とみなす成分の、高さの下限 (画素)。
+/// 読めるラベル (高さ 8 画素から) に、上下 1 画素ずつの余白を足した高さ ([`has_stroke_components`])。字の
+/// 横画や、にじみでつながった小さい英字の並びを、札と見ない。
+const TAG_HEIGHT: u32 = 10;
+/// 字の詰まった札とみなす成分の、幅と高さの比の下限 (分子, 分母)。全角の字 2 つ以上のラベルを載せる札は、
+/// 余白がラベルの高さの半分までなら、幅が高さの 1.5 倍以上になる。字は、ほぼ正方形の升目に収まり、隣の
+/// 字の画とにじみでつながっても、多くはそこまで横長にならない。
+const TAG_ASPECT: (u32, u32) = (3, 2);
 
 /// 暗い地に明るい文字の画像か。`histogram` は値ごとの画素の数、`threshold` は Otsu のしきい値、
 /// `dark` はその暗い側の画素の数。`sums` には、判定のために作った局所のしきい値の窓の和を残す
@@ -161,8 +181,10 @@ fn is_dark_background(
 /// しきい値、`dark` はその暗い側の画素の数、`(xs, ys)` は明るい画素の外接矩形の列と行。`sums` は
 /// 局所のしきい値の窓の和 (要るときに作って残す)。
 ///
-/// 字の画は、自分が広がる外接矩形の半分も埋めない (明るい面や紙は埋める)。そのうえで、次をすべて
-/// 確かめる。手間の小さい順。
+/// 明るい面や紙は、自分が広がる外接矩形の半分以上を埋める。詰まった小さい字も、画の縁のにじみまで
+/// 数えると半分以上を埋めるので、明るい画素が外接矩形の半分以上を埋めるときは、にじみを除いた芯
+/// ([`Cores`]) の形で、面と字を見分ける ([`is_surface`])。面なら偽。そのうえで、次をすべて確かめる。
+/// 手間の小さい順。
 ///
 /// - 明るい側の中央値が、暗い側の中央値より [`INK_CONTRAST`] 以上明るい (地のむらや丸めの誤差では
 ///   ない)。
@@ -170,7 +192,7 @@ fn is_dark_background(
 ///   ([`darker_ink`])、明るい画素に囲まれた面 (枠の内側) の地より暗い字も無い
 ///   ([`has_framed_ink`])。反転すると、そういう字は地と同じ側に移って消える。明るい画のまわりの
 ///   JPEG のにじみは、字と見ない ([`is_halo`])。
-/// - 明るい画素の連結成分が字の画の形で、塗りの面の中に暗い字が無い ([`has_stroke_components`])。
+/// - 明るい画素の連結成分が字の画の形で、明るい面の中に暗い字が無い ([`has_stroke_components`])。
 fn has_light_strokes(
     gray: &Plane,
     histogram: &[usize; 256],
@@ -180,17 +202,23 @@ fn has_light_strokes(
     sums: &mut Option<WindowSums>,
 ) -> bool {
     let light = gray.data.len() - dark;
-    if light * 2 >= xs.len() * ys.len() {
-        return false;
-    }
     let at = |rank: usize| value_at_rank(histogram, rank).map_or(0, i32::from);
     let dark_median = at(dark.div_ceil(2));
+    let cores = Cores {
+        gray,
+        threshold,
+        ground: dark_median as u8,
+    };
+    let filled = light * 2 >= xs.len() * ys.len();
+    if filled && is_surface(cores, (xs.clone(), ys.clone())) {
+        return false;
+    }
     let light_median = at(dark + light.div_ceil(2));
     if light_median - dark_median < INK_CONTRAST {
         return false;
     }
     let ground = ground_pixels(gray, threshold, xs.clone(), ys.clone());
-    let ground_level = dark_median as u8;
+    let ground_level = cores.ground;
     let ringing_ground = match darker_ink(gray, threshold, ground_level, &ground, sums) {
         DarkInk::None => None,
         DarkInk::Ringing
@@ -209,7 +237,107 @@ fn has_light_strokes(
         &ground,
         (xs.clone(), ys.clone()),
         sums,
-    ) && has_stroke_components(gray, threshold, light, (xs, ys), sums)
+    ) && has_stroke_components(cores, light, filled, (xs, ys), sums)
+}
+
+/// 明るい画素 (Otsu のしきい値より明るい) のうちの、画の芯。
+///
+/// 芯は、地 (暗い側の中央値) からの明るさが、まわりの 3 × 3 で最も明るい画素の半分以上の画素。アンチ
+/// エイリアスで画の縁ににじんだ画素 (隣の画の半分より暗い) は、芯でない。明るさのそろった面の画素と、
+/// まわりにより明るい画素の無い細い線は、すべて芯。
+///
+/// 明るい側に、にじんだ画素や淡い字が多いと、Otsu のしきい値は地の側に寄り、明るい画のまわりのにじみ
+/// まで明るい側に入る。小さい字 (10〜14 画素) は、画が 1 画素ずつ太ってつながり、塗りの面に見える。
+/// 面の厚さ ([`SURFACE_SIDE`]) と形 ([`SURFACE_OUTLINE`])、詰まったページの成分のインクの量
+/// ([`STROKE_FILL`]・[`STROKE_SOLIDITY`]) は、芯で測る。つながり (連結成分) は、明るい画素の全部で
+/// 決める (にじみは、1 字の画どうしをつなぐ)。
+#[derive(Clone, Copy)]
+struct Cores<'a> {
+    gray: &'a Plane,
+    /// Otsu のしきい値。
+    threshold: u8,
+    /// 地の明るさ (Otsu の暗い側の中央値。しきい値以下)。
+    ground: u8,
+}
+
+impl Cores<'_> {
+    /// 画素 (x, y) が芯か。
+    fn contains(&self, x: usize, y: usize) -> bool {
+        let v = self.gray.at(x, y);
+        if v <= self.threshold {
+            return false;
+        }
+        let (w, h) = (self.gray.width, self.gray.height);
+        let brightest = (y.saturating_sub(1)..(y + 2).min(h))
+            .flat_map(|ny| &self.gray.row(ny)[x.saturating_sub(1)..(x + 2).min(w)])
+            .fold(v, |brightest, &n| brightest.max(n));
+        let above_ground = |v: u8| u32::from(v.saturating_sub(self.ground));
+        2 * above_ground(v) >= above_ground(brightest)
+    }
+}
+
+/// 列 `xs`・行 `ys` (明るい画素の外接矩形) の芯が、明るい面の形か。
+///
+/// 芯だけでできた一辺 [`SURFACE_SIDE`] の正方形がある (厚い面や紙) か、芯の外周が凸包にそろう
+/// ([`outline_follows_hull`]。字の詰まった小さい札やボタン。中に厚い空きが無くても、外周はそろう) とき真。
+/// 詰まった小さい字は、芯がそこまで太くならず、画の間や字の間で、外周が凸包から離れる。
+///
+/// 横に離れて並ぶ面 (札が 2 つ、など) は、まとめた外周が、面の間の地で凸包から離れる。明るい画素の無い
+/// 列が [`SURFACE_SEPARATION`] 以上続くところで左右に分け、分けた部分のどれもが、明るい画素でその外接
+/// 矩形の半分以上を埋め、芯の外周がその凸包にそろうときも真。字間や語間で分けると、1 字ずつが面の形に
+/// 見える (「国」「田」「0」) ので、それより広い空きでだけ分ける。上下には分けない (行間と、上下に並ぶ
+/// 面の間は、同じ広さになる)。
+fn is_surface(cores: Cores, (xs, ys): (Range<usize>, Range<usize>)) -> bool {
+    // 列 xs・行 ys の芯の外周が、その凸包にそろうか
+    let shaped = |xs: &Range<usize>, ys: &Range<usize>| {
+        outline_follows_hull(xs.len(), ys.len(), |x, y| {
+            cores.contains(xs.start + x, ys.start + y)
+        })
+    };
+    if has_thick_core(cores, (xs.clone(), ys.clone())) || shaped(&xs, &ys) {
+        return true;
+    }
+    let lit = |x: usize, y: usize| cores.gray.at(x, y) > cores.threshold;
+    let (numerator, denominator) = SURFACE_SEPARATION;
+    let separation = (ys.len() * numerator).div_ceil(denominator).max(1);
+    // 明るい画素のある列の連なり。間の空きが separation に満たない連なりは、つなぐ
+    let parts: Vec<Range<usize>> =
+        runs(xs, separation - 1, |x| ys.clone().any(|y| lit(x, y))).collect();
+    parts.len() > 1
+        && parts.into_iter().all(|xs| {
+            let Some(ys) = extent(ys.clone(), |y| xs.clone().any(|x| lit(x, y))) else {
+                return false;
+            };
+            let light: usize = ys
+                .clone()
+                .map(|y| xs.clone().filter(|&x| lit(x, y)).count())
+                .sum();
+            light * 2 >= xs.len() * ys.len() && shaped(&xs, &ys)
+        })
+}
+
+/// 列 `xs`・行 `ys` に、芯だけでできた一辺 [`SURFACE_SIDE`] の正方形があるか。
+fn has_thick_core(cores: Cores, (xs, ys): (Range<usize>, Range<usize>)) -> bool {
+    // その画素を右下の角とする、芯だけでできた正方形の一辺 (上の行と、いまの行)
+    let (mut above, mut current) = (vec![0u32; xs.len()], vec![0u32; xs.len()]);
+    for y in ys {
+        for (i, x) in xs.clone().enumerate() {
+            current[i] = if cores.contains(x, y) {
+                let (left, corner) = match i.checked_sub(1) {
+                    Some(p) => (current[p], above[p]),
+                    None => (0, 0),
+                };
+                1 + above[i].min(left).min(corner)
+            } else {
+                0
+            };
+            if current[i] >= SURFACE_SIDE {
+                return true;
+            }
+        }
+        std::mem::swap(&mut above, &mut current);
+    }
+    false
 }
 
 /// 明るい画素に囲まれた暗い側の面 (枠や字の画の内側) のうち、明るさのそろった面に、その面の地より
@@ -737,8 +865,9 @@ pub(crate) fn ground_pixels(
     ground
 }
 
-/// 明るい画素 (`threshold` より明るい、`light` 個。どれも列 `xs`・行 `ys` の中にある) の 8 近傍の
-/// 連結成分が、字の画の形か。`sums` は局所のしきい値の窓の和 (要るときに作って残す)。
+/// 明るい画素 (Otsu のしきい値より明るい、`light` 個。どれも列 `xs`・行 `ys` の中にある) の 8 近傍の
+/// 連結成分が、字の画の形か。`cores` は画の芯の見分け方、`filled` は、明るい画素がその外接矩形の半分
+/// 以上を埋めるか。`sums` は局所のしきい値の窓の和 (要るときに作って残す)。
 ///
 /// 点 (外接矩形の長い辺が [`STROKE_EXTENT`] 未満) を除いた成分が明るい画素の半分以上を占め、その
 /// 成分が、画素の数で重み付けた平均で、外接矩形の [`STROKE_FILL`] 未満、凸包の [`STROKE_SOLIDITY`]
@@ -746,25 +875,48 @@ pub(crate) fn ground_pixels(
 /// 離れて並ぶ明るい面やボタン (外接矩形をほぼ埋める)、傾いた面 (菱形・三角・円の板。凸包をほぼ
 /// 埋める) は偽。連結成分を数えられない大きさの画像も偽。
 ///
+/// `filled` が真のページ (明るい画素が外接矩形の半分以上を埋めるが、面の形 ([`is_surface`]) ではない。
+/// 詰まった小さい字) は、成分が埋める量を、画の芯 ([`Cores`]) だけで数える。成分の重み・外接矩形・
+/// 凸包・点の見分けは、成分の画素の全部で決める。画の縁のにじみで太って見える小さい字を、塗りの面に
+/// 数えない。`filled` が偽のページは、成分が埋める量も、成分の画素の全部で数える (明るい字と並ぶ
+/// 小さい面を、平均で字の画と見分けているページの判定を、変えない)。
+///
 /// 平均では字の画の形でも、明るい面の候補の矩形の中に、反転しないときの二値 (局所のしきい値) の前景が
 /// 1 画素でもあれば偽。反転しないときに二値に残る、明るい面 (ボタン・帯・タブ・縁) の上の暗い字を、
-/// 反転で失わない。面の候補は、成分の画素だけでできた一辺 [`SURFACE_SIDE`] の正方形を 1 つでも持つ明るい
-/// 成分。矩形は、塗りの面の形の成分 (外接矩形の [`STROKE_FILL`] 以上か、凸包の [`STROKE_SOLIDITY`] 以上を
-/// 埋める) ならその外接矩形、ほかは、その正方形で覆える成分の画素の外接矩形 (成分ごとに 1 つ)。矩形の
-/// 中は、成分の画素でないものも、穴も、すべて見る。どの矩形を見るかは、その成分だけで決まり、ほかの
-/// 場所の明るい画には依らない。
+/// 反転で失わない。面の候補は、成分の画素だけでできた一辺 [`SURFACE_SIDE`] の正方形を持つ明るい成分の
+/// うち、芯だけでできたその正方形も持つか、芯の外周が凸包にそろう ([`outline_follows_hull`]) もの。
+/// にじみを足してやっと正方形が入る成分は、芯の外周が凸包にそろう (面の形の) ときだけ、候補にする。
+/// そろわなければ、字の塊と見て候補にしない (候補にすると、画の間の暗い画素が、面の上の暗い字に
+/// 数えられる)。矩形は、塗りの面の形の成分 (外接矩形の [`STROKE_FILL`] 以上か、凸包の
+/// [`STROKE_SOLIDITY`] 以上を埋める) ならその外接矩形、ほかは、成分の画素だけでできた正方形で覆える
+/// 成分の画素の外接矩形 (成分ごとに 1 つ)。矩形の中は、成分の画素でないものも、穴も、すべて見る。
+/// どの矩形を見るかは、その成分だけで決まり、ほかの場所の明るい画には依らない。
 ///
-/// 面の候補にならない明るい部分 (一辺 [`SURFACE_SIDE`] の正方形が入らない細い面。幅 8 画素のバッジの
-/// 内側など) の上や、矩形の外にある暗い字は守らない。字の画そのものに一辺 [`SURFACE_SIDE`] の正方形が
-/// 入る太い明るい字のページでは、字のまわりの縁が矩形の中の前景になり、ここでは反転しない (反転は
-/// main と同じ、ほかの条件だけで決まる)。
+/// 字の詰まった札 (余白が狭く、正方形の入らない面。明るい字の横の小さいボタンなど) も、面として見る。
+/// 高さが [`TAG_HEIGHT`] 以上で、幅が高さの [`TAG_ASPECT`] 倍以上あり、上下 (同じ列の、外接矩形の外の行) に
+/// 点でない明るい成分が無く、芯の外周が凸包にそろい、外周の内側 (行ごとの左右の端の間) の芯が、凸包の
+/// 半分以上を埋める (中も明るい。ラベルの字に囲まれて別の成分になった明るい画素も数える) 成分。矩形は、
+/// その外接矩形。字の一部 (上下に同じ字の続きがある) や、字の成分 (ほぼ正方形) は、当たらない。札を見る
+/// のは、これまで反転を見送っていたページだけ: `filled` が真のページと、候補から外した字の塊 (正方形は
+/// 持つが、芯だけの正方形も面の形も無い成分) の矩形に前景があるページ。ほかのページでは見ない (これまで
+/// 反転していたページを、反転しなくしない)。
+///
+/// 面の候補にならない明るい部分の上や、矩形の外にある暗い字は守らない。候補にならないのは、一辺
+/// [`SURFACE_SIDE`] の正方形が入らない面のうち、横長でないもの (幅 8 画素のバッジの内側、半角の字 2 つほどの
+/// ラベルの札)、上下にほかの字があるもの、暗い字が面の縁や丸い端にかかって、芯の外周が凸包にそろわない
+/// もの。字の画そのものに、
+/// 芯だけでできた一辺 [`SURFACE_SIDE`] の正方形が入る太い明るい字のページでは、字のまわりの縁が矩形の
+/// 中の前景になり、ここでは反転しない (反転は、ほかの条件だけで決まる)。
 fn has_stroke_components(
-    gray: &Plane,
-    threshold: u8,
+    cores: Cores,
     light: usize,
+    filled: bool,
     (xs, ys): (Range<usize>, Range<usize>),
     sums: &mut Option<WindowSums>,
 ) -> bool {
+    let Cores {
+        gray, threshold, ..
+    } = cores;
     let (w, h) = (xs.len() as u32, ys.len() as u32);
     let (left, top) = (xs.start, ys.start);
     let Ok(labels) = Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| {
@@ -785,25 +937,39 @@ fn has_stroke_components(
     let mut rows: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); components.len()];
     let mut covered: Vec<Option<(u32, u32, u32, u32)>> = vec![None; components.len()];
     let (mut above, mut current) = (vec![0u32; w as usize], vec![0u32; w as usize]);
+    // 成分ごとの、芯の数と、芯だけでできた一辺 SURFACE_SIDE の正方形があるか
+    let mut inked = vec![0u64; components.len()];
+    let mut thick = vec![false; components.len()];
+    let (mut core_above, mut core_current) = (vec![0u32; w as usize], vec![0u32; w as usize]);
     let mut above_labels: &[u32] = &[];
     for y in 0..h {
         let line = labels.row(y);
         for (x, &label) in line.iter().enumerate() {
             let Some(i) = (label as usize).checked_sub(1) else {
                 current[x] = 0;
+                core_current[x] = 0;
                 continue;
             };
             let same =
                 |side: u32, other: Option<&u32>| if other == Some(&label) { side } else { 0 };
-            let up = same(above.get(x).copied().unwrap_or(0), above_labels.get(x));
-            let (left, corner) = match x.checked_sub(1) {
-                Some(p) => (
-                    same(current[p], line.get(p)),
-                    same(above[p], above_labels.get(p)),
-                ),
-                None => (0, 0),
+            // 上・左・左上の画素を右下の角とする、同じ成分の正方形の一辺のうち、最も小さいもの
+            let around = |above: &[u32], current: &[u32]| {
+                let up = same(above.get(x).copied().unwrap_or(0), above_labels.get(x));
+                let (left, corner) = match x.checked_sub(1) {
+                    Some(p) => (
+                        same(current[p], line.get(p)),
+                        same(above[p], above_labels.get(p)),
+                    ),
+                    None => (0, 0),
+                };
+                up.min(left).min(corner)
             };
-            current[x] = 1 + up.min(left).min(corner);
+            let (side, core_side) = (around(&above, &current), around(&core_above, &core_current));
+            current[x] = 1 + side;
+            let core = cores.contains(left + x, top + y as usize);
+            core_current[x] = if core { 1 + core_side } else { 0 };
+            thick[i] |= core_current[x] >= SURFACE_SIDE;
+            inked[i] += u64::from(core);
             let x = x as u32;
             if current[x as usize] >= SURFACE_SIDE {
                 let (x0, y0) = (x + 1 - SURFACE_SIDE, y + 1 - SURFACE_SIDE);
@@ -820,6 +986,7 @@ fn has_stroke_components(
             }
         }
         std::mem::swap(&mut above, &mut current);
+        std::mem::swap(&mut core_above, &mut core_current);
         above_labels = line;
     }
     let (mut pixels, mut boxed, mut hulled) = (0u64, 0.0, 0.0);
@@ -830,10 +997,12 @@ fn has_stroke_components(
             continue;
         }
         let n = c.pixels as f64;
+        // 詰まったページでは、成分が埋める量を、芯だけで数える
+        let ink = if filled { inked[i] as f64 } else { n };
         let (area, hull) = (c.bounds.area() as f64, hull_area(rows));
         pixels += c.pixels;
-        boxed += n * n / area;
-        hulled += n * n / hull;
+        boxed += n * ink / area;
+        hulled += n * ink / hull;
         solid[i] = n >= STROKE_FILL * area || n >= STROKE_SOLIDITY * hull;
     }
     let pixels_f = pixels as f64;
@@ -843,24 +1012,77 @@ fn has_stroke_components(
     {
         return false;
     }
-    let sums = &*sums.get_or_insert_with(|| WindowSums::new(gray));
-    !components
-        .iter()
-        .zip(&covered)
-        .enumerate()
-        .any(|(i, (c, covered))| {
-            let Some((x0, y0, x1, y1)) = *covered else {
-                return false;
-            };
-            let b = c.bounds;
-            let (x0, y0, x1, y1) = if solid[i] {
-                (b.x, b.y, b.x + b.width, b.y + b.height)
-            } else {
-                (x0, y0, x1, y1)
-            };
-            let columns = left + x0 as usize..left + x1 as usize;
-            has_foreground(gray, sums, (columns, top + y0 as usize..top + y1 as usize))
+    // 成分 i の芯の外周が、凸包にそろうか
+    let follows_hull = |i: usize, c: &Component| {
+        let (b, label) = (c.bounds, i as u32 + 1);
+        outline_follows_hull(b.width as usize, b.height as usize, |x, y| {
+            labels.row(b.y + y as u32)[b.x as usize + x] == label
+                && cores.contains(left + b.x as usize + x, top + b.y as usize + y)
         })
+    };
+    // 成分 i が、字の詰まった札の形か: ラベルを載せる高さがあり、横長で、上下 (同じ列の、外接矩形の外の行)
+    // に点でない明るい成分が無く、芯の外周が凸包にそろい、外周の内側 (行ごとの左右の端の間) の芯が、凸包の
+    // 半分以上を埋める。内側の芯には、ラベルの字に囲まれて別の成分になった明るい画素も数える
+    let (numerator, denominator) = TAG_ASPECT;
+    let is_tag = |i: usize, c: &Component| {
+        let b = c.bounds;
+        let alone = || {
+            (0..b.y).chain(b.y + b.height..h).all(|y| {
+                labels.row(y)[b.x as usize..(b.x + b.width) as usize]
+                    .iter()
+                    .all(|&label| label == 0 || !is_stroke(&components[label as usize - 1]))
+            })
+        };
+        let inside = || -> usize {
+            rows[i]
+                .iter()
+                .map(|&(y, start, end)| {
+                    let y = top + y as usize;
+                    (start..end)
+                        .filter(|&x| cores.contains(left + x as usize, y))
+                        .count()
+                })
+                .sum()
+        };
+        b.height >= TAG_HEIGHT
+            && b.width * denominator >= b.height * numerator
+            && alone()
+            && follows_hull(i, c)
+            && 2.0 * inside() as f64 >= hull_area(&rows[i])
+    };
+    // 暗い字を探す矩形。面の候補 (`surfaces`) は、成分の画素だけでできた正方形を持ち、芯だけでできた正方形も
+    // 持つか、芯の外周が凸包にそろう成分。正方形は持つが、どちらでもない成分は、字の塊と見て候補から外す
+    // (`blobs`)。正方形の入らない成分のうち、字の詰まった札の形のもの (`tags`) は、下の条件で見る
+    let (mut surfaces, mut blobs, mut tags) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, (c, covered)) in components.iter().zip(&covered).enumerate() {
+        let b = c.bounds;
+        let whole = (b.x, b.y, b.x + b.width, b.y + b.height);
+        match *covered {
+            Some(square) => {
+                let rect = if solid[i] { whole } else { square };
+                if thick[i] || follows_hull(i, c) {
+                    surfaces.push(rect);
+                } else {
+                    blobs.push(rect);
+                }
+            }
+            None if is_tag(i, c) => tags.push(whole),
+            None => {}
+        }
+    }
+    if surfaces.is_empty() && (tags.is_empty() || !filled && blobs.is_empty()) {
+        // 局所のしきい値の窓の和は、作らずに済む
+        return true;
+    }
+    let sums = &*sums.get_or_insert_with(|| WindowSums::new(gray));
+    let has_ink = |&(x0, y0, x1, y1): &(u32, u32, u32, u32)| {
+        let columns = left + x0 as usize..left + x1 as usize;
+        has_foreground(gray, sums, (columns, top + y0 as usize..top + y1 as usize))
+    };
+    // 札を見るのは、これまで反転を見送っていたページだけ: 明るい画素が外接矩形の半分以上を埋めるページと、
+    // 候補から外した字の塊の矩形に前景があるページ (これまでは、その前景で反転を見送っていた)
+    !(surfaces.iter().any(has_ink)
+        || !tags.is_empty() && (filled || blobs.iter().any(has_ink)) && tags.iter().any(has_ink))
 }
 
 /// 画像の列 `xs`・行 `ys` の矩形に、反転しないときの二値 (局所のしきい値) の前景が 1 画素でもあるか。
@@ -879,6 +1101,81 @@ fn has_foreground(gray: &Plane, sums: &WindowSums, (xs, ys): (Range<usize>, Rang
 /// 行ごとの左右の端 `rows` (行、左端、右端の次) で表した画素の集まりの、凸包の面積。画素は 1 × 1 の
 /// 正方形と見て、その角を囲む。
 pub(crate) fn hull_area(rows: &[(u32, u32, u32)]) -> f64 {
+    let hull = hull(rows);
+    let twice: i64 = (0..hull.len())
+        .map(|i| {
+            let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    twice.abs() as f64 / 2.0
+}
+
+/// 幅 `w`・高さ `h` の升目の、`inked` が真の画素の集まりの外周が、その凸包にそろうか。
+///
+/// 行ごとの左右の端の画素と、列ごとの上下の端の画素のうち、凸包の外周との間が 1 画素に満たないものの
+/// 割合が [`SURFACE_OUTLINE`] 以上なら真 (間がちょうど 1 画素の端は、離れていると数える)。凸包は、行
+/// (列) の中心を通る線で切って、その両端と、端の画素の外側の辺を比べる。画素の集まりの上下 (左右) の
+/// 端の間にある、画素の無い行 (列) は、両端とも離れていると数える。
+///
+/// 明るい面 (矩形・角の丸い矩形・両端の丸い札・円) は、暗い字を載せても、外周が凸包にそろう。字の
+/// 並びは、画の間や字の間で、端が凸包から離れる。外周がそろう字 (「口」「国」) は、面と見分けられない。
+/// 画素が無ければ偽。
+fn outline_follows_hull(w: usize, h: usize, inked: impl Fn(usize, usize) -> bool) -> bool {
+    // 行ごとの左右の端と、列ごとの上下の端 (端の画素、もう一方の端の画素の次)
+    let mut rows: Vec<Option<(usize, usize)>> = vec![None; h];
+    let mut columns: Vec<Option<(usize, usize)>> = vec![None; w];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (x, column) in columns.iter_mut().enumerate() {
+            if inked(x, y) {
+                *row = Some((row.map_or(x, |(left, _)| left), x + 1));
+                *column = Some((column.map_or(y, |(top, _)| top), y + 1));
+            }
+        }
+    }
+    let spans: Vec<(u32, u32, u32)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(y, row)| row.map(|(left, right)| (y as u32, left as u32, right as u32)))
+        .collect();
+    let hull = hull(&spans);
+    // 凸包を、行 (列) `line` の中心を通る線で切った範囲。`split` は、頂点を (線に沿う座標, 線を数える
+    // 座標) に分ける。線が凸包を通らなければ `None`
+    let cut = |line: usize, split: fn((i64, i64)) -> (f64, f64)| {
+        let level = line as f64 + 0.5;
+        let mut span: Option<(f64, f64)> = None;
+        for (i, &a) in hull.iter().enumerate() {
+            let ((a, a_level), (b, b_level)) = (split(a), split(hull[(i + 1) % hull.len()]));
+            if (a_level - level) * (b_level - level) < 0.0 {
+                let at = a + (b - a) * (level - a_level) / (b_level - a_level);
+                span = Some(span.map_or((at, at), |(low, high)| (low.min(at), high.max(at))));
+            }
+        }
+        span
+    };
+    // 凸包の中の行と列の端の数と、そのうち、凸包の外周との間が 1 画素に満たない端の数
+    let (mut ends, mut close) = (0u32, 0u32);
+    let mut count = |lines: &[Option<(usize, usize)>], split: fn((i64, i64)) -> (f64, f64)| {
+        for (line, &pixels) in lines.iter().enumerate() {
+            let Some((low, high)) = cut(line, split) else {
+                continue;
+            };
+            ends += 2;
+            if let Some((first, last)) = pixels {
+                close +=
+                    u32::from(first as f64 - low < 1.0) + u32::from(high - (last as f64) < 1.0);
+            }
+        }
+    };
+    count(&rows, |(x, y)| (x as f64, y as f64));
+    count(&columns, |(x, y)| (y as f64, x as f64));
+    let (numerator, denominator) = SURFACE_OUTLINE;
+    ends > 0 && close * denominator >= ends * numerator
+}
+
+/// 行ごとの左右の端 `rows` (行、左端、右端の次) で表した画素の集まりの、凸包の頂点 (外周の順)。画素は
+/// 1 × 1 の正方形と見て、その角を囲む。画素が無ければ空。
+fn hull(rows: &[(u32, u32, u32)]) -> Vec<(i64, i64)> {
     let mut points: Vec<(i64, i64)> = rows
         .iter()
         .flat_map(|&(y, left, right)| {
@@ -905,13 +1202,7 @@ pub(crate) fn hull_area(rows: &[(u32, u32, u32)]) -> f64 {
     };
     let mut hull = chain(&mut points.iter().copied());
     hull.extend(chain(&mut points.iter().rev().copied()));
-    let twice: i64 = (0..hull.len())
-        .map(|i| {
-            let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
-            a.0 * b.1 - b.0 * a.1
-        })
-        .sum();
-    twice.abs() as f64 / 2.0
+    hull
 }
 
 /// 明るい地に、地より明るい文字の画像か。`threshold` と `foreground_ratio` はいまの Otsu のしきい値と
@@ -2469,5 +2760,640 @@ mod tests {
             assert!(!binarize_page(&mut gray).0.inverted, "{sparkle}");
             assert_eq!(gray, original);
         }
+    }
+
+    /// [`COLUMNS`] の列 `art` の升目 `glyphs` の字 (16 × 16) を、一辺 `size` に縮めて横に並べた 1 行の、
+    /// 画素ごとの字の被覆率 (0〜1)。幅は 字数 × `size` + 12、高さは `size` + 10 で、字は (6, 5) から
+    /// 並ぶ。升目を整数倍に広げてから、同じ大きさの箱の平均で縮めるので、画の縁がにじむ。
+    fn small_line(art: &str, glyphs: &[usize], size: usize) -> Vec<Vec<f64>> {
+        let column = strokes(art);
+        let up = (1..=size)
+            .find(|up| (16 * up).is_multiple_of(size))
+            .expect("16 × size は size の倍数");
+        let side = 16 * up / size;
+        let mut page = vec![vec![0.0; glyphs.len() * size + 12]; size + 10];
+        for (j, &glyph) in glyphs.iter().enumerate() {
+            for y in 0..size {
+                for x in 0..size {
+                    let inked = (0..side * side)
+                        .filter(|i| {
+                            let (u, v) = ((x * side + i % side) / up, (y * side + i / side) / up);
+                            column[8 + 16 * glyph + v][8 + u]
+                        })
+                        .count();
+                    page[5 + y][6 + j * size + x] = inked as f64 / (side * side) as f64;
+                }
+            }
+        }
+        page
+    }
+
+    /// 被覆率 `cover` の字を、暗い地 (24) に明るい字 (235) で描いたページと、明暗を入れ替えたページ。
+    fn antialiased(cover: &[Vec<f64>]) -> (Plane, Plane) {
+        let (w, h) = (cover[0].len(), cover.len());
+        let dark = plane(w, h, |x, y| (24.0 + 211.0 * cover[y][x]).round() as u8);
+        let light = plane(w, h, |x, y| 255 - dark.at(x, y));
+        (dark, light)
+    }
+
+    /// ページ `gray` の、画の芯の見分け方 (Otsu のしきい値と地の明るさ)、明るい画素の外接矩形、明るい
+    /// 画素の数 ([`is_dark_background`] が [`has_light_strokes`] に渡すもの)。
+    fn light_of(gray: &Plane) -> (Cores<'_>, (Range<usize>, Range<usize>), usize) {
+        let (w, h) = (gray.width, gray.height);
+        let histogram = gray.histogram(0..w, 0..h);
+        let threshold = otsu_threshold(&histogram, w * h);
+        let dark: usize = histogram[..=usize::from(threshold)].iter().sum();
+        let ground = value_at_rank(&histogram, dark.div_ceil(2)).unwrap_or(0);
+        let lit = |x: usize, y: usize| gray.at(x, y) > threshold;
+        let columns: Vec<usize> = (0..w).filter(|&x| (0..h).any(|y| lit(x, y))).collect();
+        let rows: Vec<usize> = (0..h).filter(|&y| (0..w).any(|x| lit(x, y))).collect();
+        let cores = Cores {
+            gray,
+            threshold,
+            ground,
+        };
+        let xs = columns[0]..columns[columns.len() - 1] + 1;
+        let ys = rows[0]..rows[rows.len() - 1] + 1;
+        (cores, (xs, ys), w * h - dark)
+    }
+
+    #[test]
+    fn the_fringe_of_a_stroke_is_not_its_core() {
+        // 暗い地 (24) に、幅 2 の明るい縦画 (240) と、その左右の 1 画素のにじみ (100)。右に、面 (150) と、
+        // 面に接する 1 画素幅のより明るい枠 (240)。離れたところに、まわりにより明るい画素の無い
+        // 細い線 (100)
+        let gray = plane(40, 12, |x, y| match (x, y) {
+            (4 | 7, 2..10) => 100,
+            (5 | 6, 2..10) => 240,
+            (12, 2..10) => 240,
+            (13..24, 2..10) => 150,
+            (28..36, 6) => 100,
+            _ => 24,
+        });
+        let cores = Cores {
+            gray: &gray,
+            threshold: 62,
+            ground: 24,
+        };
+        // にじみは、隣の画の半分より暗い: 2 × (100 - 24) < 240 - 24
+        assert!(!cores.contains(4, 5) && !cores.contains(7, 5));
+        assert!(cores.contains(5, 5) && cores.contains(6, 5));
+        // 枠に接する面の画素は、枠の半分より明るい: 2 × (150 - 24) >= 240 - 24。面の中も芯
+        assert!(cores.contains(12, 5) && cores.contains(13, 5) && cores.contains(20, 5));
+        // 同じ明るさでも、まわりにより明るい画素の無い線は芯
+        assert!(cores.contains(28, 6) && cores.contains(35, 6));
+        // 地は芯でない。ページの端でも、近傍はページの中だけを見る
+        assert!(!cores.contains(0, 0) && !cores.contains(39, 11) && !cores.contains(27, 6));
+        // 縦画は幅 2 なので、芯だけでできた一辺 SURFACE_SIDE の正方形は、面 (11 × 8) にだけ入る
+        assert!(!has_thick_core(cores, (0..12, 0..12)));
+        assert!(has_thick_core(cores, (0..40, 0..12)));
+        assert!(!has_thick_core(cores, (24..40, 0..12)));
+    }
+
+    #[test]
+    fn the_outline_of_a_surface_follows_its_hull() {
+        // 30 × 16 の升目の中の、20 × 8 の矩形 (x 3〜22、y 4〜11)
+        let rect = |x: usize, y: usize| (3..23).contains(&x) && (4..12).contains(&y);
+        assert!(outline_follows_hull(30, 16, rect));
+        // 暗い字を載せても (中の画素が抜けても)、端は変わらない
+        assert!(outline_follows_hull(30, 16, |x, y| rect(x, y)
+            && !((6..20).contains(&x)
+                && (6..10).contains(&y)
+                && (x + y) % 2 == 0)));
+        // 半径 7 の円 (角の階段と凸包の間は、1 画素に満たない) と、両端の丸い札
+        let disc =
+            |x: usize, y: usize| (2 * x as i64 - 15).pow(2) + (2 * y as i64 - 15).pow(2) <= 15 * 15;
+        assert!(outline_follows_hull(16, 16, disc));
+        assert!(outline_follows_hull(30, 16, |x, y| {
+            (7..23).contains(&x) || disc(x, y) || (x >= 14 && disc(x - 14, y))
+        }));
+        // 離れた 2 つの塊 (幅 5、間 20) は、間の列に画素が無い: 76 の端のうち 36
+        assert!(!outline_follows_hull(40, 16, |x, y| {
+            (4..12).contains(&y) && ((3..8).contains(&x) || (28..33).contains(&x))
+        }));
+        // 櫛の形 (幅 2 の歯。下の 2 行はつながる) は、歯の間の列の上の端が凸包から離れる: 歯の間が 6 なら
+        // 56 の端のうち 39、歯の間が 1 なら 50
+        let comb = |gap: usize| {
+            move |x: usize, y: usize| rect(x, y) && (y >= 10 || (x - 3) % (2 + gap) < 2)
+        };
+        assert!(!outline_follows_hull(30, 16, comb(6)));
+        assert!(outline_follows_hull(30, 16, comb(1)));
+        // 画素が無い
+        assert!(!outline_follows_hull(30, 16, |_, _| false));
+        assert!(!outline_follows_hull(0, 0, |_, _| true));
+    }
+
+    /// 暗いページ `dark` が反転され、明暗を入れ替えたページ `light` と同じグレーと二値の画像になること。
+    fn assert_inverted_like_the_light_page(mut dark: Plane, mut light: Plane, case: &str) {
+        let (inversion, binary, b) = binarize_page(&mut dark);
+        assert!(inversion.inverted, "{case}");
+        assert_eq!(b.ink(), Ink::Strokes, "{case}");
+        let (_, light_binary, light_b) = binarize_page(&mut light);
+        assert_eq!(
+            (&dark, &binary, b),
+            (&light, &light_binary, light_b),
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn small_dense_text_on_a_dark_page_is_inverted_like_its_light_page() {
+        // 16 px の字を 10〜14 px に縮めた (画の縁がにじむ)、詰まった字の 1 行だけの暗いページ。Otsu の
+        // しきい値は地の側に寄り、にじんだ画素も明るい側に入るので、明るい画素は外接矩形の半分以上を
+        // 埋める。芯だけでできた一辺 SURFACE_SIDE の正方形は無く、字の成分は面の形でもない (凸包の外周に
+        // 画の間の地が出る)
+        for (art, glyphs, size) in [
+            (0, &[0, 1][..], 10),
+            (0, &[4, 5], 10),
+            (1, &[1, 2], 10),
+            (1, &[6, 7], 10),
+            (1, &[6, 7], 12),
+            (2, &[0, 1], 10),
+            (2, &[0, 1], 12),
+            (2, &[0, 1], 14),
+            (2, &[1, 2], 10),
+        ] {
+            let case = format!("column {art}, glyphs {glyphs:?}, {size} px");
+            let (dark, light) = antialiased(&small_line(COLUMNS[art], glyphs, size));
+            {
+                let (cores, (xs, ys), lit) = light_of(&dark);
+                assert!(lit * 2 >= xs.len() * ys.len(), "{case}");
+                assert!(!has_thick_core(cores, (xs, ys)), "{case}");
+            }
+            assert_inverted_like_the_light_page(dark, light, &case);
+        }
+    }
+
+    #[test]
+    fn a_glyph_thickened_only_by_its_fringe_is_not_a_surface() {
+        // 12 px に縮めた 2 字の暗いページ。明るい画素は外接矩形の半分に届かないが、にじんだ縁まで足すと、
+        // 画がつながって一辺 SURFACE_SIDE の正方形が入る。芯だけでは入らず、面の形でもないので、面の候補に
+        // しない (候補にすると、画の間の暗い画素が、面の上の暗い字に数えられて、反転を見送る)
+        let (dark, light) = antialiased(&small_line(COLUMNS[0], &[4, 5], 12));
+        {
+            let (cores, (xs, ys), lit) = light_of(&dark);
+            assert!(lit * 2 < xs.len() * ys.len());
+            assert!(!has_thick_core(cores, (xs.clone(), ys.clone())));
+            // 明るい画素の全部を芯と数えると、正方形が入る
+            let lit = plane(dark.width, dark.height, |x, y| {
+                u8::from(dark.at(x, y) > cores.threshold) * 255
+            });
+            let all = Cores {
+                gray: &lit,
+                threshold: 0,
+                ground: 0,
+            };
+            assert!(has_thick_core(all, (xs, ys)));
+        }
+        assert_inverted_like_the_light_page(dark, light, "fringe");
+    }
+
+    /// 暗い画面 (24) の明るい面 (240) に、被覆率 `cover` ([`small_line`]) の字を、画面と同じ暗さで描いた
+    /// 画像と、字の画素 (被覆率が 4 分の 3 以上のもの)。面は、`cover` の字の範囲を左右 `mx`・上下 `my`
+    /// 広げた矩形で、角を半径 `radius` で丸める。面の左上は (`left`, `top`)、画像は `w` × `h`。
+    fn label_on_a_face(
+        (w, h): (usize, usize),
+        (left, top): (usize, usize),
+        cover: &[Vec<f64>],
+        (mx, my): (usize, usize),
+        radius: usize,
+    ) -> (Plane, Vec<(usize, usize)>) {
+        // 字の範囲は、cover の左右 6・上下 5 の余白を除いた部分
+        let (fw, fh) = (cover[0].len() - 12 + 2 * mx, cover.len() - 10 + 2 * my);
+        // 面の中の (u, v) が、丸めた角の外か (画素の中心で測る)
+        let cut = |u: usize, v: usize| {
+            let depth =
+                |p: usize, size: usize| (2 * radius).saturating_sub(2 * p.min(size - 1 - p) + 1);
+            let (dx, dy) = (depth(u, fw), depth(v, fh));
+            dx > 0 && dy > 0 && dx * dx + dy * dy > 4 * radius * radius
+        };
+        // 面の画素 (x, y) の、字の被覆率。面の外は `None`
+        let share = |x: usize, y: usize| {
+            let (u, v) = (x.checked_sub(left)?, y.checked_sub(top)?);
+            if u >= fw || v >= fh || cut(u, v) {
+                return None;
+            }
+            let inked = (mx..fw - mx).contains(&u) && (my..fh - my).contains(&v);
+            Some(if inked {
+                cover[5 + v - my][6 + u - mx]
+            } else {
+                0.0
+            })
+        };
+        let gray = plane(w, h, |x, y| {
+            share(x, y).map_or(24, |share| (240.0 - 216.0 * share).round() as u8)
+        });
+        let strokes = (0..w * h)
+            .map(|i| (i % w, i / w))
+            .filter(|&(x, y)| share(x, y).is_some_and(|share| share >= 0.75))
+            .collect();
+        (gray, strokes)
+    }
+
+    #[test]
+    fn a_small_light_face_packed_with_a_dark_label_keeps_its_polarity() {
+        // 暗い画面の、字の詰まった小さい札やボタン (10〜14 px の字 2 つ、余白 1〜4 画素)。明るい画素は
+        // 外接矩形の半分以上を埋めるが、字の間にも余白にも、一辺 SURFACE_SIDE の正方形は入らない。面の
+        // 外周は、角を丸めても面の画素でそろい、ラベルを載せても面の画素のほうが多いので、字の画とは
+        // 見ない。反転せず、局所のしきい値でラベルを前景に残す
+        for (art, glyphs, size, margins, radius) in [
+            (1, [5, 6], 10, (1, 1), 0),
+            (1, [5, 6], 10, (2, 2), 2),
+            (1, [5, 6], 10, (3, 2), 4),
+            (1, [5, 6], 10, (4, 2), 8),
+            (0, [6, 7], 10, (1, 1), 0),
+            (2, [0, 1], 14, (1, 1), 0),
+        ] {
+            let case = format!(
+                "column {art}, glyphs {glyphs:?}, {size} px, margins {margins:?}, radius {radius}"
+            );
+            let cover = small_line(COLUMNS[art], &glyphs, size);
+            let page = (cover[0].len() + 30, cover.len() + 24);
+            let (gray, strokes) = label_on_a_face(page, (12, 10), &cover, margins, radius);
+            // ラベルの画の芯 (被覆率が 4 分の 3 以上の画素) は、どの例にも 13 個以上ある
+            assert!(strokes.len() >= 13, "{case}");
+            {
+                let (cores, (xs, ys), lit) = light_of(&gray);
+                assert!(lit * 2 >= xs.len() * ys.len(), "{case}");
+                assert!(!has_thick_core(cores, (xs, ys)), "{case}");
+            }
+            assert_kept_with_local_threshold(gray, &strokes, &case);
+        }
+    }
+
+    #[test]
+    fn small_light_faces_side_by_side_keep_their_polarity() {
+        // 字の詰まった角の丸い札 (24 × 14) が 2 つ、間をあけて並ぶ。明るい画素は外接矩形の半分以上を埋め、
+        // 厚い芯は無い。間が狭く、角の丸みが小さければ、2 つをまとめた外周も凸包にそろう。間が広いか、
+        // 丸みが大きいと、まとめた外周は、札の間の地と、内側の角の丸みで凸包から離れる (`together` が偽)。
+        // 札の間は、外接矩形の高さの半分 (7) 以上あいているので、左右に分けて 1 つずつ見て、どれも面の形と
+        // 決める
+        let cover = small_line(COLUMNS[1], &[5, 6], 10);
+        for (radius, gap, together) in [
+            (2, 16, true),
+            (4, 12, true),
+            (4, 16, false),
+            (7, 12, false),
+            (2, 24, false),
+        ] {
+            let case = format!("radius {radius}, gap {gap}");
+            let page = (64 + gap, 34);
+            let (first, mut strokes) = label_on_a_face(page, (8, 10), &cover, (2, 2), radius);
+            let (second, more) = label_on_a_face(page, (32 + gap, 10), &cover, (2, 2), radius);
+            strokes.extend(more);
+            assert!(strokes.len() >= 26, "{case}");
+            let gray = plane(page.0, page.1, |x, y| first.at(x, y).max(second.at(x, y)));
+            {
+                let (cores, (xs, ys), lit) = light_of(&gray);
+                assert_eq!((xs.clone(), ys.clone()), (8..56 + gap, 10..24), "{case}");
+                assert!(lit * 2 >= xs.len() * ys.len(), "{case}");
+                assert!(!has_thick_core(cores, (xs.clone(), ys.clone())), "{case}");
+                let whole = outline_follows_hull(xs.len(), ys.len(), |x, y| {
+                    cores.contains(xs.start + x, ys.start + y)
+                });
+                assert_eq!(whole, together, "{case}");
+                assert!(is_surface(cores, (xs, ys)), "{case}");
+            }
+            assert_kept_with_local_threshold(gray, &strokes, &case);
+        }
+        // 両端の丸い札 (30 × 16、角の半径 8) が 2 つ、間は、外接矩形の高さのちょうど半分 (8)。まとめた外周は
+        // そろわないが、ちょうどこの間から、左右に分けて見る
+        let cover = small_line(COLUMNS[0], &[0, 1], 14);
+        let (first, mut strokes) = label_on_a_face((84, 36), (8, 10), &cover, (1, 1), 8);
+        let (second, more) = label_on_a_face((84, 36), (46, 10), &cover, (1, 1), 8);
+        strokes.extend(more);
+        assert!(strokes.len() >= 26);
+        let gray = plane(84, 36, |x, y| first.at(x, y).max(second.at(x, y)));
+        {
+            let (cores, (xs, ys), lit) = light_of(&gray);
+            assert_eq!((xs.clone(), ys.clone()), (8..76, 10..26));
+            assert!(lit * 2 >= xs.len() * ys.len());
+            assert!(!has_thick_core(cores, (xs.clone(), ys.clone())));
+            assert!(!outline_follows_hull(xs.len(), ys.len(), |x, y| {
+                cores.contains(xs.start + x, ys.start + y)
+            }));
+            assert!(is_surface(cores, (xs, ys)));
+        }
+        assert_kept_with_local_threshold(gray, &strokes, "pills half a height apart");
+    }
+
+    #[test]
+    fn a_packed_face_beside_small_light_text_keeps_its_polarity() {
+        // 暗い画面に、14 px に縮めた明るい字 2 つの見出しと、そのすぐ右の、字の詰まった明るい札 (30 × 16、余白
+        // 1 画素、角は丸めない)。見出しと札を合わせた明るい画素は、外接矩形の半分以上を埋めるが、見出しが
+        // あるので、まとめた外周は凸包にそろわない (見出しと札の間は、左右に分けるほど広くない)。札には、
+        // にじみを足しても、一辺 SURFACE_SIDE の正方形が入らない。札は、字 1 つより広く、中も明るく、外周が
+        // 凸包にそろうので、面の候補になり、ラベルを反転で失わない
+        let heading = antialiased(&small_line(COLUMNS[0], &[0, 1], 14)).0;
+        let cover = small_line(COLUMNS[1], &[6, 7], 14);
+        for gap in [2, 4, 6] {
+            let case = format!("gap {gap}");
+            let page = (74 + gap, 32);
+            let (face, strokes) = label_on_a_face(page, (36 + gap, 8), &cover, (1, 1), 0);
+            assert!(strokes.len() >= 90, "{case}");
+            let gray = plane(page.0, page.1, |x, y| {
+                // 見出しの字の範囲 (`heading` の (6, 5) から 28 × 14) を、(8, 9) に置く
+                let text = if (8..36).contains(&x) && (9..23).contains(&y) {
+                    heading.at(x - 2, y - 4)
+                } else {
+                    24
+                };
+                text.max(face.at(x, y))
+            });
+            {
+                let (cores, (xs, ys), lit) = light_of(&gray);
+                assert_eq!((xs.end, ys.clone()), (66 + gap, 8..24), "{case}");
+                assert!(lit * 2 >= xs.len() * ys.len(), "{case}");
+                assert!(!is_surface(cores, (xs.clone(), ys.clone())), "{case}");
+                // 明るい画素の全部を芯と数えても、正方形は入らない
+                let lit = plane(gray.width, gray.height, |x, y| {
+                    u8::from(gray.at(x, y) > cores.threshold) * 255
+                });
+                let all = Cores {
+                    gray: &lit,
+                    threshold: 0,
+                    ground: 0,
+                };
+                assert!(!has_thick_core(all, (xs, ys)), "{case}");
+            }
+            assert_kept_with_local_threshold(gray, &strokes, &case);
+        }
+    }
+
+    /// 暗い画面 (24) に、被覆率 `heading` ([`small_line`]) の明るい字 (235) の見出しを、字の左上が
+    /// (`left`, `top`) に来るように置いたページの、画素 (x, y) の値。
+    fn heading_at(heading: &[Vec<f64>], (left, top): (usize, usize), x: usize, y: usize) -> u8 {
+        // 字の範囲は、heading の左右 6・上下 5 の余白を除いた部分
+        let (w, h) = (heading[0].len() - 12, heading.len() - 10);
+        if (left..left + w).contains(&x) && (top..top + h).contains(&y) {
+            (24.0 + 211.0 * heading[5 + y - top][6 + x - left]).round() as u8
+        } else {
+            24
+        }
+    }
+
+    #[test]
+    fn a_packed_face_keeps_its_polarity_where_a_blob_of_strokes_used_to_stop_the_inversion() {
+        // 暗い画面に、12 px に縮めた明るい字 2 つの見出し (235) と、そのすぐ右の、字の詰まった灰色の札
+        // (128、26 × 14、余白 1 画素)。見出しがまばらで、明るい画素は、外接矩形の半分に届かない。見出しの
+        // 2 字目は、にじみを足すと一辺 SURFACE_SIDE の正方形が入る字の塊で、これまでは、その矩形の中の前景
+        // (画の間の地) で反転を見送っていた。字の塊は面の候補から外すが、そういうページでは、字の詰まった
+        // 札も見るので、札のラベルを反転で失わない
+        let heading = small_line(COLUMNS[0], &[3, 4], 12);
+        let cover = small_line(COLUMNS[1], &[6, 7], 12);
+        let (face, strokes) = label_on_a_face((68, 32), (34, 9), &cover, (1, 1), 0);
+        let gray = plane(68, 32, |x, y| {
+            // 札の明るさを 240 から 128 に落とす (ラベルの暗さは 24 のまま)
+            let face = 24 + ((u32::from(face.at(x, y)) - 24) * 104 + 108) / 216;
+            heading_at(&heading, (8, 10), x, y).max(face as u8)
+        });
+        let local = sauvola_reference(&gray, SAUVOLA_WINDOW, SAUVOLA_K);
+        // ラベルの画の芯 (被覆率が 4 分の 3 以上の画素) のうち、局所のしきい値で前景になるもの
+        let strokes: Vec<(usize, usize)> = strokes
+            .into_iter()
+            .filter(|&(x, y)| local.at(x, y) == 0)
+            .collect();
+        assert!(strokes.len() >= 60);
+        {
+            let (cores, (xs, ys), lit) = light_of(&gray);
+            assert!(lit * 2 < xs.len() * ys.len());
+            assert!(!has_thick_core(cores, (xs, ys)));
+        }
+        assert_kept_with_local_threshold(gray, &strokes, "gray face");
+    }
+
+    #[test]
+    fn a_packed_face_keeps_its_polarity_when_its_label_encloses_light_pixels() {
+        // 暗い画面に、11 px に縮めた明るい字 2 つの見出しと、そのすぐ右の、字の詰まった明るい札 (24 × 13、
+        // 余白 1 画素)。ラベルの 1 字目は、1 画素幅の箱と、中央の横画 (「日」の形)。箱の中の明るい画素は、
+        // 札の外周とつながらず、別の成分になる。札の外周の成分だけでは、芯が凸包の半分に届かないが、外周の
+        // 内側の明るい画素も数えるので、札と見て、ラベルを反転で失わない
+        let heading = small_line(COLUMNS[0], &[0, 1], 11);
+        let mut cover = small_line(COLUMNS[1], &[1, 1], 11);
+        for (v, row) in cover[5..16].iter_mut().enumerate() {
+            for (u, share) in row[6..17].iter_mut().enumerate() {
+                let inked = u == 0 || u == 10 || v == 0 || v == 5 || v == 10;
+                *share = f64::from(u8::from(inked));
+            }
+        }
+        let (face, strokes) = label_on_a_face((64, 32), (32, 9), &cover, (1, 1), 0);
+        assert!(strokes.len() >= 60);
+        let gray = plane(64, 32, |x, y| {
+            heading_at(&heading, (8, 10), x, y).max(face.at(x, y))
+        });
+        {
+            let (cores, (xs, ys), lit) = light_of(&gray);
+            assert!(lit * 2 >= xs.len() * ys.len());
+            assert!(!is_surface(cores, (xs, ys)));
+            // 箱の中の明るい画素 (9 × 4 が 2 つ) は芯で、札の外周とは、箱の暗い画で隔てられている
+            assert!(cores.contains(34, 11) && cores.contains(42, 14));
+            assert!(cores.contains(34, 16) && cores.contains(42, 19));
+            assert!((33..44).all(|x| gray.at(x, 10) == 24 && gray.at(x, 15) == 24));
+        }
+        assert_kept_with_local_threshold(gray, &strokes, "enclosed light pixels");
+    }
+
+    #[test]
+    fn a_packed_face_smaller_than_the_text_beside_it_keeps_its_polarity() {
+        // 暗い画面に、15 px に縮めた明るい字 2 つの見出しと、そのすぐ右の、10 px の字の詰まった灰色の札
+        // (128、22 × 12、余白 1 画素)。札は、見出しより低い。札かどうかは、札自身の高さと縦横比で決め、
+        // ページの明るい画素の外接矩形の高さ (ここでは見出しの高さ) とは比べない
+        let heading = small_line(COLUMNS[1], &[6, 7], 15);
+        let cover = small_line(COLUMNS[2], &[0, 1], 10);
+        let (face, strokes) = label_on_a_face((70, 32), (40, 10), &cover, (1, 1), 0);
+        let gray = plane(70, 32, |x, y| {
+            let face = 24 + ((u32::from(face.at(x, y)) - 24) * 104 + 108) / 216;
+            heading_at(&heading, (8, 8), x, y).max(face as u8)
+        });
+        let local = sauvola_reference(&gray, SAUVOLA_WINDOW, SAUVOLA_K);
+        let strokes: Vec<(usize, usize)> = strokes
+            .into_iter()
+            .filter(|&(x, y)| local.at(x, y) == 0)
+            .collect();
+        assert!(strokes.len() >= 20);
+        {
+            let (cores, (xs, ys), lit) = light_of(&gray);
+            // 明るい画素の外接矩形は、見出しの高さ。札の幅 (22) は、その 1.5 倍に届かない
+            assert!(ys.len() >= 15 && 22 * 2 < ys.len() * 3);
+            assert!(lit * 2 >= xs.len() * ys.len());
+            assert!(!is_surface(cores, (xs, ys)));
+        }
+        assert_kept_with_local_threshold(gray, &strokes, "small face");
+    }
+
+    #[test]
+    fn a_packed_face_may_be_just_ten_pixels_high_or_half_again_as_wide_as_high() {
+        // 暗い画面に、13 px に縮めた明るい字 2 つの見出しと、そのすぐ右の、8 px の字の詰まった灰色の札 (128)。
+        // 札は、高さがちょうど TAG_HEIGHT (18 × 10) か、幅がちょうど高さの 1.5 倍 (18 × 12)。どちらも札と見て、
+        // ラベルを反転で失わない
+        let heading = small_line(COLUMNS[1], &[6, 7], 13);
+        let cover = small_line(COLUMNS[2], &[0, 1], 8);
+        for (top, margins, size) in [(11, (1, 1), (18, 10)), (10, (1, 2), (18, 12))] {
+            let case = format!("{size:?}");
+            let (face, strokes) = label_on_a_face((70, 32), (36, top), &cover, margins, 0);
+            let gray = plane(70, 32, |x, y| {
+                let face = 24 + ((u32::from(face.at(x, y)) - 24) * 104 + 108) / 216;
+                heading_at(&heading, (8, 9), x, y).max(face as u8)
+            });
+            // 札の大きさ
+            let lit = |x: usize, y: usize| face.at(x, y) > 24;
+            let wide = (0..70).filter(|&x| (0..32).any(|y| lit(x, y))).count();
+            let high = (0..32).filter(|&y| (0..70).any(|x| lit(x, y))).count();
+            assert_eq!((wide, high), size, "{case}");
+            let local = sauvola_reference(&gray, SAUVOLA_WINDOW, SAUVOLA_K);
+            let strokes: Vec<(usize, usize)> = strokes
+                .into_iter()
+                .filter(|&(x, y)| local.at(x, y) == 0)
+                .collect();
+            assert!(strokes.len() >= 10, "{case}");
+            assert_kept_with_local_threshold(gray, &strokes, &case);
+        }
+    }
+
+    #[test]
+    fn a_wide_part_of_a_glyph_is_not_a_packed_face() {
+        // 18〜28 px に縮めた 1 字 (上下に分かれる字) の暗いページ。明るい画素は、外接矩形の半分以上を埋める。
+        // 字の上の部分は、横長で、中も明るく、外周がそろうが、すぐ下に同じ字の続きがある。上下にほかの画の
+        // ある成分は、字の一部と見て、札にしないので、反転する
+        for size in [18, 20, 28] {
+            let case = format!("{size} px");
+            let (dark, light) = antialiased(&small_line(COLUMNS[0], &[4], size));
+            {
+                let (cores, (xs, ys), lit) = light_of(&dark);
+                assert!(lit * 2 >= xs.len() * ys.len(), "{case}");
+                assert!(!is_surface(cores, (xs, ys)), "{case}");
+            }
+            assert_inverted_like_the_light_page(dark, light, &case);
+        }
+    }
+
+    #[test]
+    fn surfaces_side_by_side_are_told_apart_only_across_a_wide_gap() {
+        /// 明るい塊の形: 塗り、1 画素幅の枠、太さ 2 の横縞 (2 行おき)。
+        #[derive(Clone, Copy)]
+        enum Shape {
+            Solid,
+            Frame,
+            Stripes,
+        }
+        use Shape::{Frame, Solid, Stripes};
+        // 暗い地 (24) の行 4〜19 に、明るい塊 (240) を並べたページの明るい画素が、面の形か。`blocks` は、
+        // 塊ごとの (左端, 幅, 形)。幅 4 までの塊しか塗らないので、厚い芯 (一辺 SURFACE_SIDE の正方形) は無い
+        let surface = |blocks: &[(usize, usize, Shape)]| {
+            let gray = plane(96, 24, |x, y| {
+                let lit = (4..20).contains(&y)
+                    && blocks.iter().any(|&(left, width, shape)| {
+                        (left..left + width).contains(&x)
+                            && match shape {
+                                Solid => true,
+                                Frame => x == left || x == left + width - 1 || y == 4 || y == 19,
+                                Stripes => (y - 4) % 4 < 2,
+                            }
+                    });
+                if lit { 240 } else { 24 }
+            });
+            let (cores, (xs, ys), _) = light_of(&gray);
+            assert!(!has_thick_core(cores, (xs.clone(), ys.clone())));
+            is_surface(cores, (xs, ys))
+        };
+        // 幅 2 の棒を `pitch` おきに `count` 本
+        let bars = |pitch: usize, count: usize| -> Vec<(usize, usize, Shape)> {
+            (0..count).map(|i| (4 + pitch * i, 2, Solid)).collect()
+        };
+        // 棒は、1 本ずつなら面の形 (矩形) だが、まとめた外周は、棒の間の列で凸包から離れる。棒の間が、
+        // 明るい画素の外接矩形の高さ (16) の半分に満たなければ、分けずにまとめて見る (字の縦画の並びと同じ)
+        assert!(!surface(&bars(5, 8)));
+        assert!(!surface(&bars(9, 5)));
+        // 8 以上あいていれば、1 本ずつ見る
+        assert!(surface(&bars(10, 5)));
+        assert!(surface(&bars(18, 3)));
+        assert!(surface(&[(4, 4, Solid), (20, 4, Solid)]));
+        // 分けた部分は、どれも、芯の外周が凸包にそろうこと。横縞 (8 × 14) は、外接矩形の半分以上を埋めるが、
+        // 縞の間の行で外周が離れる (44 の端のうち 32)
+        assert!(!surface(&[(4, 8, Stripes)]));
+        assert!(!surface(&[(4, 4, Solid), (20, 8, Stripes)]));
+        // 分けた部分は、どれも、明るい画素で外接矩形の半分以上を埋めること。1 画素幅の枠 (12 × 16) は、
+        // 外周は凸包にそろうが、中が空いている
+        assert!(surface(&[(4, 12, Frame)]));
+        assert!(!surface(&[(4, 4, Solid), (20, 12, Frame)]));
+        assert!(!surface(&[(4, 12, Frame), (30, 12, Frame)]));
+    }
+
+    /// 被覆率 `left` と `right` ([`small_line`]) の字を、字の升目の間を `gap` 画素あけて、1 行に並べたもの。
+    fn beside(left: &[Vec<f64>], right: &[Vec<f64>], gap: usize) -> Vec<Vec<f64>> {
+        left.iter()
+            .zip(right)
+            .map(|(a, b)| {
+                // 左の右の余白 (6) と、右の左の余白 (6) を除いて、間に gap 画素の地を入れる
+                let mut row = a[..a.len() - 6].to_vec();
+                row.extend(std::iter::repeat_n(0.0, gap));
+                row.extend(&b[6..]);
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_dense_words_apart_on_a_dark_page_are_inverted_like_their_light_page() {
+        // 10 px に縮めた 2 字の語が 2 つ、字の高さの半分より広くあいて並ぶ暗いページ。明るい画素は、語の
+        // 間の地を入れても、外接矩形の半分以上を埋める。広い空きで左右に分けて見ても、語はどちらも面の形
+        // ではないので、面とは決めず、反転する
+        let cover = beside(
+            &small_line(COLUMNS[1], &[6, 7], 10),
+            &small_line(COLUMNS[1], &[1, 2], 10),
+            6,
+        );
+        let (dark, light) = antialiased(&cover);
+        {
+            let (cores, (xs, ys), lit) = light_of(&dark);
+            assert!(lit * 2 >= xs.len() * ys.len());
+            // 語の間の、明るい画素の無い列は、外接矩形の高さの半分以上続く
+            let empty = |x: usize| ys.clone().all(|y| dark.at(x, y) <= cores.threshold);
+            let widest = runs(xs.clone(), 0, empty).map(|run| run.len()).max();
+            assert!(widest.is_some_and(|widest| widest * 2 >= ys.len()));
+            assert!(!is_surface(cores, (xs, ys)));
+        }
+        assert_inverted_like_the_light_page(dark, light, "words apart");
+    }
+
+    #[test]
+    fn a_dark_mark_on_a_face_beside_light_text_is_kept_when_only_its_fringe_thickens_the_face() {
+        // 暗い画面 (24) に、淡い明るさ (150) の字 4 つの見出しと、その右の明るい面 (240、30 × 22)。面の中に、
+        // 暗い印 (24、20 × 12) と、そのまわり 1 画素のにじみ (120)。Otsu のしきい値は、淡い字に引かれて
+        // にじみより下になるので、面の余白 (4 画素) は、にじみを足すと一辺 SURFACE_SIDE の正方形が入る。芯
+        // だけでは入らないが、面の形 (外周が面の画素でそろう) なので面の候補に残り、暗い印を反転で失わない
+        let column = strokes(COLUMNS[0]);
+        let mark: Vec<(usize, usize)> = (0..240).map(|i| (93 + i % 20, 10 + i / 20)).collect();
+        let gray = plane(128, 32, |x, y| {
+            let heading = (8..72).contains(&x)
+                && (8..24).contains(&y)
+                && column[8 + 16 * ((x - 8) / 16) + y - 8][8 + (x - 8) % 16];
+            let face = (88..118).contains(&x) && (5..27).contains(&y);
+            let fringe = (92..114).contains(&x) && (9..23).contains(&y);
+            if heading {
+                150
+            } else if mark.contains(&(x, y)) {
+                24
+            } else if fringe {
+                120
+            } else if face {
+                240
+            } else {
+                24
+            }
+        });
+        {
+            let (cores, (xs, ys), lit) = light_of(&gray);
+            // にじみは Otsu の明るい側で、芯ではない
+            assert!(cores.threshold < 120 && !cores.contains(92, 15) && cores.contains(91, 15));
+            // 明るい画素は、見出しと面の外接矩形の半分も埋めない
+            assert_eq!((xs.clone(), ys.clone()), (8..118, 5..27));
+            assert!(lit * 2 < xs.len() * ys.len());
+            // 面の左の余白 (x 88〜91) とにじみ (x 92) で、明るい画素の一辺 5 の正方形ができる。芯では
+            // できない
+            assert!((88..93).all(|x| (10..15).all(|y| gray.at(x, y) > cores.threshold)));
+            assert!(!has_thick_core(cores, (xs, ys)));
+        }
+        assert_kept_with_local_threshold(gray, &mark, "fringe");
     }
 }
