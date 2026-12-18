@@ -389,7 +389,9 @@ impl Engine {
     ///
     /// - 矩形はそのまま切り出す (インクに合わせて詰め直さない)。縦書きの行は、検出した行と同じく、
     ///   句読点とかっこを認識用の字形に直し、列の左右に地の色の余白を足す (矩形の外の画素は
-    ///   写さない)。
+    ///   写さない)。横書きの行には、余白を足さない (検出した行の矩形は、検出のときに含めた
+    ///   余白を含むので、その矩形を渡せば、同じ範囲を読む。字が並ぶ行では、字のインクぎりぎりの
+    ///   矩形は、小さい字を読み違えやすい)。
     /// - ルビは分けない ([`Options::ruby_separation`] は使わず、[`TextLine::ruby`] は空)。
     /// - 小書きの仮名の補正はしない。領域の位置は呼ぶ側が決めたもので、字の大きさを表さない。
     /// - 色面から取り出したラベルの行 ([`LineMethod::ColorPanels`](crate::diagnostics::LineMethod))
@@ -1285,7 +1287,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             (lines, Detection::Learned { scale: db.scale() }, detection)
         }
         LineSource::Detect(_) => {
-            let lines = if let Some(lines) = layout::vertical_panels::detect(
+            let mut lines = if let Some(lines) = layout::vertical_panels::detect(
                 &gray,
                 binarization.threshold,
                 options.ruby_separation,
@@ -1304,6 +1306,9 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
                 }
                 lines
             };
+            // 射影と連結成分の行の枠は、インクのある走査線だけの帯。行を決め終えてから、横書きの
+            // 行の枠に、上下の余白を含める (学習した検出の枠は、余白を含む)
+            layout::include_row_margins(&binary, ink, &mut lines);
             (lines, Detection::Classic, None)
         }
     };
@@ -2212,9 +2217,10 @@ mod tests {
 
     #[test]
     fn a_low_single_kana_is_small_only_on_a_page_with_one_line() {
-        // 国旗の代わりに「つ」を読むエンジン。辞書は小書きの「っ」だけを置き換える
+        // 国旗の代わりに「つ」を読むエンジン。空白のクラスは、日本語の文字集合に無い字にして、行の
+        // 読みを「つ」だけにする。辞書は小書きの「っ」だけを置き換える
         let dictionary = Dictionary::parse("っ\tＹ\n").unwrap();
-        let engine = relabeled(&[(3, "つ")]).with_dictionary(dictionary);
+        let engine = relabeled(&[(3, "つ"), (4, "한")]).with_dictionary(dictionary);
         let small = |center: f32, corrected| SmallKana {
             center: Some(center),
             corrected,
@@ -2233,10 +2239,13 @@ mod tests {
         let restricted = traces(&engine, &low_line(false), &options);
         assert_eq!(texts(&restricted), ["つ"]);
         assert_eq!(restricted[0].small_kana, small(46.0 / 64.0, false));
-        // 上にもう 1 行あるページでは、同じ高さにある同じ行を小書きにしない (行の中心は記録する)
+        // 上にもう 1 行あるページでは、同じ高さにある同じ行を小書きにしない (行の中心は記録する)。
+        // どちらの行の矩形も、上下に同じ数の余白を含むので、中心は、インクの中心のまま
         let stacked = traces(&engine, &low_line(true), &Options::default());
         assert_eq!(voted(&stacked), ["つ", "つ"]);
         assert_eq!(texts(&stacked), ["つ", "つ"]);
+        assert_eq!(stacked[0].line.bbox, Rect::new(17, 4, 95, 16));
+        assert_eq!(stacked[1].line.bbox, Rect::new(27, 38, 58, 16));
         assert_eq!(stacked[0].small_kana, small(12.0 / 64.0, false));
         assert_eq!(stacked[1].small_kana, small(46.0 / 64.0, false));
     }
@@ -2261,16 +2270,19 @@ mod tests {
         };
         let restricted = traces(&engine, &image, &options);
         assert_eq!(restricted[0].spaces, spaces(false, None));
-        // 元のグレーの入力が票と違う文字列を読んだときは、同じ文字列を読んだ最初の入力を使う
+        // 元のグレーの入力が票と違う文字列を読んだときは、同じ文字列を読んだ最初の入力を使う。
+        // 縦線のインクぎりぎりの領域を渡して読む (検出した行の枠は、上下に余白を含み、3 つの入力の
+        // 読みが分かれない)
         let options = Options {
             mode: Mode::Accurate,
             ..Options::default()
         };
-        let lines = traces(&engine, &pale_bars(), &options);
-        let [line] = lines.as_slice() else {
-            panic!("the page has one line");
-        };
-        assert_eq!(line.line.bbox, Rect::new(8, 8, 44, 8));
+        let region = LineRegion::new(Rect::new(8, 8, 44, 8));
+        let prep = engine
+            .prepare_lines(&pale_bars(), &[region], &options)
+            .unwrap();
+        let line = engine.trace_line(&prep, 0, &options).unwrap();
+        assert_eq!(line.line.bbox, region.rect);
         assert_eq!(
             line.decodes
                 .iter()
@@ -2286,14 +2298,16 @@ mod tests {
     fn lines_are_read_in_page_order_across_batches() {
         let engine = tiny_engine();
         let image = six_lines();
-        // (行の幅, 内容の幅, 入力の幅, 入力のビット列)
+        // (行の幅, 内容の幅, 入力の幅, 入力のビット列)。2 行目からの矩形は、インクのある走査線
+        // (12 本) の上下に 2 本ずつの余白を含むので、高さは 16。1 行目は、インクの幅 (8) が高さより
+        // 狭い、字が 1 つの行なので、インクのある走査線だけ
         let expected: [(u32, usize, usize, u64); 6] = [
             (14, 9, 16, 0xddae_8256_d04e_7375),
-            (36, 24, 24, 0xc31a_7c6e_c941_bd25),
-            (58, 39, 40, 0xc953_f3bf_8be5_fe15),
-            (86, 57, 64, 0xe874_7388_54e1_58b5),
-            (116, 64, 64, 0x2f1c_0662_b3bc_2185),
-            (139, 64, 64, 0x0e10_cc7b_a48a_b3c5),
+            (36, 18, 24, 0x3325_8f14_3ca7_9b25),
+            (58, 29, 32, 0x9aa3_5368_2a0f_9b25),
+            (86, 43, 48, 0x1a10_ca16_7a8c_8425),
+            (116, 58, 64, 0xfbac_22ef_05db_cd25),
+            (139, 64, 64, 0x174b_5bc2_f271_414d),
         ];
         for parallelism in [Parallelism::Auto, Parallelism::Serial] {
             let options = Options {
@@ -2308,7 +2322,8 @@ mod tests {
             for (i, (line, (width, content_width, input_width, bits))) in
                 prep.lines.iter().zip(expected).enumerate()
             {
-                assert_eq!(line.rect, Rect::new(7, 6 + 24 * i as u32, width, 12));
+                let (top, height) = if i == 0 { (6, 12) } else { (4, 16) };
+                assert_eq!(line.rect, Rect::new(7, top + 24 * i as u32, width, height));
                 assert_eq!(line.content_width, content_width);
                 let [input] = line.inputs.as_slice() else {
                     panic!("line {i} has one input");
@@ -2321,7 +2336,7 @@ mod tests {
             let spaced = format!("{FLAG} {FLAG}");
             assert_eq!(
                 texts(&lines),
-                [spaced.as_str(), FLAG, FLAG, FLAG, FLAG, FLAG]
+                [spaced.as_str(), spaced.as_str(), FLAG, FLAG, FLAG, FLAG]
             );
         }
     }
@@ -3075,7 +3090,7 @@ mod tests {
         assert_eq!(line.inputs[0], padded.tensor);
         let tight = line_input(&gray, &line.rect, true, &engine.spec).unwrap();
         assert_ne!(line.inputs[0], tight.tensor);
-        // 横書きの行には足さない
+        // 横書きの行は、入力面を作らない (矩形の切り出しが、そのまま入力になる)
         let row = Image::from_fn_u8(120, 40, Layout::Gray, |x, y, _| {
             let ink = (11..29).contains(&y) && (2..19).contains(&(x % 20));
             if ink { 15 } else { 245 }
@@ -3084,8 +3099,64 @@ mod tests {
         let page = engine.prepare(&row, &options).unwrap();
         let line = &page.lines[0];
         assert_eq!(line.direction, Direction::Horizontal);
-        let tight = line_input(&to_gray(&row), &line.rect, false, &engine.spec).unwrap();
-        assert_eq!(line.inputs[0], tight.tensor);
+        let whole = line_input(&to_gray(&row), &line.rect, false, &engine.spec).unwrap();
+        assert_eq!(line.inputs[0], whole.tensor);
+    }
+
+    #[test]
+    fn a_detected_row_includes_margins_and_a_given_region_is_read_as_given() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        // 高さ 12 の 2 行 (y 8..20 と 40..52)。射影の行は、インクのある走査線だけの帯
+        let image = two_lines();
+        let gray = to_gray(&image);
+        let page = engine.prepare(&image, &options).unwrap();
+        assert_eq!(page.layout.method, LineMethod::Projection);
+        assert_eq!(
+            page.layout.after_tiny_mark,
+            [Rect::new(0, 8, 160, 12), Rect::new(0, 40, 160, 12)]
+        );
+        // 行の矩形は、上下に 2 行ずつ (高さの 1/8 の切り上げ) の、インクの無い走査線を含む
+        let rects = [Rect::new(17, 6, 115, 16), Rect::new(17, 38, 115, 16)];
+        assert_eq!(page.layout.lines, rects);
+        for (line, rect) in page.lines.iter().zip(rects) {
+            assert_eq!(line.rect, rect);
+            // 入力は、その矩形の切り出し (入力面は作らず、地の色でも足さない)
+            let whole = line_input(&gray, &rect, false, &engine.spec).unwrap();
+            assert_eq!(line.inputs[0], whole.tensor);
+            assert_eq!(line.content_width, whole.content_width);
+        }
+        // 結果の行の矩形も同じで、その矩形を領域として渡せば、同じ行を読む
+        let read = engine.recognize(&image, &options).unwrap();
+        assert_eq!(read.detection, Detection::Classic);
+        assert_eq!(read.lines.iter().map(|l| l.bbox).collect::<Vec<_>>(), rects);
+        let regions = regions_of(&read);
+        let given = engine.recognize_lines(&image, &regions, &options).unwrap();
+        assert_eq!(given.lines, read.lines);
+        // 渡した領域は、広げずに、渡したまま読む。インクぎりぎりの矩形を渡すと、余白の無い入力になる
+        let tight = Rect::new(17, 8, 115, 12);
+        let given = engine
+            .prepare_lines(&image, &[LineRegion::new(tight)], &options)
+            .unwrap();
+        assert_eq!((given.lines[0].rect, given.layout.lines[0]), (tight, tight));
+        let crop = line_input(&gray, &tight, false, &engine.spec).unwrap();
+        assert_eq!(given.lines[0].inputs[0], crop.tensor);
+        assert_ne!(given.lines[0].inputs[0], page.lines[0].inputs[0]);
+        // ページの上端と下端に付いた行は、広げない (上下のどちらかに、インクの無い走査線が無い)
+        let edges = Image::from_fn_u8(160, 40, Layout::Gray, |x, y, _| {
+            let row = (0..12).contains(&y) || (28..40).contains(&y);
+            if row && (10..140).contains(&x) && x % 20 < 9 {
+                0
+            } else {
+                255
+            }
+        })
+        .unwrap();
+        let page = engine.prepare(&edges, &options).unwrap();
+        assert_eq!(
+            page.layout.lines,
+            [Rect::new(17, 0, 115, 12), Rect::new(17, 28, 115, 12)]
+        );
     }
 
     #[test]

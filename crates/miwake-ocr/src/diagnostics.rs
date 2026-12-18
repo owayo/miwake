@@ -189,7 +189,8 @@ pub enum LineMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LineOrigin {
-    /// そのまま認識に渡した行 ([`PanelRefinement::before`] の添字)。
+    /// ラベルに分けずに残した行 ([`PanelRefinement::before`] の添字)。横書きの行は、条件を満たせば、
+    /// この矩形の上下に余白を含めたものを認識に渡す ([`LayoutInfo::lines`])。
     Kept(usize),
     /// この親の色面から取り出したラベル ([`PanelRefinement::before`] の添字)。
     PanelLabel(usize),
@@ -263,10 +264,17 @@ pub struct LayoutInfo {
     pub trimmed: Vec<bool>,
     /// 色面からラベルを取り出した場合の親子の記録。分け直しが無いときは `None`。
     pub panel_refinement: Option<PanelRefinement>,
-    /// 認識する行。学習済みの検出が、行末の小さい字まで延ばした縦書きの行と、端の横棒まで延ばした
-    /// 横書きの行は、延ばした枠 (読みで確かめる前の枠)。確かめて延ばす前の枠に戻した行は、結果の
-    /// 行の矩形が、この枠より短い ([`PreparedLine::unextended`]、[`LineTrace::extension`])。行末の
-    /// 句読点だけを囲む枠の行 ([`Preparation::end_marks`]) も、読みで確かめて外す前の行として含む。
+    /// 認識する行。古典的な検出の横書きの行 (自前の入力面を持たない行) のうち、矩形の高さが 8 px
+    /// 以上で、インクの外接矩形の幅が高さの 1.5 倍を超える行は、行を決め終えた後の矩形 (左右を
+    /// 切り詰めた後のもの) の上下に、インクの無い走査線を同じ数ずつ含めた矩形。片側の上限は、含める
+    /// 前の高さの 1/8 を切り上げた数 (上下のどちらかにインクの無い走査線が無い行と、ページと明暗が
+    /// 逆の面の帯は、そのまま)。含める前の矩形は、色面のあるページの [`PanelRefinement::before`] の
+    /// ほかには残らない。ルビの記録 ([`LayoutInfo::ruby`]、[`PanelRefinement::ruby`]) の本文の矩形は、
+    /// 含める前のもの。学習済みの検出が、行末の小さい字まで延ばした縦書きの行と、端の横棒まで
+    /// 延ばした横書きの行は、延ばした枠 (読みで確かめる前の枠)。確かめて延ばす前の枠に戻した行は、
+    /// 結果の行の矩形が、この枠より短い ([`PreparedLine::unextended`]、[`LineTrace::extension`])。
+    /// 行末の句読点だけを囲む枠の行 ([`Preparation::end_marks`]) も、読みで確かめて外す前の行として
+    /// 含む。
     pub lines: Vec<Rect>,
 }
 

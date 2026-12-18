@@ -239,7 +239,7 @@ print(line.text, line.confidence)
 
 - `page.lines` は、領域と同じ順に 1 つずつ。何も読めなかった領域の行は `text` が空になる。`page.detection` は `"given"`。
 - `LineRegion(rect, direction="horizontal")` の `rect` は `Rect` か `(x, y, width, height)`。向きを省くと横書き。読んだ行を読み直すなら `mw.LineRegion(line.bbox, direction=line.direction)`。
-- 矩形は渡したまま切り出す。縦書きの領域は、検出した縦書きの行と同じに整える (縦書き用の字形の句読点とかぎかっこを認識用の字形に直し、列の左右に地の色の余白を足す。矩形の外の画素は写さない) ので、矩形は字のインクぎりぎりでよい。空の矩形と、画像の外に出る矩形は `InvalidArgumentError` (`regions[2] ...` のように、何番目かを添える)。
+- 矩形は渡したまま切り出す。字が 2 つ以上並ぶ横書きの領域は、字の上下に、行の高さの 1/8 ほどの地を含めるとよい (字のインクぎりぎりの矩形は、小さい字を形の近い字に読み違えやすい。`recognize` が返す行の矩形は、検出のときに含めた余白も含む)。縦書きの領域は、検出した縦書きの行と同じに整える (縦書き用の字形の句読点とかぎかっこを認識用の字形に直し、列の左右に地の色の余白を足す。矩形の外の画素は写さない) ので、矩形は字のインクぎりぎりでよい。空の矩形と、画像の外に出る矩形は `InvalidArgumentError` (`regions[2] ...` のように、何番目かを添える)。
 - 読み方は `recognize` と同じで、`mode`・`charset`・`beam_width`・`beam_threshold`・`allowed_chars` が効く。ルビは分けず (`ruby_separation` は無い)、1 文字の仮名を位置から小書きに直すこともしない。
 - `recognize_line(image, direction="horizontal")` は、画像の全体を 1 つの領域として渡すのと同じで、`TextLine` を返す。`recognize` は、1 行を切り出した画像の中でも行を探すので、縁の枠線や隣の行の端を行として読むことがある。
 
