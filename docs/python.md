@@ -261,7 +261,10 @@ print(line.text, line.confidence)
 - In `LineRegion(rect, direction="horizontal")`, `rect` is a `Rect` or `(x, y, width, height)`.
   The direction is horizontal when omitted. To read a line again, use
   `mw.LineRegion(line.bbox, direction=line.direction)`.
-- A rectangle is cropped as given. A vertical region is prepared like a detected vertical line
+- A rectangle is cropped as given. For a horizontal region of two or more glyphs, leave about
+  one eighth of the line height blank above and below them: small text in a rectangle that ends
+  at the ink is misread as similar glyphs more often (the boxes that `recognize` returns include
+  the margins that detection added). A vertical region is prepared like a detected vertical line
   (punctuation and corner brackets in their vertical forms are turned into the forms the model
   reads, and margins in the background color are added on both sides of the column; pixels
   outside the rectangle are not copied), so the rectangle may be tight around the ink. An empty
