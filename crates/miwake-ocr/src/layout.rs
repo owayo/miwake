@@ -22,7 +22,10 @@ use crate::profile::{
     column_counts, extent, fold, glyph_pitches, has_multiple_text_rows, runs, upper_median,
 };
 use crate::result::{Direction, LineRegion};
-use crate::ruby::{can_attach, is_ruby_thickness_in_pixels, parents};
+use crate::ruby::{
+    BAND_MIN_THICKNESS, across, along, can_attach, has_bare_glyph, is_ruby_thickness_in_pixels,
+    overlaps, parents,
+};
 
 /// 射影の鋭さだけで縦書きを採るページの縦横比 (高さ ÷ 幅) の下限。
 const VERTICAL_ASPECT: f32 = 1.5;
@@ -32,6 +35,21 @@ pub(crate) const GLYPH_FRAME_ASPECT: f32 = 2.0;
 const GLYPH_INK_COVERAGE: f32 = 0.4;
 /// 枠の高さに対してこれ以下の高さのインクは、文字ではなく句読点などの記号。
 const TINY_MARK_COVERAGE: f32 = 0.20;
+/// ルビの位置と大きさの帯を、字の上 (縦書きは右) の部分とは見ない、行の長さ。帯が字の一部だと
+/// したときの字の升目 (帯と本文を合わせた太さ) の何倍か ([`is_ruby_band`])。帯が字の一部なら、
+/// 行の全部の字が、同じ高さ (縦書きは同じ位置) で 2 つに分かれている。上下に分かれる字だけの語
+/// (「草花」「安定」) は 2 字が多く、升目の 4 倍ぶんも続くことは、ふつう無い。字の数は数えないので、
+/// 字間の広い行は、少ない字でも届く。
+const SPLIT_GLYPHS: u32 = 4;
+/// ルビの位置と大きさの帯を、字の並んだ行 (仮名の並ぶルビ、小さい字の見出し) と見る、帯の字の形の塊
+/// ([`band_ink`]) の数の下限 ([`is_ruby_band`])。字の上 (縦書きは右) の部分は、ふつう、横長の画
+/// (山、艹、宀) や点で、字の形の塊が並ばない。
+const BAND_GLYPH_ROW: usize = 2;
+/// 帯と本文を合わせた形が、1 字の升目に収まらない (帯が、本文の字の升目の外にある) と見る、合わせた
+/// 太さの、行の向きの長さに対する割合の下限 (分子, 分母)。字の形の塊を上に持つ 1 字 (「デ」「章」) の
+/// インクは、ほぼ正方形 (合成画像の 6 書体・16〜64 px で、高さが幅の 1.17 倍まで)。1 字の本文に
+/// 1〜2 字のルビが付いた形は、高さが幅の 1.43 倍から ([`is_ruby_band`])。
+const BEYOND_GLYPH_CELL: (u64, u64) = (4, 3);
 /// 1 列を升目に区切って確かめる前に求める、1 字分の高さの行の帯の数。
 const GLYPH_BAND_EVIDENCE: usize = 2;
 /// 字より小さい周期で畳んだ行のインク量の鋭さが、升目の周期での鋭さのこの割合以上なら、
@@ -179,6 +197,9 @@ impl Lines {
 }
 
 /// 二値画像から本文を検出する。親が一意な独立ルビを本文から外し、指定時に矩形を記録する。
+///
+/// ルビの位置と大きさの行でも、親の行の字の一部かもしれないもの (上下に分かれる字の上の部分) は、
+/// 外さずに親の行に入れる ([`RubyRows::settle`])。
 pub(crate) fn detect_lines(
     binary: &Plane,
     gray: &Plane,
@@ -262,7 +283,16 @@ fn detect_page_lines(
     if projected && ink == Ink::Strokes {
         rules::mark(binary, gray, &bounds, direction, &mut shapes);
     }
-    let owners = parents_among_text_lines(&bounds, &shapes, direction, panels);
+    // ルビの位置と大きさの行のうち、ルビにするのは、ルビだと言える組だけ (親の行に、その行の
+    // かからない字があるか、親の行が長いか、その行のインクが字の形をしている。[`is_ruby_band`])。
+    // ほかは、字の上 (縦書きは右) の部分かもしれないので、行から外さずに、親の行に入れる
+    let found = parents_among_text_lines(&bounds, &shapes, direction, panels);
+    let RubyRows {
+        owners,
+        hosts,
+        rows,
+        apart,
+    } = RubyRows::settle(binary, &detected_rects, &bounds, &shapes, &found, direction);
     let mut annotations = vec![Vec::new(); detected_rects.len()];
     for (i, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
@@ -271,18 +301,30 @@ fn detect_page_lines(
     }
     let mut after_ruby = Vec::new();
     let mut ruby = ruby_separation.then(Vec::new);
+    // 行ごとの、ルビの位置と大きさの行と成分を、ルビだと言えるかを確かめずに、どれもルビとして
+    // 外したときの本文の矩形 (この確かめを入れる前の決まりで読んだ行)。親の行に入れた間の行
+    // (細い画や印の行) は、成分のルビを見ずに、検出した矩形のまま数える
+    let mut plain = detected_rects.clone();
     let kept: Vec<usize> = (0..detected_rects.len())
-        .filter(|&i| owners[i].is_none() && shapes[i] != LineShape::Rule)
+        .filter(|&i| owners[i].is_none() && hosts[i].is_none() && shapes[i] != LineShape::Rule)
         .collect();
     for &i in &kept {
-        let line = detected_rects[i];
+        let line = rows[i];
         if let Some(splits) = &mut ruby {
-            let split = if annotations[i].is_empty() {
+            // ルビの行が付いた行と、ほかの行を入れた行からは、成分のルビを取り出さない。入れた行は、
+            // ルビとは言えないと決めた帯で、成分で見直すと、本文の範囲が変わって、決めたことが覆る
+            let settled = !annotations[i].is_empty() || hosts.contains(&Some(i));
+            let split = if !settled {
                 let ink = match &mut mask {
                     Some(ink) => ink,
                     None => mask.insert(ink_mask(binary)?),
                 };
-                separate_ruby(ink, &line, vertical)?
+                let separated = separate_ruby(ink, binary, &line, vertical)?;
+                plain[i] = separated.plain;
+                RubySplit {
+                    body: separated.body,
+                    ruby: separated.ruby,
+                }
             } else {
                 RubySplit {
                     body: line,
@@ -296,9 +338,17 @@ fn detect_page_lines(
         }
     }
 
-    // 明暗が逆の面の帯は 1 字の画ではないので、帯が主になるページ ([`has_panel_band`]) の行はまとめない
+    // 明暗が逆の面の帯は 1 字の画ではないので、帯が主になるページ ([`has_panel_band`]) の行はまとめない。
+    // ルビの位置の行と親の行の間に、親の行に入れずに残した行 (`apart`) があるページも、字の行が
+    // 上下に並ぶページで、1 字の画ではない
     let has_rules = shapes.contains(&LineShape::Rule);
-    let after_merge = if vertical || has_rules || has_panel_band(&bounds, &shapes, &kept) {
+    let separate = vertical || has_rules || apart || has_panel_band(&bounds, &shapes, &kept);
+    // ルビの位置と大きさの行と成分を、どれもルビとして外したときの行 (この確かめを入れる前の行)
+    let before: Vec<Rect> = (0..detected_rects.len())
+        .filter(|&i| found[i].is_none() && shapes[i] != LineShape::Rule)
+        .map(|i| plain[i])
+        .collect();
+    let after_merge = if separate || !merges_as_before(binary, &before, &after_ruby) {
         after_ruby.clone()
     } else {
         merge_strokes_of_one_glyph(after_ruby.clone(), width, height, binary)
@@ -467,6 +517,251 @@ fn parents_among_text_lines(
         .collect()
 }
 
+/// 検出した行 (縦書きは列) の、ルビの扱い。添字は、検出した行の添字。
+struct RubyRows {
+    /// 行ごとの、ルビとして付いた本文の行。本文の行と、ルビにしなかった行は `None`。
+    owners: Vec<Option<usize>>,
+    /// 行ごとの、字の一部として入れた先の行。入れなかった行は `None`。
+    hosts: Vec<Option<usize>>,
+    /// 行ごとの矩形。ほかの行を入れた行は、入れた行までを囲む。
+    rows: Vec<Rect>,
+    /// ルビの位置と大きさの行とその親の行の間に、親の行に入れずに残した行があるか (間にルビなどが
+    /// あって、その行ごと入れなかったときと、間の別の文字列の行だけを残したとき)。
+    apart: bool,
+}
+
+impl RubyRows {
+    /// ルビの位置と大きさの行 (`found`。[`parents_among_text_lines`] が決めた親) を、ルビと、親の行の
+    /// 字の一部に分ける。`detected` は検出した行の矩形、`bounds` はそのインクの範囲。
+    ///
+    /// 射影の行は、インクの無い走査線で分かれただけの帯で、そこが本文と別の字の行だという根拠を
+    /// 持たない。上下に分かれる字 (「岩」「草」「箱」) だけの行では、字の上の部分 (山、艹、⺮) が、
+    /// 下の部分に対して、ルビと同じ位置と大きさの行になり、位置と大きさではルビと見分けられない。
+    /// そこで、ルビにするのは、ルビだと言える組だけにする ([`is_ruby_band`]。親の行に、その帯の
+    /// かからない本文の字があるか、親の行が、帯を字の一部と見たときの字の升目の [`SPLIT_GLYPHS`] 倍
+    /// 以上に長いか、帯のインクが、字の並びの形をしている)。本文の字の条件と、帯のインクの形を見る
+    /// 帯の太さの下限は、学習した検出が本文と同じ枠にまとめた帯 ([`crate::ruby::glyphs`]) と同じ。
+    /// ここで新しくルビになる行は無い (`found` の親子が、減るだけ)。
+    ///
+    /// - 親が線だけの枠で囲まれた行 ([`LineShape::Framed`]) なら、枠の中の字で確かめる。ほかの行は、
+    ///   行に沿う罫 (下線、傍線) を除いた字のインク ([`text_ink`]) で確かめる (罫は、字を 1 つに
+    ///   つなぐ)。
+    /// - ルビとは言えない組の子は、行から外さずに、親の行に入れる (親の行の矩形を、子の行まで
+    ///   広げる)。子と親の間にある行も、同じ親に入る行 (同じ親の、ルビとは言えない子) か、どの行の
+    ///   親でも子でもない字の行 (「量」の「日」と「里」の間の横画) なら、一緒に入れる。射影の行は
+    ///   ページの幅 (縦書きは高さ) いっぱいの帯なので、間の行は、子や親と左右 (縦書きは上下) に
+    ///   離れた印でも入る (字が上下に分かれていなければ、その印は、はじめから字と同じ行にある)。
+    /// - ただし、間の行が、字の並んだ行 (別の文字列。[`rules::is_text_run`] か、字の形の塊
+    ///   ([`band_ink`]) が [`BAND_GLYPH_ROW`] 個以上並ぶ行。後のほうは、長さが太さの 2 倍を超えない、
+    ///   2 字の短い表示) なら、字の一部ではないので、入れずに、行のまま残す。その行が、子とも
+    ///   親とも行の向きに重ならなければ、子は入れて、親の行の矩形は、行の向きの範囲を、入れた行と
+    ///   親のインクに限る (残した行のインクを含めない)。残した行が、入れる行のインクと行の向きに
+    ///   重なるとき (帯と本文の間に、説明の 1 行がはさまるページ) は、矩形を分けられないので、子も
+    ///   入れない (`apart`)。字の行をはさんで本文の上にある行は、本文の字の上の部分ではない。
+    /// - 間に、ほかの行 (ルビ、ルビの付いた行、罫、面の帯) があれば、子は入れずに、行のまま残す
+    ///   (`apart`)。ルビをはさんで本文の上にある行は、本文の字の上の部分ではない。
+    ///
+    /// 短い行の全部の字にかかるルビも、インクが字の並びの形に見えないもの (字が触れ合うほど小さい、
+    /// 2 字以上の本文の上の 1 字だけ) は、行に入る (ルビの矩形は返らない)。
+    fn settle(
+        binary: &Plane,
+        detected: &[Rect],
+        bounds: &[Rect],
+        shapes: &[LineShape],
+        found: &[Option<usize>],
+        direction: Direction,
+    ) -> RubyRows {
+        let n = detected.len();
+        let pairs = || {
+            found
+                .iter()
+                .enumerate()
+                .filter_map(|(child, owner)| Some((child, (*owner)?)))
+        };
+        let mut owners = vec![None; n];
+        // ルビだと言えない組
+        let mut loose = vec![None; n];
+        for (child, parent) in pairs() {
+            let own = match shapes[parent] {
+                LineShape::Framed(content) => content,
+                _ => text_ink(binary, bounds[parent], direction),
+            };
+            if is_ruby_band(binary, bounds[child], own, direction) {
+                owners[child] = Some(parent);
+            } else {
+                loose[child] = Some(parent);
+            }
+        }
+        let mut is_parent = vec![false; n];
+        for (_, parent) in pairs() {
+            is_parent[parent] = true;
+        }
+        let mut hosts = vec![None; n];
+        let mut rows = detected.to_vec();
+        // 行を入れた親ごとの、入れた行と親のインクの範囲と、間に別の文字列の行を残したか
+        let mut inks: Vec<Option<Rect>> = vec![None; n];
+        let mut beside = vec![false; n];
+        let mut apart = false;
+        for child in 0..n {
+            let Some(parent) = loose[child] else {
+                continue;
+            };
+            let span = union(detected[child], detected[parent]);
+            let pair = union(bounds[child], bounds[parent]);
+            let between: Vec<usize> = (0..n)
+                .filter(|&k| k != child && k != parent && span.contains(&detected[k]))
+                .collect();
+            // 同じ親に入る行と、どの行の親でも子でもない字の行
+            let sibling = |k: usize| loose[k] == Some(parent);
+            let free =
+                |k: usize| found[k].is_none() && !is_parent[k] && shapes[k] == LineShape::Text;
+            // 字の並んだ行 (別の文字列)。字の一部ではないので、入れない。2 字の短い表示は、長さが
+            // 太さの 2 倍を超えないので、字の形の塊が並ぶことでも見分ける
+            let glyphs =
+                |k: usize| band_ink(binary, bounds[k], direction).map_or(0, |ink| ink.glyphs);
+            let aside = |k: usize| {
+                !sibling(k)
+                    && (rules::is_text_run(binary, bounds[k], direction)
+                        || glyphs(k) >= BAND_GLYPH_ROW)
+            };
+            let (asides, joined): (Vec<usize>, Vec<usize>) =
+                between.iter().copied().partition(|&k| aside(k));
+            // 入れる行と親のインクの範囲。残す行と行の向きに重なるなら、矩形を分けられないので、
+            // 子も入れない (字の行をはさんで本文の上にある行は、本文の字の上の部分ではない)
+            let ink = joined.iter().fold(pair, |ink, &k| union(ink, bounds[k]));
+            let clear = asides
+                .iter()
+                .all(|&k| !overlaps(&along(bounds[k], direction), &along(ink, direction)));
+            if clear && between.iter().all(|&k| sibling(k) || free(k)) {
+                for k in joined.into_iter().chain([child]) {
+                    hosts[k] = Some(parent);
+                }
+                rows[parent] = union(rows[parent], span);
+                inks[parent] = Some(inks[parent].map_or(ink, |all| union(all, ink)));
+                beside[parent] |= !asides.is_empty();
+                apart |= !asides.is_empty();
+            } else {
+                apart = true;
+            }
+        }
+        // 別の文字列の行を残した親の行は、行の向きの範囲を、入れた行と親のインクに限る (残した行の
+        // インクを、親の行の矩形に入れない)
+        for parent in 0..n {
+            if let (true, Some(ink)) = (beside[parent], inks[parent]) {
+                let row = rows[parent];
+                rows[parent] = match direction {
+                    Direction::Horizontal => Rect::new(ink.x, row.y, ink.width, row.height),
+                    Direction::Vertical => Rect::new(row.x, ink.y, row.width, ink.height),
+                };
+            }
+        }
+        RubyRows {
+            owners,
+            hosts,
+            rows,
+            apart,
+        }
+    }
+}
+
+/// 本文の字のインク `own` のルビの側 (横書きは上、縦書きは右) にある、ルビの位置と大きさの帯 `band`
+/// (インクの外接矩形) が、本文の字の一部 (上下に分かれる字の上の部分) ではなく、ルビだと言えるか。
+///
+/// 次のどれかが成り立つとき。
+///
+/// - 本文に、帯のかからない字がある ([`has_bare_glyph`])。帯が字の上の部分なら、行のどの字にも、
+///   その字の上の部分がかかる。
+/// - 本文が、帯と本文を合わせた太さ (帯が字の一部だとしたときの、字の升目) の [`SPLIT_GLYPHS`] 倍
+///   以上に長い。その数の字の全部が、同じ高さ (縦書きは同じ位置) で分かれて並ぶことは、ふつう無い
+///   (字ごとにルビの付いた行は、ルビのかからない字が無くても、ここで決まる)。
+/// - 帯に、字の形の塊 ([`band_ink`]。1 字の離れた画と、積んだ字の行を見分けるときと同じ数え方) が
+///   [`BAND_GLYPH_ROW`] 個以上並ぶ。帯は、字の並んだ行 (仮名の並ぶルビ、値の上の小さい字の見出し)。
+///   字の上の部分は、ふつう、横長の画や点で、字の形の塊が並ばない。
+/// - 帯に字の形の塊が 1 つあり、帯と本文を合わせた形が、1 字の升目に収まらない (合わせた太さが、
+///   行の向きの長さの [`BEYOND_GLYPH_CELL`] 倍以上)。帯は、本文の字の升目の外にある字 (1 字の本文に
+///   付いた 1 字のルビ)。字の形の塊が無い帯 (「う」の上の画、i の点) は、細い字の一部でありうるので、
+///   ここでは決めない。
+///
+/// 後の 2 つ (帯のインクの形) は、帯の太さが [`BAND_MIN_THICKNESS`] 画素以上のときだけ見る (学習した
+/// 検出が本文と同じ枠にまとめた帯と同じ下限。[`crate::ruby::glyphs`])。これより細い帯は、塊の形で
+/// 字と印を見分けられない (16 px の「芸」の艹は、4 画素の「十」が 2 つ並ぶ)。
+///
+/// どれにも当たらない帯 (字が触れ合って塊が字の形にならない小さいルビ、2 字以上の本文に付いた
+/// 1 字だけのルビ、字でない印) が、短い行の全部の字にかかるときは、ルビとは言えず、行に入る。
+/// 逆に、字の上の部分が、字の形の塊の並びになる字 (「単」の上の 3 つの点、「哭」の 2 つの「口」) は、
+/// ルビと見分けられず、上の部分がルビになる。
+fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> bool {
+    let both = union(band, own);
+    let (length, cell, span) = match direction {
+        Direction::Horizontal => (own.width, both.height, both.width),
+        Direction::Vertical => (own.height, both.width, both.height),
+    };
+    if u64::from(length) >= u64::from(cell) * u64::from(SPLIT_GLYPHS)
+        || has_bare_glyph(binary, band, own, direction)
+    {
+        return true;
+    }
+    let thickness = match direction {
+        Direction::Horizontal => band.height,
+        Direction::Vertical => band.width,
+    };
+    if thickness < BAND_MIN_THICKNESS {
+        return false;
+    }
+    let glyphs = band_ink(binary, band, direction).map_or(0, |ink| ink.glyphs);
+    let (over, cells) = BEYOND_GLYPH_CELL;
+    glyphs >= BAND_GLYPH_ROW || (glyphs >= 1 && u64::from(cell) * cells >= u64::from(span) * over)
+}
+
+/// 範囲 `range` を、1 つにつながったインク (`ink` が真の位置の連なり) が、長さの
+/// [`SURFACE_ROW_FILL`] 以上通るか (罫や枠の線の走査線)。
+fn is_ruled(range: Range<usize>, ink: impl Fn(usize) -> bool) -> bool {
+    let (fill, whole) = SURFACE_ROW_FILL;
+    let longest = runs(range.clone(), 0, ink).map(|run| run.len()).max();
+    longest.unwrap_or(0) * whole >= range.len() * fill
+}
+
+/// 行 (縦書きは列) のインクの範囲 `bounds` から、行に沿う罫 (下線、上下の罫、縦書きの傍線) を除いた、
+/// 字のインクの範囲。
+///
+/// 罫は、行の太さの向きの端から続く走査線 (縦書きは画素の列) で、1 つにつながったインクが、行の
+/// 長さの [`SURFACE_ROW_FILL`] 以上を通るもの (枠の線と同じ見方。[`frame_interior`])。行の向きに
+/// 1 字の枠より長い (長さが太さの [`GLYPH_FRAME_ASPECT`] 倍を超える) 行でだけ見る (1 字の中の長い画
+/// (「旦」の下の横画) は、罫ではない)。罫が無いときと、罫を除くと何も残らないときは、`bounds` のまま。
+fn text_ink(binary: &Plane, bounds: Rect, direction: Direction) -> Rect {
+    let (length, thickness) = match direction {
+        Direction::Horizontal => (bounds.width, bounds.height),
+        Direction::Vertical => (bounds.height, bounds.width),
+    };
+    if f64::from(length) <= f64::from(thickness) * f64::from(GLYPH_FRAME_ASPECT) {
+        return bounds;
+    }
+    let xs = bounds.x as usize..bounds.right() as usize;
+    let ys = bounds.y as usize..bounds.bottom() as usize;
+    // 行の太さの向きの位置 (横書きは走査線、縦書きは画素の列) が、罫か
+    let ruled = |p: usize| match direction {
+        Direction::Horizontal => is_ruled(xs.clone(), |x| binary.at(x, p) == 0),
+        Direction::Vertical => is_ruled(ys.clone(), |y| binary.at(p, y) == 0),
+    };
+    let across = match direction {
+        Direction::Horizontal => ys.clone(),
+        Direction::Vertical => xs.clone(),
+    };
+    let leading = across.clone().take_while(|&p| ruled(p)).count();
+    let trailing = across.clone().rev().take_while(|&p| ruled(p)).count();
+    if leading + trailing == 0 || leading + trailing >= across.len() {
+        return bounds;
+    }
+    let (start, len) = (leading as u32, (across.len() - leading - trailing) as u32);
+    ink_bounds(
+        binary,
+        match direction {
+            Direction::Horizontal => Rect::new(bounds.x, bounds.y + start, bounds.width, len),
+            Direction::Vertical => Rect::new(bounds.x + start, bounds.y, len, bounds.height),
+        },
+    )
+}
+
 /// 行 (縦書きは列) のインクの範囲 `bounds` が、線だけの枠で囲まれた行なら、枠の線の内側のインクの範囲。
 ///
 /// 枠は、上下の端の走査線と左右の端の画素の列が、どれも 1 つにつながったインクで、辺の長さの
@@ -496,14 +791,8 @@ fn framed_content(binary: &Plane, bounds: Rect, direction: Direction) -> Option<
 fn frame_interior(binary: &Plane, bounds: Rect) -> Option<Rect> {
     let xs = bounds.x as usize..bounds.right() as usize;
     let ys = bounds.y as usize..bounds.bottom() as usize;
-    let (fill, whole) = SURFACE_ROW_FILL;
-    // 1 つにつながったインクが、`range` の長さの 4/5 以上を通るか
-    let spans = |range: Range<usize>, ink: &dyn Fn(usize) -> bool| {
-        let longest = runs(range.clone(), 0, ink).map(|run| run.len()).max();
-        longest.unwrap_or(0) * whole >= range.len() * fill
-    };
-    let row_is_line = |y: usize| spans(xs.clone(), &|x| binary.at(x, y) == 0);
-    let column_is_line = |x: usize| spans(ys.clone(), &|y| binary.at(x, y) == 0);
+    let row_is_line = |y: usize| is_ruled(xs.clone(), |x| binary.at(x, y) == 0);
+    let column_is_line = |x: usize| is_ruled(ys.clone(), |y| binary.at(x, y) == 0);
     let top = ys.clone().take_while(|&y| row_is_line(y)).count();
     let bottom = ys.clone().rev().take_while(|&y| row_is_line(y)).count();
     let left = xs.clone().take_while(|&x| column_is_line(x)).count();
@@ -1359,11 +1648,21 @@ fn column_runs(width: usize, height: usize, count: impl Fn(usize) -> usize) -> V
     rects
 }
 
-/// 本文と同じ枠に入ったルビ。本文の帯より完全に外にある成分だけを取り出す。
-fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> {
-    let unchanged = RubySplit {
+/// 本文と同じ枠に入ったルビ。本文の帯より完全に外にある成分だけを取り出す。`ink` は連結成分の
+/// マスク、`binary` は同じページの二値の画像。
+///
+/// 取り出すのは、その成分がルビだと言えるときだけ ([`is_ruby_band`]。本文に、成分のかからない字が
+/// あるか、本文が長いか、成分のインクが字の並びの形をしている。独立した行のルビと同じ決まり。
+/// [`RubyRows::settle`])。本文は、行に沿う罫を除いた字のインク ([`text_ink`]) で確かめる。1 字の
+/// 上の部分 (「箱」の ⺮) は、本文より外にあるルビの大きさの成分になるが、その下の字のほかに本文の
+/// 字が無く、横長の画は字の形の塊でもないので、取り出さない。
+///
+/// ルビの行が付いた行と、ほかの行を入れた行 ([`RubyRows::hosts`]) には、使わない。
+fn separate_ruby(ink: &Image, binary: &Plane, line: &Rect, vertical: bool) -> Result<Separated> {
+    let unchanged = Separated {
         body: *line,
         ruby: Vec::new(),
+        plain: *line,
     };
     let Some(area) = line.intersection(&ink.bounds()) else {
         return Ok(unchanged);
@@ -1415,7 +1714,35 @@ fn separate_ruby(ink: &Image, line: &Rect, vertical: bool) -> Result<RubySplit> 
     }) {
         return Ok(unchanged);
     }
-    Ok(RubySplit { body, ruby })
+    let direction = if vertical {
+        Direction::Vertical
+    } else {
+        Direction::Horizontal
+    };
+    let band = ruby.iter().copied().reduce(union).unwrap_or_default();
+    if !is_ruby_band(binary, band, text_ink(binary, body, direction), direction) {
+        return Ok(Separated {
+            plain: body,
+            ..unchanged
+        });
+    }
+    Ok(Separated {
+        body,
+        ruby,
+        plain: body,
+    })
+}
+
+/// [`separate_ruby`] が分けた、行の本文とルビ。
+struct Separated {
+    /// 本文の矩形。ルビを取り出さなければ、行のまま。
+    body: Rect,
+    /// 取り出したルビの成分。
+    ruby: Vec<Rect>,
+    /// 本文より外にあるルビの大きさの成分を、ルビだと言えるかを確かめずに取り出したときの、本文の
+    /// 矩形。そういう成分が無ければ、行のまま。ルビだと言えるかを確かめる前の決まりで読んだ行と
+    /// 比べるのに使う ([`merges_as_before`])。
+    plain: Rect,
 }
 
 /// 1 字の、離れた画 (う、こ、き) の行を 1 つにまとめる。
@@ -1448,14 +1775,30 @@ fn merge_strokes_of_one_glyph(
     }
 }
 
-/// 行の帯の、実際のインク。
+/// ルビを分けた後の行 `after` を、1 字の離れた画としてまとめてよいか。`before` は、ルビの位置と
+/// 大きさの行と成分を、ルビだと言えるかを確かめずに、どれもルビとして外したときの行 (この確かめを
+/// 入れる前の決まりで読んだ行)。
+///
+/// 2 つが同じなら (字の一部として行に入れた帯も、取り出すのをやめた成分も無いページ)、よい。違う
+/// ページは、`before` の行も 1 字の画としてまとまる ([`merge_strokes_of_one_glyph`]) ときだけ、よい。
+/// 帯を入れた行は太くなり、隣の行との高さの比も、まとめた高さがページに占める割合も変わるので、
+/// 入れた後の矩形だけで決めると、帯を入れた行と上下に並ぶ別の字の行 (2 段に積んだ語の下の段) まで、
+/// 1 行にまとまることがある。帯を入れる前に 1 字の画ではなかったページは、入れた後も 1 字の画では
+/// ない (帯を入れた行だけが、1 行にまとまる)。
+fn merges_as_before(binary: &Plane, before: &[Rect], after: &[Rect]) -> bool {
+    let (width, height) = (binary.width as u32, binary.height as u32);
+    before == after
+        || merge_strokes_of_one_glyph(before.to_vec(), width, height, binary).len() < before.len()
+}
+
+/// 行 (縦書きは列) の帯の、実際のインク。
 #[derive(Clone, Copy, Debug)]
 struct BandInk {
     /// インクの外接矩形。
     bounds: Rect,
     /// インクの画素の数。
     pixels: usize,
-    /// 帯の高さと同じくらいの幅と高さを持つ塊 (字) の数。
+    /// 帯の太さと同じくらいの長さと太さを持つ塊 (字) の数。
     glyphs: usize,
 }
 
@@ -1465,29 +1808,36 @@ fn is_stroked(pixels: usize, width: usize, height: usize) -> bool {
     4 * pixels <= 3 * width * height
 }
 
-/// 行 `rect` の帯の、実際のインクと字の数 (射影の行はページの幅いっぱいなので、行の中のインクを
-/// 測る)。インクが無ければ `None`。
+/// 行 (`direction` が縦書きなら列) `rect` の帯の、実際のインクと字の数 (射影の行はページの幅
+/// いっぱいなので、行の中のインクを測る)。インクが無ければ `None`。
 ///
-/// インクを、インクの無い列で塊に分け、幅が帯の高さの 0.45〜1.2 倍で、高さが帯の高さの 3/4 以上の、
-/// 画でできた ([`is_stroked`]) 塊を字と数える。幅の下限は Latin の細い字 (F) と、偏と旁が離れた
-/// 字の偏を、上限は 1 字の幅を見込む。字が触れて 1 つになった塊 (小さい字の語) は、細い画 1 本
-/// (帯の高さの 1/12、1 画素以上) 以下のインクの列で分け直し、分けた塊のうち 2 つ以上が字で、字が
-/// 塊の幅の 85% 以上を占めれば、その字を数える。
-fn band_ink(binary: &Plane, rect: Rect) -> Option<BandInk> {
+/// 下は横書きの行の言い方で、縦書きの列は、幅と高さ、列と走査線を入れ替えて読む。インクを、インクの
+/// 無い列で塊に分け、幅が帯の高さの 0.45〜1.2 倍で、高さが帯の高さの 3/4 以上の、画でできた
+/// ([`is_stroked`]) 塊を字と数える。幅の下限は Latin の細い字 (F) と、偏と旁が離れた字の偏を、
+/// 上限は 1 字の幅を見込む。字が触れて 1 つになった塊 (小さい字の語) は、細い画 1 本 (帯の高さの
+/// 1/12、1 画素以上) 以下のインクの列で分け直し、分けた塊のうち 2 つ以上が字で、字が塊の幅の 85%
+/// 以上を占めれば、その字を数える。
+fn band_ink(binary: &Plane, rect: Rect, direction: Direction) -> Option<BandInk> {
     let bounds = ink_bounds(binary, rect);
     if bounds.is_empty() {
         return None;
     }
-    let height = bounds.height as usize;
-    let ys = bounds.y as usize..bounds.bottom() as usize;
-    let left = bounds.x as usize;
-    // インクの外接矩形の左端から数えた列ごとの、インクの画素の数
-    let counts: Vec<usize> = (left..bounds.right() as usize)
-        .map(|x| ys.clone().filter(|&y| binary.at(x, y) == 0).count())
+    // 字の並ぶ向きの位置 `p` (横書きは列)、太さの向きの位置 `q` (横書きは走査線) の画素が、インクか
+    let inked = |p: usize, q: usize| match direction {
+        Direction::Horizontal => binary.at(p, q) == 0,
+        Direction::Vertical => binary.at(q, p) == 0,
+    };
+    let (span, depth) = (along(bounds, direction), across(bounds, direction));
+    let ys = depth.start as usize..depth.end as usize;
+    let height = ys.len();
+    let left = span.start as usize;
+    // インクの外接矩形の左端 (縦書きは上端) から数えた列 (縦書きは走査線) ごとの、インクの画素の数
+    let counts: Vec<usize> = (left..span.end as usize)
+        .map(|x| ys.clone().filter(|&y| inked(x, y)).count())
         .collect();
     let is_glyph = |cols: &Range<usize>| {
         let width = cols.len();
-        let ink_in = |y: usize| cols.clone().any(|i| binary.at(left + i, y) == 0);
+        let ink_in = |y: usize| cols.clone().any(|i| inked(left + i, y));
         let tall = extent(ys.clone(), ink_in).map_or(0, |r| r.len());
         20 * width >= 9 * height
             && 5 * width <= 6 * height
@@ -1534,7 +1884,7 @@ fn band_ink(binary: &Plane, rect: Rect) -> Option<BandInk> {
 fn has_stacked_glyph_rows(binary: &Plane, rects: &[Rect]) -> bool {
     let mut bands: Vec<BandInk> = rects
         .iter()
-        .filter_map(|&rect| band_ink(binary, rect))
+        .filter_map(|&rect| band_ink(binary, rect, Direction::Horizontal))
         .collect();
     bands.sort_by_key(|band| band.bounds.y);
     let two_bands = bands.len() == 2;
@@ -2553,33 +2903,79 @@ mod tests {
 
     #[test]
     fn small_components_above_the_body_are_ruby() {
+        // 本文の字は 2 つ。小さな成分は、左の字の上と、字の間の上。右の字には、かからない
         let p = binary(200, 50, |x, y| {
             ((5..15).contains(&y) && ((20..30).contains(&x) || (40..50).contains(&x)))
                 || ((20..45).contains(&y) && ((10..40).contains(&x) || (50..80).contains(&x)))
         });
-        let split = separate_ruby(&mask(&p), &Rect::new(0, 0, 200, 50), false).unwrap();
+        let split = separate_ruby(&mask(&p), &p, &Rect::new(0, 0, 200, 50), false).unwrap();
         assert_eq!(spans(&split.ruby), [(20, 5, 10, 10), (40, 5, 10, 10)]);
         assert_eq!(split.body, Rect::new(10, 20, 70, 25));
-        // 縦書きでは右の小さな成分
+        // 縦書きでは右の小さな成分 (上の字の右だけ)
         let p = binary(80, 200, |x, y| {
             ((10..35).contains(&y) || (50..75).contains(&y)) && (5..35).contains(&x)
-                || ((15..25).contains(&y) || (55..65).contains(&y)) && (50..60).contains(&x)
+                || (15..25).contains(&y) && (50..60).contains(&x)
         });
-        let split = separate_ruby(&mask(&p), &Rect::new(0, 0, 80, 200), true).unwrap();
-        assert_eq!(spans(&split.ruby), [(50, 15, 10, 10), (50, 55, 10, 10)]);
+        let split = separate_ruby(&mask(&p), &p, &Rect::new(0, 0, 80, 200), true).unwrap();
+        assert_eq!(spans(&split.ruby), [(50, 15, 10, 10)]);
+        assert_eq!(split.body, Rect::new(5, 10, 30, 65));
+        // 本文の 2 字が、下端の下線で 1 つの成分につながる行。下線は字ではないので、小さな成分の
+        // かからない右の字が、ルビの無い本文の字になる
+        let p = binary(200, 50, |x, y| {
+            ((5..15).contains(&y) && (15..35).contains(&x))
+                || ((20..45).contains(&y) && ((10..40).contains(&x) || (50..80).contains(&x)))
+                || ((45..48).contains(&y) && (10..80).contains(&x))
+        });
+        let split = separate_ruby(&mask(&p), &p, &Rect::new(0, 0, 200, 50), false).unwrap();
+        assert_eq!(spans(&split.ruby), [(15, 5, 20, 10)]);
+        assert_eq!(split.body, Rect::new(10, 20, 70, 28));
         // 同じ大きさの成分だけならルビは無い。範囲外の行はそのまま
         let p = binary(200, 50, |x, y| (15..35).contains(&y) && x % 40 < 20);
         assert!(
-            separate_ruby(&mask(&p), &Rect::new(0, 0, 200, 50), false)
+            separate_ruby(&mask(&p), &p, &Rect::new(0, 0, 200, 50), false)
                 .unwrap()
                 .ruby
                 .is_empty()
         );
         let outside = Rect::new(u32::MAX, u32::MAX, 2, 2);
         assert_eq!(
-            separate_ruby(&mask(&p), &outside, false).unwrap().body,
+            separate_ruby(&mask(&p), &p, &outside, false).unwrap().body,
             outside
         );
+    }
+
+    #[test]
+    fn small_components_over_every_glyph_of_the_body_are_not_taken_as_ruby() {
+        // どの字にも小さな成分がかかる行は、字の上 (縦書きは右) の部分と見分けられないので、取り出さない
+        let whole = Rect::new(0, 0, 200, 50);
+        let row = |over: &[(usize, usize)]| {
+            binary(200, 50, |x, y| {
+                ((5..15).contains(&y) && over.iter().any(|&(from, to)| (from..to).contains(&x)))
+                    || ((20..45).contains(&y) && ((10..40).contains(&x) || (50..80).contains(&x)))
+            })
+        };
+        // 字ごとに 1 つ (字の上の部分)、字ごとに 2 つ (⺮ の形)、行の全部にかかる 1 つ
+        for over in [
+            vec![(15, 35), (55, 75)],
+            vec![(12, 22), (27, 37), (52, 62), (67, 77)],
+            vec![(10, 80)],
+        ] {
+            let p = row(&over);
+            let split = separate_ruby(&mask(&p), &p, &whole, false).unwrap();
+            assert_eq!((split.body, split.ruby.len()), (whole, 0), "{over:?}");
+        }
+        // 小さな成分が左の字の上だけなら、ルビ
+        let p = row(&[(15, 35)]);
+        let split = separate_ruby(&mask(&p), &p, &whole, false).unwrap();
+        assert_eq!(spans(&split.ruby), [(15, 5, 20, 10)]);
+        // 縦書き
+        let whole = Rect::new(0, 0, 80, 200);
+        let p = binary(80, 200, |x, y| {
+            ((10..35).contains(&y) || (50..75).contains(&y)) && (5..35).contains(&x)
+                || ((15..25).contains(&y) || (55..65).contains(&y)) && (50..60).contains(&x)
+        });
+        let split = separate_ruby(&mask(&p), &p, &whole, true).unwrap();
+        assert_eq!((split.body, split.ruby.len()), (whole, 0));
     }
 
     #[test]
@@ -2665,9 +3061,21 @@ mod tests {
             words.at(x, y) == 0 || (y == 45 && (8..54).contains(&x))
         });
         let rows = vec![Rect::new(0, 8, 64, 14), Rect::new(0, 32, 64, 14)];
-        assert_eq!(band_ink(&p, rows[0]).map(|band| band.glyphs), Some(2));
-        assert_eq!(band_ink(&p, rows[1]).map(|band| band.glyphs), Some(3));
+        let glyphs = |p: &Plane, row: Rect, direction: Direction| {
+            band_ink(p, row, direction).map(|band| band.glyphs)
+        };
+        assert_eq!(glyphs(&p, rows[0], Direction::Horizontal), Some(2));
+        assert_eq!(glyphs(&p, rows[1], Direction::Horizontal), Some(3));
         assert_eq!(merge_strokes_of_one_glyph(rows.clone(), 64, 56, &p), rows);
+        // 縦書きの列 (行の上が右になるように回したページ) も、同じ数になる。向きを取り違えると、列の
+        // 全体が 1 つの塊になり、字を 1 つずつ数えられない
+        let column = turned(64, 56, |x, y| p.at(x, y) == 0);
+        for (row, count) in [(rows[0], 2), (rows[1], 3)] {
+            let (x, y, w, h) = turned_span(56, (row.x, row.y, row.width, row.height));
+            let rect = Rect::new(x, y, w, h);
+            assert_eq!(glyphs(&column, rect, Direction::Vertical), Some(count));
+            assert_ne!(glyphs(&column, rect, Direction::Horizontal), Some(count));
+        }
     }
 
     #[test]
@@ -3225,6 +3633,914 @@ mod tests {
         }
         let without = detect_lines(&p, Ink::Strokes, false).unwrap();
         assert_eq!(without.candidates.len(), 3);
+    }
+
+    /// 上下に分かれる字の画素か。上の部分は、3 本の縦画を下端の横画でつないだ形 (幅 20・高さ 8)、下の
+    /// 部分は、画の太さ 2 の「口」の形 (幅 28・高さ 21)。字の左上は `(left, top)`、字は 28 × 32 で、
+    /// 上の部分と下の部分の間に、インクの無い走査線が 3 本ある。上の部分は、下の部分に対して、ルビの
+    /// 位置と大きさ ([`can_attach`]) になる。
+    fn split_glyph((x, y): (usize, usize), (left, top): (usize, usize)) -> bool {
+        let (dx, dy) = (x.wrapping_sub(left), y.wrapping_sub(top));
+        let upper = (4..24).contains(&dx) && dy < 8 && (dy >= 6 || (dx - 4) % 9 < 2);
+        let lower =
+            dx < 28 && (11..32).contains(&dy) && !((2..26).contains(&dx) && (13..30).contains(&dy));
+        upper || lower
+    }
+
+    /// 矩形 `(xs, ys)` の縁 (太さ 2) の画素か (「口」の形)。
+    fn outline((x, y): (usize, usize), xs: Range<usize>, ys: Range<usize>) -> bool {
+        xs.contains(&x)
+            && ys.contains(&y)
+            && (x < xs.start + 2 || x >= xs.end - 2 || y < ys.start + 2 || y >= ys.end - 2)
+    }
+
+    #[test]
+    fn the_upper_part_of_a_glyph_stays_in_the_line_of_its_lower_part() {
+        assert!(can_attach(
+            Rect::new(14, 8, 20, 8),
+            Rect::new(10, 19, 28, 21),
+            Direction::Horizontal
+        ));
+        // 1 字の枠のページ、横長のページ、字が 2 つ並ぶ横長のページ。どれも、上の部分は、ルビとして
+        // 外れずに、下の部分の行に入る。ルビを分けるときも、ルビの矩形は付かない
+        for (width, lefts, line) in [
+            (48, vec![10], (0, 8, 48, 32)),
+            (200, vec![86], (78, 8, 44, 32)),
+            (200, vec![60, 92], (52, 8, 76, 32)),
+        ] {
+            let p = binary(width, 48, |x, y| {
+                lefts.iter().any(|&left| split_glyph((x, y), (left, 8)))
+            });
+            let w = width as u32;
+            for ruby in [false, true] {
+                let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.method, LineMethod::Projection);
+                assert_eq!(
+                    spans(&lines.layout.detected),
+                    [(0, 8, w, 8), (0, 19, w, 21)]
+                );
+                assert_eq!(
+                    spans(&lines.layout.after_ruby),
+                    [(0, 8, w, 32)],
+                    "{width}, {ruby}"
+                );
+                assert!(!lines.layout.merged_strokes);
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(spans(&rects), [line], "{width}, {ruby}");
+                assert!(lines.candidates[0].ruby.is_empty());
+                if let Some(splits) = &lines.layout.ruby {
+                    assert_eq!(splits.len(), 1);
+                    assert!(splits[0].ruby.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_over_one_glyph_is_ruby_when_the_line_has_a_glyph_without_it() {
+        // 上下に分かれる字と同じ形の横に、上の部分の無い字 (下の部分と同じ「口」の形) が並ぶ行。上の
+        // 帯が字の上の部分なら、行のどの字にも上の部分があるはずなので、帯はルビ
+        let p = binary(200, 48, |x, y| {
+            split_glyph((x, y), (60, 8)) || outline((x, y), 92..120, 19..40)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(spans(&lines.layout.after_ruby), [(0, 19, 200, 21)]);
+            assert_eq!(spans(&rects), [(55, 19, 70, 21)], "{ruby}");
+            let band: &[Rect] = if ruby {
+                &[Rect::new(64, 8, 20, 8)]
+            } else {
+                &[]
+            };
+            assert_eq!(lines.candidates[0].ruby, band);
+        }
+    }
+
+    #[test]
+    fn a_band_over_every_glyph_is_ruby_on_a_line_of_four_glyph_cells_or_more() {
+        // 上下に分かれる字の形 (升目は 28 × 32) を、4 画素あけて並べた行。上の部分は、字の形の塊では
+        // ないので、帯が字の並びだとは言えず、帯のかからない字も無い
+        let page = |count: usize| {
+            binary(200, 48, |x, y| {
+                (0..count).any(|k| split_glyph((x, y), (10 + 32 * k, 8)))
+            })
+        };
+        // 5 字の行 (長さ 156) は、升目の太さ (32) の 4 倍 (128) 以上。その数の字の全部が、同じ高さで
+        // 上下に分かれて並ぶことは、ふつう無いので、帯はルビ
+        for ruby in [false, true] {
+            let lines = detect_lines(&page(5), Ink::Strokes, ruby).unwrap();
+            assert_eq!(spans(&lines.layout.after_ruby), [(0, 19, 200, 21)]);
+            assert_eq!(lines.candidates.len(), 1, "{ruby}");
+            let band: &[Rect] = if ruby {
+                &[Rect::new(14, 8, 148, 8)]
+            } else {
+                &[]
+            };
+            assert_eq!(lines.candidates[0].ruby, band);
+        }
+        // 4 字の行 (長さ 124) と 3 字の行 (長さ 92) は届かないので、帯を、字の上の部分として行に入れる
+        // (4 字の行は、左右の余白が行の高さの 2 倍に届かないので、切り詰めない)
+        for (count, line) in [(4, (0, 8, 200, 32)), (3, (2, 8, 108, 32))] {
+            for ruby in [false, true] {
+                let lines = detect_lines(&page(count), Ink::Strokes, ruby).unwrap();
+                assert_eq!(spans(&lines.layout.after_ruby), [(0, 8, 200, 32)]);
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(spans(&rects), [line], "{count}, {ruby}");
+                assert!(lines.candidates[0].ruby.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_of_glyph_shapes_is_ruby_on_a_short_line_too() {
+        // 本文 (20 画素の「口」の形。y 18..38) の全部の字の上に、3 画素あけて、小さい字 (9 画素の「口」の
+        // 形。y 6..15) が 2 つずつ並ぶ行。帯のかからない字は無く、3 字の行 (長さ 64) も 1 字の行
+        // (長さ 20) も、升目 (帯の上端から本文の下端までの 32) の 4 倍に届かないが、帯は、字の形の塊が
+        // 2 つ以上並ぶ字の行なので、ルビ
+        let body = |x: usize, y: usize, count: usize| {
+            (0..count).any(|k| outline((x, y), 20 + 22 * k..40 + 22 * k, 18..38))
+        };
+        let ink = |x: usize, y: usize, count: usize| {
+            (0..2 * count).any(|i| outline((x, y), 20 + 11 * i..29 + 11 * i, 6..15))
+                || body(x, y, count)
+        };
+        let page = |count: usize| binary(200, 44, |x, y| ink(x, y, count));
+        for (count, length) in [(3, 64), (1, 20)] {
+            for ruby in [false, true] {
+                let lines = detect_lines(&page(count), Ink::Strokes, ruby).unwrap();
+                assert_eq!(spans(&lines.layout.after_ruby), [(0, 18, 200, 20)]);
+                assert_eq!(lines.candidates.len(), 1, "{count}, {ruby}");
+                let band: &[Rect] = if ruby {
+                    &[Rect::new(20, 6, length, 9)]
+                } else {
+                    &[]
+                };
+                assert_eq!(lines.candidates[0].ruby, band, "{count}");
+            }
+        }
+        // 本文が 2 字で、小さい字が 1 字に 1 つずつ (字の形の塊が、ちょうど 2 つ) でも、ルビ。合わせた形
+        // (42 × 32) は 1 字の升目に収まるので、塊の数だけで決まる
+        let pair = binary(200, 44, |x, y| {
+            outline((x, y), 25..34, 6..15) || outline((x, y), 47..56, 6..15) || body(x, y, 2)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&pair, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 18, 200, 20)],
+                "{ruby}"
+            );
+            let band: &[Rect] = if ruby {
+                &[Rect::new(25, 6, 31, 9)]
+            } else {
+                &[]
+            };
+            assert_eq!(lines.candidates[0].ruby, band);
+        }
+        // 縦書きの列 (行の上が右になるように回したページ) も同じ。塊は、列の向きに数える (行の向きに
+        // 数えると、帯の全体が 1 つの細長い塊になり、字の形の塊が無い)
+        let column = turned(200, 44, |x, y| ink(x, y, 3));
+        let [band, own] = [(20, 6, 64, 9), (20, 18, 64, 20)].map(|span| {
+            let (x, y, w, h) = turned_span(44, span);
+            Rect::new(x, y, w, h)
+        });
+        assert_eq!(ink_bounds(&column, band), band);
+        assert_eq!(ink_bounds(&column, own), own);
+        assert!(!has_bare_glyph(&column, band, own, Direction::Vertical));
+        assert!(is_ruby_band(&column, band, own, Direction::Vertical));
+        // 小さい字の代わりに、塗りの塊 (字の形ではない印。5 × 8) が並ぶ帯は、字の行だとは言えないので、
+        // 字の上の部分として行に入れる
+        let marks = binary(200, 44, |x, y| {
+            (0..6).any(|i| (22 + 11 * i..27 + 11 * i).contains(&x)) && (7..15).contains(&y)
+                || body(x, y, 3)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&marks, Ink::Strokes, ruby).unwrap();
+            assert_eq!(spans(&lines.layout.after_ruby), [(0, 7, 200, 31)], "{ruby}");
+            assert!(lines.candidates[0].ruby.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_glyph_shape_beyond_the_cell_of_a_single_glyph_is_ruby() {
+        // 1 字の本文 (20 × 20 の「口」の形) の上に、3 画素あけて、小さい字 (9 × 9 の「口」の形) が 1 つ。
+        // 帯の字の形の塊は 1 つだけで、字の並びとは言えないが、帯と本文を合わせた形 (20 × 32) は、
+        // 1 字の升目に収まらない (高さが幅の 4/3 倍以上) ので、帯は本文の字の升目の外にある字 (ルビ)
+        let page = |band: fn(usize, usize) -> bool, body: fn(usize, usize) -> bool| {
+            binary(100, 48, move |x, y| band(x, y) || body(x, y))
+        };
+        let small = |x: usize, y: usize| outline((x, y), 35..44, 10..19);
+        let one = |x: usize, y: usize| outline((x, y), 30..50, 22..42);
+        for ruby in [false, true] {
+            let lines = detect_lines(&page(small, one), Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 22, 100, 20)],
+                "{ruby}"
+            );
+            let band: &[Rect] = if ruby {
+                &[Rect::new(35, 10, 9, 9)]
+            } else {
+                &[]
+            };
+            assert_eq!(lines.candidates[0].ruby, band);
+        }
+        // 帯が塗りの塊 (i の点のような、字の形ではない印。8 × 8) なら、細い字の一部でありうるので、
+        // 行に入れる
+        let dot = |x: usize, y: usize| (36..44).contains(&x) && (11..19).contains(&y);
+        // 本文が 2 字で、小さい字が 2 字の間の上にあるとき (どちらの字にもかかる) は、合わせた形
+        // (44 × 32) が 1 字の升目に収まるので、字の上の部分と見分けられず、行に入れる
+        let two =
+            |x: usize, y: usize| outline((x, y), 18..38, 22..42) || outline((x, y), 42..62, 22..42);
+        for (page, top, name) in [(page(dot, one), 11, "dot"), (page(small, two), 10, "two")] {
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(
+                    spans(&lines.layout.after_ruby),
+                    [(0, top, 100, 42 - top)],
+                    "{name}, {ruby}"
+                );
+                assert!(lines.candidates[0].ruby.is_empty());
+            }
+        }
+        // 境は、合わせた太さが、行の向きの長さの 4/3 倍。横書きも縦書きも同じ
+        for vertical in [false, true] {
+            let direction = if vertical {
+                Direction::Vertical
+            } else {
+                Direction::Horizontal
+            };
+            for (width, ruby) in [(24, true), (25, false)] {
+                let shapes = move |x: usize, y: usize| {
+                    outline((x, y), 30..39, 10..19) || outline((x, y), 30..30 + width, 22..42)
+                };
+                let spans = [(30, 10, 9, 9), (30, 22, width as u32, 20)];
+                let (p, spans) = if vertical {
+                    (turned(96, 48, shapes), spans.map(|s| turned_span(48, s)))
+                } else {
+                    (binary(96, 48, shapes), spans)
+                };
+                let [band, own] = spans.map(|(x, y, w, h)| Rect::new(x, y, w, h));
+                assert_eq!(ink_bounds(&p, band), band);
+                assert_eq!(ink_bounds(&p, own), own);
+                assert_eq!(band_ink(&p, band, direction).map(|ink| ink.glyphs), Some(1));
+                assert!(!has_bare_glyph(&p, band, own, direction));
+                assert_eq!(
+                    is_ruby_band(&p, band, own, direction),
+                    ruby,
+                    "{width}, {vertical}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_shapes_in_a_band_count_only_from_five_pixels() {
+        // 帯は、画の太さ 1 の「口」の形が 2 つ (字の形の塊が 2 つ)。本文は、帯と同じ幅の「口」の形が
+        // 1 つで、帯のかからない字は無い。帯の太さが 5 画素以上のときだけ、塊の形を見て、帯を字の行
+        // (ルビ) とする。本文に対する太さの割合 (1/4 でも) は、問わない
+        let page = |size: usize, body: usize| {
+            binary(64, 48, move |x, y| {
+                let hollow = |left: usize| {
+                    (left..left + size).contains(&x)
+                        && (4..4 + size).contains(&y)
+                        && (x == left || x == left + size - 1 || y == 4 || y == 3 + size)
+                };
+                let (top, right) = (6 + size, 11 + 2 * size);
+                hollow(10) || hollow(11 + size) || outline((x, y), 10..right, top..top + body)
+            })
+        };
+        for (size, body, ruby) in [
+            (5, 12, true),
+            (5, 20, true),
+            (4, 10, false),
+            (4, 16, false),
+            (6, 24, true),
+        ] {
+            let p = page(size, body);
+            let width = 2 * size as u32 + 1;
+            let band = Rect::new(10, 4, width, size as u32);
+            let own = Rect::new(10, 6 + size as u32, width, body as u32);
+            assert_eq!(ink_bounds(&p, band), band);
+            assert_eq!(ink_bounds(&p, own), own);
+            let direction = Direction::Horizontal;
+            assert_eq!(band_ink(&p, band, direction).map(|ink| ink.glyphs), Some(2));
+            assert!(!has_bare_glyph(&p, band, own, direction));
+            assert_eq!(
+                is_ruby_band(&p, band, own, direction),
+                ruby,
+                "{size}, {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_or_a_frame_does_not_hide_the_glyphs_without_ruby_of_a_short_line() {
+        // 3 字の行 (長さ 52。字の升目の 4 倍に届かない) の先頭の字の上に、字の形ではない帯 (高さ 6 の
+        // 塗りの塊)。行は、下端に 3 画素の下線を付けたものと、3 画素の枠で囲んだもの。下線と枠の線は、
+        // 行の字を 1 つにつなぐが、字ではないので、帯のかからない 2 字目と 3 字目が、ルビの無い本文の
+        // 字になり、帯はルビ
+        let ruby = |x: usize, y: usize| (20..36).contains(&x) && (10..16).contains(&y);
+        let underlined = binary(120, 50, |x, y| {
+            ruby(x, y)
+                || glyphs((x, y), (20, 19), 3, (16, 2))
+                || ((35..38).contains(&y) && (20..72).contains(&x))
+        });
+        let boxed = binary(120, 60, |x, y| {
+            let frame = (19..44).contains(&y)
+                && (14..78).contains(&x)
+                && !((22..41).contains(&y) && (17..75).contains(&x));
+            ruby(x, y) || frame || glyphs((x, y), (20, 24), 3, (16, 2))
+        });
+        for (page, body) in [(&underlined, (0, 19, 120, 19)), (&boxed, (0, 19, 120, 25))] {
+            let lines = detect_lines(page, Ink::Strokes, true).unwrap();
+            assert_eq!(lines.layout.detected.len(), 2);
+            assert_eq!(spans(&lines.layout.after_ruby), [body]);
+            assert_eq!(lines.candidates.len(), 1);
+            assert_eq!(lines.candidates[0].ruby, [Rect::new(20, 10, 16, 6)]);
+        }
+    }
+
+    #[test]
+    fn a_stroke_between_the_upper_part_and_the_lower_part_joins_the_line_too() {
+        // 上から、上の部分 (高さ 9 の「口」の形)、2 画素の横画、下の部分 (高さ 19 の「口」の形)。横画は
+        // 細すぎてルビの大きさではなく、どの行の親でも子でもない。上の部分と一緒に、下の部分の行に入る
+        let glyph = |x: usize, y: usize, left: usize| {
+            outline((x, y), left + 4..left + 24, 6..15)
+                || ((left - 2..left + 30).contains(&x) && (18..20).contains(&y))
+                || outline((x, y), left..left + 28, 23..42)
+        };
+        for (width, left, line) in [(48, 10, (0, 6, 48, 36)), (160, 66, (55, 6, 50, 36))] {
+            let p = binary(width, 48, |x, y| glyph(x, y, left));
+            let w = width as u32;
+            for ruby in [false, true] {
+                let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+                assert_eq!(
+                    spans(&lines.layout.detected),
+                    [(0, 6, w, 9), (0, 18, w, 2), (0, 23, w, 19)]
+                );
+                assert_eq!(spans(&lines.layout.after_ruby), [(0, 6, w, 36)]);
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(spans(&rects), [line], "{width}, {ruby}");
+                assert!(lines.candidates[0].ruby.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_line_is_not_joined_to_a_line_across_the_ruby_of_that_line() {
+        // 上から、本文と同じ幅の印の並び (6 × 8 の塗りの塊。字の形ではない)、本文の先頭の字にかかる
+        // ルビ (7 × 7 の塗りの塊が 2 つ。字の並びには見えないが、本文の 2 字目から先にはかからない
+        // ので、ルビ)、本文 (高さ 32)。印の並びは、本文に対してルビの位置と大きさで、本文のどの字にも
+        // かかり、字の行だとも言えないので、ルビとは言えない。本文との間にルビがあるので、本文の字の
+        // 上の部分でもない。行のまま残る
+        let p = binary(220, 70, |x, y| {
+            ((0..15).any(|i| (20 + 12 * i..26 + 12 * i).contains(&x)) && (10..18).contains(&y))
+                || (((20..27).contains(&x) || (29..36).contains(&x)) && (21..28).contains(&y))
+                || glyphs((x, y), (20, 30), 5, (32, 3))
+        });
+        let annotation = Rect::new(20, 21, 16, 7);
+        assert!(!rules::is_text_run(&p, annotation, Direction::Horizontal));
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.detected),
+                [(0, 10, 220, 8), (0, 21, 220, 7), (0, 30, 220, 32)]
+            );
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(
+                spans(&rects),
+                [(18, 10, 178, 8), (0, 30, 220, 32)],
+                "{ruby}"
+            );
+            assert!(lines.candidates[0].ruby.is_empty());
+            let band: &[Rect] = if ruby { &[annotation] } else { &[] };
+            assert_eq!(lines.candidates[1].ruby, band);
+        }
+    }
+
+    #[test]
+    fn a_page_with_a_small_line_kept_apart_is_not_one_glyph() {
+        // 上の試験と同じ並びを、1 字の枠の形のページ (96 × 64) に収めたもの。印の並び (y 10..18) は、
+        // 本文 (y 30..62) との間にルビ (y 21..28) があるので、本文に入れない。残った 2 行の間には
+        // ルビのインクがあり、上下に積んだ字の行とは見分けられないが、1 字の画としてまとめない
+        let marks = |x: usize, y: usize| {
+            (0..6).any(|i| (18 + 10 * i..23 + 10 * i).contains(&x)) && (10..18).contains(&y)
+        };
+        let p = binary(96, 64, |x, y| {
+            marks(x, y)
+                || outline((x, y), 20..27, 21..28)
+                || outline((x, y), 29..36, 21..28)
+                || outline((x, y), 16..46, 30..62)
+                || outline((x, y), 50..80, 30..62)
+        });
+        assert!(is_glyph_frame(96, 64));
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 10, 96, 8), (0, 30, 96, 32)]
+            );
+            assert!(!lines.layout.merged_strokes, "{ruby}");
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(spans(&rects), [(16, 10, 59, 8), (0, 30, 96, 32)]);
+            assert!(lines.candidates[0].ruby.is_empty());
+            let band: &[Rect] = if ruby {
+                &[Rect::new(20, 21, 16, 7)]
+            } else {
+                &[]
+            };
+            assert_eq!(lines.candidates[1].ruby, band);
+        }
+        // ルビが無ければ、印の並びは本文に入り、1 行になる
+        let p = binary(96, 64, |x, y| {
+            marks(x, y) || outline((x, y), 16..46, 30..62) || outline((x, y), 50..80, 30..62)
+        });
+        let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
+        assert_eq!(spans(&lines.layout.after_ruby), [(0, 10, 96, 52)]);
+        assert!(lines.candidates[0].ruby.is_empty());
+
+        // 本文の下に、もう 1 行 (y 66..78) あるページ (96 × 84)。印の並びとルビが無ければ、本文と下の
+        // 行は、1 字の離れた画としてまとまる。ルビ (字の形ではない塗りの塊) の付いた本文の上に、行の
+        // まま残した印の並びがあるページは、1 字の画ではないので、3 行のまま残す
+        let lower = |x: usize, y: usize| {
+            outline((x, y), 16..46, 30..62)
+                || outline((x, y), 50..80, 30..62)
+                || outline((x, y), 16..80, 66..78)
+        };
+        let annotation = |x: usize, y: usize| {
+            ((20..27).contains(&x) || (29..36).contains(&x)) && (21..28).contains(&y)
+        };
+        assert!(is_glyph_frame(96, 84));
+        let plain = binary(96, 84, lower);
+        let lines = detect_lines(&plain, Ink::Strokes, false).unwrap();
+        assert!(lines.layout.merged_strokes);
+        assert_eq!(lines.candidates.len(), 1);
+        let p = binary(96, 84, |x, y| {
+            marks(x, y) || annotation(x, y) || lower(x, y)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 10, 96, 8), (0, 30, 96, 32), (0, 66, 96, 12)],
+                "{ruby}"
+            );
+            assert!(!lines.layout.merged_strokes, "{ruby}");
+            assert_eq!(lines.candidates.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_line_that_took_a_band_in_is_not_split_into_ruby_again() {
+        // 本文の字 (「口」の形。y 25..45) の右上に、本文と同じ行になる小さな塊 (y 17..25) があり、
+        // その上に、同じ幅の帯 (y 6..14)。帯は、本文の行に対してルビの位置と大きさだが、帯のかからない
+        // 字 (「口」の形) が行の上端に届かないので、行に入る。入れた後の行を成分で見直すと、小さな
+        // 塊も帯も本文より上の成分になり、「口」の形が、どちらもかからない字になるが、決めたことは変えない
+        let block = |x: usize, y: usize, ys: Range<usize>| (44..52).contains(&x) && ys.contains(&y);
+        let p = binary(96, 52, |x, y| {
+            block(x, y, 6..14) || block(x, y, 17..25) || outline((x, y), 16..36, 25..45)
+        });
+        // 線だけの枠 (y 17..41) で囲まれた 1 字 (y 21..37) と、枠のすぐ上の、字と同じ幅の帯 (y 8..15)。
+        // 帯は、枠の中のただ 1 つの字にかかるので、行に入る。入れた後の行を成分で見直すと、枠の左右の
+        // 辺が、帯のかからない字に見える
+        let framed = binary(128, 48, |x, y| {
+            let frame = (17..41).contains(&y)
+                && (20..80).contains(&x)
+                && !((19..39).contains(&y) && (22..78).contains(&x));
+            (43..57).contains(&x) && (8..15).contains(&y)
+                || frame
+                || outline((x, y), 41..59, 21..37)
+        });
+        for (page, line) in [(&p, (0, 6, 96, 39)), (&framed, (0, 8, 128, 33))] {
+            for ruby in [false, true] {
+                let lines = detect_lines(page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.detected.len(), 2);
+                assert_eq!(spans(&lines.layout.after_ruby), [line], "{ruby}");
+                assert_eq!(lines.candidates.len(), 1);
+                assert!(lines.candidates[0].ruby.is_empty(), "{ruby}");
+                if let Some(splits) = &lines.layout.ruby {
+                    assert_eq!(splits.len(), 1);
+                    assert!(splits[0].ruby.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_in_the_rows_between_the_two_parts_is_in_the_line_wherever_it_lies() {
+        // 上の部分 (y 6..15) と下の部分 (y 23..42) の間の走査線 (y 18..20) にある、右に離れた短い線。
+        // 射影の行はページの幅いっぱいの帯なので、字が上下に分かれていなければ、この線は、はじめから
+        // 字と同じ行にある。上下に分かれる字でも、同じ 1 行にする
+        let mark = |x: usize, y: usize| (132..142).contains(&x) && (18..20).contains(&y);
+        let split = binary(160, 48, |x, y| {
+            outline((x, y), 64..84, 6..15) || mark(x, y) || outline((x, y), 60..88, 23..42)
+        });
+        let whole = binary(160, 48, |x, y| outline((x, y), 60..88, 6..42) || mark(x, y));
+        for (page, rows) in [(&split, 3), (&whole, 1)] {
+            for ruby in [false, true] {
+                let lines = detect_lines(page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.detected.len(), rows);
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(spans(&rects), [(0, 6, 160, 36)], "{rows}, {ruby}");
+                assert!(lines.candidates[0].ruby.is_empty());
+            }
+        }
+    }
+
+    /// 上の帯 (6 × 8 の塗りの塊が 6 つ。y 6..14) と、その下の大きい字 (32 画素の字が 2 つ。y 28..60)
+    /// のページ (192 × 64) の画素か。`beside` なら、間の走査線 (y 16..26) の右に離れた所に、10 画素の
+    /// 字が 3 つ並ぶ。上の帯は、大きい字の行に対してルビの位置と大きさで、どの字にもかかる。塗りの
+    /// 塊は字の形ではないので、帯が字の行だとは言えない (字の上の部分と見分けられない)。
+    fn band_over_a_word((x, y): (usize, usize), beside: bool) -> bool {
+        let word = |left: usize, top: usize, count: usize, size: usize, gap: usize| {
+            (0..count).any(|i| {
+                let from = left + i * (size + gap);
+                outline((x, y), from..from + size, top..top + size)
+            })
+        };
+        let band = (0..6).any(|i| (12 + 12 * i..18 + 12 * i).contains(&x)) && (6..14).contains(&y);
+        band || (beside && word(136, 16, 3, 10, 2)) || word(12, 28, 2, 32, 4)
+    }
+
+    #[test]
+    fn a_run_of_text_beside_the_rows_between_stays_a_line_of_its_own() {
+        // 上の帯は、大きい字のどれにもかかるので、その行に入る。間の走査線の右に離れた 3 字は、帯とも
+        // 大きい字とも左右に重ならない別の文字列なので、行のまま残し、大きい字の行の矩形にも入れない
+        let p = binary(192, 64, |x, y| band_over_a_word((x, y), true));
+        // 行を残したページは、1 字の枠の形でも、1 字の画としてまとめない (`apart`)
+        let detected = [(0, 6, 192, 8), (0, 16, 192, 10), (0, 28, 192, 32)];
+        let rects = detected.map(|(x, y, w, h)| Rect::new(x, y, w, h));
+        let rows = RubyRows::settle(
+            &p,
+            &rects,
+            &rects.map(|r| ink_bounds(&p, r)),
+            &[LineShape::Text; 3],
+            &[Some(2), None, None],
+            Direction::Horizontal,
+        );
+        assert_eq!(rows.hosts, [Some(2), None, None]);
+        assert!(rows.apart);
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(spans(&lines.layout.detected), detected);
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 16, 192, 10), (12, 6, 68, 54)],
+                "{ruby}"
+            );
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(spans(&rects), [(134, 16, 38, 10), (12, 6, 68, 54)]);
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+        // 離れた 3 字が無ければ、大きい字の行は、ページの幅のまま、上の帯まで広がる
+        let p = binary(192, 64, |x, y| band_over_a_word((x, y), false));
+        let lines = detect_lines(&p, Ink::Strokes, false).unwrap();
+        assert_eq!(spans(&lines.layout.after_ruby), [(0, 6, 192, 54)]);
+        // 離れた所にあるのが 2 字の短い表示 (9 × 10 の字が 2 つ。長さ 20 は、太さ 10 の 2 倍を
+        // 超えない) でも、字の形の塊が 2 つ並ぶので、別の文字列として、行のまま残す
+        let short = binary(192, 64, |x, y| {
+            band_over_a_word((x, y), false)
+                || outline((x, y), 136..145, 16..26)
+                || outline((x, y), 147..156, 16..26)
+        });
+        // 間の走査線に、大きい字の真上を通る 1 行の文 (10 画素の字が 9 つ。x 4..110。大きい字より
+        // 長いので、大きい字のルビの候補ではない) があるとき。帯とも大きい字とも左右に重なり、矩形を
+        // 分けられないので、帯も入れない。字の行をはさんで上にある帯は、大きい字の上の部分ではない。
+        // 3 行のまま残り、1 字の画としても、まとめない
+        let over = binary(192, 64, |x, y| {
+            band_over_a_word((x, y), false)
+                || (0..9).any(|i| outline((x, y), 4 + 12 * i..14 + 12 * i, 16..26))
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&over, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 6, 192, 8), (0, 16, 192, 10), (0, 28, 192, 32)],
+                "{ruby}"
+            );
+            assert!(!lines.layout.merged_strokes);
+            assert_eq!(lines.candidates.len(), 3);
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+        let label = Rect::new(136, 16, 20, 10);
+        assert!(!rules::is_text_run(&short, label, Direction::Horizontal));
+        // 細い字 (3 × 10 の字が 5 つ) の並びは、字の形の塊にならないが、長さが太さの 2 倍を超え、
+        // 字間の空きと、上下に分かれた画があるので、同じく、行のまま残す
+        let narrow = binary(192, 64, |x, y| {
+            let letters = (0..5).any(|i| {
+                let left = 136 + 5 * i;
+                (left..left + 3).contains(&x) && (x != left + 1 || y == 16 || y == 25)
+            });
+            band_over_a_word((x, y), false) || (letters && (16..26).contains(&y))
+        });
+        let letters = Rect::new(136, 16, 23, 10);
+        assert!(rules::is_text_run(&narrow, letters, Direction::Horizontal));
+        let glyphs =
+            |p: &Plane, row: Rect| band_ink(p, row, Direction::Horizontal).map(|ink| ink.glyphs);
+        assert_eq!(glyphs(&short, label), Some(2));
+        assert_eq!(glyphs(&narrow, letters), Some(0));
+        for (page, line) in [(&short, (134, 16, 24, 10)), (&narrow, (134, 16, 27, 10))] {
+            for ruby in [false, true] {
+                let lines = detect_lines(page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(
+                    spans(&lines.layout.after_ruby),
+                    [(0, 16, 192, 10), (12, 6, 68, 54)],
+                    "{ruby}"
+                );
+                let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+                assert_eq!(spans(&rects), [line, (12, 6, 68, 54)]);
+                assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn rows_merge_into_one_glyph_only_if_they_did_before_a_band_was_taken_in() {
+        // 余白の広いページ (96 × 96) の中央に、2 字の語が上下に 2 行 (字は 16 画素、行の間は 2 画素)。
+        // 上の行の字の上に、2 画素あけて、字の形ではない印 (6 × 6 の塗りの塊)。印の帯を入れる前の
+        // 2 行は、まとめた高さ 34 がページの 4 割に届かず、1 字の画ではない。印の帯は上の行に入り、
+        // まとめた高さは 42 (ページの 4 割以上) になるが、入れる前に 1 字の画ではなかったので、
+        // 下の行とは、まとめない
+        let words = |x: usize, y: usize| {
+            [32, 50].iter().any(|&top| {
+                outline((x, y), 30..46, top..top + 16) || outline((x, y), 50..66, top..top + 16)
+            })
+        };
+        let marks = |x: usize, y: usize| {
+            ((35..41).contains(&x) || (55..61).contains(&x)) && (24..30).contains(&y)
+        };
+        let p = binary(96, 96, |x, y| marks(x, y) || words(x, y));
+        for ruby in [false, true] {
+            let lines = detect_lines(&p, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.detected),
+                [(0, 24, 96, 6), (0, 32, 96, 16), (0, 50, 96, 16)]
+            );
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 24, 96, 24), (0, 50, 96, 16)]
+            );
+            assert!(!lines.layout.merged_strokes, "{ruby}");
+            assert_eq!(lines.candidates.len(), 2);
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+        // 印の帯が無いページは、今までどおり 2 行
+        let plain = binary(96, 96, words);
+        let lines = detect_lines(&plain, Ink::Strokes, false).unwrap();
+        assert_eq!(lines.candidates.len(), 2);
+        assert!(!lines.layout.merged_strokes);
+
+        // 上から、上の部分 (上下に分かれる字の上の部分の形。y 4..12)、中の部分 (y 15..31)、下の部分
+        // (y 35..45) の 3 つに分かれる 1 字。上の部分を入れる前の 2 行 (中と下) は、1 字の画として
+        // まとまるので、上の部分を中の部分の行に入れた後も、下の部分とまとめて 1 行にする
+        let glyph = binary(48, 48, |x, y| {
+            split_glyph((x, y), (10, 4)) && y < 12
+                || outline((x, y), 10..38, 15..31)
+                || outline((x, y), 10..38, 35..45)
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&glyph, Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.detected),
+                [(0, 4, 48, 8), (0, 15, 48, 16), (0, 35, 48, 10)]
+            );
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 4, 48, 27), (0, 35, 48, 10)]
+            );
+            assert!(lines.layout.merged_strokes, "{ruby}");
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(spans(&rects), [(0, 4, 48, 41)]);
+        }
+
+        // 2 字の語が上下に 2 行 (80 × 64)。上の行の字の上に、字の形ではない印 (5 × 8 の塗りの塊)。
+        // 印と字の間の走査線 (y 14) に字の画があり、印は、上の行と同じ射影の行の中の、本文より外の
+        // 成分になる。成分のルビを取り出すとき (`--ruby`) も、印はルビとは言えないので取り出さず、
+        // 上の行は高さ 28 のまま。印を取り出したときの 2 行 (高さ 20 と 20) は、上下に積んだ語で、
+        // 1 字の画ではなかったので、取り出さなくなった後も、まとめない
+        let stacked = binary(80, 64, |x, y| {
+            let marks = [20, 31, 44, 55]
+                .iter()
+                .any(|&left| (left..left + 5).contains(&x) && (6..14).contains(&y));
+            let strokes = y == 14 && ((26..30).contains(&x) || (50..54).contains(&x));
+            let upper = outline((x, y), 18..38, 15..34) || outline((x, y), 42..62, 15..34);
+            let lower = outline((x, y), 18..38, 40..60) || outline((x, y), 42..62, 40..60);
+            marks || strokes || upper || lower
+        });
+        let lines = detect_lines(&stacked, Ink::Strokes, true).unwrap();
+        assert_eq!(
+            spans(&lines.layout.detected),
+            [(0, 6, 80, 28), (0, 40, 80, 20)]
+        );
+        assert_eq!(
+            spans(&lines.layout.after_ruby),
+            [(0, 6, 80, 28), (0, 40, 80, 20)]
+        );
+        assert!(!lines.layout.merged_strokes);
+        assert_eq!(lines.candidates.len(), 2);
+        assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+    }
+
+    #[test]
+    fn rows_of_words_stay_apart_when_one_of_them_takes_a_band_in() {
+        // 2 字の語が上下に 2 行 (字は 20 画素、行の間は 6 画素)。上の行の字の上に、2 画素あけて、
+        // 字の形ではない印 (5 × 8 の塗りの塊。⺮ のような、字の上の部分) が 2 つずつ並ぶ。印の帯は、
+        // 上の行のどの字にもかかるので、上の行に入る。入れた後の上の行は高さ 30 で、下の行 (高さ 20)
+        // との比が 3/4 に届かず、入れた後の矩形では、上下に積んだ字の行に見えない。入れる前の行で
+        // 確かめて、1 字の画としてまとめない
+        let page = |band: bool| {
+            binary(80, 64, |x, y| {
+                let small = [20, 31, 44, 55]
+                    .iter()
+                    .any(|&left| (left..left + 5).contains(&x) && (4..12).contains(&y));
+                let words = [14, 40].iter().any(|&top| {
+                    outline((x, y), 18..38, top..top + 20) || outline((x, y), 42..62, top..top + 20)
+                });
+                band && small || words
+            })
+        };
+        assert!(is_glyph_frame(80, 64));
+        for ruby in [false, true] {
+            let lines = detect_lines(&page(true), Ink::Strokes, ruby).unwrap();
+            assert_eq!(
+                spans(&lines.layout.detected),
+                [(0, 4, 80, 8), (0, 14, 80, 20), (0, 40, 80, 20)]
+            );
+            assert_eq!(
+                spans(&lines.layout.after_ruby),
+                [(0, 4, 80, 30), (0, 40, 80, 20)]
+            );
+            assert!(!lines.layout.merged_strokes, "{ruby}");
+            let rects: Vec<Rect> = lines.candidates.iter().map(|c| c.rect).collect();
+            assert_eq!(spans(&rects), [(0, 4, 80, 30), (0, 40, 80, 20)]);
+            assert!(lines.candidates.iter().all(|c| c.ruby.is_empty()));
+        }
+        // 印の帯が無いページは、今までどおり 2 行
+        let lines = detect_lines(&page(false), Ink::Strokes, false).unwrap();
+        assert_eq!(
+            spans(&lines.layout.after_ruby),
+            [(0, 14, 80, 20), (0, 40, 80, 20)]
+        );
+        assert!(!lines.layout.merged_strokes);
+    }
+
+    #[test]
+    fn columns_take_or_leave_what_lies_between_like_rows() {
+        // 横書きの試験のページを、行の上が右になるように回した縦書きの列で、列の決まりを確かめる
+        let found = [Some(2), None, None];
+        let shapes = [LineShape::Text; 3];
+        let settle = |p: &Plane, height: u32, rows: [(u32, u32, u32, u32); 3]| {
+            let rect = |span| {
+                let (x, y, w, h) = turned_span(height, span);
+                Rect::new(x, y, w, h)
+            };
+            let width = p.height as u32;
+            let detected = rows.map(|(_, y, _, h)| rect((0, y, width, h)));
+            let bounds = rows.map(rect);
+            for (row, ink) in detected.iter().zip(&bounds) {
+                assert_eq!(ink_bounds(p, *row), *ink);
+            }
+            RubyRows::settle(p, &detected, &bounds, &shapes, &found, Direction::Vertical)
+        };
+        // 右の部分と左の部分の間の列にある、上下に離れた短い線は、同じ列に入る
+        let mark = turned(160, 48, |x, y| {
+            outline((x, y), 64..84, 6..15)
+                || ((132..142).contains(&x) && (18..20).contains(&y))
+                || outline((x, y), 60..88, 23..42)
+        });
+        let rows = settle(
+            &mark,
+            48,
+            [(64, 6, 20, 9), (132, 18, 10, 2), (60, 23, 28, 19)],
+        );
+        assert_eq!(rows.owners, [None; 3]);
+        assert_eq!(rows.hosts, [Some(2), Some(2), None]);
+        assert_eq!(rows.rows[2], Rect::new(6, 0, 36, 160));
+        assert!(!rows.apart);
+        // 間の列にある、上下に離れた字の並びは、列のまま残り、広げた列の矩形に入らない
+        let text = turned(192, 64, |x, y| band_over_a_word((x, y), true));
+        let rows = settle(
+            &text,
+            64,
+            [(12, 6, 66, 8), (136, 16, 34, 10), (12, 28, 68, 32)],
+        );
+        assert_eq!(rows.owners, [None; 3]);
+        assert_eq!(rows.hosts, [Some(2), None, None]);
+        assert_eq!(
+            spans(&rows.rows),
+            [(50, 0, 8, 192), (38, 0, 10, 192), (4, 12, 54, 68)]
+        );
+        assert!(rows.apart);
+    }
+
+    #[test]
+    fn a_band_is_ruby_from_four_glyph_cells_of_text_on() {
+        // 本文 (太さ 16) と、2 画素あけた帯 (太さ 7) が、同じ長さで続く。本文は 1 つの連なりで、帯の
+        // かからない字は無い。帯が字の一部なら、字の升目は 25。本文の長さが 100 から、帯はルビ
+        for vertical in [false, true] {
+            let direction = if vertical {
+                Direction::Vertical
+            } else {
+                Direction::Horizontal
+            };
+            for (length, ruby) in [(99, false), (100, true), (101, true)] {
+                let page = |x: usize, y: usize| {
+                    (10..10 + length).contains(&x)
+                        && ((10..17).contains(&y) || (19..35).contains(&y))
+                };
+                let spans = [(10, 10, length as u32, 7), (10, 19, length as u32, 16)];
+                let (p, spans) = if vertical {
+                    (turned(130, 45, page), spans.map(|s| turned_span(45, s)))
+                } else {
+                    (binary(130, 45, page), spans)
+                };
+                let [band, own] = spans.map(|(x, y, w, h)| Rect::new(x, y, w, h));
+                assert_eq!(ink_bounds(&p, band), band);
+                assert_eq!(ink_bounds(&p, own), own);
+                assert!(!has_bare_glyph(&p, band, own, direction));
+                assert_eq!(
+                    is_ruby_band(&p, band, own, direction),
+                    ruby,
+                    "{length}, {vertical}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn columns_settle_their_ruby_like_rows() {
+        // 上の 2 つの試験の横書きのページを、行の上が右になるように回した縦書きの列。右の部分は、
+        // 列のどの字にもかかるなら列に入り、かからない字があればルビ
+        let height = 48;
+        let found = [Some(1), None];
+        let shapes = [LineShape::Text; 2];
+        let settle = |p: &Plane, band: (u32, u32, u32, u32), own: (u32, u32, u32, u32)| {
+            let rect = |span| {
+                let (x, y, w, h) = turned_span(height, span);
+                Rect::new(x, y, w, h)
+            };
+            let detected = [rect((0, 8, 200, 8)), rect((0, 19, 200, 21))];
+            let bounds = [rect(band), rect(own)];
+            assert_eq!(ink_bounds(p, detected[0]), bounds[0]);
+            assert_eq!(ink_bounds(p, detected[1]), bounds[1]);
+            RubyRows::settle(p, &detected, &bounds, &shapes, &found, Direction::Vertical)
+        };
+        let split = turned(200, 48, |x, y| {
+            split_glyph((x, y), (60, 8)) || split_glyph((x, y), (92, 8))
+        });
+        let rows = settle(&split, (64, 8, 52, 8), (60, 19, 60, 21));
+        assert_eq!(rows.owners, [None, None]);
+        assert_eq!(rows.hosts, [Some(1), None]);
+        assert_eq!(spans(&rows.rows), [(32, 0, 8, 200), (8, 0, 32, 200)]);
+        assert!(!rows.apart);
+        let bare = turned(200, 48, |x, y| {
+            split_glyph((x, y), (60, 8)) || outline((x, y), 92..120, 19..40)
+        });
+        let rows = settle(&bare, (64, 8, 20, 8), (60, 19, 60, 21));
+        assert_eq!(rows.owners, [Some(1), None]);
+        assert_eq!(rows.hosts, [None, None]);
+        assert_eq!(spans(&rows.rows), [(32, 0, 8, 200), (8, 0, 21, 200)]);
+    }
+
+    #[test]
+    fn rules_along_a_line_are_left_out_of_its_text_ink() {
+        // 14 字の行 (y 10..26) の下端に続く、3 画素の下線。罫を除くと、字のインクだけが残る
+        let text = |x: usize, y: usize| glyphs((x, y), (20, 10), 14, (16, 2));
+        let underline = |x: usize, y: usize| (26..29).contains(&y) && (20..270).contains(&x);
+        let p = binary(300, 40, |x, y| text(x, y) || underline(x, y));
+        let row = ink_bounds(&p, p.bounds());
+        assert_eq!(row, Rect::new(20, 10, 250, 19));
+        let letters = Rect::new(20, 10, 250, 16);
+        assert_eq!(text_ink(&p, row, Direction::Horizontal), letters);
+        // 上下の罫 (上は 2 画素あけた 2 画素の線)
+        let ruled = binary(300, 40, |x, y| {
+            text(x, y) || underline(x, y) || ((6..8).contains(&y) && (20..270).contains(&x))
+        });
+        let row = ink_bounds(&ruled, ruled.bounds());
+        assert_eq!(row, Rect::new(20, 6, 250, 23));
+        assert_eq!(text_ink(&ruled, row, Direction::Horizontal), letters);
+        // 縦書きの列の傍線
+        let column = turned(300, 40, |x, y| text(x, y) || underline(x, y));
+        let (x, y, w, h) = turned_span(40, (20, 10, 250, 16));
+        assert_eq!(
+            text_ink(
+                &column,
+                ink_bounds(&column, column.bounds()),
+                Direction::Vertical
+            ),
+            Rect::new(x, y, w, h)
+        );
+        // 罫の無い行、罫だけの行、1 字の中の長い画 (行が 1 字の枠より長くない) は、そのまま
+        let plain = binary(300, 40, text);
+        assert_eq!(text_ink(&plain, letters, Direction::Horizontal), letters);
+        let line = binary(300, 40, underline);
+        let bar = Rect::new(20, 26, 250, 3);
+        assert_eq!(text_ink(&line, bar, Direction::Horizontal), bar);
+        let glyph = binary(40, 40, |x, y| outline((x, y), 8..36, 10..31));
+        let frame = Rect::new(8, 10, 28, 21);
+        assert_eq!(text_ink(&glyph, frame, Direction::Horizontal), frame);
     }
 
     #[test]

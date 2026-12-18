@@ -2677,6 +2677,38 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_of_an_upper_and_a_lower_part_is_one_line() {
+        // 1 字だけの 48 × 48 の画像。字は、上の部分 (3 本の縦画を横画でつないだ形。幅 20・高さ 8) と、
+        // 3 画素あけた下の部分 (「口」の形。幅 28・高さ 21) からなる。上の部分は、下の部分に対して
+        // ルビの位置と大きさだが、行にほかの字が無いので、ルビにせず、字の全体を 1 行にする
+        let engine = tiny_engine();
+        let image = Image::from_fn_u8(48, 48, Layout::Gray, |x, y, _| {
+            let (dx, dy) = (x.wrapping_sub(10), y.wrapping_sub(8));
+            let upper = (4..24).contains(&dx) && dy < 8 && (dy >= 6 || (dx - 4) % 9 < 2);
+            let lower = dx < 28
+                && (11..32).contains(&dy)
+                && !((2..26).contains(&dx) && (13..30).contains(&dy));
+            if upper || lower { 20 } else { 240 }
+        })
+        .unwrap();
+        for ruby_separation in [false, true] {
+            let options = Options {
+                ruby_separation,
+                ..Options::default()
+            };
+            let prep = engine.prepare(&image, &options).unwrap();
+            assert_eq!(prep.layout.method, LineMethod::Projection);
+            assert_eq!(prep.layout.detected.len(), 2);
+            assert_eq!(prep.layout.lines, [Rect::new(0, 8, 48, 32)]);
+            assert_eq!(prep.lines.len(), 1);
+            assert!(prep.lines[0].ruby.is_empty(), "{ruby_separation}");
+            let page = engine.recognize(&image, &options).unwrap();
+            assert_eq!(page.detection, Detection::Classic);
+            assert!(page.lines.iter().all(|line| line.ruby.is_empty()));
+        }
+    }
+
+    #[test]
     fn blank_pages_have_no_lines() {
         let engine = tiny_engine();
         let blank = Image::from_fn_u8(96, 32, Layout::Gray, |_, _, _| 255).unwrap();
