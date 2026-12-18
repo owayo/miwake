@@ -21,10 +21,7 @@ pub(super) fn mark(
         let (along, across) = axes(rect, direction);
         if along.len() > across.len().saturating_mul(5) && is_bar(plane, gray, rect, direction) {
             bars.push(i);
-        } else if shape == LineShape::Text
-            && along.len() > across.len().saturating_mul(2)
-            && contains_word(plane, rect, direction)
-        {
+        } else if shape == LineShape::Text && is_text_run(plane, rect, direction) {
             text.push(rect);
         }
     }
@@ -73,6 +70,14 @@ fn axes(rect: Rect, direction: Direction) -> (Range<usize>, Range<usize>) {
         Direction::Horizontal => (xs, ys),
         Direction::Vertical => (ys, xs),
     }
+}
+
+/// 行 (縦書きは列) のインクの範囲 `rect` が、字の並んだ行か。行の向きの長さが太さの 2 倍を超え、
+/// 字間の空白と、太さの向きに分かれた画がある ([`contains_word`])。1 字だけの行、線、点の並びは
+/// 当たらない。
+pub(super) fn is_text_run(plane: &Plane, rect: Rect, direction: Direction) -> bool {
+    let (along, across) = axes(rect, direction);
+    along.len() > across.len().saturating_mul(2) && contains_word(plane, rect, direction)
 }
 
 /// 字間の空白に加え、そのどちらかに、太さの向きに分かれた画が必要。点列や破線にも隙間はあるが、

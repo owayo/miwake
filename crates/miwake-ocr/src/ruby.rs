@@ -142,6 +142,11 @@ pub(crate) fn measure(plane: &Plane, rect: Rect, direction: Direction) -> Measur
     }
 }
 
+/// 検出がそこを字の行と見た根拠の無い帯 (学習した検出が本文と同じ枠にまとめた帯、射影の行) の中の
+/// インクを、字 (ルビ) と見るのに要る、帯の太さの下限 (画素)。これより細い帯は、インクの形で字と
+/// 印を見分けられない。
+pub(crate) const BAND_MIN_THICKNESS: u32 = 5;
+
 /// 矩形 `r` の、字の並ぶ向き (横書きは横、縦書きは縦) の範囲。
 pub(crate) fn along(r: Rect, direction: Direction) -> Range<u64> {
     match direction {
@@ -183,9 +188,9 @@ pub(crate) fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
 ///   点) も、ルビの字にしない。ルビの字の間に、ルビの字でない連なりを挟むときは、ルビにしない
 ///   (外接矩形に、ほかの行の画が入る)。端にあれば、返すルビに入らないので、帯で切ると落ちる画に
 ///   なる (帯を採るかを決める側で、取り下げる)。
-/// - 帯の太さが 5 画素以上で、ルビの字に、字が 2 つ以上並んだ長さ (太さの 2 倍) の連なりがあること。
-///   1 字ぶんの連なり (アクセント、1 字だけのルビ) は、記号と見分けられないので、それだけでは
-///   ルビにしない (行に残る)。
+/// - 帯の太さが 5 画素以上 ([`BAND_MIN_THICKNESS`]) で、ルビの字に、字が 2 つ以上並んだ長さ (太さの
+///   2 倍) の連なりがあること。1 字ぶんの連なり (アクセント、1 字だけのルビ) は、記号と見分け
+///   られないので、それだけではルビにしない (行に残る)。
 /// - ルビの字の外接矩形の太さが本文の 2/5 以上で、ほかは独立した枠のルビと同じ条件
 ///   ([`can_attach`]) に合うこと。独立した枠は、検出がそこを文字と見た根拠があるので、本文の 1/5
 ///   から付ける。帯にはその根拠が無く、本文の上に離れた小さい画 (i の点、ウムラウト、アクセント) も
@@ -207,7 +212,7 @@ pub(crate) fn glyphs(
     } else {
         (xs.clone(), ys.len())
     };
-    if thickness < 5 {
+    if thickness < BAND_MIN_THICKNESS as usize {
         return None;
     }
     // 連なりは、帯の長手の範囲の前後に、帯の太さだけ広げて探す。枠の外へはみ出した字 (帯の行のうち、
@@ -215,57 +220,9 @@ pub(crate) fn glyphs(
     let limit = if vertical { plane.height } else { plane.width };
     let positions =
         positions.start.saturating_sub(thickness)..(positions.end + thickness).min(limit);
-    let inked = |p: usize| {
-        if vertical {
-            plane.row(p)[xs.clone()].contains(&0)
-        } else {
-            ys.clone().any(|y| plane.at(p, y) == 0)
-        }
-    };
-    // 連なりごとの、インクの外接矩形。太さより短いすき間 (太さ - 1 までの空いた位置) は、同じ連なりに
-    // 数える
-    let pieces: Vec<Rect> = runs(positions, thickness - 1, inked)
-        .map(|run| {
-            let (start, len) = (run.start as u32, run.len() as u32);
-            ink_bounds(
-                plane,
-                if vertical {
-                    Rect::new(piece.x, start, piece.width, len)
-                } else {
-                    Rect::new(start, piece.y, len, piece.height)
-                },
-            )
-        })
-        .collect();
+    let pieces = linked_runs(plane, piece, positions, direction);
     let body = along(own, direction);
-    // ルビの無い本文の字。行自身のインクを、空いた位置 (横書きは列、縦書きは行) で字に分け、帯の
-    // どの連なりとも長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から許容
-    // (本文の太さの 1/4) 以内までインクが届く位置を数える
-    let depth = across(own, direction);
-    let (start, end) = (depth.start as usize, depth.end as usize);
-    let tolerance = ((end - start + 2) / 4).max(1);
-    let edge = match direction {
-        Direction::Horizontal => start..start + tolerance,
-        Direction::Vertical => end - tolerance..end,
-    };
-    let inked_between = |p: usize, span: Range<usize>| match direction {
-        Direction::Horizontal => span.into_iter().any(|y| plane.at(p, y) == 0),
-        Direction::Vertical => span.into_iter().any(|x| plane.at(x, p) == 0),
-    };
-    let letters = runs(body.start as usize..body.end as usize, 0, |p| {
-        inked_between(p, start..end)
-    });
-    let bare = letters
-        .filter(|letter| {
-            let span = letter.start as u64..letter.end as u64;
-            !pieces
-                .iter()
-                .any(|r| overlaps(&along(*r, direction), &span))
-        })
-        .flatten()
-        .filter(|&p| inked_between(p, edge.clone()))
-        .count();
-    if bare < (thickness / 4).max(2) {
+    if bare_positions(plane, &pieces, own, direction) < bare_minimum(thickness) {
         return None;
     }
     // 短くて細い連なり (アクセント、点) は、ルビの字にしない
@@ -290,6 +247,106 @@ pub(crate) fn glyphs(
     }
     let ruby = glyphs.iter().copied().reduce(union)?;
     attaches(ruby, own, direction, (2, 5)).then_some(ruby)
+}
+
+/// 帯 `band` のインクを、字の並ぶ向きに、帯の太さより短いすき間 (太さ - 1 までの空いた位置) で
+/// つないだ連なりに分ける。連なりは、字の並ぶ向きの位置 `positions` の範囲で探し、連なりごとの
+/// インクの外接矩形を返す。
+fn linked_runs(
+    plane: &Plane,
+    band: Rect,
+    positions: Range<usize>,
+    direction: Direction,
+) -> Vec<Rect> {
+    let vertical = direction == Direction::Vertical;
+    let xs = band.x as usize..band.right() as usize;
+    let ys = band.y as usize..band.bottom() as usize;
+    let thickness = if vertical { xs.len() } else { ys.len() };
+    let inked = |p: usize| {
+        if vertical {
+            plane.row(p)[xs.clone()].contains(&0)
+        } else {
+            ys.clone().any(|y| plane.at(p, y) == 0)
+        }
+    };
+    runs(positions, thickness.saturating_sub(1), inked)
+        .map(|run| {
+            let (start, len) = (run.start as u32, run.len() as u32);
+            ink_bounds(
+                plane,
+                if vertical {
+                    Rect::new(band.x, start, band.width, len)
+                } else {
+                    Rect::new(start, band.y, len, band.height)
+                },
+            )
+        })
+        .collect()
+}
+
+/// 行自身のインク `own` の、ルビの無い本文の字が、ルビの側の端まで届く位置の数。
+///
+/// 行自身のインクを、空いた位置 (横書きは列、縦書きは行) で字に分け、ルビの側の帯の連なり `pieces`
+/// のどれとも長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から許容 (本文の
+/// 太さの 1/4) 以内までインクが届く位置を数える。
+fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Direction) -> usize {
+    if own.is_empty() {
+        return 0;
+    }
+    let body = along(own, direction);
+    let depth = across(own, direction);
+    let (start, end) = (depth.start as usize, depth.end as usize);
+    let tolerance = ((end - start + 2) / 4).max(1);
+    let edge = match direction {
+        Direction::Horizontal => start..start + tolerance,
+        Direction::Vertical => end - tolerance..end,
+    };
+    let inked_between = |p: usize, span: Range<usize>| match direction {
+        Direction::Horizontal => span.into_iter().any(|y| plane.at(p, y) == 0),
+        Direction::Vertical => span.into_iter().any(|x| plane.at(x, p) == 0),
+    };
+    runs(body.start as usize..body.end as usize, 0, |p| {
+        inked_between(p, start..end)
+    })
+    .filter(|letter| {
+        let span = letter.start as u64..letter.end as u64;
+        !pieces
+            .iter()
+            .any(|r| overlaps(&along(*r, direction), &span))
+    })
+    .flatten()
+    .filter(|&p| inked_between(p, edge.clone()))
+    .count()
+}
+
+/// ルビの無い本文の字があると言うのに要る、ルビの側の端まで届く位置 ([`bare_positions`]) の数。
+/// 帯の太さ `thickness` の 1/4 (2 以上)。
+fn bare_minimum(thickness: usize) -> usize {
+    (thickness / 4).max(2)
+}
+
+/// 行自身のインク `own` に、ルビの側の帯 `band` (インクの外接矩形) のかからない本文の字があるか。
+///
+/// 決まりは、検出が本文と同じ枠にまとめたルビ ([`glyphs`]) と同じ。帯を、帯の太さより短いすき間で
+/// つないだ連なりに分け、どの連なりとも長手で重ならない本文の字が、ルビの側の端まで届く位置
+/// ([`bare_positions`]) が、帯の太さの 1/4 (2 以上) あること。
+pub(crate) fn has_bare_glyph(plane: &Plane, band: Rect, own: Rect, direction: Direction) -> bool {
+    let (Some(band), Some(own)) = (
+        band.intersection(&plane.bounds()),
+        own.intersection(&plane.bounds()),
+    ) else {
+        return false;
+    };
+    let positions = along(band, direction);
+    let thickness = across(band, direction);
+    let pieces = linked_runs(
+        plane,
+        band,
+        positions.start as usize..positions.end as usize,
+        direction,
+    );
+    bare_positions(plane, &pieces, own, direction)
+        >= bare_minimum((thickness.end - thickness.start) as usize)
 }
 
 /// 帯のインク `piece` を、ルビの側 (横書きは上、縦書きは右) へ、インクが続くかぎり広げた矩形。
@@ -824,5 +881,87 @@ mod tests {
             }),
             [None; 2]
         );
+    }
+
+    /// 本文の 3 字 (16 × 16。x 10・30・50 から、y 14..30) と、その上の帯 (y 4..12。インクは `over` の
+    /// 列) のページ (80 × 34)。3 字目は、左から `reach` 列だけが本文の上端まで届き、残りの列は、上端が
+    /// 本文の太さの 1/4 より下 (y 20)。`vertical` なら、行の上が右になるように回した縦書きの列にする。
+    /// 返すのは、ページ、帯のインクの外接矩形 (`over` の最初の連なりから最後の連なりまで)、本文のインクの
+    /// 外接矩形。
+    fn line_under_a_band(
+        over: &[(usize, usize)],
+        reach: usize,
+        vertical: bool,
+    ) -> (Plane, Rect, Rect) {
+        let ink = |x: usize, y: usize| {
+            let glyph =
+                |left: usize, top: usize| (left..left + 16).contains(&x) && (top..30).contains(&y);
+            let third = glyph(50, 20) || ((50..50 + reach).contains(&x) && (14..30).contains(&y));
+            let band =
+                (4..12).contains(&y) && over.iter().any(|&(from, to)| (from..to).contains(&x));
+            glyph(10, 14) || glyph(30, 14) || third || band
+        };
+        let (first, last) = (over[0].0 as u32, over[over.len() - 1].1 as u32);
+        let (band, own) = (
+            Rect::new(first, 4, last - first, 8),
+            Rect::new(10, 14, 56, 16),
+        );
+        if vertical {
+            let turned = |r: Rect| Rect::new(34 - r.y - r.height, r.x, r.height, r.width);
+            let page = plane(34, 80, |x, y| if ink(y, 33 - x) { 0 } else { 255 });
+            (page, turned(band), turned(own))
+        } else {
+            let page = plane(80, 34, |x, y| if ink(x, y) { 0 } else { 255 });
+            (page, band, own)
+        }
+    }
+
+    #[test]
+    fn a_line_has_a_bare_glyph_where_no_run_of_the_band_lies_over_a_glyph_that_reaches_the_edge() {
+        for vertical in [false, true] {
+            let direction = if vertical {
+                Direction::Vertical
+            } else {
+                Direction::Horizontal
+            };
+            let bare = |over: &[(usize, usize)], reach: usize| {
+                let (page, band, own) = line_under_a_band(over, reach, vertical);
+                assert_eq!(ink_bounds(&page, band), band);
+                assert_eq!(ink_bounds(&page, own), own);
+                has_bare_glyph(&page, band, own, direction)
+            };
+            // 帯が 1 字目だけにかかる。2 字目と 3 字目には、かからない
+            assert!(bare(&[(12, 24)], 16), "{vertical}");
+            // 帯が、どの字にもかかる (字ごとの連なりは、帯の太さ 8 だけ離れていて、つながらない)
+            assert!(!bare(&[(12, 24), (32, 44), (52, 64)], 16));
+            // かからない字が 3 字目だけのとき。上端まで届く列が、帯の太さの 1/4 (2 以上) あれば、本文の字
+            assert!(bare(&[(12, 44)], 16));
+            assert!(bare(&[(12, 44)], 2));
+            assert!(!bare(&[(12, 44)], 1));
+            assert!(!bare(&[(12, 44)], 0));
+            // 帯の太さより短いすき間は、同じ連なり。2 字目には、連なりの端の 2 列だけがかかる
+            assert!(!bare(&[(12, 24), (31, 33)], 0));
+            assert!(bare(&[(12, 24)], 0));
+        }
+        // インクの無い範囲と、画像の外の範囲
+        let (page, band, own) = line_under_a_band(&[(12, 24)], 16, false);
+        assert!(!has_bare_glyph(
+            &page,
+            band,
+            Rect::new(70, 14, 8, 16),
+            Direction::Horizontal
+        ));
+        assert!(!has_bare_glyph(
+            &page,
+            Rect::new(90, 4, 8, 8),
+            own,
+            Direction::Horizontal
+        ));
+        assert!(!has_bare_glyph(
+            &page,
+            band,
+            Rect::default(),
+            Direction::Horizontal
+        ));
     }
 }
