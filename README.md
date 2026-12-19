@@ -354,7 +354,9 @@ make ci
 
 ### ヒストグラムの計測
 
-整数画像のヒストグラムは `cargo run --locked --profile test -p miwake-ops --example bench_histogram` で計測できます。入力は毎回同じ RGB 画像で、スレッド数は 1 です。画像の生成と初回の呼び出しを除き、一定回数の平均時間を 1 回あたりのマイクロ秒で CSV に出力します。入力ごとに 7 回分の中央値を比較します。
+`cargo run --locked --profile test -p miwake-ops --example bench_histogram` でヒストグラムの集計時間を測れます。整数の RGB 画像ではサイズとビン数を変え、512×256 の画像では `u8`、`u16`、`f32` のそれぞれでグレースケール、アルファ付きグレースケール、RGB、RGBA を比較します。
+
+毎回同じ入力を使い、1 スレッドで実行します。画像の生成と初回の呼び出しを除き、CSV の `us_per_call` に 1 回あたりの平均時間をマイクロ秒で出力します。サンプル型、画像サイズ、ビン数、`layout` が同じ行をまとめ、7 回分の中央値を比較してください。
 
 x86_64 では、[`.cargo/config.toml`](.cargo/config.toml) でループの先頭を 64 バイト境界にそろえています (`-C llvm-args=-align-loops=64`)。そろえないと、画素ごとの狭いループの速さが実行ファイルの中の位置で変わり (Zen 3 の CPU で測定)、関係のない変更で速くも遅くもなります ([#28](https://github.com/owayo/miwake/issues/28))。環境変数 `RUSTFLAGS` を設定するとこのフラグは外れるので、フラグを足すときは `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` を使います。miwake に依存するプロジェクトのビルドには引き継がれません。同じにするには、この表をそのプロジェクトの Cargo の設定に書きます。
 

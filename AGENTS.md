@@ -17,5 +17,10 @@ make ci
 
 ## ヒストグラム
 
-`cargo test --locked -p miwake-ops --lib stats::tests` でビンの境界、切り抜き画像、スレッド数による結果の違いを確認する。
-速度を比べるときは [README の計測手順](README.md#ヒストグラムの計測) に従い、同じビルド設定で変更前後を測る。
+`cargo test --locked -p miwake-ops --lib stats::tests` で、16 ビットの全階調とビンの境界、切り抜き画像でのチャネルごとの NaN の扱い、スレッド数による結果の違いを確認する。
+速度を比べるときは [README の計測手順](README.md#ヒストグラムの計測) に従い、変更前後で同じベンチマークとビルド設定を使う。CSV はサンプル型、画像サイズ、ビン数に加えて `layout` ごとに集計する。
+
+## テンプレート照合
+
+`cargo test --locked -p miwake-match --lib pixel` で、同点の順序、しきい値、完全一致で探索を打ち切る条件を確認する。
+小さなテンプレートの計測には `cargo run --locked --release -p miwake-match --example bench_ties -- pixel` を使う。末尾を `pixel_rms` に替えると同じ画像で両指標を比較できる。

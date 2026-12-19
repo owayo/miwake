@@ -356,7 +356,9 @@ Declare image operations in [xtask/src/ops/](xtask/src/ops). After changing a de
 
 ### Measuring histograms
 
-To measure integer histograms, run `cargo run --locked --profile test -p miwake-ops --example bench_histogram`. It uses one worker and fixed RGB inputs. Each CSV row gives the average time in microseconds per call for one batch. Compare the median of the seven batches for each input. Image creation and the first call are excluded.
+Run `cargo run --locked --profile test -p miwake-ops --example bench_histogram` to time histogram computation. The benchmark varies image size and bin count for integer RGB images. At 512×256 it compares grayscale, grayscale with alpha, RGB and RGBA for each of `u8`, `u16` and `f32`.
+
+Each run uses the same inputs and one worker. The CSV column `us_per_call` gives the average time in microseconds per call, excluding image creation and the first call. Group rows by sample type, image dimensions, bin count and `layout`, then compare the median of the seven batches in each group.
 
 On x86_64, [`.cargo/config.toml`](.cargo/config.toml) aligns the start of loops to 64-byte boundaries (`-C llvm-args=-align-loops=64`). Without it, the speed of the tight per-pixel loops depended on where a loop landed in the executable (measured on a Zen 3 CPU), so an unrelated change could look faster or slower ([#28](https://github.com/owayo/miwake/issues/28)). Setting `RUSTFLAGS` drops the flag. To add flags, use `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Projects that depend on miwake do not inherit the flag. Copy the table into their own Cargo configuration to build the same way.
 
