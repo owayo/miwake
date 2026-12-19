@@ -721,10 +721,11 @@ fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> 
         Direction::Horizontal => (own.width, both.height, both.width),
         Direction::Vertical => (own.height, both.width, both.height),
     };
-    if u64::from(length) >= u64::from(cell) * u64::from(SPLIT_GLYPHS)
-        || has_bare_glyph(binary, band, own, direction)
-    {
+    if u64::from(length) >= u64::from(cell) * u64::from(SPLIT_GLYPHS) {
         return true;
+    }
+    if has_bare_glyph(binary, band, own, direction) {
+        return !stroke_above_one_of_two(binary, band, both, direction);
     }
     let thickness = match direction {
         Direction::Horizontal => band.height,
@@ -736,6 +737,31 @@ fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> 
     let glyphs = band_ink(binary, band, direction).map_or(0, |ink| ink.glyphs);
     let (over, cells) = BEYOND_GLYPH_CELL;
     glyphs >= BAND_GLYPH_ROW || (glyphs >= 1 && u64::from(cell) * cells >= u64::from(span) * over)
+}
+
+/// 「草っ」のように小書きの字が本文の上端に届くときも、1 字目の艹は本文に残す。
+/// 合わせて 2 字分の長さで、片端の 1 字分の幅に横画が通る薄い帯だけを画とみなす。
+fn stroke_above_one_of_two(binary: &Plane, band: Rect, both: Rect, direction: Direction) -> bool {
+    let span = along(both, direction);
+    let width = along(band, direction);
+    let height = across(both, direction);
+    let cell = height.end - height.start;
+    let depth = across(band, direction);
+    let size = 7 * cell..=9 * cell;
+    if !size.contains(&(4 * (span.end - span.start)))
+        || !size.contains(&(8 * (width.end - width.start)))
+        || 3 * (depth.end - depth.start) > cell
+        || 8 * (width.start - span.start).min(span.end - width.end) > cell
+    {
+        return false;
+    }
+    let xs = width.start as usize..width.end as usize;
+    depth.into_iter().any(|q| {
+        is_ruled(xs.clone(), |p| match direction {
+            Direction::Horizontal => binary.at(p, q as usize) == 0,
+            Direction::Vertical => binary.at(q as usize, p) == 0,
+        })
+    })
 }
 
 /// 範囲 `range` を、1 つにつながったインク (`ink` が真の位置の連なり) が、長さの
@@ -4159,6 +4185,28 @@ mod tests {
                 is_ruby_band(&p, band, own, direction),
                 ruby,
                 "{size}, {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_stroke_above_one_of_two_glyphs_stays_with_the_text() {
+        // 「草っ」の形。2 字目が下の部分の上端まで届いても、1 字目の横画はルビではない。
+        // 同じ矩形でも、小さい字が離れて並ぶならルビとして残す。
+        for joined in [false, true] {
+            let page = binary(96, 56, |x, y| {
+                let top = (10..46).contains(&x)
+                    && (8..17).contains(&y)
+                    && (matches!(x, 18..=20 | 34..=36)
+                        || (11..14).contains(&y) && (joined || x % 9 < 6));
+                top || outline((x, y), 9..47, 18..46) || outline((x, y), 53..81, 20..44)
+            });
+            let band = Rect::new(10, 8, 36, 9);
+            let own = Rect::new(9, 18, 72, 28);
+            assert!(has_bare_glyph(&page, band, own, Direction::Horizontal));
+            assert_eq!(
+                is_ruby_band(&page, band, own, Direction::Horizontal),
+                !joined
             );
         }
     }
