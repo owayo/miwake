@@ -893,6 +893,33 @@ fn multiple_tiles() {
 }
 
 #[test]
+fn pixel_rows_stop_only_after_the_first_exact_row_in_best_mode() {
+    for layout in [Layout::Gray, Layout::Rgb] {
+        let template = Image::from_fn_u8(2, 2, layout, |_, _, _| 90).unwrap();
+        // 1 タイルに収め、2 行目以降に完全一致が複数並ぶようにする。
+        let img = Image::from_fn_u8(8, 5, layout, |_, y, _| if y == 0 { 200 } else { 90 }).unwrap();
+        for metric in [Metric::Pixel, Metric::PixelRms] {
+            let opts = MatchOptions {
+                metric,
+                path: Path::Direct,
+                threshold: Threshold::Value(1.0),
+                max_overlap: 1.0,
+                ..MatchOptions::default()
+            };
+            let (hit, best) = find_with_report(&img, &template, &opts).unwrap();
+            let hit = hit.unwrap();
+            assert_eq!((hit.x, hit.y, hit.score), (0, 1, 1.0));
+            assert_eq!((best.positions, best.evaluated, best.pruned), (28, 14, 14));
+
+            let (hits, all) = find_all_with_report(&img, &template, &opts).unwrap();
+            assert_eq!((all.positions, all.evaluated, all.pruned), (28, 28, 0));
+            assert_eq!(hits.len(), 21);
+            assert_eq!((hits[20].x, hits[20].y), (6, 3));
+        }
+    }
+}
+
+#[test]
 fn pixel_best_keeps_the_first_tie_across_tiles_and_includes_the_threshold() {
     for layout in [Layout::Gray, Layout::Rgb] {
         for side in [2, 5] {
