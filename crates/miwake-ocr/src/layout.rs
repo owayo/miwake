@@ -695,13 +695,14 @@ impl RubyRows {
 /// 次のどれかが成り立つとき。
 ///
 /// - 本文に、帯のかからない字がある ([`has_bare_glyph`])。帯が字の上の部分なら、行のどの字にも、
-///   その字の上の部分がかかる。
+///   その字の上の部分がかかる。小書きの字の横の横画は [`stroke_above_one_of_two`] で除く。
 /// - 本文が、帯と本文を合わせた太さ (帯が字の一部だとしたときの、字の升目) の [`SPLIT_GLYPHS`] 倍
 ///   以上に長い。その数の字の全部が、同じ高さ (縦書きは同じ位置) で分かれて並ぶことは、ふつう無い
 ///   (字ごとにルビの付いた行は、ルビのかからない字が無くても、ここで決まる)。
 /// - 帯に、字の形の塊 ([`band_ink`]。1 字の離れた画と、積んだ字の行を見分けるときと同じ数え方) が
 ///   [`BAND_GLYPH_ROW`] 個以上並ぶ。帯は、字の並んだ行 (仮名の並ぶルビ、値の上の小さい字の見出し)。
-///   字の上の部分は、ふつう、横長の画や点で、字の形の塊が並ばない。
+///   ただし「哭」「咒」の 2 つの「口」、「単」の 3 つの点、「ぶ」の上の画と濁点のように、横長の
+///   下の部分と組み合わせて 1 字になるときは、行に入れる。
 /// - 帯に字の形の塊が 1 つあり、帯と本文を合わせた形が、1 字の升目に収まらない (合わせた太さが、
 ///   行の向きの長さの [`BEYOND_GLYPH_CELL`] 倍以上)。帯は、本文の字の升目の外にある字 (1 字の本文に
 ///   付いた 1 字のルビ)。字の形の塊が無い帯 (「う」の上の画、i の点) は、細い字の一部でありうるので、
@@ -713,8 +714,6 @@ impl RubyRows {
 ///
 /// どれにも当たらない帯 (字が触れ合って塊が字の形にならない小さいルビ、2 字以上の本文に付いた
 /// 1 字だけのルビ、字でない印) が、短い行の全部の字にかかるときは、ルビとは言えず、行に入る。
-/// 逆に、字の上の部分が、字の形の塊の並びになる字 (「単」の上の 3 つの点、「哭」の 2 つの「口」) は、
-/// ルビと見分けられず、上の部分がルビになる。
 fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> bool {
     let both = union(band, own);
     let (length, cell, span) = match direction {
@@ -724,19 +723,39 @@ fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> 
     if u64::from(length) >= u64::from(cell) * u64::from(SPLIT_GLYPHS) {
         return true;
     }
-    if has_bare_glyph(binary, band, own, direction) {
-        return !stroke_above_one_of_two(binary, band, both, direction);
-    }
-    let thickness = match direction {
-        Direction::Horizontal => band.height,
-        Direction::Vertical => band.width,
-    };
-    if thickness < BAND_MIN_THICKNESS {
+    let bare = has_bare_glyph(binary, band, own, direction);
+    if bare && stroke_above_one_of_two(binary, band, both, direction) {
         return false;
     }
-    let glyphs = band_ink(binary, band, direction).map_or(0, |ink| ink.glyphs);
-    let (over, cells) = BEYOND_GLYPH_CELL;
-    glyphs >= BAND_GLYPH_ROW || (glyphs >= 1 && u64::from(cell) * cells >= u64::from(span) * over)
+    let (thickness, band_length, depth) = match direction {
+        Direction::Horizontal => (band.height, band.width, own.height),
+        Direction::Vertical => (band.width, band.height, own.width),
+    };
+    if thickness < BAND_MIN_THICKNESS {
+        return bare;
+    }
+    let (cell, span) = (u64::from(cell), u64::from(span));
+    if !bare {
+        let glyphs = band_ink(binary, band, direction).map_or(0, |ink| ink.glyphs);
+        if glyphs < BAND_GLYPH_ROW {
+            let (over, cells) = BEYOND_GLYPH_CELL;
+            return glyphs >= 1 && cell * cells >= span * over;
+        }
+    }
+    // 上下を合わせるとほぼ正方形 (長辺が短辺の 6/5 以下) で、下だけなら横長 (幅が高さの
+    // 5/4 以上) のときに限る。上の部分は下の幅の 3/5 以上に広がり、間の空きは上の高さの
+    // 半分まで。小さいルビは短く、見出しは値と離れていることが多い。
+    let (length, depth) = (u64::from(length), u64::from(depth));
+    let gap = cell.saturating_sub(depth + u64::from(thickness));
+    let one_cell = 5 * cell.max(span) <= 6 * cell.min(span)
+        && 4 * length >= 5 * depth
+        && 5 * u64::from(band_length) >= 3 * length
+        && 2 * gap <= u64::from(thickness);
+    // 「ぶ」の左の画も帯のかからない字に見える。下に字が並ぶときだけ上を見出しとして残す。
+    // 「3回」のような値の数字は細いので、下の字は幅が高さの 1/3 まで数える。
+    !one_cell
+        || measure_band(binary, own, direction, (1, 3))
+            .is_some_and(|ink| ink.glyphs >= BAND_GLYPH_ROW)
 }
 
 /// 「草っ」のように小書きの字が本文の上端に届くときも、1 字目の艹は本文に残す。
@@ -1914,6 +1933,16 @@ fn is_stroked(pixels: usize, width: usize, height: usize) -> bool {
 /// 1/12、1 画素以上) 以下のインクの列で分け直し、分けた塊のうち 2 つ以上が字で、字が塊の幅の 85%
 /// 以上を占めれば、その字を数える。
 fn band_ink(binary: &Plane, rect: Rect, direction: Direction) -> Option<BandInk> {
+    measure_band(binary, rect, direction, (9, 20))
+}
+
+/// 字の幅の下限を高さに対する比で指定して、帯のインクと字の数を測る。
+fn measure_band(
+    binary: &Plane,
+    rect: Rect,
+    direction: Direction,
+    (n, d): (usize, usize),
+) -> Option<BandInk> {
     let bounds = ink_bounds(binary, rect);
     if bounds.is_empty() {
         return None;
@@ -1935,7 +1964,7 @@ fn band_ink(binary: &Plane, rect: Rect, direction: Direction) -> Option<BandInk>
         let width = cols.len();
         let ink_in = |y: usize| cols.clone().any(|i| inked(left + i, y));
         let tall = extent(ys.clone(), ink_in).map_or(0, |r| r.len());
-        20 * width >= 9 * height
+        d * width >= n * height
             && 5 * width <= 6 * height
             && 4 * tall >= 3 * height
             && is_stroked(counts[cols.clone()].iter().sum(), width, tall)
@@ -4073,6 +4102,112 @@ mod tests {
             let lines = detect_lines(&marks, Ink::Strokes, ruby).unwrap();
             assert_eq!(spans(&lines.layout.after_ruby), [(0, 7, 200, 31)], "{ruby}");
             assert!(lines.candidates[0].ruby.is_empty());
+        }
+    }
+
+    #[test]
+    fn several_glyph_shapes_can_be_parts_of_a_single_glyph() {
+        // 「哭」「咒」のように、横長の下の部分の上に「口」が 2 つ並ぶ。上と下の間は 1 画素と 4 画素。
+        let mouths = |top| {
+            binary(48, 48, |x, y| {
+                outline((x, y), 11..21, 8..18)
+                    || outline((x, y), 27..37, 8..18)
+                    || outline((x, y), 8..40, top..40)
+            })
+        };
+        // 「単」の上の 3 つの点。斜めの画がそれぞれ字の形の塊になる。
+        let dots = binary(48, 48, |x, y| {
+            (8..15).contains(&y)
+                && [11, 22, 33].into_iter().any(|left| {
+                    let start = left + (y - 8) / 2;
+                    (start..start + 2).contains(&x)
+                })
+                || outline((x, y), 8..40, 16..40)
+        });
+        // 「ぶ」のように、上の画と濁点は右に寄り、下の左右の画は中央の画から離れている。
+        let marks = binary(48, 48, |x, y| {
+            outline((x, y), 17..25, 8..16)
+                || outline((x, y), 30..38, 8..16)
+                || outline((x, y), 17..28, 20..40)
+                || outline((x, y), 8..15, 26..38)
+                || outline((x, y), 31..40, 26..38)
+        });
+        for (page, height, top, count) in [
+            (mouths(19), 10, 19, 2),
+            (mouths(22), 10, 22, 2),
+            (dots, 7, 16, 3),
+            (marks, 8, 20, 2),
+        ] {
+            let band = ink_bounds(&page, Rect::new(0, 8, 48, height));
+            let own = Rect::new(8, top, 32, 40 - top);
+            let direction = Direction::Horizontal;
+            assert!(can_attach(band, own, direction));
+            assert_eq!(band_ink(&page, band, direction).unwrap().glyphs, count);
+            assert!(!has_bare_glyph(&page, band, own, direction));
+            for ruby in [false, true] {
+                let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+                assert_eq!(lines.layout.detected.len(), 2);
+                assert_eq!(spans(&lines.layout.after_ruby), [(0, 8, 48, 32)], "{top}");
+                assert_eq!(lines.candidates.len(), 1);
+                assert!(lines.candidates[0].ruby.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_stroke_beside_the_lower_part_is_not_a_narrow_digit() {
+        // 「ぶ」の左の画は上端近くまで届くが、下まで届かない。「3回」の「3」は細くても高い。
+        for digit in [false, true] {
+            let page = binary(48, 48, |x, y| {
+                outline((x, y), 17..25, 8..16)
+                    || outline((x, y), 30..38, 8..16)
+                    || outline((x, y), 8..16, 22..if digit { 40 } else { 35 })
+                    || outline((x, y), 18..40, 20..40)
+            });
+            let band = Rect::new(17, 8, 21, 8);
+            let own = Rect::new(8, 20, 32, 20);
+            assert!(has_bare_glyph(&page, band, own, Direction::Horizontal));
+            assert_eq!(is_ruby_band(&page, band, own, Direction::Horizontal), digit);
+        }
+    }
+
+    #[test]
+    fn a_small_ruby_or_caption_can_fit_in_a_single_cell_too() {
+        // 合わせた形がほぼ正方形でも、本文の 1/4 の大きさのルビ (短いものと、正方形に近い字の上の
+        // 長いもの)、2 桁の値の上の見出し、本文から離れた見出しは、行に入れない。
+        let small = binary(64, 64, |x, y| {
+            outline((x, y), 23..31, 10..18)
+                || outline((x, y), 33..41, 10..18)
+                || outline((x, y), 12..52, 20..52)
+        });
+        let wide_ruby = binary(64, 64, |x, y| {
+            [19, 28, 37]
+                .into_iter()
+                .any(|left| outline((x, y), left..left + 8, 10..18))
+                || outline((x, y), 14..50, 20..52)
+        });
+        let caption = |top, pair| {
+            binary(64, 64, |x, y| {
+                outline((x, y), 19..29, 8..18)
+                    || outline((x, y), 35..45, 8..18)
+                    || if pair {
+                        outline((x, y), 16..31, top..top + 20)
+                            || outline((x, y), 33..48, top..top + 20)
+                    } else {
+                        outline((x, y), 16..48, top..top + 20)
+                    }
+            })
+        };
+        for (page, band, top) in [
+            (small, Rect::new(23, 10, 18, 8), 20),
+            (wide_ruby, Rect::new(19, 10, 26, 8), 20),
+            (caption(20, true), Rect::new(19, 8, 26, 10), 20),
+            (caption(24, false), Rect::new(19, 8, 26, 10), 24),
+        ] {
+            let lines = detect_lines(&page, Ink::Strokes, true).unwrap();
+            assert_eq!(lines.candidates.len(), 1);
+            assert_eq!(lines.candidates[0].ruby, [band]);
+            assert_eq!(lines.layout.after_ruby[0].y, top);
         }
     }
 
