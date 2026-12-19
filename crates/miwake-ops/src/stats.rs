@@ -93,6 +93,12 @@ fn int_histogram<T: IntSample>(img: &Image, bins: usize) -> Vec<Vec<u64>> {
     let bin = |v: usize| ((v as u64 * bins as u64 / T::MAX as u64) as usize).min(bins - 1);
     if T::MAX == u16::MAX as u32 && bins < levels {
         // 少数のビンにまとめるときも、行の束ごとに 65536 階調分を確保すると負担が大きい。
+        if bins.is_power_of_two() {
+            // 内側の境界 ceil(k × 65535 / bins) は k × (65536 / bins) に一致する。
+            // 上位ビットを取れば、最大値もそのまま最後のビンに入る。
+            let shift = (levels / bins).trailing_zeros();
+            return count_bins::<T>(img, bins, |v| Some((v.get() >> shift) as usize));
+        }
         return count_bins::<T>(img, bins, |v| Some(bin(v.get() as usize)));
     }
 
@@ -132,20 +138,34 @@ fn count_bins<T: Sample>(
     fold_rows(
         img,
         || (0..n).map(|_| vec![0u64; size]).collect::<Vec<_>>(),
-        |acc, rows| {
-            for y in rows {
-                let row: &[T] = pixel::cast(img.row(y));
-                for p in row.chunks_exact(n) {
-                    for (counts, &v) in acc.iter_mut().zip(p) {
-                        if let Some(b) = bin(v) {
-                            counts[b] += 1;
-                        }
-                    }
-                }
-            }
+        |acc, rows| match acc.as_mut_slice() {
+            [a] => count_band(img, rows, [a], &bin),
+            [a, b] => count_band(img, rows, [a, b], &bin),
+            [a, b, c] => count_band(img, rows, [a, b, c], &bin),
+            [a, b, c, d] => count_band(img, rows, [a, b, c, d], &bin),
+            _ => unreachable!("an image has one to four channels"),
         },
         add_counts,
     )
+}
+
+/// 行の束ごとにチャネル数を決め、画素ごとのループでは固定長の配列を使う。
+fn count_band<T: Sample, const N: usize>(
+    img: &Image,
+    rows: Range<u32>,
+    mut counts: [&mut [u64]; N],
+    bin: &impl Fn(T) -> Option<usize>,
+) {
+    for y in rows {
+        let row: &[T] = pixel::cast(img.row(y));
+        for pixel in row.as_chunks::<N>().0 {
+            for (channel, &v) in counts.iter_mut().zip(pixel) {
+                if let Some(b) = bin(v) {
+                    channel[b] += 1;
+                }
+            }
+        }
+    }
 }
 
 /// チャネルごとに度数の列を足し合わせる。
@@ -433,7 +453,10 @@ mod tests {
             }
         });
         let view = testutil::strided(&img);
-        for bins in [1, 17, 256, 257, 65535, 65536, 65537, MAX_BINS] {
+        for bins in (0..=16)
+            .map(|bits| 1 << bits)
+            .chain([17, 257, 65535, 65537, MAX_BINS])
+        {
             let h = histogram(&view, bins).unwrap();
             assert_eq!(h.bins, bins);
             for c in 0..2 {
@@ -485,6 +508,24 @@ mod tests {
             vec![want],
             "bins = {bins}"
         );
+    }
+
+    #[test]
+    fn histogram_skips_nan_only_in_its_own_channel() {
+        for layout in Layout::ALL {
+            let img = testutil::from_fn::<f32>(5, 3, layout, |x, y, c| {
+                if x + y < c as u32 {
+                    f32::NAN
+                } else if x == 4 {
+                    f32::INFINITY
+                } else {
+                    c as f32 / 4.0
+                }
+            });
+            let h = histogram(&testutil::strided(&img), 4).unwrap();
+            let expected = [[12, 0, 0, 3], [0, 11, 0, 3], [0, 0, 9, 3], [0, 0, 0, 9]];
+            assert_eq!(h.counts, &expected[..layout.channels()], "{layout:?}");
+        }
     }
 
     #[test]
