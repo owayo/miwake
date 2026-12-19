@@ -74,8 +74,7 @@ const PANEL_OVER_LINES: (u64, u64) = (3, 2);
 /// 割合 (分子, 分母)。学習した検出の枠が字のまわりに持つ余白 (字の高さの 1〜2 割) に近い値
 /// ([`include_row_margins`])。
 const ROW_MARGIN: (u64, u64) = (1, 8);
-/// 上下に余白を含める行の枠の高さの下限 ([`include_row_margins`])。これより低い枠は、字の行では
-/// なく、字のかけら・点・罫の帯とみなして、広げない。
+/// 字形を確かめずに上下に余白を含める行の高さの下限。6〜7 画素の行は [`include_row_margins`] を参照。
 const ROW_MARGIN_MIN_HEIGHT: u32 = 8;
 /// 字が 1 つの行とみなす、行のインクの外接矩形の幅の、高さに対する割合の上限 (分子, 分母)。ほぼ
 /// 正方形か、それより細い形 ([`has_stacked_glyph_rows`] の字の形と同じ上限)。全角の字が 2 つ並ぶ
@@ -1992,10 +1991,13 @@ fn trim_line_ends(binary: &Plane, mut rects: Vec<Rect>, vertical: bool) -> Vec<R
 /// まわりに余白を含む。余白の無い枠は、最上段の走査線がそのままモデルの入力の上端になり、
 /// 小さい字を形の近い字に読み違えやすい (16 px の「償」を「價」)。
 ///
-/// 自前の入力面を持たない横書きの行 ([`Candidate::normalized`] が `None`) のうち、枠の高さが
-/// [`ROW_MARGIN_MIN_HEIGHT`] 以上のものを、上下に同じ数の走査線だけ広げる。
+/// 自前の入力面を持たない横書きの行 ([`Candidate::normalized`] が `None`) を、上下に同じ数の
+/// 走査線だけ広げる。
 ///
-/// - 数の上限は、広げる前の枠の高さの [`ROW_MARGIN`] (端数は切り上げ)。
+/// - 通常は高さ [`ROW_MARGIN_MIN_HEIGHT`] 以上の行に、枠の高さの [`ROW_MARGIN`] (端数は切り上げ)
+///   まで。小さい字の行は、インクが字の画で、枠の上下の端まで届くときに限り、字形 ([`band_ink`])
+///   も見る。高さ 6〜7 画素で字があれば 1 画素まで、高さ 10〜12 画素で字が 2 つ以上あり、インクが
+///   外接矩形の半分以上を占めれば 4 画素まで。
 /// - 広げるのは、枠のすぐ外から続く、枠の列の範囲に二値の画像 `binary` のインクが無い走査線だけ。
 ///   インクのある走査線の手前と、ページの端で止まる。上と下で数えて、少ないほうに合わせる。片側に
 ///   1 本も無ければ、広げない (下だけに余白のある入力は、余白の無い入力より読み違えが多い。上下が
@@ -2027,10 +2029,15 @@ pub(crate) fn include_row_margins(binary: &Plane, ink: Ink, lines: &mut Lines) {
 
 /// 行の枠 `rect` を、[`include_row_margins`] の決まりで上下に広げた矩形。広げないときは `rect`。
 fn with_row_margins(binary: &Plane, ink: Ink, rect: Rect) -> Rect {
-    if rect.height < ROW_MARGIN_MIN_HEIGHT || !binary.bounds().contains(&rect) {
+    if rect.height < 6 || !binary.bounds().contains(&rect) {
         return rect;
     }
-    let inked = ink_bounds(binary, rect);
+    let small = if ink == Ink::Strokes && matches!(rect.height, 6 | 7 | 10..=12) {
+        band_ink(binary, rect, Direction::Horizontal)
+    } else {
+        None
+    };
+    let inked = small.map_or_else(|| ink_bounds(binary, rect), |band| band.bounds);
     let (wide, tall) = ROW_MARGIN_GLYPH_ASPECT;
     if tall * u64::from(inked.width) <= wide * u64::from(inked.height) {
         return rect;
@@ -2038,8 +2045,22 @@ fn with_row_margins(binary: &Plane, ink: Ink, rect: Rect) -> Rect {
     if ink == Ink::Strokes && is_filled_surface(binary, inked, Direction::Horizontal) {
         return rect;
     }
-    let (numerator, denominator) = ROW_MARGIN;
-    let most = (u64::from(rect.height) * numerator).div_ceil(denominator) as usize;
+    let most = match small.filter(|band| band.bounds.height == rect.height) {
+        // 先頭の 2 字が触れていても、残りに字形があればよい。点や縦線の並びは広げない。
+        Some(band) if rect.height < ROW_MARGIN_MIN_HEIGHT && band.glyphs > 0 => 1,
+        _ if rect.height < ROW_MARGIN_MIN_HEIGHT => return rect,
+        // 画の密な小さい字は、上下 2 画素では余分な字を読みやすい。
+        Some(band)
+            if band.glyphs >= 2
+                && 2 * band.pixels >= inked.width as usize * inked.height as usize =>
+        {
+            4
+        }
+        _ => {
+            let (numerator, denominator) = ROW_MARGIN;
+            (u64::from(rect.height) * numerator).div_ceil(denominator) as usize
+        }
+    };
     let xs = rect.x as usize..rect.right() as usize;
     let blank = |y: usize| !binary.row(y)[xs.clone()].contains(&0);
     let (top, bottom) = (rect.y as usize, rect.bottom() as usize);
@@ -3276,6 +3297,64 @@ mod tests {
                 with_row_margins(&page, Ink::Strokes, Rect::new(8, 20, 100, height)),
                 Rect::new(8, 20 - margin, 100, height + 2 * margin),
                 "{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_row_margins_allow_touching_letters() {
+        // 幅 5・4・4 の H 字形。先頭の 2 字は隙間なく並び、最後の字の前だけ 1 列空く。
+        for (height, margin) in [(5, 0), (6, 1), (7, 1)] {
+            let page = binary(27, 20, |x, y| {
+                (7..7 + height).contains(&y)
+                    && (6..20).contains(&x)
+                    && (matches!(x, 6 | 10 | 11 | 14 | 16 | 19) || (y == 10 && x != 15))
+            });
+            let mut lines = detect_lines(&page, Ink::Strokes, false).unwrap();
+            assert_eq!(spans(&lines.layout.lines), [(0, 7, 27, height as u32)]);
+            include_row_margins(&page, Ink::Strokes, &mut lines);
+            let expected = Rect::new(0, 7 - margin, 27, height as u32 + 2 * margin);
+            assert_eq!(lines.layout.lines, [expected]);
+            assert_eq!(lines.candidates[0].rect, expected);
+            let rect = Rect::new(0, 7, 27, height as u32);
+            assert_eq!(with_row_margins(&page, Ink::Rims, rect), rect);
+        }
+    }
+
+    #[test]
+    fn small_row_margins_depend_on_the_density_of_the_strokes() {
+        // 正方形の字を 2 つ置く。縦横とも外枠だけなら疎、内側にも 2 本ずつ画を足すと密。
+        for height in 10..=12 {
+            let rect = Rect::new(0, 6, 36, height as u32);
+            let stroke = |pos: usize, dense| {
+                pos == 0 || pos == height - 1 || (dense && (pos == 3 || pos == height - 4))
+            };
+            let word = |x, y, dense| {
+                (6..6 + height).contains(&y)
+                    && (6..6 + 2 * height + 1).contains(&x)
+                    && (x - 6) % (height + 1) < height
+                    && (stroke((x - 6) % (height + 1), dense) || stroke(y - 6, dense))
+            };
+            for (dense, margin) in [(false, 2), (true, 4)] {
+                let page = binary(36, 22, |x, y| word(x, y, dense));
+                assert_eq!(
+                    with_row_margins(&page, Ink::Strokes, rect),
+                    Rect::new(0, 6 - margin, 36, rect.height + 2 * margin)
+                );
+            }
+            // 縦線の並びはインクが多くても、字形がないので従来の 2 画素まで。
+            let bars = binary(36, 22, |x, y| (6..6 + height).contains(&y) && x % 3 < 2);
+            assert_eq!(
+                with_row_margins(&bars, Ink::Strokes, rect),
+                Rect::new(0, 4, 36, rect.height + 4)
+            );
+            // 1 字の行はそのまま。隣の行まで 1 行しか空いていなければ、上下とも 1 行だけ広げる。
+            let single = binary(36, 22, |x, y| x < 6 + height && word(x, y, true));
+            assert_eq!(with_row_margins(&single, Ink::Strokes, rect), rect);
+            let near = binary(36, 22, |x, y| word(x, y, true) || y == 4);
+            assert_eq!(
+                with_row_margins(&near, Ink::Strokes, rect),
+                Rect::new(0, 5, 36, rect.height + 2)
             );
         }
     }
