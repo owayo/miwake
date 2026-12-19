@@ -288,7 +288,7 @@ fn linked_runs(
 ///
 /// 行自身のインクを、空いた位置 (横書きは列、縦書きは行) で字に分け、ルビの側の帯の連なり `pieces`
 /// のどれとも長手で重ならない字について、ルビの側の端 (横書きは上端、縦書きは右端) にインクが
-/// 本文の太さの 1/4 以内まで届く位置を数える。「岩一」の「一」は「石」の上端近くにあるが、
+/// 本文の太さの 1/4 以内 (2 字分の行は 1/3 以内) まで届く位置を数える。「岩一」の「一」は「石」の上端近くにあるが、
 /// 本文の太さの 1/3 に満たない。「へ」や「々」のように反対の端には届かない字もあるので、
 /// 端に届くかはルビの側だけで調べる。
 fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Direction) -> usize {
@@ -298,7 +298,15 @@ fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Directio
     let body = along(own, direction);
     let depth = across(own, direction);
     let (start, end) = (depth.start as usize, depth.end as usize);
-    let tolerance = ((end - start + 2) / 4).max(1);
+    let length = body.end - body.start;
+    let height = depth.end - depth.start;
+    let pair = length >= 4 && (7 * height..=9 * height).contains(&(4 * length));
+    // 2 字のときは「木々」の「々」のように先端から数画素進むと幅が出る字を含める。
+    let tolerance = if pair {
+        (end - start).div_ceil(3)
+    } else {
+        ((end - start + 2) / 4).max(1)
+    };
     let edge = match direction {
         Direction::Horizontal => start..start + tolerance,
         Direction::Vertical => end - tolerance..end,
@@ -307,8 +315,13 @@ fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Directio
         Direction::Horizontal => plane.at(p, q) == 0,
         Direction::Vertical => plane.at(q, p) == 0,
     };
+    // 2 字の行では、下線を除いても中央の 2 列に左右の画の先が 1 画素ずつ残ることがある。
+    // 両方の列が薄いときだけ、字を分ける境目として扱う。
+    let middle = (body.start + length / 2) as usize;
+    let thin = |p| (start..end).filter(|&q| inked(p, q)).take(2).count() == 1;
+    let touching = pair && thin(middle) && (thin(middle - 1) || thin(middle + 1));
     runs(body.start as usize..body.end as usize, 0, |p| {
-        (start..end).any(|q| inked(p, q))
+        (!touching || p != middle) && (start..end).any(|q| inked(p, q))
     })
     .filter(|letter| {
         let span = letter.start as u64..letter.end as u64;
