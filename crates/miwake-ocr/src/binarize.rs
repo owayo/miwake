@@ -183,7 +183,8 @@ fn is_dark_background(
 ///
 /// 明るい面や紙は、自分が広がる外接矩形の半分以上を埋める。詰まった小さい字も、画の縁のにじみまで
 /// 数えると半分以上を埋めるので、明るい画素が外接矩形の半分以上を埋めるときは、にじみを除いた芯
-/// ([`Cores`]) の形で、面と字を見分ける ([`is_surface`])。面なら偽。そのうえで、次をすべて確かめる。
+/// ([`Cores`]) の形で、面と字を見分ける ([`is_surface`])。面に見えても、詰まった字の並び
+/// ([`has_glyph_cells`]) なら字として扱う。そのうえで、次を確かめる。
 /// 手間の小さい順。
 ///
 /// - 明るい側の中央値が、暗い側の中央値より [`INK_CONTRAST`] 以上明るい (地のむらや丸めの誤差では
@@ -210,10 +211,11 @@ fn has_light_strokes(
         ground: dark_median as u8,
     };
     let filled = light * 2 >= xs.len() * ys.len();
-    if filled
+    let surface = filled
         && !horizontal_bar(xs.len() as u32, ys.len() as u32)
-        && is_surface(cores, (xs.clone(), ys.clone()))
-    {
+        && is_surface(cores, (xs.clone(), ys.clone()));
+    let cells = || has_glyph_cells(cores, xs.clone(), ys.clone());
+    if surface && !cells() {
         return false;
     }
     let light_median = at(dark + light.div_ceil(2));
@@ -240,7 +242,57 @@ fn has_light_strokes(
         &ground,
         (xs.clone(), ys.clone()),
         sums,
-    ) && has_stroke_components(cores, light, filled, (xs, ys), sums)
+    ) && (surface
+        || has_stroke_components(cores, light, filled, (xs.clone(), ys.clone()), sums)
+        || cells())
+}
+
+/// 外周のそろった「國國」や、にじみで画同士がつながった小さい漢字の並びか。
+/// 地から最も明るい画までの差の 2/3 を超える部分で字間を探す。札には上下の縁があるので、
+/// ラベルの字間でも明るい列が途切れない。塗りの厚い面や、間をあけて並べた面も除く。
+fn has_glyph_cells(cores: Cores, xs: Range<usize>, ys: Range<usize>) -> bool {
+    let h = ys.len();
+    if !(8..=32).contains(&h) || xs.len() * 4 < h * 7 {
+        return false;
+    }
+    let peak = ys
+        .clone()
+        .flat_map(|y| &cores.gray.row(y)[xs.clone()])
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let strong = Cores {
+        threshold: cores
+            .threshold
+            .max(cores.ground + (u16::from(peak.saturating_sub(cores.ground)) * 2 / 3) as u8),
+        ..cores
+    };
+    let bright = |x, y| cores.gray.at(x, y) > strong.threshold;
+    // 偏と旁の間だけが 1 列あく字もある。字間がそれより広いときは、1 列の空きをつなげて試す。
+    let aligned = |gap| {
+        let mut end = xs.start;
+        let mut count = 0;
+        let (mut narrow, mut wide) = (usize::MAX, 0);
+        for part in runs(xs.clone(), gap, |x| ys.clone().any(|y| bright(x, y))) {
+            if (part.start - end) * 4 > h || !(3 * h..=5 * h).contains(&(4 * part.len())) {
+                return false;
+            }
+            let rows = extent(ys.clone(), |y| part.clone().any(|x| bright(x, y)));
+            if rows.is_none_or(|r| r.len() * 4 < 3 * h) {
+                return false;
+            }
+            // 見出しの隣の小さな札は、行の高さに近い幅でも、隣の字より幅広い。
+            narrow = narrow.min(part.len());
+            wide = wide.max(part.len());
+            if wide * 3 > narrow * 4 {
+                return false;
+            }
+            end = part.end;
+            count += 1;
+        }
+        count >= 2 && (xs.end - end) * 4 <= h
+    };
+    (aligned(0) || aligned(1)) && !has_thick_core(strong, (xs, ys))
 }
 
 /// 明るい画素 (Otsu のしきい値より明るい) のうちの、画の芯。
@@ -2950,6 +3002,47 @@ mod tests {
             if bars || tag && !label { 235 } else { 24 }
         });
         assert_kept_with_local_threshold(gray, &[(33, 8), (47, 14)], "bars beside a tag");
+    }
+
+    #[test]
+    fn neighboring_box_glyphs_are_not_a_single_light_tag() {
+        // 枠と縦横の画がある 11 × 11 の字を、1 列あけて並べる。上下の外周はそろう。
+        for fringe in [false, true] {
+            let dark = plane(36, 22, |x, y| {
+                if !(6..29).contains(&x) || !(5..16).contains(&y) {
+                    return 24;
+                }
+                let (u, v) = ((x - 6) % 12, y - 5);
+                if u == 11 {
+                    return if fringe && v == 5 { 140 } else { 24 };
+                }
+                if matches!(u, 0 | 5 | 10) || matches!(v, 0 | 3 | 7 | 10) {
+                    235
+                } else if fringe && (2..7).contains(&u) && (3..8).contains(&v) {
+                    155
+                } else {
+                    24
+                }
+            });
+            let light = plane(36, 22, |x, y| 255 - dark.at(x, y));
+            assert_inverted_like_the_light_page(dark, light, "box glyphs");
+        }
+    }
+
+    #[test]
+    fn square_light_buttons_do_not_pass_for_box_glyphs() {
+        // 字と同じ間隔でも、塗りの厚い面は反転しない。離したときは細い枠の面も守る。
+        for (gap, inset) in [(1, 5), (8, 2)] {
+            let gray = plane(50, 28, |x, y| {
+                let u = x.saturating_sub(5) % (15 + gap);
+                let inside = (5..35 + gap).contains(&x) && u < 15 && (6..21).contains(&y);
+                let label = (inset..15 - inset).contains(&u)
+                    && (6 + inset..21 - inset).contains(&y)
+                    && u % 2 == 1;
+                if inside && !label { 235 } else { 24 }
+            });
+            assert_kept_with_local_threshold(gray, &[(12, 13)], "two buttons");
+        }
     }
 
     #[test]
