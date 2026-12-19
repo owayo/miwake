@@ -736,10 +736,19 @@ fn is_ruby_band(binary: &Plane, band: Rect, own: Rect, direction: Direction) -> 
     }
     let (cell, span) = (u64::from(cell), u64::from(span));
     if !bare {
-        let glyphs = band_ink(binary, band, direction).map_or(0, |ink| ink.glyphs);
-        if glyphs < BAND_GLYPH_ROW {
+        let Some(ink) = band_ink(binary, band, direction) else {
+            return false;
+        };
+        if ink.glyphs < BAND_GLYPH_ROW {
             let (over, cells) = BEYOND_GLYPH_CELL;
-            return glyphs >= 1 && cell * cells >= span * over;
+            if cell * cells < span * over {
+                return false;
+            }
+            // 1 字の升目に収まらないときだけ、帯の字の幅の上限 (高さの 6/5) を切り上げる。
+            // 例えば高さ 6 画素の「め」は幅 8 画素になる。点や横画は本文に残す。
+            let (w, h) = (band_length as usize, thickness as usize);
+            return ink.glyphs == 1
+                || (5 * w > 6 * h && w == (6 * h).div_ceil(5) && is_stroked(ink.pixels, w, h));
         }
     }
     // 上下を合わせるとほぼ正方形 (長辺が短辺の 6/5 以下) で、下だけなら横長 (幅が高さの
@@ -796,14 +805,14 @@ fn is_ruled(range: Range<usize>, ink: impl Fn(usize) -> bool) -> bool {
 ///
 /// 罫は、行の太さの向きの端から続く走査線 (縦書きは画素の列) で、1 つにつながったインクが、行の
 /// 長さの [`SURFACE_ROW_FILL`] 以上を通るもの (枠の線と同じ見方。[`frame_interior`])。行の向きに
-/// 1 字の枠より長い (長さが太さの [`GLYPH_FRAME_ASPECT`] 倍を超える) 行でだけ見る (1 字の中の長い画
-/// (「旦」の下の横画) は、罫ではない)。罫が無いときと、罫を除くと何も残らないときは、`bounds` のまま。
+/// 太さの 1.5 倍以上の長さがあり、罫を除くと 1 字の枠より長くなるか、2 字以上が並ぶ行で見る。
+/// 「旦」の下の横画のように 1 字の中の長い画は、罫ではない。
 fn text_ink(binary: &Plane, bounds: Rect, direction: Direction) -> Rect {
     let (length, thickness) = match direction {
         Direction::Horizontal => (bounds.width, bounds.height),
         Direction::Vertical => (bounds.height, bounds.width),
     };
-    if f64::from(length) <= f64::from(thickness) * f64::from(GLYPH_FRAME_ASPECT) {
+    if 2 * u64::from(length) < 3 * u64::from(thickness) {
         return bounds;
     }
     let xs = bounds.x as usize..bounds.right() as usize;
@@ -823,13 +832,23 @@ fn text_ink(binary: &Plane, bounds: Rect, direction: Direction) -> Rect {
         return bounds;
     }
     let (start, len) = (leading as u32, (across.len() - leading - trailing) as u32);
-    ink_bounds(
+    let text = ink_bounds(
         binary,
         match direction {
             Direction::Horizontal => Rect::new(bounds.x, bounds.y + start, bounds.width, len),
             Direction::Vertical => Rect::new(bounds.x + start, bounds.y, len, bounds.height),
         },
-    )
+    );
+    // 短い行で両端に線があるときは「口」などの一部かもしれない。片側の下線だけを除く。
+    let long = |height| f64::from(length) > f64::from(height) * f64::from(GLYPH_FRAME_ASPECT);
+    if long(thickness)
+        || ((leading == 0 || trailing == 0)
+            && (long(len) || band_ink(binary, text, direction).is_some_and(|ink| ink.glyphs >= 2)))
+    {
+        text
+    } else {
+        bounds
+    }
 }
 
 /// 行 (縦書きは列) のインクの範囲 `bounds` が、線だけの枠で囲まれた行なら、枠の線の内側のインクの範囲。
@@ -4208,6 +4227,57 @@ mod tests {
             assert_eq!(lines.candidates.len(), 1);
             assert_eq!(lines.candidates[0].ruby, [band]);
             assert_eq!(lines.layout.after_ruby[0].y, top);
+        }
+    }
+
+    #[test]
+    fn short_ruby_over_one_glyph_allows_rounding_by_one_pixel() {
+        // 高さ 6 の小さい字。幅 8 は高さの 6/5 を切り上げた幅。塗りつぶしや長い横画は除く。
+        for (width, solid, expected) in [(8, false, true), (8, true, false), (9, false, false)] {
+            let page = binary(22, 35, |x, y| {
+                outline((x, y), 5..17, 11..25)
+                    || ((7..7 + width).contains(&x)
+                        && (3..9).contains(&y)
+                        && (solid || x == 7 || x == 6 + width || matches!(y, 3 | 8)))
+            });
+            let band = Rect::new(7, 3, width as u32, 6);
+            let body = Rect::new(5, 11, 12, 14);
+            assert_eq!(
+                is_ruby_band(&page, band, body, Direction::Horizontal),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn short_ruby_beside_a_low_glyph_reaches_the_rounded_edge() {
+        // 高さ 17 の本文。2 字目は上から 4〜5 行目には 1 画素、6 行目には複数の画素がある。
+        let page = binary(43, 40, |x, y| {
+            outline((x, y), 10..15, 2..9)
+                || outline((x, y), 4..20, 12..29)
+                || (x == 27 && (15..17).contains(&y))
+                || outline((x, y), 25..36, 17..26)
+        });
+        let result = detect_lines(&page, Ink::Strokes, true).unwrap();
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].ruby, [Rect::new(10, 2, 5, 7)]);
+    }
+
+    #[test]
+    fn short_ruby_on_the_first_of_two_underlined_glyphs() {
+        // 下線は字に接している。本文の矩形には下線を残し、ルビの判定だけで除く。
+        for touching in [false, true] {
+            // 2 字の境目に 1 画素ずつ画の先が残る場合もある。
+            let page = binary(44, 40, |x, y| {
+                outline((x, y), 8..15, 2..9)
+                    || outline((x, y), 4..21, 12..28)
+                    || outline((x, y), 23..39, 12..28)
+                    || (touching && matches!((x, y), (21, 25) | (22, 24)))
+                    || ((4..39).contains(&x) && (28..30).contains(&y))
+            });
+            let result = detect_lines(&page, Ink::Strokes, true).unwrap();
+            assert_eq!(result.layout.after_ruby, [Rect::new(0, 12, 44, 18)]);
+            assert_eq!(result.candidates[0].ruby, [Rect::new(8, 2, 7, 7)]);
         }
     }
 
