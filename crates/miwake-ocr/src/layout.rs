@@ -1772,18 +1772,18 @@ struct Separated {
 
 /// 1 字の、離れた画 (う、こ、き) の行を 1 つにまとめる。
 ///
-/// 行が 2〜4 個で、文字の行が複数あるページではなく、ページが 1 字の枠 (縦横比が 1/2〜2) で、
-/// 行をまとめた高さがページの高さの 4 割以上なら、すべての行の外接矩形を 1 行にする。ただし、
-/// 上下に独立した字が積まれていれば ([`has_stacked_glyph_rows`]。短い語を 2 行積んだボタンなど)、
-/// 行のまま残す。
+/// 文字の行が複数あるページは除く。まとめた高さがページの高さの 4 割以上ある行のうち、
+/// 1 字の枠 (縦横比が 1/2〜2) では、上下に独立した字が積まれていない ([`has_stacked_glyph_rows`])
+/// 2〜4 行をまとめる。横長のページでは、1〜2 字の上下の部分と分かる行だけをまとめる。
 fn merge_strokes_of_one_glyph(
     rects: Vec<Rect>,
     width: u32,
     height: u32,
     binary: &Plane,
 ) -> Vec<Rect> {
+    let frame = is_glyph_frame(width, height);
     if !(2..=4).contains(&rects.len())
-        || !is_glyph_frame(width, height)
+        || (!frame && width <= height)
         || has_multiple_text_rows(binary, |v| v == 0)
     {
         return rects;
@@ -1791,13 +1791,58 @@ fn merge_strokes_of_one_glyph(
     let Some(bounds) = rects.iter().copied().reduce(union) else {
         return rects;
     };
-    if bounds.height as f32 / height as f32 >= GLYPH_INK_COVERAGE
-        && !has_stacked_glyph_rows(binary, &rects)
-    {
-        vec![bounds]
-    } else {
-        rects
+    if bounds.height as f32 / (height as f32) < GLYPH_INK_COVERAGE {
+        return rects;
     }
+    let merge = if frame {
+        !has_stacked_glyph_rows(binary, &rects)
+    } else {
+        close_glyph_parts(binary, &rects)
+    };
+    if merge { vec![bounds] } else { rects }
+}
+
+/// 横長のページの行が、同じくらいの高さで上下に分かれた字 (「雪」「意」「雷雲」) の画か。
+///
+/// 射影の行はページの幅いっぱいなので、インクの範囲で比べる。全体が正方形の升目 1 個分
+/// (幅に上下 1/4 のゆとり) に収まること。2 段だけなら、2 字の語まで認める。
+fn close_glyph_parts(binary: &Plane, rects: &[Rect]) -> bool {
+    let bands: Option<Vec<_>> = rects
+        .iter()
+        .map(|&r| band_ink(binary, r, Direction::Horizontal))
+        .collect();
+    let Some(bands) = bands else {
+        return false;
+    };
+    let Some(bounds) = bands.iter().map(|b| b.bounds).reduce(union) else {
+        return false;
+    };
+    let (width, height) = (u64::from(bounds.width), u64::from(bounds.height));
+    let cell = 3 * height..=5 * height;
+    (cell.contains(&(4 * width)) || (bands.len() == 2 && cell.contains(&(2 * width))))
+        && bands
+            .windows(2)
+            .all(|pair| adjacent_strokes(&pair[0], &pair[1]))
+}
+
+/// 上下の帯の高さの比が 3/5 以上、空きが高い方の 1/4 以下で、幅の広い方の 2/3 以上が重なるか。
+/// 行間が狭くても、上下ともに字があり片方に 2 字以上並ぶ場合は短い語の 2 行として残す。
+fn adjacent_strokes(a: &BandInk, b: &BandInk) -> bool {
+    if a.glyphs.min(b.glyphs) >= 1 && a.glyphs.max(b.glyphs) >= 2 {
+        return false;
+    }
+    let (upper, lower) = (a.bounds, b.bounds);
+    let taller = u64::from(upper.height.max(lower.height));
+    let shorter = u64::from(upper.height.min(lower.height));
+    let gap = u64::from(lower.y).saturating_sub(upper.bottom());
+    let overlap = upper
+        .right()
+        .min(lower.right())
+        .saturating_sub(u64::from(upper.x.max(lower.x)));
+    5 * shorter >= 3 * taller
+        && gap > 0
+        && 4 * gap <= taller
+        && 3 * overlap >= 2 * u64::from(upper.width.max(lower.width))
 }
 
 /// ルビを分けた後の行 `after` を、1 字の離れた画としてまとめてよいか。`before` は、ルビの位置と
@@ -3052,6 +3097,84 @@ mod tests {
     /// 升目 `cells` に田の形の字を描いた、幅 `w`・高さ `h` の二値の画像。
     fn fields(w: usize, h: usize, cells: &[(usize, usize, usize, usize)]) -> Plane {
         binary(w, h, |x, y| cells.iter().any(|&cell| field(x, y, cell)))
+    }
+
+    #[test]
+    fn close_halves_of_one_or_two_glyphs_on_a_wide_page_merge() {
+        // 上下の画が 1 画素だけ離れた字。上は下より少し幅が広い。2 字のときはインクの幅が
+        // 高さの 2 倍を超える。小さい字では空きの 1 画素が帯の高さの 1/6 にもなる。
+        let one = fields(160, 56, &[(62, 12, 36, 18), (65, 31, 30, 17)]);
+        let two = fields(
+            160,
+            56,
+            &[
+                (42, 11, 36, 19),
+                (82, 11, 36, 19),
+                (45, 31, 30, 17),
+                (85, 31, 34, 17),
+            ],
+        );
+        let small = fields(64, 24, &[(25, 5, 14, 6), (26, 12, 12, 6)]);
+        for p in [one, two, small] {
+            let rows = lines_by_projection(&p);
+            assert_eq!(rows.len(), 2);
+            let lines = detect_lines(&p, Ink::Strokes, true).unwrap();
+            assert_eq!(lines.layout.after_ruby, rows);
+            assert_eq!(lines.layout.after_merge, [union(rows[0], rows[1])]);
+            assert_eq!(lines.candidates.len(), 1);
+        }
+    }
+
+    #[test]
+    fn three_parts_on_a_wide_page_must_fit_one_cell() {
+        // 「意」のような 3 段。各段が近くても、全体が 1 字より横長なら別の行のまま。
+        for (width, expected) in [(30, 1), (60, 3)] {
+            let p = fields(
+                144,
+                48,
+                &[
+                    (42, 8, width, 10),
+                    (46, 19, width - 8, 9),
+                    (43, 29, width - 2, 9),
+                ],
+            );
+            let rows = lines_by_projection(&p);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                merge_strokes_of_one_glyph(rows, 144, 48, &p).len(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn independent_rows_on_a_wide_page_stay_separate() {
+        // 2 字ずつの 2 行。行間が 1 画素でも、各行に正方形の字が並んでいる。
+        let words = fields(
+            160,
+            56,
+            &[
+                (62, 11, 17, 17),
+                (81, 11, 17, 17),
+                (62, 29, 17, 17),
+                (81, 29, 17, 17),
+            ],
+        );
+        for p in [
+            words,
+            // 1 字ずつの 2 行
+            fields(160, 56, &[(71, 11, 17, 17), (71, 29, 17, 17)]),
+            // 上下の空きが大きい
+            fields(160, 56, &[(62, 8, 36, 17), (62, 31, 36, 17)]),
+            // 上下のインクが左右にずれている
+            fields(160, 56, &[(45, 11, 36, 17), (75, 29, 36, 17)]),
+            // 2 字の幅を超える長い行
+            fields(160, 56, &[(25, 11, 110, 17), (25, 29, 110, 17)]),
+        ] {
+            let rows = lines_by_projection(&p);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(merge_strokes_of_one_glyph(rows.clone(), 160, 56, &p), rows);
+        }
     }
 
     #[test]
