@@ -210,7 +210,10 @@ fn has_light_strokes(
         ground: dark_median as u8,
     };
     let filled = light * 2 >= xs.len() * ys.len();
-    if filled && is_surface(cores, (xs.clone(), ys.clone())) {
+    if filled
+        && !horizontal_bar(xs.len() as u32, ys.len() as u32)
+        && is_surface(cores, (xs.clone(), ys.clone()))
+    {
         return false;
     }
     let light_median = at(dark + light.div_ceil(2));
@@ -865,13 +868,19 @@ pub(crate) fn ground_pixels(
     ground
 }
 
+/// 長音や「一」のように、ラベルを載せる厚さのない横棒の寸法か。
+fn horizontal_bar(width: u32, height: u32) -> bool {
+    height <= 3 && width >= STROKE_EXTENT && width >= 3 * height
+}
+
 /// 明るい画素 (Otsu のしきい値より明るい、`light` 個。どれも列 `xs`・行 `ys` の中にある) の 8 近傍の
 /// 連結成分が、字の画の形か。`cores` は画の芯の見分け方、`filled` は、明るい画素がその外接矩形の半分
 /// 以上を埋めるか。`sums` は局所のしきい値の窓の和 (要るときに作って残す)。
 ///
 /// 点 (外接矩形の長い辺が [`STROKE_EXTENT`] 未満) を除いた成分が明るい画素の半分以上を占め、その
 /// 成分が、画素の数で重み付けた平均で、外接矩形の [`STROKE_FILL`] 未満、凸包の [`STROKE_SOLIDITY`]
-/// 未満しか埋めないとき真。字の画は、太字でも、外接矩形と凸包の中に空きを残す。散らばる光点、
+/// 未満しか埋めないとき真。上限に達したときは、細い横棒を平均から外して確かめる。字の画は、
+/// 横棒を除けば、太字でも外接矩形と凸包の中に空きを残す。散らばる光点、
 /// 離れて並ぶ明るい面やボタン (外接矩形をほぼ埋める)、傾いた面 (菱形・三角・円の板。凸包をほぼ
 /// 埋める) は偽。連結成分を数えられない大きさの画像も偽。
 ///
@@ -897,7 +906,7 @@ pub(crate) fn ground_pixels(
 /// 点でない明るい成分が無く、芯の外周が凸包にそろい、外周の内側 (行ごとの左右の端の間) の芯が、凸包の
 /// 半分以上を埋める (中も明るい。ラベルの字に囲まれて別の成分になった明るい画素も数える) 成分。矩形は、
 /// その外接矩形。字の一部 (上下に同じ字の続きがある) や、字の成分 (ほぼ正方形) は、当たらない。札を見る
-/// のは、これまで反転を見送っていたページだけ: `filled` が真のページと、候補から外した字の塊 (正方形は
+/// のは、横棒を外して測り直したページと、`filled` が真のページ、候補から外した字の塊 (正方形は
 /// 持つが、芯だけの正方形も面の形も無い成分) の矩形に前景があるページ。ほかのページでは見ない (これまで
 /// 反転していたページを、反転しなくしない)。
 ///
@@ -990,6 +999,7 @@ fn has_stroke_components(
         above_labels = line;
     }
     let (mut pixels, mut boxed, mut hulled) = (0u64, 0.0, 0.0);
+    let (mut bars, mut bars_boxed, mut bars_hulled) = (0u64, 0.0, 0.0);
     // 成分ごとに、塗りの面の形 (外接矩形の STROKE_FILL 以上か、凸包の STROKE_SOLIDITY 以上を埋める) か
     let mut solid = vec![false; components.len()];
     for (i, (c, rows)) in components.iter().zip(&rows).enumerate() {
@@ -1004,12 +1014,22 @@ fn has_stroke_components(
         boxed += n * ink / area;
         hulled += n * ink / hull;
         solid[i] = n >= STROKE_FILL * area || n >= STROKE_SOLIDITY * hull;
+        if solid[i] && horizontal_bar(c.bounds.width, c.bounds.height) {
+            bars += c.pixels;
+            bars_boxed += n * ink / area;
+            bars_hulled += n * ink / hull;
+        }
     }
-    let pixels_f = pixels as f64;
-    if pixels * 2 < light as u64
-        || boxed >= STROKE_FILL * pixels_f
-        || hulled >= STROKE_SOLIDITY * pixels_f
-    {
+    if pixels * 2 < light as u64 {
+        return false;
+    }
+    // 横棒は細くても外接矩形を埋める。平均が上限に達したときだけ、横棒以外の成分で測り直す。
+    // 横棒だけなら塗りの面はない。横棒と並んだ札は下で確かめる。
+    let dense = |count: u64, boxed: f64, hulled: f64| {
+        boxed >= STROKE_FILL * count as f64 || hulled >= STROKE_SOLIDITY * count as f64
+    };
+    let retry = dense(pixels, boxed, hulled);
+    if retry && pixels > bars && dense(pixels - bars, boxed - bars_boxed, hulled - bars_hulled) {
         return false;
     }
     // 成分 i の芯の外周が、凸包にそろうか
@@ -1070,7 +1090,7 @@ fn has_stroke_components(
             None => {}
         }
     }
-    if surfaces.is_empty() && (tags.is_empty() || !filled && blobs.is_empty()) {
+    if surfaces.is_empty() && (tags.is_empty() || !filled && !retry && blobs.is_empty()) {
         // 局所のしきい値の窓の和は、作らずに済む
         return true;
     }
@@ -1079,10 +1099,11 @@ fn has_stroke_components(
         let columns = left + x0 as usize..left + x1 as usize;
         has_foreground(gray, sums, (columns, top + y0 as usize..top + y1 as usize))
     };
-    // 札を見るのは、これまで反転を見送っていたページだけ: 明るい画素が外接矩形の半分以上を埋めるページと、
-    // 候補から外した字の塊の矩形に前景があるページ (これまでは、その前景で反転を見送っていた)
+    // 横棒を外すと平均が下がっても、横に並ぶ札のラベルは保護する。
     !(surfaces.iter().any(has_ink)
-        || !tags.is_empty() && (filled || blobs.iter().any(has_ink)) && tags.iter().any(has_ink))
+        || !tags.is_empty()
+            && (filled || retry || blobs.iter().any(has_ink))
+            && tags.iter().any(has_ink))
 }
 
 /// 画像の列 `xs`・行 `ys` の矩形に、反転しないときの二値 (局所のしきい値) の前景が 1 画素でもあるか。
@@ -2894,6 +2915,41 @@ mod tests {
             (&light, &light_binary, light_b),
             "{case}"
         );
+    }
+
+    #[test]
+    fn long_horizontal_strokes_are_not_light_surfaces() {
+        // 長音だけの行と、横画 3 本の横に「日」がある行。横画は自分の外接矩形を埋める。
+        for alone in [true, false] {
+            let ink: Vec<Vec<bool>> = (0..20)
+                .map(|y| {
+                    (0..36)
+                        .map(|x| {
+                            let bar = (5..17).contains(&x) && y == 10;
+                            bar || !alone
+                                && ((6..16).contains(&x) && matches!(y, 6 | 14)
+                                    || (20..28).contains(&x)
+                                        && (6..15).contains(&y)
+                                        && (matches!(x, 20 | 27) || matches!(y, 6 | 10 | 14)))
+                        })
+                        .collect()
+                })
+                .collect();
+            let (dark, light) = dark_and_light(&ink);
+            assert_read_like_the_light_page(dark, light, &ink);
+        }
+    }
+
+    #[test]
+    fn horizontal_strokes_beside_a_packed_tag_keep_the_dark_label() {
+        // 札の中には 1 画素おきに暗い縦画。横棒を除くと明るい成分の占有率は 6 割ほどになる。
+        let gray = plane(60, 24, |x, y| {
+            let bars = (6..20).contains(&x) && matches!(y, 7 | 11 | 15);
+            let tag = (32..50).contains(&x) && (6..16).contains(&y);
+            let label = (33..49).contains(&x) && x % 2 == 1 && (7..15).contains(&y);
+            if bars || tag && !label { 235 } else { 24 }
+        });
+        assert_kept_with_local_threshold(gray, &[(33, 8), (47, 14)], "bars beside a tag");
     }
 
     #[test]
