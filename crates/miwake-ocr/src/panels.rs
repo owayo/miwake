@@ -1118,6 +1118,73 @@ mod tests {
         );
     }
 
+    /// 72 × 72 のページの中央にある青いボタンに、白い画を描く。
+    fn blue_button(stroke: impl Fn(u32, u32) -> bool) -> Image {
+        Image::from_fn_u8(72, 72, Layout::Rgb, |x, y, c| {
+            // 外接矩形は (4, 4, 65, 64)、角の半径は 6。角の外の地の色は字に近い。
+            if x.abs_diff(x.clamp(10, 62)).pow(2) + y.abs_diff(y.clamp(10, 61)).pow(2) > 36 {
+                236
+            } else if stroke(x, y) {
+                250
+            } else {
+                [40, 60, 120][c]
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_split_glyph_on_a_colored_button_keeps_all_its_strokes() {
+        let engine = tiny_engine();
+        // 上の部分は、下の部分のルビに見える「山」と、単独ではラベルに届かない細い横画の 2 通り。
+        for top in [18, 26] {
+            let image = blue_button(|x, y| {
+                let upper = (21..51).contains(&x)
+                    && (top..29).contains(&y)
+                    && (y >= 26 || x < 24 || (34..37).contains(&x) || x >= 48);
+                let lower = (17..55).contains(&x)
+                    && (32..56).contains(&y)
+                    && (!(35..53).contains(&y) || (23..26).contains(&x) || (46..49).contains(&x));
+                upper || lower
+            });
+            for ruby_separation in [false, true] {
+                let options = Options {
+                    ruby_separation,
+                    ..Options::default()
+                };
+                let prep = engine.prepare(&image, &options).unwrap();
+                assert_eq!(prep.layout.method, LineMethod::ColorPanels);
+                assert_eq!(prep.layout.lines, [Rect::new(17, top, 38, 56 - top)]);
+                assert!(prep.lines[0].ruby.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn two_short_words_on_a_colored_button_stay_on_separate_rows() {
+        // 2 字ずつ 2 行。上の字は下と同じ大きさか、ルビの大きさ。全体は 1 字の升目に収まる。
+        for size in [16, 8] {
+            let image = blue_button(|x, y| {
+                let glyph = |left, top, side| {
+                    let (dx, dy) = (x.wrapping_sub(left), y.wrapping_sub(top));
+                    dx < side && dy < side && (dx.min(dy) == 0 || dx.max(dy) == side - 1)
+                };
+                glyph(34 - size, 34 - size, size)
+                    || glyph(38, 34 - size, size)
+                    || glyph(18, 38, 16)
+                    || glyph(38, 38, 16)
+            });
+            let labels = labels_in_band(&image, image.bounds(), true).unwrap();
+            assert_eq!(
+                labels.iter().map(|c| c.rect).collect::<Vec<_>>(),
+                [
+                    Rect::new(34 - size, 34 - size, 2 * size + 4, size),
+                    Rect::new(18, 38, 36, 16)
+                ]
+            );
+        }
+    }
+
     #[test]
     fn empty_color_surface_does_not_replace_the_projected_line() {
         let engine = tiny_engine();

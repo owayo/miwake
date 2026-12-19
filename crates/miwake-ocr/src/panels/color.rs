@@ -8,8 +8,10 @@ use super::input::label_input;
 use super::planes::{BandPlanes, toward_white};
 use super::rows::{PanelInk, enclosure, page_ink};
 use super::{Mark, PanelLabels};
-use crate::layout::Candidate;
-use crate::plane::{Plane, value_at_rank};
+use crate::binarize::Ink;
+use crate::diagnostics::LineMethod;
+use crate::layout::{Candidate, detect_lines};
+use crate::plane::{Plane, ink_bounds, value_at_rank};
 use crate::profile::{extent, runs};
 
 /// 面の地と同じ色と見る、地の明るさとの差の上限。
@@ -27,11 +29,23 @@ pub(super) fn collect(
     let components = connected_components(&planes.saturated.to_image()?, Connectivity::Four)?;
     for (index, component) in components.components().iter().enumerate() {
         let panel = component.bounds;
+        // 横長でない面は、上下に分かれた 1 字を確かめられたときだけ読む。
+        // 「田」などの内側の地は外側の地とつながらないので、面積の下限は明暗のそろった面と同じにする。
+        if panel.width / 2 < panel.height {
+            if panel.height >= 64
+                && panel.width >= panel.height.div_ceil(2)
+                && component.pixels * 3 >= panel.area() * 2
+                && let Some(label) =
+                    split_glyph(&planes.light, &components, index as u32 + 1, panel, band)?
+            {
+                groups.push(vec![label]);
+                marks.push(vec![Mark::default()]);
+                inks.push(None);
+            }
+            continue;
+        }
         // 細い罫線、アイコン、色の付いた絵のまばらな集まりは面にしない
-        if panel.height < 12
-            || panel.width / 2 < panel.height
-            || component.pixels * 5 < panel.area() * 4
-        {
+        if panel.height < 12 || component.pixels * 5 < panel.area() * 4 {
             continue;
         }
         let Some((labels, ink)) = panel_labels(
@@ -53,6 +67,64 @@ pub(super) fn collect(
         }
     }
     Ok(())
+}
+
+/// 地の明るさは下側の中央値。明るすぎる面と、地に近い画素が 2/3 に満たない面は読まない。
+fn background(histogram: &[usize; 256], area: usize) -> Option<u8> {
+    let bg = value_at_rank(histogram, area.div_ceil(2))?;
+    let similar = &histogram[usize::from(bg.saturating_sub(BACKGROUND_TOLERANCE))
+        ..=usize::from(bg.saturating_add(BACKGROUND_TOLERANCE))];
+    (bg <= 207 && similar.iter().sum::<usize>() * 3 >= area * 2).then_some(bg)
+}
+
+/// 色面の中で上下に分かれる 1 字を、画ごとにラベルを探す前に取り出す。
+/// 小さい画は単独ではラベルにならず、明るい線の検出では別々のグループになるため。
+///
+/// 面の内側だけを暗い字のページにして、ルビと短い語の 2 行をページと同じ決まりで見分ける。
+/// 射影の行が 1 行にまとまり、上下の画がすべて本文に残ったときだけ、元の濃淡で入力を作る。
+fn split_glyph(
+    light: &Plane,
+    surfaces: &Labels,
+    id: u32,
+    panel: Rect,
+    band: Rect,
+) -> Result<Option<Candidate>> {
+    let (left, top) = (panel.x as usize, panel.y as usize);
+    let (w, h) = (panel.width as usize, panel.height as usize);
+    let histogram = light.histogram(left..left + w, top..top + h);
+    let Some(bg) = background(&histogram, w * h) else {
+        return Ok(None);
+    };
+    let enclosed = enclosure(surfaces, id, panel);
+    let mut gray = vec![255 - bg; w * h];
+    for (y, row) in gray.chunks_exact_mut(w).enumerate() {
+        for (x, v) in row.iter_mut().enumerate() {
+            if enclosed(x, y) {
+                *v = 255 - light.at(left + x, top + y);
+            }
+        }
+    }
+    let gray = Plane::from_vec(w, h, gray);
+    let threshold = 255 - toward_white(bg, 2);
+    let binary = gray.map(|v| if v < threshold { 0 } else { 255 });
+    let bounds = ink_bounds(&binary, binary.bounds());
+    // 1 字の升目に収まり、面の縦横のそれぞれ 4 割以上に広がること。
+    let (width, height) = (bounds.width as usize, bounds.height as usize);
+    if 5 * width < 2 * w || 5 * height < 2 * h || 3 * width < 2 * height || 3 * height < 2 * width {
+        return Ok(None);
+    }
+    let lines = detect_lines(&binary, &gray, Ink::Strokes, false)?;
+    if lines.layout.method != LineMethod::Projection
+        || !(2..=4).contains(&lines.layout.detected.len())
+        || !matches!(lines.candidates.as_slice(), [one] if one.rect.contains(&bounds))
+    {
+        return Ok(None);
+    }
+    let r = page_rect(panel, bounds);
+    let xs = r.x as usize..r.right() as usize;
+    let ys = r.y as usize..r.bottom() as usize;
+    let input = label_input(light, xs, ys, bg)?;
+    Ok(Some(Candidate::label(page_rect(band, r), input)))
 }
 
 /// 色面 `panel` (帯の中の矩形。`surfaces` の番号 `id` の成分) の上のラベルとその印、ラベルにする前の
@@ -80,12 +152,9 @@ fn panel_labels(
     let ys = panel.y as usize + inset..panel.bottom() as usize - inset;
     let area = xs.len() * ys.len();
     let histogram = light.histogram(xs.clone(), ys.clone());
-    let background = value_at_rank(&histogram, area.div_ceil(2)).unwrap_or(255);
-    let similar = &histogram[usize::from(background.saturating_sub(BACKGROUND_TOLERANCE))
-        ..=usize::from(background.saturating_add(BACKGROUND_TOLERANCE))];
-    if background > 207 || similar.iter().sum::<usize>() * 3 < area * 2 {
+    let Some(background) = background(&histogram, area) else {
         return Ok(None);
-    }
+    };
     let threshold = toward_white(background, 2);
     let ink = |x, y| light.at(x, y) > threshold;
     let luma_ground =
