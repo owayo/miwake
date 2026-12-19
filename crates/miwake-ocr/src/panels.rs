@@ -34,7 +34,8 @@ use rows::{PanelInk, ink_rows};
 /// その矩形を親の行のルビにして、最終の行の順の記録 ([`PanelRefinement::ruby`]) も残す。
 ///
 /// ページを反転しなかったとき (`inversion`。`gray` は二値化したグレー) は、暗いページの地の上の明るい
-/// 字の行を、明るい面の上で読み直す ([`place_ground_lines`])。
+/// 字の行を、明るい面の上で読み直す ([`place_ground_lines`])。小さいボタンだけを切り出した
+/// ページでは、ボタンの中のラベルを取り出す ([`single_button_label`])。
 pub(crate) fn refine(
     image: &Image,
     gray: &Plane,
@@ -55,6 +56,17 @@ pub(crate) fn refine(
             &mut light_panels,
             include_ruby,
         )?;
+        if !changed
+            && image.height() < 64
+            && let [line] = lines.candidates.as_mut_slice()
+            && line.direction == Direction::Horizontal
+            && line.rect == image.bounds()
+            && let Some(label) = single_button_label(gray, inversion.threshold)?
+        {
+            *line = label;
+            origins[0] = LineOrigin::PanelLabel(0);
+            changed = true;
+        }
     }
     if changed {
         let final_lines = lines.candidates.iter().map(|c| c.rect).collect();
@@ -78,6 +90,58 @@ pub(crate) fn refine(
         lines.layout.method = LineMethod::ColorPanels;
     }
     Ok(())
+}
+
+/// 暗い地と一緒にページ全体を 1 行にした小さいボタン。明るい画素をすべて囲む矩形を取り、
+/// 四辺が明るい面で、内側にだけ暗い字があるときに限る。面の外にも明るい字があると、
+/// この矩形には地の暗い画素が辺まで入り込むので、元の行を残す。
+fn single_button_label(gray: &Plane, threshold: u8) -> Result<Option<Candidate>> {
+    use crate::plane::ink_bounds;
+
+    let light = gray.map(|v| if v > threshold { 0 } else { 255 });
+    let panel = ink_bounds(&light, gray.bounds());
+    if panel.x == 0
+        || panel.y == 0
+        || panel.right() == gray.width as u64
+        || panel.bottom() == gray.height as u64
+        || panel.width < panel.height
+        || (panel.width as usize) < gray.width.div_ceil(2)
+    {
+        return Ok(None);
+    }
+    // 余白の狭いボタンでは、明るさの同じ画素が面の 2/3 に届かないことがある。
+    // 明るい段 (112 以上) の左上を地とし、地から黒までの 1/3 を超えて暗い画素も字に含める。
+    let background = gray.at(panel.x as usize, panel.y as usize);
+    if background < 112 || background <= threshold {
+        return Ok(None);
+    }
+    let faint = background - background / 3;
+    let dark = gray.map(|v| if v <= threshold || v < faint { 0 } else { 255 });
+    let rect = ink_bounds(&dark, panel);
+    if !geometry::is_label_sized(rect.width as usize, rect.height as usize)
+        || rect.x == panel.x
+        || rect.y == panel.y
+        || rect.right() == panel.right()
+        || rect.bottom() == panel.bottom()
+    {
+        return Ok(None);
+    }
+    let xs = rect.x as usize..rect.right() as usize;
+    let ys = rect.y as usize..rect.bottom() as usize;
+    // 途中に空行があれば複数行。字のない塗りつぶしや、暗い地を囲んだ明るい枠も除く。
+    let mut pixels = 0;
+    for y in ys.clone() {
+        let count = dark.row(y)[xs.clone()].iter().filter(|&&v| v == 0).count();
+        if count == 0 {
+            return Ok(None);
+        }
+        pixels += count as u64;
+    }
+    if pixels == rect.area() || pixels > panel.area() / 2 {
+        return Ok(None);
+    }
+    let input = input::button_input(gray, xs, ys, background)?;
+    Ok(Some(Candidate::label(rect, input)))
 }
 
 /// 射影が大きな領域を 1 行にまとめた横書きの行 (高さ 64 以上、幅がページの幅の半分以上、ページの高さの
@@ -1448,6 +1512,95 @@ mod tests {
                 ruby
             );
         }
+    }
+
+    #[test]
+    fn a_single_small_light_button_keeps_only_its_dark_label() {
+        let engine = tiny_engine();
+        for (width, height, inner, outer) in [
+            (12, 8, 2, 3),
+            (24, 12, 3, 4),
+            (28, 14, 5, 4),
+            (32, 16, 8, 6),
+        ] {
+            let gap = inner + outer;
+            let (w, h) = (width + 2 * gap, height + 2 * gap);
+            let image = Image::from_fn_u8(w, h, Layout::Rgb, |x, y, _| {
+                if !(outer..w - outer).contains(&x) || !(outer..h - outer).contains(&y) {
+                    return 34;
+                }
+                let ink =
+                    (gap..w - gap).contains(&x) && (gap..h - gap).contains(&y) && (x - gap) % 4 < 2;
+                if ink { 32 } else { 240 }
+            })
+            .unwrap();
+            let label = Rect::new(gap, gap, width - 2, height);
+            for ruby_separation in [false, true] {
+                let options = Options {
+                    ruby_separation,
+                    ..Options::default()
+                };
+                let prep = engine.prepare(&image, &options).unwrap();
+                assert!(!prep.inversion.inverted);
+                assert_eq!(prep.layout.lines, [label]);
+                let panels = prep.layout.panel_refinement.as_ref().unwrap();
+                assert_eq!(panels.before, [image.bounds()]);
+                assert_eq!(panels.origins, [LineOrigin::PanelLabel(0)]);
+                assert!(panels.light_panels.is_empty());
+                assert_eq!(prep.lines[0].rect, label);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_button_cannot_absorb_other_marks_or_merge_lines() {
+        let engine = tiny_engine();
+        for (extra, two_lines) in [
+            (Some((22, 2)), false),
+            (Some((2, 20)), false),
+            (Some((21, 38)), false),
+            (None, true),
+        ] {
+            let image = Image::from_fn_u8(54, 40, Layout::Gray, |x, y, _| {
+                if !(4..50).contains(&x) || !(4..36).contains(&y) {
+                    return if extra == Some((x, y)) { 240 } else { 34 };
+                }
+                let ink = (12..42).contains(&x)
+                    && x % 4 < 2
+                    && (9..31).contains(&y)
+                    && !(two_lines && (18..22).contains(&y));
+                if ink { 32 } else { 240 }
+            })
+            .unwrap();
+            let prep = engine.prepare(&image, &Options::default()).unwrap();
+            assert!(!prep.inversion.inverted);
+            assert_eq!(prep.layout.lines, [image.bounds()]);
+            assert!(prep.layout.panel_refinement.is_none());
+        }
+    }
+
+    #[test]
+    fn a_heading_and_a_button_on_a_small_page_both_survive() {
+        let image = Image::from_fn_u8(76, 54, Layout::Gray, |x, y, _| {
+            let bars = x % 4 < 2;
+            if (5..71).contains(&x) && (22..50).contains(&y) {
+                let label = (12..60).contains(&x) && (30..42).contains(&y) && bars;
+                return if label { 32 } else { 240 };
+            }
+            let heading = (12..60).contains(&x) && (5..15).contains(&y) && bars;
+            if heading { 240 } else { 34 }
+        })
+        .unwrap();
+        let prep = tiny_engine().prepare(&image, &Options::default()).unwrap();
+        assert!(!prep.inversion.inverted);
+        assert_eq!(prep.layout.lines.len(), 2);
+        assert_eq!(prep.layout.lines[0].y, 5);
+        assert_eq!(prep.layout.lines[1], Rect::new(12, 30, 46, 12));
+        let panels = prep.layout.panel_refinement.as_ref().unwrap();
+        assert_eq!(
+            panels.origins,
+            [LineOrigin::Ground(0), LineOrigin::PanelLabel(0)]
+        );
     }
 
     /// 暗いページ (地 24、幅 480) の明るい面 (250。x 24..456・y 60..`60 + panel`) と、その上の、ページの
