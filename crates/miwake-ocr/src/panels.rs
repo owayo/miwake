@@ -34,8 +34,8 @@ use rows::{PanelInk, ink_rows};
 /// その矩形を親の行のルビにして、最終の行の順の記録 ([`PanelRefinement::ruby`]) も残す。
 ///
 /// ページを反転しなかったとき (`inversion`。`gray` は二値化したグレー) は、暗いページの地の上の明るい
-/// 字の行を、明るい面の上で読み直す ([`place_ground_lines`])。小さいボタンだけを切り出した
-/// ページでは、ボタンの中のラベルを取り出す ([`single_button_label`])。
+/// 字の行を、明るい面の上で読み直す ([`place_ground_lines`])。小さいボタンの切り出しでは、
+/// ボタンのラベルだけを取り出すか、横にある見出しと一緒に読む ([`small_button_line`])。
 pub(crate) fn refine(
     image: &Image,
     gray: &Plane,
@@ -60,8 +60,8 @@ pub(crate) fn refine(
             && image.height() < 64
             && let [line] = lines.candidates.as_mut_slice()
             && line.direction == Direction::Horizontal
-            && line.rect == image.bounds()
-            && let Some(label) = single_button_label(gray, inversion.threshold)?
+            && line.rect.width == image.width()
+            && let Some(label) = small_button_line(gray, inversion.threshold, line.rect)?
         {
             *line = label;
             origins[0] = LineOrigin::PanelLabel(0);
@@ -92,20 +92,44 @@ pub(crate) fn refine(
     Ok(())
 }
 
-/// 暗い地と一緒にページ全体を 1 行にした小さいボタン。明るい画素をすべて囲む矩形を取り、
-/// 四辺が明るい面で、内側にだけ暗い字があるときに限る。面の外にも明るい字があると、
-/// この矩形には地の暗い画素が辺まで入り込むので、元の行を残す。
-fn single_button_label(gray: &Plane, threshold: u8) -> Result<Option<Candidate>> {
+/// 暗い地と一緒にページの幅いっぱいの 1 行にした小さいボタン。明るい部分を空き列で区切り、
+/// 左右のどちらかの端に、四辺が明るく内側にだけ暗い字のある面が 1 つあるときに限る。
+/// 上下に余白を含める前の行は、ページの上下の端には届かないこともある。
+fn small_button_line(gray: &Plane, threshold: u8, line: Rect) -> Result<Option<Candidate>> {
     use crate::plane::ink_bounds;
+    use crate::profile::{column_counts, runs};
 
     let light = gray.map(|v| if v > threshold { 0 } else { 255 });
-    let panel = ink_bounds(&light, gray.bounds());
-    if panel.x == 0
-        || panel.y == 0
-        || panel.right() == gray.width as u64
-        || panel.bottom() == gray.height as u64
-        || panel.width < panel.height
-        || (panel.width as usize) < gray.width.div_ceil(2)
+    let bounds = ink_bounds(&light, gray.bounds());
+    if bounds.x == 0
+        || bounds.y == 0
+        || bounds.right() == gray.width as u64
+        || bounds.bottom() == gray.height as u64
+        || bounds.width < bounds.height
+        || !line.contains(&bounds)
+    {
+        return Ok(None);
+    }
+    let columns = column_counts(&light, |v| v == 0);
+    let xs = bounds.x as usize..bounds.right() as usize;
+    let height = bounds.height as usize;
+    let mut panels = runs(xs.clone(), 0, |x| columns[x] > 0).filter(|r| {
+        (r.start == xs.start || r.end == xs.end)
+            && r.len() >= height
+            && columns[r.start] == height
+            && columns[r.end - 1] == height
+    });
+    let Some(cols) = panels.next() else {
+        return Ok(None);
+    };
+    let panel = Rect::new(
+        cols.start as u32,
+        bounds.y,
+        cols.len() as u32,
+        bounds.height,
+    );
+    if panels.next().is_some()
+        || (panel == bounds && (line != gray.bounds() || cols.len() < gray.width.div_ceil(2)))
     {
         return Ok(None);
     }
@@ -126,21 +150,92 @@ fn single_button_label(gray: &Plane, threshold: u8) -> Result<Option<Candidate>>
     {
         return Ok(None);
     }
-    let xs = rect.x as usize..rect.right() as usize;
-    let ys = rect.y as usize..rect.bottom() as usize;
-    // 途中に空行があれば複数行。字のない塗りつぶしや、暗い地を囲んだ明るい枠も除く。
-    let mut pixels = 0;
-    for y in ys.clone() {
-        let count = dark.row(y)[xs.clone()].iter().filter(|&&v| v == 0).count();
-        if count == 0 {
-            return Ok(None);
-        }
-        pixels += count as u64;
-    }
+    // 字のない塗りつぶしや、暗い地を囲んだ明るい枠も除く。
+    let Some(pixels) = single_row_ink(&dark, rect) else {
+        return Ok(None);
+    };
     if pixels == rect.area() || pixels > panel.area() / 2 {
         return Ok(None);
     }
+    if panel != bounds {
+        return heading_with_button(gray, &light, bounds, panel);
+    }
+    let xs = rect.x as usize..rect.right() as usize;
+    let ys = rect.y as usize..rect.bottom() as usize;
     let input = input::button_input(gray, xs, ys, background)?;
+    Ok(Some(Candidate::label(rect, input)))
+}
+
+/// 見出しかラベルのインクの画素数。途中に空行があれば複数行なので返さない。
+fn single_row_ink(binary: &Plane, rect: Rect) -> Option<u64> {
+    let xs = rect.x as usize..rect.right() as usize;
+    let mut pixels = 0;
+    for y in rect.y as usize..rect.bottom() as usize {
+        let count = binary.row(y)[xs.clone()]
+            .iter()
+            .filter(|&&v| v == 0)
+            .count();
+        if count == 0 {
+            return None;
+        }
+        pixels += count as u64;
+    }
+    Some(pixels)
+}
+
+/// ボタンの横に、ボタンと同じ段の明るい字があるか。明暗を入れ替えた画像で 1 行として
+/// 読み直し、見出しもボタンも切れていないときだけ、その枠と濃淡を使う。
+fn heading_with_button(
+    gray: &Plane,
+    light: &Plane,
+    bounds: Rect,
+    panel: Rect,
+) -> Result<Option<Candidate>> {
+    use crate::binarize::Ink;
+    use crate::layout;
+    use crate::plane::ink_bounds;
+
+    let left = if panel.x == bounds.x {
+        panel.right() as u32
+    } else {
+        bounds.x
+    };
+    let beside = Rect::new(left, bounds.y, bounds.width - panel.width, bounds.height);
+    let heading = ink_bounds(light, beside);
+    if heading.width < heading.height
+        || heading.height * 2 < panel.height
+        || -closeness(heading, panel) > i64::from(panel.height)
+    {
+        return Ok(None);
+    }
+    // 塗りの面と、字が詰まっていても上下の辺がつながる別のボタンは、見出しにしない。
+    let Some(pixels) = single_row_ink(light, heading) else {
+        return Ok(None);
+    };
+    let xs = heading.x as usize..heading.right() as usize;
+    let edges = [heading.y as usize, heading.bottom() as usize - 1];
+    if pixels * 3 >= heading.area() * 2
+        || edges
+            .iter()
+            .all(|&y| !light.row(y)[xs.clone()].contains(&255))
+    {
+        return Ok(None);
+    }
+    let inverted = gray.map(|v| 255 - v);
+    let mut lines = layout::detect_lines(light, &inverted, Ink::Strokes, false)?;
+    layout::include_row_margins(light, Ink::Strokes, &mut lines);
+    let [line] = lines.candidates.as_slice() else {
+        return Ok(None);
+    };
+    let rect = line.rect;
+    if line.direction != Direction::Horizontal || !rect.contains(&bounds) {
+        return Ok(None);
+    }
+    let xs = rect.x as usize..rect.right() as usize;
+    let pixels = (rect.y as usize..rect.bottom() as usize)
+        .flat_map(|y| inverted.row(y)[xs.clone()].iter().copied())
+        .collect();
+    let input = Plane::from_vec(rect.width as usize, rect.height as usize, pixels);
     Ok(Some(Candidate::label(rect, input)))
 }
 
@@ -1549,6 +1644,75 @@ mod tests {
                 assert!(panels.light_panels.is_empty());
                 assert_eq!(prep.lines[0].rect, label);
             }
+        }
+    }
+
+    #[test]
+    fn a_heading_beside_a_small_light_button_is_read_with_its_label() {
+        let engine = tiny_engine();
+        for gap in [2, 8] {
+            let image = Image::from_fn_u8(76 + gap, 30, Layout::Gray, |x, y, _| {
+                let bars = |left| (left..left + 20).contains(&x) && (x - left) % 4 < 2;
+                if (36 + gap..60 + gap).contains(&x) && (9..21).contains(&y) {
+                    let label = bars(38 + gap) && (10..20).contains(&y);
+                    return if label { 32 } else { 240 };
+                }
+                let heading = bars(16) && (10..20).contains(&y);
+                if heading { 220 } else { 34 }
+            })
+            .unwrap();
+            let inverted = crate::gray::to_gray(&image)
+                .map(|v| 255 - v)
+                .to_image()
+                .unwrap();
+            for ruby_separation in [false, true] {
+                let options = Options {
+                    ruby_separation,
+                    ..Options::default()
+                };
+                let prep = engine.prepare(&image, &options).unwrap();
+                let expected = engine.prepare(&inverted, &options).unwrap();
+                assert!(!prep.inversion.inverted);
+                assert_eq!(expected.lines.len(), 1);
+                assert!(expected.lines[0].rect.height < image.height());
+                assert_eq!(prep.layout.lines, expected.layout.lines);
+                assert_eq!(prep.lines[0].inputs, expected.lines[0].inputs);
+                let panels = prep.layout.panel_refinement.as_ref().unwrap();
+                assert_eq!(panels.before, prep.layout.detected);
+                assert_eq!(panels.origins, [LineOrigin::PanelLabel(0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn side_by_side_buttons_or_multiple_rows_are_not_a_heading_with_a_label() {
+        let engine = tiny_engine();
+        for (other_button, two_rows) in [(Some(9), false), (Some(10), false), (None, true)] {
+            let image = Image::from_fn_u8(84, 32, Layout::Gray, |x, y, _| {
+                let bars = x % 4 < 2 && (10..22).contains(&y);
+                if (44..68).contains(&x) && (9..23).contains(&y) {
+                    let label =
+                        bars && (46..66).contains(&x) && !(two_rows && (15..17).contains(&y));
+                    return if label { 32 } else { 240 };
+                }
+                let heading = bars && (18..38).contains(&x);
+                if let Some(top) = other_button
+                    && (16..40).contains(&x)
+                    && (top..32 - top).contains(&y)
+                {
+                    return if heading && (top + 1..31 - top).contains(&y) {
+                        32
+                    } else {
+                        240
+                    };
+                }
+                if heading { 220 } else { 34 }
+            })
+            .unwrap();
+            let prep = engine.prepare(&image, &Options::default()).unwrap();
+            assert!(!prep.inversion.inverted);
+            assert_eq!(prep.layout.lines, [image.bounds()]);
+            assert!(prep.layout.panel_refinement.is_none());
         }
     }
 
