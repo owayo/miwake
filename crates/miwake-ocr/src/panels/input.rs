@@ -69,6 +69,35 @@ pub(super) fn label_input(
     if !small {
         return Ok(input);
     }
+    enlarge(input)
+}
+
+/// 小さいボタンのラベル。ボタンの外の暗い地を入れないよう、字のまわり 1 画素までを
+/// 元の濃淡で写す。左右に字の高さの 2/3、上下に 1/5 の余白をボタンの地で補う。
+/// 上下の端に近い横画が、別の字の画として読まれるのを防ぐ。
+pub(super) fn button_input(
+    gray: &Plane,
+    xs: Range<usize>,
+    ys: Range<usize>,
+    background: u8,
+) -> Result<Plane> {
+    let padx = (2 * ys.len() + 1) / 3;
+    let pady = ((ys.len() + 2) / 5).max(1);
+    let width = xs.len() + 2 * padx;
+    let height = ys.len() + 2 * pady;
+    let mut pixels = vec![background; width * height];
+    for (row, y) in pixels
+        .chunks_exact_mut(width)
+        .skip(pady - 1)
+        .zip(ys.start - 1..=ys.end)
+    {
+        row[padx - 1..=width - padx].copy_from_slice(&gray.row(y)[xs.start - 1..=xs.end]);
+    }
+    enlarge(Plane::from_vec(width, height, pixels))
+}
+
+fn enlarge(input: Plane) -> Result<Plane> {
+    let (width, height) = (input.width, input.height);
     // 3 次の補間なら、拡大しても字の中の小さな空きや濁点がつぶれない
     let enlarged = resize_exact(
         &input.to_image()?,
