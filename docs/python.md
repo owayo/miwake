@@ -53,15 +53,15 @@ The default `auto` metric uses the largest channel difference for templates with
 
 ### Small-template results
 
-We searched 96×96 RGB regions from 77 screenshots across 13 collections for square templates 1, 2, 4, 8 or 16 pixels across. The table shows correct results by case. OpenCV 4.14.0 and 5.1.0 had the same counts in every category.
+We searched 96×96 RGB regions from 175 pairs of frames (336 distinct screenshots) for square templates 1, 2, 4, 8 or 16 pixels across. The table shows correct results by case. OpenCV 4.14.0 and 5.1.0 had the same counts in every category.
 
-| Case | Cases | miwake 26.12.117 `auto` | OpenCV normalized correlation | OpenCV squared difference |
+| Case | Cases | miwake 26.12.118 `auto` | OpenCV normalized correlation | OpenCV squared difference |
 |---|---:|---:|---:|---:|
-| Unique location in the source frame | 610 | 610 | 564 | 610 |
-| Repeated identical patches, any exact location accepted | 544 | 544 | 244 | 544 |
-| Same appearance in another frame | 82 | 82 | 77 | 82 |
-| Changed appearance in another frame | 31 | 23 | 21 | 25 |
-| Correct rejection after a brightness shift | 181 | 181 | 0 | 177 |
+| Unique location in the source frame | 2,803 | 2,803 | 2,613 | 2,803 |
+| Repeated identical patches, any exact location accepted | 2,377 | 2,377 | 986 | 2,377 |
+| Same appearance in another frame | 306 | 306 | 284 | 306 |
+| Changed appearance in another frame | 122 | 101 | 96 | 101 |
+| Correct rejection after a brightness shift | 802 | 802 | 0 | 768 |
 
 For cross-frame cases, pixels outside the template identified a unique location. For rejection cases, we shifted each channel by +50 or −50 and verified that no location differed by at most 12 in every channel of every pixel.
 

@@ -198,22 +198,19 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn gelu(values: &mut [f32], table: &GeluTable) {
         let (blocks, tail) = values.as_chunks_mut::<BLOCK>();
-        let low = _mm256_set1_ps(-6.0);
+        let sign = _mm256_set1_ps(-0.0);
         let high = _mm256_set1_ps(6.0);
         let mut slots = [0i32; BLOCK];
         let mut offsets = [0f64; BLOCK];
         for block in blocks {
-            // NaN はどちらの比較も偽になるので、範囲の外として扱われる
+            // 符号ビットを落として絶対値を 1 回だけ比較する。NaN は範囲の外。
             let mut inside = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
             for chunk in block.as_chunks::<8>().0 {
                 // SAFETY: chunk は 8 要素。
                 let v = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
                 inside = _mm256_and_ps(
                     inside,
-                    _mm256_and_ps(
-                        _mm256_cmp_ps::<_CMP_GE_OQ>(v, low),
-                        _mm256_cmp_ps::<_CMP_LE_OQ>(v, high),
-                    ),
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_andnot_ps(sign, v), high),
                 );
             }
             if _mm256_movemask_ps(inside) != 0xFF {

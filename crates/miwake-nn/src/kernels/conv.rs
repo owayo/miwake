@@ -133,6 +133,67 @@ impl Plane<'_> {
         }
     }
 
+    /// 横の両端に 1 列ずつ埋め草がある 3×3 の畳み込み。左右の端は有効な 2 列だけを使う。
+    /// 縦の範囲は 1 行ごとに決め、端も内側も同じ行と重みを同じ順に読む。
+    #[inline(always)]
+    fn three_by_three(&self, dst: &mut [f32]) {
+        let weights = self.k.as_chunks::<3>().0;
+        let w = self.w;
+        for (oy, row) in dst.chunks_exact_mut(w).enumerate() {
+            let y = oy * self.p.stride[0];
+            let skip = self.p.pad[0].saturating_sub(y).min(3);
+            let first = y.saturating_sub(self.p.pad[0]).min(self.h);
+            let n = (3 - skip).min(self.h - first);
+            let lines = &self.src[first * w..(first + n) * w];
+            let taps = &weights[skip..skip + n];
+            let (mut left, mut right) = (self.bias, self.bias);
+            for (line, &[a, b, c]) in lines.chunks_exact(w).zip(taps) {
+                left += line[0] * b;
+                left += line[1] * c;
+                right += line[w - 2] * a;
+                right += line[w - 1] * b;
+            }
+            row[0] = self.finish(left);
+            row[w - 1] = self.finish(right);
+            let mut x = 1;
+            while x + 32 < w {
+                self.three_block::<32>(lines, taps, x, row);
+                x += 32;
+            }
+            if x + 16 < w {
+                self.three_block::<16>(lines, taps, x, row);
+                x += 16;
+            }
+            if x + 8 < w {
+                self.three_block::<8>(lines, taps, x, row);
+                x += 8;
+            }
+            if x < w - 1 {
+                self.three_block::<8>(lines, taps, w - 9, row);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn three_block<const N: usize>(
+        &self,
+        lines: &[f32],
+        taps: &[[f32; 3]],
+        x: usize,
+        row: &mut [f32],
+    ) {
+        let mut sums = [self.bias; N];
+        for (line, weights) in lines.chunks_exact(self.w).zip(taps) {
+            let window = &line[x - 1..x + N + 1];
+            for (kx, &weight) in weights.iter().enumerate() {
+                for i in 0..N {
+                    sums[i] += window[kx + i] * weight;
+                }
+            }
+        }
+        row[x..x + N].copy_from_slice(&sums.map(|s| self.finish(s)));
+    }
+
     /// 1 つの出力を定義どおりに計算する。
     #[inline(always)]
     fn point(&self, oy: usize, ox: usize) -> f32 {
@@ -232,6 +293,16 @@ impl Plane<'_> {
         dst: &mut [f32],
         span: impl Fn(&Self, usize, usize, usize, &mut [f32]) -> usize,
     ) {
+        if self.kh == 3
+            && self.kw == 3
+            && self.w >= 10
+            && self.ow == self.w
+            && self.p.stride[1] == 1
+            && self.p.pad[1] == 1
+        {
+            self.three_by_three(dst);
+            return;
+        }
         let (lo, hi) = self.interior();
         for oy in 0..self.oh {
             let row = &mut dst[oy * self.ow..(oy + 1) * self.ow];
@@ -480,12 +551,20 @@ mod tests {
             (2, 5, 17, 3, 2, 2, [1, 1], [0, 0, 1, 1], 1),
             (3, 4, 11, 2, 1, 2, [1, 1], [0, 1, 0, 1], 1),
             (6, 7, 37, 6, 3, 3, [1, 1], [1, 1, 1, 1], 6),
+            // 3×3 の内側が 8 列ちょうど、または最後の 8 列を重ねる場合。縦は埋め草だけの行も含む。
+            (3, 1, 10, 3, 3, 3, [1, 1], [4, 1, 3, 1], 3),
+            (3, 3, 11, 3, 3, 3, [1, 1], [1, 1, 1, 1], 3),
+            (3, 7, 26, 3, 3, 3, [2, 1], [0, 1, 2, 1], 3),
+            (3, 6, 80, 3, 3, 3, [1, 1], [1, 1, 1, 1], 3),
             (5, 8, 29, 5, 5, 5, [1, 1], [2, 2, 2, 2], 5),
             (4, 9, 33, 4, 3, 3, [2, 1], [1, 1, 1, 1], 4),
             (3, 6, 41, 3, 3, 3, [1, 2], [1, 1, 1, 1], 3),
             // ストライド 2 の帯の右端が入力の端に一致する場合と、行をまたぐ場合。
             (2, 5, 63, 4, 3, 3, [2, 2], [1, 2, 1, 0], 1),
             (2, 7, 99, 5, 3, 3, [2, 2], [1, 1, 1, 1], 1),
+            // 1 本の帯が何行もまたがり、窓の端と末尾の列に埋め草が入る場合。
+            (17, 5, 7, 4, 3, 3, [1, 2], [1, 1, 1, 1], 1),
+            (7, 5, 4, 4, 2, 2, [1, 3], [0, 0, 1, 2], 1),
             // depthwise の横の内側が 64 列の束・8 列の束・重ねた最後の 8 列に分かれる幅
             (3, 5, 150, 3, 3, 3, [1, 1], [1, 1, 1, 1], 3),
             (2, 9, 80, 2, 7, 7, [1, 1], [3, 3, 3, 3], 2),

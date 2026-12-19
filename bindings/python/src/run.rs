@@ -1,7 +1,8 @@
 //! 計算の実行。GIL を離して計算し、miwake のエラーとパニックを例外にする。
 //!
 //! 中断できる計算 (テンプレートマッチングと文字認識) は、メインスレッドから呼ばれたときだけ、別の
-//! スレッドで計算し、呼び出し側は一定の間隔で GIL を取り直してシグナルを確かめる。Ctrl-C
+//! スレッドで計算し、呼び出し側は一定の間隔で GIL を取り直してシグナルを確かめる。短い直列の
+//! `find` は呼び出し元で計算し、前後にシグナルを確かめる。Ctrl-C
 //! (KeyboardInterrupt) が来たら中断の合図を立て、計算が止まるのを待ってから、その例外を送出する。
 //! シグナルを受けるのはメインスレッドだけなので、ほかのスレッドからの呼び出しはそのまま計算する。
 
@@ -9,7 +10,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
-use miwake::Cancel;
+use miwake::{Cancel, Image};
+use miwake_core::{Parallelism, parallel};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 
@@ -29,6 +31,38 @@ where
 {
     let outcome = py.detach(move || catch_unwind(AssertUnwindSafe(f)));
     finish(py, outcome)
+}
+
+/// 最良の 1 件を探す。短い直列の探索では、プールとの往復に探索そのものと同じくらい時間がかかる。
+/// 全位置で全テンプレートを最後まで比べても小さい場合だけ、GIL を離してこのスレッドで計算する。
+/// 結果の数で後処理の時間が変わる `find_all` には使わない。
+pub(crate) fn best_match<'a, T: Send>(
+    py: Python<'_>,
+    image: &Image,
+    templates: impl IntoIterator<Item = &'a Image>,
+    f: impl FnOnce(Cancel) -> miwake::Result<T> + Send,
+) -> PyResult<T> {
+    // 画像の面積は探索位置数の上限。全テンプレートの合計で比較する画素数を制限し、
+    // 1 画素のテンプレートでも走査する位置が多いときは定期的にシグナルを確かめる。
+    let area = |img: &Image| u64::from(img.width()) * u64::from(img.height());
+    let positions = area(image);
+    // 小さい画像に大量のテンプレートを渡されたときは、準備だけでも長くかかる。
+    let max_template_pixels = 1024.min((1u64 << 22) / positions.max(1));
+    if positions <= 1 << 16
+        && parallel::thread_count_hint(Parallelism::Auto) == 1
+        && templates
+            .into_iter()
+            .try_fold(max_template_pixels, |budget, tpl| {
+                budget.checked_sub(area(tpl))
+            })
+            .is_some()
+    {
+        py.check_signals()?;
+        let outcome = py.detach(move || catch_unwind(AssertUnwindSafe(|| f(Cancel::new()))));
+        py.check_signals()?;
+        return finish(py, outcome);
+    }
+    cancellable(py, f)
 }
 
 /// GIL を離して `f` を実行する。メインスレッドからの呼び出しでは Ctrl-C で中断できる。

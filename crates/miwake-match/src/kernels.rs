@@ -64,6 +64,21 @@ pub(crate) struct Kernels {
 }
 
 impl Kernels {
+    /// 連続した要素の足し引きなど、コンパイラがベクトル化できるループを選択済みの水準で実行する。
+    #[inline]
+    pub(crate) fn vectorize(&self, op: impl FnOnce()) {
+        #[cfg(target_arch = "x86_64")]
+        if self.level == SimdLevel::Avx2 && std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn avx2(op: impl FnOnce()) {
+                op()
+            }
+            // SAFETY: この CPU が AVX2 に対応することを上で確かめた。
+            return unsafe { avx2(op) };
+        }
+        op()
+    }
+
     /// プロセスの水準 ([`simd::level`]) で選ぶ。
     pub(crate) fn select() -> Kernels {
         Kernels::for_level(simd::level())

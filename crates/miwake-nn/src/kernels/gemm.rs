@@ -3,7 +3,7 @@
 //! C の各要素は、`init` (行ごとのバイアスか 0) から始めて、k の小さい順に `a[i][k] × b[k][j]` を 1 つずつ
 //! 足す。積と和はそれぞれ `f32` に丸める (FMA は使わない)。
 //!
-//! 速い経路は、B を `NR` 列ずつの帯に並べ直し (足りない列は 0 で埋める)、k を `KC` ごとの区間に分けて
+//! 速い経路は、B を `NR` 列ずつの帯に並べ直し (足りない列は 0 で埋める)、k を [`panel_depth`] ごとの区間に分けて
 //! 計算する。区間の途中の和は C に書いて、次の区間で読み戻す。`f32` の値を置いて戻すだけなので、
 //! 足す順序も丸めも変わらない。埋めた列の結果は捨てる。タイルの大きさ・タスクの分け方・スレッドの数・
 //! 並列か直列か・命令の幅を変えても、結果のビット列は経路によらない。
@@ -285,7 +285,7 @@ impl Im2col<'_> {
     }
 
     /// 列 `[j0, j0 + cols)` を `dst` (k 行 × `NR` 列) に並べる。
-    fn pack(&self, k: usize, j0: usize, cols: usize, dst: &mut [f32]) {
+    fn pack(&self, j0: usize, cols: usize, dst: &mut [f32]) {
         // 帯が画像の 1 行に収まるときは、窓の各行の境界をまとめて確かめられる。
         let ox = j0 % self.ow;
         let sx = self.stride[1];
@@ -310,6 +310,18 @@ impl Im2col<'_> {
                         continue;
                     }
                     let start = y * self.w + x;
+                    // 幅 3、ストライド 2 では、隣の窓と端の 1 要素が重なる。
+                    // 連続する 2 * NR + 1 要素から 3 行分をまとめて取り出す。
+                    if sx == 2 && self.kw == 3 {
+                        let src = &plane[start..start + 2 * NR + 1];
+                        let packed: &mut [f32; 3 * NR] = taps.try_into().expect("three taps");
+                        for i in 0..NR {
+                            packed[i] = src[2 * i];
+                            packed[NR + i] = src[2 * i + 1];
+                            packed[2 * NR + i] = src[2 * i + 2];
+                        }
+                        continue;
+                    }
                     for (kx, row) in taps.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
                         let src = &plane[start + kx..];
                         if sx == 1 {
@@ -323,28 +335,39 @@ impl Im2col<'_> {
             }
             return;
         }
-        // 列ごとの、窓の左上の (埋め草を含めた) 入力の位置
+        // 帯が画像の端や行の境界をまたぐときも、窓の中の同じ位置はすべてのチャネルで
+        // 同じ添字を読む。埋め草と端数の列は画像の外の添字にして、+0 を書く。
+        let area = self.h * self.w;
+        if area == 0 {
+            dst.fill(0.0);
+            return;
+        }
+        let window = self.kh * self.kw;
         let mut top = [0usize; NR];
         let mut left = [0usize; NR];
         for c in 0..cols {
             let p = j0 + c;
             top[c] = p / self.ow * self.stride[0];
-            left[c] = p % self.ow * self.stride[1];
+            left[c] = p % self.ow * sx;
         }
-        let window = self.kh * self.kw;
-        for (kk, row) in dst.as_chunks_mut::<NR>().0.iter_mut().take(k).enumerate() {
-            let (ci, ky, kx) = (kk / window, kk / self.kw % self.kh, kk % self.kw);
-            let plane = &self.x[ci * self.h * self.w..(ci + 1) * self.h * self.w];
-            for c in 0..cols {
-                let iy = (top[c] + ky).wrapping_sub(self.pad[0]);
-                let ix = (left[c] + kx).wrapping_sub(self.pad[1]);
-                row[c] = if iy < self.h && ix < self.w {
-                    plane[iy * self.w + ix]
-                } else {
-                    0.0
-                };
+        for tap in 0..window {
+            let (ky, kx) = (tap / self.kw, tap % self.kw);
+            let mut indices = [area; NR];
+            for i in 0..cols {
+                let iy = (top[i] + ky).wrapping_sub(self.pad[0]);
+                let ix = (left[i] + kx).wrapping_sub(self.pad[1]);
+                if iy < self.h && ix < self.w {
+                    indices[i] = iy * self.w + ix;
+                }
             }
-            row[cols..].fill(0.0);
+            for (plane, channel) in self
+                .x
+                .chunks_exact(area)
+                .zip(dst.chunks_exact_mut(window * NR))
+            {
+                let row = &mut channel[tap * NR..(tap + 1) * NR];
+                row.copy_from_slice(&indices.map(|i| plane.get(i).copied().unwrap_or(0.0)));
+            }
         }
     }
 }
@@ -365,7 +388,7 @@ impl Rhs<'_> {
                 }
             }
             Rhs::Packed(_) | Rhs::HalfStrips(_) => unreachable!("already in strip order"),
-            Rhs::Im2col(im) => im.pack(k, j0, cols, dst),
+            Rhs::Im2col(im) => im.pack(j0, cols, dst),
         }
     }
 }
@@ -441,13 +464,13 @@ enum Isa {
     Portable,
 }
 
-/// マイクロタイルの行数。
+/// 移植性のあるタイルの行数。AVX2 では端数の処理にも使う。
 const MR: usize = 4;
 /// マイクロタイルの列数 (B の帯の幅)。
 const NR: usize = 16;
-/// k の区間の長さ。B の帯の 1 区間 (`KC × NR`) が L1 に収まる大きさ。
+/// k の区間の基本の長さ。B の帯の 1 区間 (`KC × NR`) が L1 に収まる大きさ。
 const KC: usize = 256;
-/// 重みの区画の行数 (`MR` の倍数)。区画 (`MC × KC`) と B の帯の 1 区間が L1 と L2 に収まる大きさ。
+/// 重みの区画の行数 (`MR` の倍数)。
 /// 行もタスクに分ける積では、これが 1 タスクの行数の上限になる。
 const MC: usize = 32;
 /// 1 タスクの帯の数の上限。
@@ -462,8 +485,23 @@ const LOCAL_KEEP: usize = 1024 * 1024 / size_of::<f32>();
 /// 積和の回数がこれより少なければ、並列にしない (分ける手間の方が大きい)。
 pub(crate) const SMALL: usize = 1 << 15;
 
+/// AVX2 では同じ重みを複数の帯で使うときに k の区間を伸ばし、途中の和の読み書きと
+/// 重みの展開の呼び出しを減らす。最長でも 1 区画は 32 行 × 1024 要素 (128 KiB)。
+///
+/// 各タスクは一度に 1 区画だけ展開する。`col_tasks × 区間長 ≤ strips × KC` を保つので、
+/// 全タスクが同時に走っても [`half_panel_scratch`] で見積もった要素数に収まる。
+fn panel_depth(isa: Isa, strips: usize, col_tasks: usize) -> usize {
+    if isa == Isa::Avx2 && col_tasks <= strips / 4 {
+        KC * 4
+    } else if isa == Isa::Avx2 && col_tasks <= strips / 2 {
+        KC * 2
+    } else {
+        KC
+    }
+}
+
 /// C をタスク (行の範囲 × `nc` 帯) に分け、各タスクの中を k の区間 → 重みの区画 (`MC` 行) → 帯 →
-/// `MR` 行のタイルの順に計算する。
+/// タイルの順に計算する。
 fn fast(
     g: &Gemm<'_>,
     c: &mut [f32],
@@ -527,6 +565,7 @@ fn fast(
     let shared: &[f32] = shared;
     let col_tasks = strips.div_ceil(nc);
     let tasks = g.m.div_ceil(mc) * col_tasks;
+    let depth = panel_depth(isa, strips, col_tasks);
     let out = SharedOut::new(c);
     let task = |t: usize, local: &mut Vec<f32>, scratch: &mut Vec<f32>| -> Result<()> {
         let (i0, s0) = (t / col_tasks * mc, t % col_tasks * nc);
@@ -551,7 +590,7 @@ fn fast(
         };
         let mut pc = 0;
         while pc < g.k {
-            let kc = KC.min(g.k - pc);
+            let kc = depth.min(g.k - pc);
             let span = Span {
                 kc,
                 first: pc == 0,
@@ -738,7 +777,7 @@ mod x86 {
     /// `Kernel::fast` が AVX2 を確かめたときだけ選ばれる。
     ///
     /// `a` は行 `rows` の重みの区間 (行の間隔 `lda`、kc 列)、`b` は帯の区間 (kc 行、行の間隔 `ldb`)。
-    /// 行を [`MR`] 行ずつ (端数はそれより少ない行で) まとめ、途中の和をレジスタに持って k の小さい順に
+    /// 6 行または 8 行ずつまとめ、途中の和をレジスタに持って k の小さい順に
     /// 足す。最初の区間は初期値から始め、ほかの区間は途中の和を出力から読む。最後の区間は、積に
     /// ReLU が付いていれば (`Gemm::relu`)、ReLU を掛けてから書く。列が 8 以下の帯 (端の帯) は、
     /// 半分の幅 (8 列) で計算する。途中の和は、列が計算の幅ちょうど (16 列か 8 列) なら出力を直接
@@ -829,8 +868,12 @@ mod x86 {
             }};
         }
         macro_rules! all_rows {
-            ($v:literal) => {{
+            ($v:literal, $rows:literal) => {{
                 let mut i = 0;
+                while rows - i >= $rows {
+                    rows_of!(i, $rows, $v);
+                    i += $rows;
+                }
                 while rows - i >= MR {
                     rows_of!(i, 4, $v);
                     i += MR;
@@ -844,10 +887,12 @@ mod x86 {
             }};
         }
         const { assert!(MR == 4 && NR == 16) };
+        // 同じ B の読み込みを複数行で使い回す。途中の和は 16 列なら 12 本、8 列なら
+        // 8 本の YMM レジスタに収まり、入力と積にもレジスタを残せる。
         if cols > 8 {
-            all_rows!(2);
+            all_rows!(2, 6);
         } else {
-            all_rows!(1);
+            all_rows!(1, 8);
         }
     }
 
@@ -1055,6 +1100,11 @@ mod tests {
             (3, 7, 5),
             (4, 16, 9),
             (5, 17, 33),
+            (6, 16, 257),
+            (8, 8, 255),
+            (14, 31, 513),
+            (32, 56, 1025),
+            (33, 65, 1023),
             (13, 25, 120),
             (16, 40, 300),
             (17, 40, 300),
@@ -1261,30 +1311,53 @@ mod tests {
     }
 
     #[test]
+    fn combined_panels_stay_within_the_expansion_budget() {
+        for strips in 1..=65 {
+            for tasks in 1..=strips {
+                let depth = panel_depth(Isa::Avx2, strips, tasks);
+                for k in [KC - 1, KC, KC + 1, 2 * KC, 4 * KC + 1] {
+                    let need = MC * k.min(depth) * tasks;
+                    let budget = half_panel_scratch(MC as u64, k as u64, (strips * NR - 1) as u64);
+                    assert!(
+                        need as u64 <= budget,
+                        "{strips} strips, {tasks} tasks, k={k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compact_panels_match_f32_across_remainders() {
-        let (m, k, n) = (19, 259, 17);
-        let halves: Vec<_> = (0..m * k)
-            .map(|i| half::f16::from_bits([1, 0x8000, 0x3c00, 0xbe00, 0x0200][i % 5]))
-            .collect();
-        let floats: Vec<_> = halves.iter().map(|v| widen::scalar(v.to_bits())).collect();
-        let b = lcg(17, k * n);
-        let dense = Gemm {
-            m,
-            k,
-            n,
-            a: Matrix::Float(&floats),
-            b: Rhs::Dense(&b),
-            bias: None,
-            relu: false,
-        };
-        let want = run(&dense, Kernel::Reference, Parallelism::Serial);
-        let compact = Gemm {
-            a: Matrix::Half(&halves),
-            ..dense
-        };
-        for kernel in fast_kernels() {
-            let got = run(&compact, kernel, Parallelism::Auto);
-            assert!(same_bits(&want, &got), "{kernel:?}");
+        for (m, k, n) in [(19, 259, 17), (33, 1025, 63), (35, 1024, 72)] {
+            let halves: Vec<_> = (0..m * k)
+                .map(|i| half::f16::from_bits([1, 0x8000, 0x3c00, 0xbe00, 0x0200][i % 5]))
+                .collect();
+            let floats: Vec<_> = halves.iter().map(|v| widen::scalar(v.to_bits())).collect();
+            let b = lcg(17, k * n);
+            let dense = Gemm {
+                m,
+                k,
+                n,
+                a: Matrix::Float(&floats),
+                b: Rhs::Dense(&b),
+                bias: None,
+                relu: false,
+            };
+            let want = run(&dense, Kernel::Reference, Parallelism::Serial);
+            let compact = Gemm {
+                a: Matrix::Half(&halves),
+                ..dense
+            };
+            for kernel in fast_kernels() {
+                for parallelism in [Parallelism::Auto, Parallelism::Serial] {
+                    let got = run(&compact, kernel, parallelism);
+                    assert!(
+                        same_bits(&want, &got),
+                        "{kernel:?} {parallelism:?} {m}x{k}x{n}"
+                    );
+                }
+            }
         }
     }
 

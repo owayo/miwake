@@ -41,10 +41,10 @@
 
 We measured OCR on 23 screenshots and on 605 individual lines cropped from those screens. Times are medians with four CPU threads.
 
-| Task | miwake 26.12.117 | PaddleOCR 3.8.0 |
+| Task | miwake 26.12.118 | PaddleOCR 3.8.0 |
 |---|---:|---:|
-| Detect and recognize all lines on a screen | 0.75 s/screen | 2.51 s/screen |
-| Recognize one cropped line | 18.1 ms/line | 61.3 ms/line |
+| Detect and recognize all lines on a screen | 0.73 s/screen | 2.40 s/screen |
+| Recognize one cropped line | 17.6 ms/line | 59.2 ms/line |
 
 Both libraries used PP-OCRv6 small for detection and PP-OCRv6 medium for recognition. miwake's classifier is fine-tuned for Japanese kanji. The full-screen runs returned 786 lines for miwake and 757 for PaddleOCR. The second row isolates recognition by giving both libraries identical crops.
 
@@ -52,30 +52,31 @@ Both libraries used PP-OCRv6 small for detection and PP-OCRv6 medium for recogni
 
 We cropped templates from 19 screens at 1,280×720 and searched the entire screen after JPEG compression. All three implementations used normalized correlation with a threshold of 0.8. A result counted as correct only if the best match landed at the exact original coordinates. Times are medians per search with four CPU threads.
 
-| Template | Correct (all three) | miwake 26.12.117 | OpenCV 4.14.0 | OpenCV 5.1.0 |
+| Template | Correct (all three) | miwake 26.12.118 | OpenCV 4.14.0 | OpenCV 5.1.0 |
 |---|---:|---:|---:|---:|
-| 32×32 | 54 / 59 | 3.23 ms | 33.35 ms | 23.85 ms |
-| 64×64 | 63 / 69 | 3.90 ms | 40.03 ms | 27.31 ms |
-| Overall | 117 / 128 (91.4%) | 3.78 ms | 39.68 ms | 26.31 ms |
+| 32×32 | 54 / 59 | 3.14 ms | 33.23 ms | 23.68 ms |
+| 64×64 | 63 / 69 | 3.82 ms | 39.95 ms | 27.22 ms |
+| Overall | 117 / 128 (91.4%) | 3.58 ms | 39.42 ms | 26.57 ms |
 
 ### Small-template accuracy and speed
 
-We searched 96×96 RGB regions from 77 screenshots for square templates 1, 2, 4, 8 or 16 pixels across. Of the 1,448 cases, 1,267 required a correct location. The remaining 181 required rejecting a region after a brightness shift left no candidate within the color tolerance. Each library used one thread.
+We searched 96×96 RGB regions from 336 screenshots for square templates 1, 2, 4, 8 or 16 pixels across. Of the 6,410 cases, 5,608 required a correct location. The remaining 802 required rejecting a region after a brightness shift left no candidate within the color tolerance. Each library used one thread.
 
 | Method | Correct locations | Correct rejections | Overall accuracy | Median per search |
 |---|---:|---:|---:|---:|
-| miwake 26.12.117 `auto` | 1,259 / 1,267 | 181 / 181 | 99.45% | 0.022 ms |
-| OpenCV 4.14.0 `TM_CCOEFF_NORMED` | 906 / 1,267 | 0 / 181 | 62.57% | 0.248 ms |
-| OpenCV 5.1.0 `TM_CCOEFF_NORMED` | 906 / 1,267 | 0 / 181 | 62.57% | 0.256 ms |
-| OpenCV 4.14.0 `TM_SQDIFF` | 1,261 / 1,267 | 177 / 181 | 99.31% | 0.290 ms |
-| OpenCV 5.1.0 `TM_SQDIFF` | 1,261 / 1,267 | 177 / 181 | 99.31% | 0.277 ms |
+| miwake 26.12.118 `auto` | 5,587 / 5,608 | 802 / 802 | 99.67% | 0.022 ms |
+| OpenCV 4.14.0 `TM_CCOEFF_NORMED` | 3,979 / 5,608 | 0 / 802 | 62.07% | 0.245 ms |
+| OpenCV 5.1.0 `TM_CCOEFF_NORMED` | 3,979 / 5,608 | 0 / 802 | 62.07% | 0.251 ms |
+| OpenCV 4.14.0 `TM_SQDIFF` | 5,587 / 5,608 | 768 / 802 | 99.14% | 0.288 ms |
+| OpenCV 5.1.0 `TM_SQDIFF` | 5,587 / 5,608 | 768 / 802 | 99.14% | 0.275 ms |
 
-At these sizes, miwake's `auto` uses the maximum absolute channel difference. Normalized correlation can remain high after a brightness shift, which puts it at a disadvantage when a color change should count as a mismatch. [Thresholds and results by case](docs/python.md#small-template-results)
+At these sizes, miwake's `auto` uses the maximum absolute channel difference and breaks ties by choosing the lowest mean squared difference. Normalized correlation can remain high after a brightness shift, which puts it at a disadvantage when a color change should count as a mismatch. [Thresholds and results by case](docs/python.md#small-template-results)
 
 <details>
 <summary>Hardware and measurement procedure</summary>
 
-- We used Python 3.12.14 on Windows 11 x64 with a Ryzen 7 5700X. Every table compares the PyPI build of miwake 26.12.117 with the other libraries, all measured under the same conditions on December 17, 2026. For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs. We excluded model loading, image loading, cropping and input conversion.
+- On December 20, 2026, we benchmarked the PyPI build of miwake 26.12.118 and the other libraries on Windows 11 x64 with a Ryzen 7 5700X and Python 3.12.14. We limited every benchmark process to one logical CPU per physical core.
+- For each input we ran one warm-up and took the median of three timed calls. The tables show the median across inputs from the first of two runs. All reported times were within 2% of the second run. We excluded model loading, image loading, cropping and input conversion.
 - OCR used 19 screens at 1,280×720 and two each at 1,136×640 and 960×640. We reused the engines and passed one screen at a time to `OcrEngine.recognize` and `PaddleOCR.predict`. For recognition alone, we expanded each annotated box by 2 px on all sides and passed one crop at a time to `recognize_line` and `TextRecognition.predict`.
 - PaddleOCR used PaddlePaddle 3.2.2 with oneDNN. We capped the long side at 1,280 px for detection and set the recognition batch size to six for full screens. We disabled document orientation, text line orientation and document unwarping.
 - We took full-screen templates from the center of each screen and the centers of its four quadrants. We excluded repeated patches and patches where the square root of the mean of the three channel variances was at most 2. We encoded each search image as JPEG with Pillow 13.0.0 (quality 80, 4:2:0).
@@ -114,6 +115,21 @@ After 26.12.116 we made four changes, released in 26.12.117: recognition reuses 
 | Recognition of cropped lines | 605 lines | 21.39 ms | 18.11 ms | 12.4% |
 
 Both builds returned the same text, boxes, directions and confidence scores on every input. Template matching was not changed.
+
+#### Changes since 26.12.118 (unreleased)
+
+OCR now processes more rows per matrix multiplication step and reduces work in convolution and character selection. Full-screen matching computes pixel sums for adjacent positions together. Small searches check for an exact match first. Python's `find` runs short, single-threaded searches on the calling thread.
+
+On December 20, 2026, we built [26.12.118 from source](https://github.com/owayo/miwake/commit/57cb5ee352f345a990e07750243e5e8dde83948d) and the updated code with the same release settings. We alternated between builds in Python using the same inputs and thread counts as above. The table shows the first of two runs. Times are medians across inputs. The last column gives the median of the reductions calculated separately for each input.
+
+| Operation | Inputs | 26.12.118 | Updated | Reduction |
+|---|---:|---:|---:|---:|
+| Full-screen line detection and recognition | 23 screens | 728.4 ms | 686.2 ms | 5.7% |
+| Recognition of cropped lines | 605 lines | 18.29 ms | 16.25 ms | 10.7% |
+| Full-screen matching (`zncc`) | 128 cases | 3.62 ms | 3.10 ms | 12.9% |
+| Small-template matching (`auto`) | 6,410 cases | 22.7 µs | 4.3 µs | 82.5% |
+
+Both runs gave identical OCR text, boxes, directions, confidence scores and ruby positions. Match locations, scores and no-match decisions also agreed on every input. We verified the same outputs on additional inputs. Median reductions were 5.7% for OCR on 11 screens, 12.8% for 96 full-screen searches and 82.5% for 5,445 small-template searches from 298 frames.
 
 </details>
 

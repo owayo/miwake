@@ -1497,7 +1497,7 @@ impl crate::image::PyImage {
         let mut options = build::find_options(metric, threshold, tolerance, roi, mask, deadline)
             .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let result = run::cancellable(py, |cancel_signal| {
+        let result = run::best_match(py, receiver, [&template], |cancel_signal| {
             options.cancel = Some(cancel_signal);
             miwake::matching::find(receiver, &template, &options)
         })?;

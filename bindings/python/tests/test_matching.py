@@ -489,6 +489,8 @@ def test_deadline(screen: mw.Image, icon_a: mw.Image) -> None:
     """A deadline that has passed raises TimeLimitError, which is a TimeoutError."""
     with pytest.raises(mw.TimeLimitError):
         screen.find(icon_a, deadline=0)
+    with pytest.raises(mw.TimeLimitError):
+        mw.Matcher([icon_a]).find(screen, deadline=0)
     with pytest.raises(TimeoutError):
         mw.Matcher([icon_a]).find_all(screen, deadline=0)
     with pytest.raises(mw.InvalidArgumentError, match="deadline"):

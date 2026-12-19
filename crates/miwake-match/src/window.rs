@@ -14,6 +14,7 @@
 
 use miwake_core::{Image, SampleType};
 
+use crate::kernels::Kernels;
 use crate::prep::Prepared;
 use crate::score::MAX_C;
 
@@ -121,6 +122,7 @@ impl NarrowCols {
     }
 
     /// 行 `top` を外し、行 `top + h` を足す。
+    #[inline(always)]
     fn slide(&mut self, img: &Image, prep: &Prepared, xs: usize, top: usize) {
         let n = self.s.len();
         let x0 = xs * prep.cpp;
@@ -142,9 +144,8 @@ impl NarrowCols {
         q: &mut [u32],
     ) {
         let w = prep.w;
-        let mut slots = [0usize; C];
-        slots.copy_from_slice(&prep.act[..C]);
-        assert!(slots.iter().all(|&j| j < CPP));
+        // slot_map は画像のチャネル順で、アルファがあるときは末尾にある。
+        assert!(C <= CPP && prep.act.iter().copied().eq(0..C));
         let n = (tw + w - 1) * CPP;
         assert!(self.s.len() >= n && self.q.len() >= n);
         assert!(s.len() >= C * tw && q.len() >= tw);
@@ -153,8 +154,8 @@ impl NarrowCols {
         let mut rq = 0u32;
         for i in 0..w {
             for k in 0..C {
-                rs[k] = rs[k].wrapping_add(cs[i * CPP + slots[k]]);
-                rq = rq.wrapping_add(cq[i * CPP + slots[k]]);
+                rs[k] = rs[k].wrapping_add(cs[i * CPP + k]);
+                rq = rq.wrapping_add(cq[i * CPP + k]);
             }
         }
         for k in 0..C {
@@ -163,19 +164,18 @@ impl NarrowCols {
         q[0] = rq;
         for x in 1..tw {
             let (ia, id) = ((x + w - 1) * CPP, (x - 1) * CPP);
-            // SAFETY: 添字は上の assert で確かめた範囲に入る (ia + j < (tw + w - 1) * CPP = n、
+            // SAFETY: 添字は上の assert で確かめた範囲に入る (ia + k < (tw + w - 1) * CPP = n、
             // k * tw + x < C * tw)。
             unsafe {
                 let mut dq = 0u32;
                 for k in 0..C {
-                    let j = slots[k];
                     rs[k] = rs[k]
-                        .wrapping_add(*cs.get_unchecked(ia + j))
-                        .wrapping_sub(*cs.get_unchecked(id + j));
+                        .wrapping_add(*cs.get_unchecked(ia + k))
+                        .wrapping_sub(*cs.get_unchecked(id + k));
                     *s.get_unchecked_mut(k * tw + x) = rs[k];
                     dq = dq
-                        .wrapping_add(*cq.get_unchecked(ia + j))
-                        .wrapping_sub(*cq.get_unchecked(id + j));
+                        .wrapping_add(*cq.get_unchecked(ia + k))
+                        .wrapping_sub(*cq.get_unchecked(id + k));
                 }
                 rq = rq.wrapping_add(dq);
                 *q.get_unchecked_mut(x) = rq;
@@ -342,7 +342,13 @@ impl RowSums {
     }
 
     /// 出力の行 `y` の和を求める。`y` は [`RowSums::start`] の `ys` から 1 ずつ増やして渡す。
-    pub(crate) fn row<S: IntSample>(&mut self, img: &Image, prep: &Prepared, y: usize) {
+    pub(crate) fn row<S: IntSample>(
+        &mut self,
+        img: &Image,
+        prep: &Prepared,
+        y: usize,
+        kernels: &Kernels,
+    ) {
         debug_assert_eq!(y, self.next, "rows must be visited in order");
         self.next = y + 1;
         if prep.masked {
@@ -351,7 +357,7 @@ impl RowSums {
         }
         if self.narrow {
             while self.top < y {
-                self.ncols.slide(img, prep, self.xs, self.top);
+                kernels.vectorize(|| self.ncols.slide(img, prep, self.xs, self.top));
                 self.top += 1;
             }
             dispatch_layout!(prep.cpp, prep.c(), narrow_horizontal(self, prep));

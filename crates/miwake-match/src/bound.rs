@@ -33,6 +33,7 @@
 
 use miwake_core::{Image, SampleType};
 
+use crate::kernels::Kernels;
 use crate::metric::Metric;
 use crate::prep::Prepared;
 use crate::score::{MAX_C, TStats};
@@ -291,6 +292,7 @@ impl BlockPlan {
         xs: usize,
         ys: usize,
         tw: usize,
+        kernels: &Kernels,
     ) {
         let c = prep.c();
         let np = tw.div_ceil(LANES) * LANES;
@@ -332,14 +334,15 @@ impl BlockPlan {
             }
         }
         scr.top = ys;
-        self.add_box_row(prep, scr, ys);
+        self.add_box_row(prep, scr, ys, kernels);
         for r in ys + 1..=ys + self.span_y {
-            self.slide_col(img, prep, scr);
-            self.add_box_row(prep, scr, r);
+            kernels.vectorize(|| self.slide_col(img, prep, scr));
+            self.add_box_row(prep, scr, r, kernels);
         }
     }
 
     /// 箱の列の和を 1 行下へ進める。
+    #[inline(always)]
     fn slide_col(&self, img: &Image, prep: &Prepared, scr: &mut BoundScratch) {
         let n = scr.col.len();
         let x0 = scr.xs * prep.cpp;
@@ -352,27 +355,35 @@ impl BlockPlan {
     }
 
     /// 箱の列の和 (先頭の行 `r`) から、箱和の行をリングに書く。格子なら、V と W の横の和も作る。
-    fn add_box_row(&self, prep: &Prepared, scr: &mut BoundScratch, r: usize) {
+    fn add_box_row(&self, prep: &Prepared, scr: &mut BoundScratch, r: usize, kernels: &Kernels) {
         debug_assert_eq!(scr.top, r);
         dispatch_layout!(prep.cpp, prep.c(), box_row_impl(self, prep, scr, r));
         if let Some((nbx, _)) = self.grid {
-            self.grid_row(prep.c(), nbx, scr, r);
+            kernels.vectorize(|| self.grid_row(prep.c(), nbx, scr, r));
         }
     }
 
     /// 格子のとき、リングの箱和の行 `r` から、`Σ_k B_k²` と (E があれば) チャネルごとの B について、
     /// `mb` 飛びに `nbx` 個を足した横の和を作る。値は 2^53 未満の整数なので厳密。
+    #[inline(always)]
     fn grid_row(&self, c: usize, nbx: usize, scr: &mut BoundScratch, r: usize) {
         let (mb, tw, pitch) = (self.mb, scr.tw, scr.pitch);
         let bw = tw + self.span_x;
         let slot = r % scr.rows;
-        scr.g.clear();
         scr.g.resize(bw, 0.0);
-        for k in 0..c {
-            let b = &scr.ring[(slot * c + k) * pitch..][..bw];
-            for (g, &bv) in scr.g.iter_mut().zip(b) {
-                let bv = bv as f64;
-                *g += bv * bv;
+        // 位置ごとに全チャネルの二乗を足してから 1 回だけ書く。
+        let row = &scr.ring[slot * c * pitch..(slot + 1) * c * pitch];
+        let square = |v: f32| f64::from(v) * f64::from(v);
+        if c == 3 {
+            let (a, rest) = row.split_at(pitch);
+            let (b, d) = rest.split_at(pitch);
+            for (((g, &x), &y), &z) in scr.g.iter_mut().zip(a).zip(b).zip(d) {
+                *g = square(x) + square(y) + square(z);
+            }
+        } else {
+            debug_assert_eq!(c, 1);
+            for (g, &x) in scr.g.iter_mut().zip(row) {
+                *g = square(x);
             }
         }
         let hv = &mut scr.hv[slot * tw..(slot + 1) * tw];
@@ -399,6 +410,7 @@ impl BlockPlan {
     }
 
     /// 格子のとき、出力の行 `y` の V と W を、横の和のリングの `mb` 飛びの `nby` 行を足して求める。
+    #[inline(always)]
     fn grid_sums(&self, c: usize, nby: usize, scr: &mut BoundScratch, y: usize) {
         let (mb, tw, rows) = (self.mb, scr.tw, scr.rows);
         let v = &mut scr.v[..tw];
@@ -433,8 +445,7 @@ impl BlockPlan {
         scr: &mut BoundScratch,
         y: usize,
         sums: &RowSums,
-        taps: TapFn,
-        keys: KeysFn,
+        kernels: &Kernels,
     ) {
         debug_assert_eq!(y, scr.next, "rows must be visited in order");
         scr.next = y + 1;
@@ -443,17 +454,20 @@ impl BlockPlan {
         let (tw, np) = (scr.tw, scr.np);
         if kb > 0 && y > scr.ys {
             // リングに行 y + span_y を足す (行 y − 1 の分を上書きする)
-            self.slide_col(img, prep, scr);
-            self.add_box_row(prep, scr, y + self.span_y);
+            kernels.vectorize(|| self.slide_col(img, prep, scr));
+            self.add_box_row(prep, scr, y + self.span_y, kernels);
         }
-        scr.u.clear();
         scr.u.resize(np, 0.0);
         if kb > 0 {
-            scr.src.clear();
-            for k in 0..c {
-                for &(bx, by) in &self.blocks {
-                    scr.src
-                        .push((((y + by) % scr.rows) * c + k) * scr.pitch + bx);
+            // リングの先頭を行ごとに 1 度求める。by < rows なので折り返しは高々 1 回。
+            scr.src.resize(kb * c, 0);
+            let offset = y % scr.rows;
+            for (i, &(bx, by)) in self.blocks.iter().enumerate() {
+                let r = offset + by;
+                let slot = if r >= scr.rows { r - scr.rows } else { r };
+                let base = slot * c * scr.pitch + bx;
+                for k in 0..c {
+                    scr.src[k * kb + i] = base + k * scr.pitch;
                 }
             }
             let t = Taps {
@@ -465,8 +479,8 @@ impl BlockPlan {
                 np,
             };
             if let Some((_, nby)) = self.grid {
-                taps(&t, &mut scr.u, None, None);
-                self.grid_sums(c, nby, scr, y);
+                (kernels.taps)(&t, &mut scr.u, None, None);
+                kernels.vectorize(|| self.grid_sums(c, nby, scr, y));
             } else {
                 scr.v32.clear();
                 scr.v32.resize(np, 0.0);
@@ -477,7 +491,7 @@ impl BlockPlan {
                 } else {
                     None
                 };
-                taps(&t, &mut scr.u, Some(&mut scr.v32), w);
+                (kernels.taps)(&t, &mut scr.u, Some(&mut scr.v32), w);
                 for (d, &v) in scr.v.iter_mut().zip(&scr.v32[..tw]) {
                     *d = v as f64;
                 }
@@ -490,6 +504,8 @@ impl BlockPlan {
                     }
                 }
             }
+        } else {
+            scr.u.fill(0.0);
         }
         let inp = RowIn {
             plan: self,
@@ -502,7 +518,7 @@ impl BlockPlan {
             w: if self.has_e { Some(&scr.w) } else { None },
             sums: sums.row_sums(),
         };
-        keys(&inp, &mut scr.work);
+        (kernels.keys)(&inp, &mut scr.work);
     }
 }
 
@@ -517,9 +533,8 @@ fn box_row_impl<const CPP: usize, const C: usize>(
     let mb = plan.mb;
     let bw = scr.tw + plan.span_x;
     let pitch = scr.pitch;
-    let mut slots = [0usize; C];
-    slots.copy_from_slice(&prep.act[..C]);
-    assert!(slots.iter().all(|&j| j < CPP));
+    // slot_map はアルファを除いた画像のチャネル順。全レイアウトでアルファは末尾にある。
+    assert!(C <= CPP && prep.act.iter().copied().eq(0..C));
     assert!(bw <= pitch && scr.col.len() >= (bw + mb - 1) * CPP);
     let base = (r % scr.rows) * C * pitch;
     let col = &scr.col[..];
@@ -527,21 +542,21 @@ fn box_row_impl<const CPP: usize, const C: usize>(
     let mut acc = [0u32; C];
     for i in 0..mb {
         for k in 0..C {
-            acc[k] += col[i * CPP + slots[k]];
+            acc[k] += col[i * CPP + k];
         }
     }
     for k in 0..C {
-        dst[k * pitch] = acc[k] as f32;
+        // 箱和は 255 × 64² 以下。符号付き整数からの変換で正確に表せる。
+        dst[k * pitch] = acc[k] as i32 as f32;
     }
     for x in 1..bw {
         let (ia, id) = ((x + mb - 1) * CPP, (x - 1) * CPP);
-        // SAFETY: 上の assert より ia + j < (bw + mb - 1) * CPP ≤ col.len()、
+        // SAFETY: 上の assert より ia + k < (bw + mb - 1) * CPP ≤ col.len()、
         // k * pitch + x < C * pitch = dst.len()。
         unsafe {
             for k in 0..C {
-                let j = slots[k];
-                acc[k] = acc[k] + *col.get_unchecked(ia + j) - *col.get_unchecked(id + j);
-                *dst.get_unchecked_mut(k * pitch + x) = acc[k] as f32;
+                acc[k] = acc[k] + *col.get_unchecked(ia + k) - *col.get_unchecked(id + k);
+                *dst.get_unchecked_mut(k * pitch + x) = acc[k] as i32 as f32;
             }
         }
     }
@@ -650,9 +665,7 @@ fn keys_body<const C: usize, T: SumElem>(inp: &RowIn, s: &[T], q: &[T], wk: &mut
     let tw = inp.tw;
     let p = inp.plan;
     let ts = inp.ts;
-    wk.p_hi.clear();
     wk.p_hi.resize(tw, 0.0);
-    wk.key.clear();
     wk.key.resize(tw, 0.0);
     assert!(s.len() >= C * tw);
     let (q, u, v) = (&q[..tw], &inp.u[..tw], &inp.v[..tw]);
@@ -783,42 +796,46 @@ pub(crate) mod x86 {
         super::keys_by_c(inp, wk)
     }
 
-    /// 位置 32 個 (8 レーン × 4) の U をレジスタに置いて、全 tap を足す (V と W を別に求めるとき)。
+    /// 位置 64 個 (残りは 32 個) の U をレジスタに置いて、全 tap を足す (V と W を別に求めるとき)。
     #[target_feature(enable = "avx2,fma")]
     unsafe fn taps_u_avx2(t: &Taps, u: &mut [f32]) {
+        const { assert!(LANES == 32) };
         let np = t.np;
         let ntap = t.kb * t.c;
         assert!(np.is_multiple_of(LANES) && u.len() >= np);
         let (src, bt) = (&t.src[..ntap], &t.bt[..ntap]);
         let max_src = src.iter().copied().max().unwrap_or(0);
         assert!(max_src + np <= t.ring.len());
-        let ring = t.ring.as_ptr();
-        for x0 in (0..np).step_by(LANES) {
-            let (mut u0, mut u1, mut u2, mut u3) = (
-                _mm256_setzero_ps(),
-                _mm256_setzero_ps(),
-                _mm256_setzero_ps(),
-                _mm256_setzero_ps(),
-            );
-            for (&s, &tb) in src.iter().zip(bt) {
-                let b = _mm256_set1_ps(tb);
-                // SAFETY: s + x0 + 32 ≤ max_src + np ≤ ring.len() を上で確かめた。
-                let p = unsafe { ring.add(s + x0) };
-                let (r0, r1, r2, r3) = unsafe {
-                    (
-                        _mm256_loadu_ps(p),
-                        _mm256_loadu_ps(p.add(8)),
-                        _mm256_loadu_ps(p.add(16)),
-                        _mm256_loadu_ps(p.add(24)),
-                    )
-                };
-                u0 = _mm256_fmadd_ps(r0, b, u0);
-                u1 = _mm256_fmadd_ps(r1, b, u1);
-                u2 = _mm256_fmadd_ps(r2, b, u2);
-                u3 = _mm256_fmadd_ps(r3, b, u3);
-            }
-            store4(&mut u[x0..x0 + LANES], u0, u1, u2, u3);
+        // 2 組を同時に計算し、各位置の足し算の順序を保ったまま独立な積和を増やす。
+        let mut x0 = 0;
+        while x0 + 2 * LANES <= np {
+            // SAFETY: s + x0 + 64 ≤ max_src + np ≤ ring.len()。AVX2 と FMA は呼び出し元で確認済み。
+            let acc = unsafe { accumulate::<8>(&t.ring[x0..], src, bt) };
+            store4(&mut u[x0..], acc[0], acc[1], acc[2], acc[3]);
+            store4(&mut u[x0 + LANES..], acc[4], acc[5], acc[6], acc[7]);
+            x0 += 2 * LANES;
         }
+        if x0 < np {
+            // SAFETY: 残りは 32 位置。s + x0 + 32 ≤ max_src + np ≤ ring.len()。
+            let acc = unsafe { accumulate::<4>(&t.ring[x0..], src, bt) };
+            store4(&mut u[x0..], acc[0], acc[1], acc[2], acc[3]);
+        }
+    }
+
+    /// 各 s から 8 × V 要素を読めること。CPU が AVX2 と FMA を持つこと。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn accumulate<const V: usize>(ring: &[f32], src: &[usize], bt: &[f32]) -> [__m256; V] {
+        let mut acc = [_mm256_setzero_ps(); V];
+        for (&s, &tb) in src.iter().zip(bt) {
+            let b = _mm256_set1_ps(tb);
+            for (i, a) in acc.iter_mut().enumerate() {
+                // SAFETY: i < V なので、呼び出し元で確かめた 8 × V 要素のうちの 8 要素。
+                let r = unsafe { _mm256_loadu_ps(ring.as_ptr().add(s + i * 8)) };
+                *a = _mm256_fmadd_ps(r, b, *a);
+            }
+        }
+        acc
     }
 
     /// 位置 32 個 (8 レーン × 4) の U・V (と W) をレジスタに置いて、全 tap を足す。

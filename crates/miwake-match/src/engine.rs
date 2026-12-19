@@ -5,7 +5,9 @@
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
 use miwake_core::simd::SimdLevel;
-use miwake_core::{Image, ImageBuf, Layout, PixelFormat, Result, SampleType, parallel};
+use miwake_core::{
+    Image, ImageBuf, Layout, Parallelism, PixelFormat, Result, SampleType, parallel,
+};
 use rayon::prelude::*;
 
 use crate::bound::{BlockPlan, BoundScratch};
@@ -24,7 +26,7 @@ use crate::window::{IntSample, RowSums};
 
 /// タイルの幅。
 const TILE_W: usize = 256;
-/// タイルの高さの範囲。スレッドあたり 4 枚以上になるように、この範囲で決める。
+/// タイルの高さの範囲。並列のときはスレッドあたり 4 枚以上になるように、この範囲で決める。
 const TILE_H_MIN: usize = 16;
 const TILE_H_MAX: usize = 256;
 /// `Best` の枝刈りの 1 段目で、タイルごとに残す候補の数。
@@ -169,10 +171,14 @@ fn rms_limits(scr: &mut Scratch, ts: &TStats, bar: f64) -> Option<RmsLimits> {
     }
 }
 
-/// 出力の範囲をタイルに分ける。列は [`TILE_W`] ごと、行はスレッドあたり 4 枚以上になる高さで分ける。
+/// 出力の範囲をタイルに分ける。直列のときは負荷を分ける必要がないので、行をなるべくまとめる。
 fn make_tiles(nx: usize, ny: usize, threads: usize) -> Vec<Tile> {
     let cols = nx.div_ceil(TILE_W).max(1);
-    let rows = (4 * threads.max(1)).div_ceil(cols).max(1);
+    let rows = if threads <= 1 {
+        1
+    } else {
+        (4 * threads).div_ceil(cols)
+    };
     let tile_h = ny.div_ceil(rows).clamp(TILE_H_MIN, TILE_H_MAX);
     let mut tiles = Vec::new();
     let mut ys = 0;
@@ -243,6 +249,24 @@ fn run_tiles(
     collect: bool,
     maps: Option<Vec<MapPart<'_>>>,
 ) -> Result<Vec<TileOut>> {
+    // 仕事を分けられないときは呼び出し元で処理する。小さな画像ではプールとの往復が探索と同程度かかる。
+    if tiles.len() <= 1 || parallel::thread_count_hint(Parallelism::Auto) == 1 {
+        let mut scr = Scratch::default();
+        let mut parts = maps.into_iter().flatten();
+        return tiles
+            .iter()
+            .map(|&t| {
+                process(
+                    job,
+                    bar,
+                    &mut scr,
+                    t,
+                    collect,
+                    parts.next().unwrap_or(MapPart::Off),
+                )
+            })
+            .collect();
+    }
     let results: Vec<Result<TileOut>> = parallel::install(|| match maps {
         Some(maps) => tiles
             .par_iter()
@@ -338,8 +362,49 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
 pub(crate) fn run(job: &Job) -> Result<Outcome> {
     let nx = job.img.width() as usize - job.prep.w + 1;
     let ny = job.img.height() as usize - job.prep.h + 1;
+    // 出力が 1 タイルに収まるなら、分割する前に走査順で最初の完全一致を探せる。
+    // 完全一致のスコアは 1、差の二乗和は 0 なので、この位置に勝つ候補はない。
+    let p = job.prep;
+    if job.mode == Mode::Best
+        && job.route == Route::Direct
+        && matches!(job.metric, Metric::Pixel | Metric::PixelRms)
+        && job.thr_key.is_none_or(|key| key <= 1.0)
+        && p.sample == SampleType::U8
+        && p.bmask.is_none()
+        && p.m() <= 256
+        && nx <= TILE_W
+        && ny <= TILE_H_MAX
+        && nx * ny >= TILE_W
+    {
+        let hit = match p.cpp {
+            1 => first_exact::<1>(job, nx, ny)?,
+            3 => first_exact::<3>(job, nx, ny)?,
+            _ => None,
+        };
+        if let Some((x, y)) = hit {
+            let positions = (nx * ny) as u64;
+            return Ok(Outcome {
+                cands: vec![Cand {
+                    key: 1.0,
+                    score: 1.0,
+                    tie: mean_square(0, &p.ts),
+                    x: x as u32,
+                    y: y as u32,
+                    tpl: job.tpl,
+                }],
+                counts: Counts {
+                    positions,
+                    evaluated: 1,
+                    pruned: positions - 1,
+                    simd: Some(SimdLevel::Scalar),
+                    ..Counts::default()
+                },
+                map: None,
+            });
+        }
+    }
     let bar = AtomicKey::new(job.thr_key.unwrap_or(f64::NEG_INFINITY));
-    let tiles = parallel::install(|| make_tiles(nx, ny, rayon::current_num_threads()));
+    let tiles = make_tiles(nx, ny, parallel::thread_count_hint(Parallelism::Auto));
     let mut out = Outcome {
         cands: Vec::new(),
         map: None,
@@ -1067,6 +1132,40 @@ fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32
     }
 }
 
+/// 先頭と末尾の画素が一致した窓だけを行ごとに比べる。平坦な画像で同じ窓を何度も読むのを防ぐため、
+/// 行の比較に使う画素数が探索位置の数を超えたら通常の探索に戻す。
+fn first_exact<const C: usize>(job: &Job, nx: usize, ny: usize) -> Result<Option<(usize, usize)>> {
+    let p = job.prep;
+    let first = &p.t8[..C];
+    let last = &p.t8[p.t8.len() - C..];
+    let tail = p.row_len() - C;
+    let mut remaining = nx * ny;
+    for y in 0..ny {
+        job.check()?;
+        let a = job.img.row(y as u32)[..nx * C].as_chunks::<C>().0;
+        let b = job.img.row((y + p.h - 1) as u32)[tail..tail + nx * C]
+            .as_chunks::<C>()
+            .0;
+        for (x, (left, right)) in a.iter().zip(b).enumerate() {
+            if left != first || right != last {
+                continue;
+            }
+            let w = win_u8(job, x * C, y);
+            let mut rows = w.img.chunks(w.stride).zip(w.tpl.chunks_exact(w.rl));
+            if rows.all(|(row, target)| {
+                remaining = remaining.saturating_sub(p.w);
+                row[..w.rl] == *target
+            }) {
+                return Ok(Some((x, y)));
+            }
+            if remaining == 0 {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// 5 画素以上のマスクなしの 8 ビット画像で、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
 /// 二乗和が最も小さい、走査順で最初の位置) を探す。
 ///
@@ -1353,7 +1452,7 @@ fn tile_int<S: Elem>(
         scr.sums.start::<S>(job.img, prep, xs, ys, tw);
     }
     if let Some(plan) = plan {
-        plan.start(job.img, prep, &mut scr.bound, xs, ys, tw);
+        plan.start(job.img, prep, &mut scr.bound, xs, ys, tw, &job.kernels);
         counts.bounded = counts.positions;
     }
     scr.surv.clear();
@@ -1365,7 +1464,7 @@ fn tile_int<S: Elem>(
         let y = ys + yy;
         job.check()?;
         if need_sums {
-            scr.sums.row::<S>(job.img, prep, y);
+            scr.sums.row::<S>(job.img, prep, y, &job.kernels);
         }
         if let Some(tile) = &mut edges {
             counts.simd = Some(S::window_level(job));
@@ -1451,8 +1550,7 @@ fn tile_int<S: Elem>(
                     &mut scr.bound,
                     y,
                     &scr.sums,
-                    job.kernels.taps,
-                    job.kernels.keys,
+                    &job.kernels,
                 );
                 let b0 = bar.load();
                 // 行の上界の最大が届かなければ、行ごと飛ばす (位置ごとに見たときと同じ結果になる)

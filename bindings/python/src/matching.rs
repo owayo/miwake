@@ -180,35 +180,23 @@ impl PyMatcher {
         buffer::borrow(image, "image", layout)
     }
 
-    /// 探す画像を借り、GIL を離して `find` で探す (メインスレッドからなら Ctrl-C で中断できる)。
-    fn search<T: Send>(
-        &self,
-        py: Python<'_>,
-        image: &Bound<'_, PyAny>,
-        layout: Option<&Bound<'_, PyAny>>,
-        mut options: MatchOptions,
-        find: impl FnOnce(&Matcher, &miwake::Image, &MatchOptions) -> miwake::Result<T> + Send,
-    ) -> PyResult<T> {
-        let img = PyMatcher::borrow(image, layout)?;
-        let matcher = &self.matcher;
-        let found = run::cancellable(py, |cancel| {
-            options.cancel = Some(cancel);
-            find(matcher, &img, &options)
-        });
-        // 借りたバッファは GIL を持って手放す
-        drop(img);
-        found
-    }
-
     /// 生成した `find` が呼ぶ。最良の 1 件。
     pub(crate) fn search_best(
         &self,
         py: Python<'_>,
         image: &Bound<'_, PyAny>,
         layout: Option<&Bound<'_, PyAny>>,
-        options: MatchOptions,
+        mut options: MatchOptions,
     ) -> PyResult<Option<PyMatch>> {
-        let found = self.search(py, image, layout, options, |m, img, o| m.find(img, o))?;
+        let img = PyMatcher::borrow(image, layout)?;
+        let matcher = &self.matcher;
+        let templates = matcher.templates().iter().map(|t| &t.image);
+        let found = run::best_match(py, &img, templates, |cancel| {
+            options.cancel = Some(cancel);
+            matcher.find(&img, &options)
+        })?;
+        // 借りたバッファは GIL を持って手放す
+        drop(img);
         Ok(found.map(|m| PyMatch::named(m, &self.names)))
     }
 
@@ -218,9 +206,15 @@ impl PyMatcher {
         py: Python<'_>,
         image: &Bound<'_, PyAny>,
         layout: Option<&Bound<'_, PyAny>>,
-        options: MatchOptions,
+        mut options: MatchOptions,
     ) -> PyResult<Vec<PyMatch>> {
-        let found = self.search(py, image, layout, options, |m, img, o| m.find_all(img, o))?;
+        let img = PyMatcher::borrow(image, layout)?;
+        let matcher = &self.matcher;
+        let found = run::cancellable(py, |cancel| {
+            options.cancel = Some(cancel);
+            matcher.find_all(&img, &options)
+        })?;
+        drop(img);
         Ok(found
             .into_iter()
             .map(|m| PyMatch::named(m, &self.names))

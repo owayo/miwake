@@ -920,6 +920,59 @@ fn pixel_rows_stop_only_after_the_first_exact_row_in_best_mode() {
 }
 
 #[test]
+fn pixel_first_exact_in_a_crop_keeps_scan_order_and_falls_back_on_repeated_endpoints() {
+    for layout in [Layout::Gray, Layout::Rgb, Layout::Bgr] {
+        let tpl = Image::from_fn_u8(
+            5,
+            3,
+            layout,
+            |x, y, _| {
+                if (x, y) == (2, 1) { 104 } else { 100 }
+            },
+        )
+        .unwrap();
+        for background in [0, 100] {
+            // 背景が 100 なら、先頭と末尾だけが同じ窓が続き、完全一致を見つける前に通常の探索に戻る。
+            let img = Image::from_fn_u8(91, 34, layout, |x, y, _| {
+                for (x0, y0) in [(60, 20), (4, 24), (73, 20)] {
+                    if (x0..x0 + 5).contains(&x) && (y0..y0 + 3).contains(&y) {
+                        return if (x, y) == (x0 + 2, y0 + 1) { 104 } else { 100 };
+                    }
+                }
+                background
+            })
+            .unwrap();
+            let crop = img.crop(Rect::new(2, 3, 80, 25)).unwrap();
+            for metric in [Metric::Pixel, Metric::PixelRms] {
+                let opts = MatchOptions {
+                    metric,
+                    path: Path::Direct,
+                    threshold: Threshold::Value(1.0),
+                    ..Default::default()
+                };
+                let (hit, report) = find_with_report(&crop, &tpl, &opts).unwrap();
+                let reference = find(
+                    &crop,
+                    &tpl,
+                    &MatchOptions {
+                        path: Path::Reference,
+                        ..opts
+                    },
+                )
+                .unwrap();
+                assert_eq!(hit, reference);
+                let m = hit.unwrap();
+                assert_eq!((m.x, m.y, m.score), (58, 17, 1.0));
+                assert_eq!(report.evaluated + report.pruned, 76 * 23);
+                if background == 0 {
+                    assert_eq!(report.evaluated, 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn pixel_best_keeps_the_first_tie_across_tiles_and_includes_the_threshold() {
     for layout in [Layout::Gray, Layout::Rgb] {
         for side in [2, 5] {
@@ -2030,10 +2083,10 @@ fn assert_bound_in_tile(
     let mut sums = RowSums::default();
     let mut scr = BoundScratch::default();
     sums.start::<u8>(img, prep, xs, ys, tw);
-    plan.start(img, prep, &mut scr, xs, ys, tw);
+    plan.start(img, prep, &mut scr, xs, ys, tw, ks);
     for y in ys..ys + th {
-        sums.row::<u8>(img, prep, y);
-        plan.row(img, prep, metric, &mut scr, y, &sums, ks.taps, ks.keys);
+        sums.row::<u8>(img, prep, y, ks);
+        plan.row(img, prep, metric, &mut scr, y, &sums, ks);
         for xx in 0..tw {
             let x = xs + xx;
             let mut p = 0u64;
@@ -2123,7 +2176,9 @@ fn bound_is_an_upper_bound_everywhere() {
     for case in 0..60 {
         let kind = [Kind::Ternary, Kind::Noise, Kind::Flat][case % 3];
         let layout = [Layout::Gray, Layout::Rgb, Layout::Bgra][case % 3];
-        let (w, h) = (20 + rng.below(12) as u32, 16 + rng.below(10) as u32);
+        // 横に 64 位置ずつ計算する経路と、残り 32 位置を計算する経路の両方を通す。
+        let width = [20, 64, 96, 138][case % 4];
+        let (w, h) = (width + rng.below(12) as u32, 16 + rng.below(10) as u32);
         let img = make_u8(&mut rng, w, h, layout, kind);
         let (tw, th) = (3 + rng.below(9) as u32, 3 + rng.below(9) as u32);
         let t = make_u8(&mut rng, tw, th, layout, kind);
@@ -2179,7 +2234,7 @@ fn window_sums_match_direct_sums() {
                 let mut sums = RowSums::default();
                 sums.start::<S>(img, &prep, xs, ys, tw);
                 for y in ys..ys + th {
-                    sums.row::<S>(img, &prep, y);
+                    sums.row::<S>(img, &prep, y, &Kernels::select());
                     for xx in 0..tw {
                         let (s, q) = sums.at(c, xx);
                         let mut ws = [0u64; 4];
@@ -2259,7 +2314,7 @@ fn narrow_sums_switch_at_the_u32_limit() {
         // 窓の和の数え方も、同じ判定に従う
         let mut sums = RowSums::default();
         sums.start::<u8>(&img, &prep, 0, 0, 1);
-        sums.row::<u8>(&img, &prep, 0);
+        sums.row::<u8>(&img, &prep, 0, &Kernels::select());
         let used = matches!(sums.row_sums(), SumsRow::Narrow { .. });
         assert_eq!(used, fits_u32(&prep), "{il:?} {tl:?} {w}x{h} -{excluded}");
         // 全画素が 255 の窓の二乗和の合計は、ちょうど取りうる最大値

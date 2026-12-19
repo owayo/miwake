@@ -66,29 +66,45 @@ pub(crate) fn decode(
 #[inline]
 fn argmax(frame: &[f32], mask: Option<&[bool]>) -> (usize, f32) {
     let mut best = (0, f32::NEG_INFINITY);
-    match mask {
-        None => {
-            for (id, &v) in frame.iter().enumerate() {
-                let v = if v.is_finite() { v } else { f32::NEG_INFINITY };
-                if v.total_cmp(&best.1).is_gt() {
-                    best = (id, v);
-                }
-            }
+    // マスクとフレームが重なる範囲だけを比べる。
+    let frame = match mask {
+        Some(m) => &frame[..frame.len().min(m.len())],
+        None => frame,
+    };
+    // 最大値を更新し得る区間だけ、マスクと ID を 1 クラスずつ調べる。
+    // 折り畳みを途中で打ち切らず、比較をまとめてベクトル化できるようにする。
+    const BLOCK: usize = 16;
+    let (blocks, tail) = frame.as_chunks::<BLOCK>();
+    for (i, block) in blocks.iter().enumerate() {
+        // total_cmp では +0 が -0 より大きい。最大値が -0 のときは通常の比較で省略しない。
+        if best.1.to_bits() != (-0.0f32).to_bits()
+            && !block.iter().fold(false, |any, &v| any | (v > best.1))
+        {
+            continue;
         }
-        Some(mask) => {
-            for (id, (&v, &allowed)) in frame.iter().zip(mask).enumerate() {
-                let v = if allowed && v.is_finite() {
-                    v
-                } else {
-                    f32::NEG_INFINITY
-                };
-                if v.total_cmp(&best.1).is_gt() {
-                    best = (id, v);
-                }
-            }
+        // 許可文字が少ないときは、選べるクラスが 1 つもない区間が多い。
+        let start = i * BLOCK;
+        if mask.is_some_and(|m| {
+            !m[start..start + BLOCK]
+                .iter()
+                .fold(false, |any, &v| any | v)
+        }) {
+            continue;
+        }
+        update_best(block, start, mask, &mut best);
+    }
+    update_best(tail, blocks.len() * BLOCK, mask, &mut best);
+    best
+}
+
+#[inline]
+fn update_best(values: &[f32], start: usize, mask: Option<&[bool]>, best: &mut (usize, f32)) {
+    for (offset, &v) in values.iter().enumerate() {
+        let id = start + offset;
+        if v.is_finite() && v.total_cmp(&best.1).is_gt() && mask.is_none_or(|m| m[id]) {
+            *best = (id, v);
         }
     }
-    best
 }
 
 #[cfg(test)]
@@ -154,6 +170,61 @@ mod tests {
         // 有限の値が無いフレームは blank (ID 0) で、確信度に数えない
         let g = decode(&[f32::NAN; 6], 3, &table, None);
         assert_eq!((g.text.as_str(), g.confidence), ("", 0.0));
+    }
+
+    #[test]
+    fn block_search_preserves_finite_maxima_and_ties_across_boundaries() {
+        let mut state = 1u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for n in [0, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 129, 18710] {
+            let mut frame = vec![f32::NEG_INFINITY; n];
+            let mut mask = vec![false; n];
+            for pass in 0..12 {
+                for (i, v) in frame.iter_mut().enumerate() {
+                    *v = match pass {
+                        0 => f32::NAN,
+                        1 => {
+                            if i < n / 2 {
+                                -0.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        2 => {
+                            if i % 5 == 0 {
+                                f32::INFINITY
+                            } else {
+                                -1.0
+                            }
+                        }
+                        _ => f32::from_bits(next()),
+                    };
+                    mask[i] = pass != 3 && next() & 3 == 0;
+                }
+                for allowed in [None, Some(mask.as_slice()), Some(&mask[..n / 2])] {
+                    let mut expected = (0, f32::NEG_INFINITY);
+                    for (i, &v) in frame.iter().enumerate() {
+                        if allowed.is_none_or(|m| m.get(i) == Some(&true))
+                            && v.is_finite()
+                            && v.total_cmp(&expected.1).is_gt()
+                        {
+                            expected = (i, v);
+                        }
+                    }
+                    let got = argmax(&frame, allowed);
+                    assert_eq!(
+                        (got.0, got.1.to_bits()),
+                        (expected.0, expected.1.to_bits()),
+                        "n={n}, pass={pass}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
