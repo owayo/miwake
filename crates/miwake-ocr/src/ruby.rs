@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::geometry::union;
 use crate::plane::{Plane, ink_bounds};
-use crate::profile::runs;
+use crate::profile::{extent, runs};
 use crate::result::Direction;
 use miwake_core::Rect;
 
@@ -178,8 +178,8 @@ pub(crate) fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
 ///   字は、長さが太さとほぼ同じで、字の間は詰まっている。本文の上に離れた記号 (アクセント、
 ///   ウムラウト、リング) は、1 つの長さが太さの 2 倍に届かず、記号どうしは太さ以上に離れる。
 /// - 行に、ルビの無い本文の字があること。行自身のインクを、空いた位置で字に分け、帯のどの連なりとも
-///   長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から、本文の太さの 1/4
-///   以内まで届くインクの位置が、帯の太さの 1/4 (2 以上) あること。1 字・2 字の漢字の行では、どの
+///   長手で重ならず、本文の太さの 1/3 以上ある字を調べる。ルビの側の端に届く位置の数が
+///   帯の太さの 1/4 (2 以上) あること ([`bare_positions`])。1 字・2 字の漢字の行では、どの
 ///   字の上 (縦書きは右) の部分 (艹、宀、⺮、刂) も帯になり、ルビと形で見分けられないので、
 ///   ルビにしない。行の全部の字にルビがかかる行も、ルビにしない (行に残る)。
 /// - 本文の長手の範囲 (横書きは左右、縦書きは上下) にかかり、`taken` が偽の連なりを、ルビの字に
@@ -287,8 +287,10 @@ fn linked_runs(
 /// 行自身のインク `own` の、ルビの無い本文の字が、ルビの側の端まで届く位置の数。
 ///
 /// 行自身のインクを、空いた位置 (横書きは列、縦書きは行) で字に分け、ルビの側の帯の連なり `pieces`
-/// のどれとも長手で重ならない字のうち、ルビの側の端 (横書きは上端、縦書きは右端) から許容 (本文の
-/// 太さの 1/4) 以内までインクが届く位置を数える。
+/// のどれとも長手で重ならない字について、ルビの側の端 (横書きは上端、縦書きは右端) にインクが
+/// 本文の太さの 1/4 以内まで届く位置を数える。「岩一」の「一」は「石」の上端近くにあるが、
+/// 本文の太さの 1/3 に満たない。「へ」や「々」のように反対の端には届かない字もあるので、
+/// 端に届くかはルビの側だけで調べる。
 fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Direction) -> usize {
     if own.is_empty() {
         return 0;
@@ -301,12 +303,12 @@ fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Directio
         Direction::Horizontal => start..start + tolerance,
         Direction::Vertical => end - tolerance..end,
     };
-    let inked_between = |p: usize, span: Range<usize>| match direction {
-        Direction::Horizontal => span.into_iter().any(|y| plane.at(p, y) == 0),
-        Direction::Vertical => span.into_iter().any(|x| plane.at(x, p) == 0),
+    let inked = |p: usize, q: usize| match direction {
+        Direction::Horizontal => plane.at(p, q) == 0,
+        Direction::Vertical => plane.at(q, p) == 0,
     };
     runs(body.start as usize..body.end as usize, 0, |p| {
-        inked_between(p, start..end)
+        (start..end).any(|q| inked(p, q))
     })
     .filter(|letter| {
         let span = letter.start as u64..letter.end as u64;
@@ -314,8 +316,12 @@ fn bare_positions(plane: &Plane, pieces: &[Rect], own: Rect, direction: Directio
             .iter()
             .any(|r| overlaps(&along(*r, direction), &span))
     })
+    .filter(|letter| {
+        extent(start..end, |q| letter.clone().any(|p| inked(p, q)))
+            .is_some_and(|span| span.len() >= (end - start).div_ceil(3))
+    })
     .flatten()
-    .filter(|&p| inked_between(p, edge.clone()))
+    .filter(|&p| edge.clone().any(|q| inked(p, q)))
     .count()
 }
 
@@ -328,8 +334,8 @@ fn bare_minimum(thickness: usize) -> usize {
 /// 行自身のインク `own` に、ルビの側の帯 `band` (インクの外接矩形) のかからない本文の字があるか。
 ///
 /// 決まりは、検出が本文と同じ枠にまとめたルビ ([`glyphs`]) と同じ。帯を、帯の太さより短いすき間で
-/// つないだ連なりに分け、どの連なりとも長手で重ならない本文の字が、ルビの側の端まで届く位置
-/// ([`bare_positions`]) が、帯の太さの 1/4 (2 以上) あること。
+/// つないだ連なりに分け、どの連なりとも長手で重ならず、本文の太さの 1/3 以上ある字を調べる。
+/// ルビの側の端まで届く位置 ([`bare_positions`]) が、帯の太さの 1/4 (2 以上) あること。
 pub(crate) fn has_bare_glyph(plane: &Plane, band: Rect, own: Rect, direction: Direction) -> bool {
     let (Some(band), Some(own)) = (
         band.intersection(&plane.bounds()),
@@ -913,6 +919,39 @@ mod tests {
         } else {
             let page = plane(80, 34, |x, y| if ink(x, y) { 0 } else { 255 });
             (page, band, own)
+        }
+    }
+
+    #[test]
+    fn a_bar_beside_a_split_glyph_does_not_make_its_upper_part_ruby() {
+        // 「岩一」のように、1 字目の下の部分 (y 14..30) の上端付近に、2 字目の横棒 (y 16..18) がある。
+        // 別の字が下端に届いても、横棒は本文の高さを示さない。「へ」のような低い字を除かないよう、
+        // 斜めの画の高さが本文の 1/3 (16 画素のうち 6 画素) に届いたら、帯をルビとみなす。
+        for (third, expected) in [
+            (30..30, false),
+            (26..30, false),
+            (14..19, false),
+            (14..20, true),
+            (14..27, true),
+        ] {
+            let row = plane(80, 34, |x, y| {
+                let first = (6..30).contains(&x) && ((4..12).contains(&y) || (14..30).contains(&y));
+                let bar = (34..50).contains(&x) && (16..18).contains(&y);
+                let stroke = third.contains(&y) && (40 + y..43 + y).contains(&x);
+                if first || bar || stroke { 0 } else { 255 }
+            });
+            let column = plane(34, 80, |x, y| row.at(y, 33 - x));
+            for (page, direction) in [(row, Direction::Horizontal), (column, Direction::Vertical)] {
+                let measured = measure(&page, page.bounds(), direction);
+                let band = measured.band.unwrap();
+                let bare = has_bare_glyph(&page, band, measured.own, direction);
+                let ruby = glyphs(&page, band, measured.own, direction, |_| false);
+                assert_eq!(
+                    (bare, ruby),
+                    (expected, expected.then_some(band)),
+                    "{direction:?} {third:?}"
+                );
+            }
         }
     }
 
