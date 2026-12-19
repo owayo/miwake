@@ -341,7 +341,8 @@ fn detect_page_lines(
     // ルビの位置の行と親の行の間に、親の行に入れずに残した行 (`apart`) があるページも、字の行が
     // 上下に並ぶページで、1 字の画ではない
     let has_rules = shapes.contains(&LineShape::Rule);
-    let separate = vertical || has_rules || apart || has_panel_band(&bounds, &shapes, &kept);
+    let separate =
+        vertical || has_rules || apart || has_panel_band(binary, &bounds, &shapes, &kept);
     // ルビの位置と大きさの行と成分を、どれもルビとして外したときの行 (この確かめを入れる前の行)
     let before: Vec<Rect> = (0..detected_rects.len())
         .filter(|&i| found[i].is_none() && shapes[i] != LineShape::Rule)
@@ -421,8 +422,9 @@ fn detect_page_lines(
 /// ([`merge_strokes_of_one_glyph`] でまとめない)。大きい字の太い画も、面の帯と同じ塗りの形になる
 /// ことがあるが、縦の画 (「!」) は横長ではなく、横の画 (「二」「三」) は同じ太さの画と並ぶので、
 /// ほかの行より際立って高い横長の帯にはならない。字の上の部分が塗りの帯に見える太い字 (角張った
-/// 「旦」の「日」) は、帯の上に行が無い。
-fn has_panel_band(bounds: &[Rect], shapes: &[LineShape], lines: &[usize]) -> bool {
+/// 「旦」の「日」) は、帯の上に行が無い。「員」の「目」のように上にも画があれば、枠の中の
+/// 抜けの形で見分ける ([`has_only_horizontal_gaps`])。
+fn has_panel_band(binary: &Plane, bounds: &[Rect], shapes: &[LineShape], lines: &[usize]) -> bool {
     let (numerator, denominator) = PANEL_OVER_LINES;
     let taller = |band: Rect, line: Rect| {
         u64::from(band.height) * denominator >= u64::from(line.height) * numerator
@@ -435,7 +437,31 @@ fn has_panel_band(bounds: &[Rect], shapes: &[LineShape], lines: &[usize]) -> boo
             && lines
                 .iter()
                 .any(|&j| j != i && bounds[j].bottom() <= u64::from(band.y))
+            && !has_only_horizontal_gaps(binary, band)
     })
+}
+
+/// 「口」「目」のように、抜けが横画の間だけにあるか。抜けのある走査線では、左右の縦画
+/// (それぞれ幅の 1/6 まで) の間が一続きに抜ける。塗りつぶしや、中に字の形の抜けがある面は残す。
+fn has_only_horizontal_gaps(binary: &Plane, band: Rect) -> bool {
+    let xs = band.x as usize..band.right() as usize;
+    let stroke = 1..=xs.len() / 6;
+    let mut found = false;
+    for y in band.y as usize..band.bottom() as usize {
+        let row = binary.row(y);
+        let mut gaps = runs(xs.clone(), 0, |x| row[x] != 0);
+        let Some(gap) = gaps.next() else {
+            continue;
+        };
+        if !stroke.contains(&(gap.start - xs.start))
+            || !stroke.contains(&(xs.end - gap.end))
+            || gaps.next().is_some()
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 /// ルビの親子を決めるときの、行の形。
@@ -5116,6 +5142,30 @@ mod tests {
         assert!(!prep.layout.merged_strokes);
         // 見出しの行 (y 8..24) の矩形は、上下に 2 行ずつの余白を含む
         assert_eq!(prep.layout.lines[0], Rect::new(4, 6, 60, 20));
+    }
+
+    #[test]
+    fn boxed_strokes_of_one_glyph_are_not_a_panel_below_a_heading() {
+        // 「員」の形。上の「口」と中央の「目」は太い画で囲まれ、「目」の高さはほかの各部分の
+        // 1.5 倍を超える。横画の間の抜けは左右の縦画まで続く。
+        let page = binary(89, 89, |x, y| {
+            let mouth = (24..66).contains(&x)
+                && (16..30).contains(&y)
+                && !((28..62).contains(&x) && (20..26).contains(&y));
+            let eye = (20..70).contains(&x)
+                && (34..63).contains(&y)
+                && !(((24..66).contains(&x) && ((38..42).contains(&y) || (55..59).contains(&y)))
+                    || ((25..65).contains(&x) && (46..51).contains(&y)));
+            let legs = (65..76).contains(&y) && ((16..30).contains(&x) || (60..74).contains(&x));
+            mouth || eye || legs
+        });
+        for ruby in [false, true] {
+            let lines = detect_lines(&page, Ink::Strokes, ruby).unwrap();
+            assert_eq!(lines.layout.detected.len(), 3);
+            assert!(lines.layout.merged_strokes);
+            assert_eq!(lines.candidates.len(), 1);
+            assert_eq!(lines.layout.after_merge, [Rect::new(0, 16, 89, 60)]);
+        }
     }
 
     #[test]
