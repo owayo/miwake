@@ -24,9 +24,11 @@ The workflow checks inference against ONNX Runtime and tests recognition and lin
 
 ## Publishing the packages
 
-Once all assets pass checksum and installation checks, the workflow pushes the version commit and tag together. It verifies the uploaded digests before making the GitHub Release public.
+After the checksum and installation checks pass, the workflow pushes the version commit and annotated tag together. For example, the commit subject is `chore(release): v26.12.120`, and the tag and GitHub Release title are both `v26.12.120`. The commit body describes the workspace version changes and how the lockfile was verified. If the version is already committed, the workflow skips the commit.
+
+The GitHub Release includes [installation instructions](../.github/release-notes.md) and automatically generated changes. The workflow verifies the uploaded digests before publishing.
 
 - PyPI receives the same wheels as the GitHub Release. Register `release.yml` and its `PyPI` environment as the trusted publisher.
-- The workflow publishes the tagged Rust crates to crates.io in dependency order. For the first publication, set a scoped `CARGO_REGISTRY_TOKEN` secret in the `crates-io` GitHub environment. Once the crates exist, configure their trusted publisher for the same workflow and environment. You can then remove the bootstrap secret.
+- The workflow publishes the tagged Rust crates to crates.io in dependency order. For the first publication, add a scoped token to the `crates-io` GitHub environment. Once the crates exist, configure their trusted publisher for the same workflow and environment. You can then remove the bootstrap token.
 
-If publication stops partway through, rerun the failed jobs for the same release.
+Check `release-summary` in Actions for the version, the number of verified files and the result of each job. If publication stops partway through, rerun only the failed jobs in the same run. Starting a new workflow after the version commit selects the next version.

@@ -22,13 +22,14 @@ on:
 permissions:
   contents: read
 env:
+  CARGO_TERM_COLOR: always
   MISE_LOCKED: "1"
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  prepare:
+  prepare-release:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     permissions:
@@ -49,6 +50,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           USE_MANIFEST_VERSION: ${{ inputs.use_manifest_version }}
         run: |
+          set -euo pipefail
           created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
           if [[ "$USE_MANIFEST_VERSION" == true ]]; then
             version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
@@ -58,27 +60,33 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: prepare
+    needs: prepare-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Use the same glibc baseline for both Linux wheels.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            asset_name: miwake-x86_64-unknown-linux-gnu.tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            asset_name: miwake-aarch64-unknown-linux-gnu.tar.gz
           - os: ${{ inputs.macos_runner }}
             target: aarch64-apple-darwin
+            asset_name: miwake-aarch64-apple-darwin.tar.gz
           - os: ${{ inputs.macos_runner }}
             target: x86_64-apple-darwin
+            asset_name: miwake-x86_64-apple-darwin.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            asset_name: miwake-x86_64-pc-windows-msvc.zip
     defaults:
       run:
         shell: bash
     env:
-      VERSION: ${{ needs.prepare.outputs.version }}
+      VERSION: ${{ needs.prepare-release.outputs.version }}
       TARGET: ${{ matrix.target }}
     steps:
       - run: git config --global core.autocrlf false
@@ -116,15 +124,15 @@ jobs:
           check wheel-build.log _miwake cdylib
       - name: Package CLI and check wheel
         id: package
+        env:
+          ARCHIVE: ${{ matrix.asset_name }}
         run: |
           bin="target/$TARGET/release"
           cp LICENSE LICENSE-APACHE-2.0 "$bin/"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            archive="miwake-$TARGET.zip"
-            (cd "$bin" && 7z a "$GITHUB_WORKSPACE/dist/$archive" miwake.exe LICENSE LICENSE-APACHE-2.0)
+            (cd "$bin" && 7z a "$GITHUB_WORKSPACE/dist/$ARCHIVE" miwake.exe LICENSE LICENSE-APACHE-2.0)
           else
-            archive="miwake-$TARGET.tar.gz"
-            tar czf "dist/$archive" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0
+            tar czf "dist/$ARCHIVE" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0
           fi
           wheels=(dist/miwake-"${VERSION}"-cp311-abi3-*.whl)
           [[ ${#wheels[@]} == 1 && -s "${wheels[0]}" ]]
@@ -136,11 +144,10 @@ jobs:
             "$py" -m pip install --no-index "${wheels[0]}"
             "$py" -c 'import miwake, os; assert miwake.__version__ == os.environ["VERSION"]; miwake.OcrEngine("crates/miwake-nn/tests/data/tiny.mwk")'
           fi
-          echo "archive=dist/$archive" >> "$GITHUB_OUTPUT"
           echo "wheel=${wheels[0]}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.package.outputs.archive }}
+          path: dist/${{ matrix.asset_name }}
           archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,7 +157,7 @@ jobs:
           if-no-files-found: error
 
   model:
-    needs: prepare
+    needs: prepare-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,7 +215,7 @@ jobs:
           if-no-files-found: error
 
   check-crates:
-    needs: prepare
+    needs: prepare-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -219,19 +226,21 @@ jobs:
           tools: rust python
       - name: Build all publishable crates from their packaged sources
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           python .github/scripts/release_version.py --apply "$VERSION"
           cargo publish --locked --workspace --dry-run --allow-dirty
 
   release:
-    needs: [prepare, build, model, check-crates]
+    needs: [prepare-release, build, model, check-crates]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      assets: ${{ steps.verify.outputs.assets }}
     env:
       MISE_DISABLE_TOOLS: make,rust,ruby,uv,maturin
-      VERSION: ${{ needs.prepare.outputs.version }}
+      VERSION: ${{ needs.prepare-release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-mise
@@ -244,6 +253,7 @@ jobs:
           merge-multiple: true
           skip-decompress: true
       - name: Verify asset set and create checksums
+        id: verify
         working-directory: dist
         run: |
           cp ../MODEL-NOTICE.txt ../LICENSE-APACHE-2.0 .
@@ -263,6 +273,7 @@ jobs:
           for wheel in "${wheels[@]}"; do unzip -tq "$wheel"; done
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+          echo "assets=$(find . -maxdepth 1 -type f | wc -l)" >> "$GITHUB_OUTPUT"
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - name: Install the models from the verified release assets
         env:
@@ -277,6 +288,7 @@ jobs:
         env:
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          set -euo pipefail
           tag="v$VERSION"
           python .github/scripts/release_version.py --apply "$VERSION"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
@@ -287,8 +299,11 @@ jobs:
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add Cargo.toml Cargo.lock
-            git diff --cached --quiet || git commit -m "chore(release): v$VERSION に更新する" -m 'ワークスペース内の全パッケージと内部依存の版を揃え、CLI と Python wheel のビルドで検証したロックファイルを記録する。'
-            git tag "$tag"
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): $tag" \
+                -m "Cargo.toml のワークスペースと内部依存の版を $VERSION に揃える。外部依存の版は維持し、CLI と Python wheel のビルドで検証した Cargo.lock を記録する。"
+            fi
+            git tag -a "$tag" -m "Release $tag"
             git push --atomic origin "HEAD:refs/heads/$BRANCH" "refs/tags/$tag"
           fi
       - name: Upload, verify and publish the release
@@ -296,10 +311,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="v$VERSION"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes \
-              --notes 'The PP-OCRv6 medium recognizer (`miwake-ocr-ja.mwk`) includes a CTC classifier fine-tuned for Japanese kanji. Line detection still uses PP-OCRv6 small (`miwake-det-db-small.mwk`). Run `miwake models install` to update both MWK v2.0 files.'
+              --notes-file .github/release-notes.md
           fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
           if [[ "$draft" == true ]]; then gh release upload "$tag" dist/* --clobber; fi
@@ -309,19 +325,19 @@ jobs:
           if [[ "$draft" == true ]]; then gh release edit "$tag" --draft=false --latest; fi
 
   publish-python:
-    needs: [prepare, release]
+    needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment:
       name: PyPI
-      url: https://pypi.org/project/miwake/${{ needs.prepare.outputs.version }}/
+      url: https://pypi.org/project/miwake/${{ needs.prepare-release.outputs.version }}/
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ needs.prepare.outputs.version }}
+          ref: v${{ needs.prepare-release.outputs.version }}
           persist-credentials: false
       - uses: ./.github/actions/setup-mise
         with:
@@ -329,7 +345,7 @@ jobs:
       - name: Publish the verified release wheels to PyPI
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           gh release download "v$VERSION" --pattern '*.whl' --pattern SHA256SUMS --dir dist
           cd dist
@@ -339,19 +355,19 @@ jobs:
           uv publish --trusted-publishing always --check-url https://pypi.org/simple/ "${wheels[@]}"
 
   publish-rust:
-    needs: [prepare, release]
+    needs: [prepare-release, release]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment:
       name: crates-io
-      url: https://crates.io/crates/miwake/${{ needs.prepare.outputs.version }}
+      url: https://crates.io/crates/miwake/${{ needs.prepare-release.outputs.version }}
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ needs.prepare.outputs.version }}
+          ref: v${{ needs.prepare-release.outputs.version }}
           persist-credentials: false
       - uses: ./.github/actions/setup-mise
         with:
@@ -369,3 +385,38 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         run: python .github/scripts/publish_crates.py
+
+  release-summary:
+    if: ${{ !cancelled() }}
+    needs: [prepare-release, build, model, check-crates, release, publish-python, publish-rust]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Summarize verification and publication
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          ASSETS: ${{ needs.release.outputs.assets }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          {
+            if [[ -z "$VERSION" ]]; then
+              echo '## No version selected'
+            elif [[ "$DRY_RUN" == true ]]; then
+              echo "## Dry run for v$VERSION"
+            elif [[ "$RELEASE_RESULT" == success ]]; then
+              echo "## [v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION)"
+            else
+              echo "## Release attempt for v$VERSION"
+            fi
+            echo
+            if [[ -n "$ASSETS" ]]; then
+              echo "Verified $ASSETS files including SHA256SUMS."
+              echo
+            fi
+            echo '| Job | Result |'
+            echo '|---|---|'
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
