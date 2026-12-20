@@ -116,11 +116,11 @@ After 26.12.116 we made four changes, released in 26.12.117: recognition reuses 
 
 Both builds returned the same text, boxes, directions and confidence scores on every input. Template matching was not changed.
 
-#### Changes since 26.12.118 (unreleased)
+#### Faster OCR and template matching in 26.12.119
 
 OCR now processes more rows per matrix multiplication step and reduces work in convolution and character selection. Full-screen matching computes pixel sums for adjacent positions together. Small searches check for an exact match first. Python's `find` runs short, single-threaded searches on the calling thread.
 
-On December 20, 2026, we built [26.12.118 from source](https://github.com/owayo/miwake/commit/57cb5ee352f345a990e07750243e5e8dde83948d) and the updated code with the same release settings. We alternated between builds in Python using the same inputs and thread counts as above. The table shows the first of two runs. Times are medians across inputs. The last column gives the median of the reductions calculated separately for each input.
+On December 20, 2026, we built [26.12.118 from source](https://github.com/owayo/miwake/commit/57cb5ee352f345a990e07750243e5e8dde83948d) and [the optimized code](https://github.com/owayo/miwake/commit/ea7ed0bb0f893d28f09577cbf09df6ca2ab6f6f8) with the same release settings. We alternated between builds in Python using the same inputs and thread counts as above. The table shows the first of two runs. Times are medians across inputs. The last column gives the median of the reductions calculated separately for each input.
 
 | Operation | Inputs | 26.12.118 | Updated | Reduction |
 |---|---:|---:|---:|---:|
