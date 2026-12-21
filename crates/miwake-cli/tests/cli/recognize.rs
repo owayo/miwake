@@ -436,6 +436,22 @@ fn regions_and_the_whole_line_exclude_the_detection_options() {
         ".",
     ]);
     assert!(both.failure().starts_with("error[usage]:"), "{both:?}");
+    let automatic = dir.run(&[
+        "recognize",
+        "page.png",
+        "--trim-line-margins",
+        "--model-dir",
+        ".",
+    ]);
+    assert!(
+        automatic.failure().starts_with("error[usage]:"),
+        "{automatic:?}"
+    );
+    for given in [&["--line"][..], &["--regions", "none.json"]] {
+        let args = [&["page.png", "--trim-line-margins"][..], given].concat();
+        let page = read(&dir, &args);
+        assert_eq!(page["pages"][0]["detection"]["method"], "given");
+    }
     // 画像と領域の一覧の両方を標準入力からは読めない
     let stdin = dir.run_with_input(
         &["recognize", "-", "--regions", "-", "--model-dir", "."],

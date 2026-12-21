@@ -214,6 +214,8 @@ miwake recognize page.png --format json
 
 行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、行を検出せずに読めます。`miwake recognize page.png --regions regions.json` は一覧の領域を 1 つずつ 1 行として読み、`miwake recognize line.png --line` は画像の全体を 1 行として読みます (縦書きは `--line=vertical`)。出力には、渡した順に、領域ごとの 1 行が入ります。Rust では `engine.recognize_lines(&image, &regions, &options)` と `engine.recognize_line(&image, direction, &options)`、Python では `engine.recognize_lines(image, regions)` と `engine.recognize_line(image)` を使います。
 
+横書きのラベルで上下の余白が広く、字が小さくなりすぎるときは、`--line` または `--regions` に `--trim-line-margins` を加えてください。上下の背景がほぼ一様な行だけ余白を少し詰めて読みます。出力の矩形は変わりません。Rust では `engine.with_trimmed_line_margins()` で有効にできます。
+
 ### 行検出とモデルの選択
 
 2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が行を検出し、漢字の分類層を追加学習した PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を読みます。23 画面の 605 行で正解の行位置を指定し、文字幅をそろえて空白を除くと、文字誤り率は追加学習前の 1.56% から 1.50% に下がりました。[評価条件と結果](docs/model-format-design.ja.md#pp-ocrv6-medium-の追加学習)・[モデル形式](docs/model-format.ja.md)

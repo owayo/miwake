@@ -65,6 +65,7 @@ pub(crate) fn command() -> Command {
         .arg(
             Arg::new("regions")
                 .long("regions")
+                .group("given-lines")
                 .value_name("FILE")
                 .value_parser(value_parser!(PathBuf))
                 .conflicts_with("line")
@@ -74,6 +75,7 @@ pub(crate) fn command() -> Command {
         .arg(
             Arg::new("line")
                 .long("line")
+                .group("given-lines")
                 .value_name("DIRECTION")
                 .num_args(0..=1)
                 .require_equals(true)
@@ -81,6 +83,13 @@ pub(crate) fn command() -> Command {
                 .value_parser(["horizontal", "vertical"])
                 .conflicts_with_all(DETECTION_OPTIONS)
                 .help("Read the whole image as one line, without detecting lines (--line=vertical for a vertical line)"),
+        )
+        .arg(
+            Arg::new("trim-line-margins")
+                .long("trim-line-margins")
+                .action(ArgAction::SetTrue)
+                .requires("given-lines")
+                .help("Reduce wide, uniform top and bottom margins of horizontal lines supplied with --line or --regions"),
         )
         .arg(
             Arg::new("format")
@@ -192,10 +201,13 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     if let Some(&scale) = args.get_one::<f64>("detector-scale") {
         selection = selection.detector_scale(scale);
     }
-    let engine = match args.get_one::<PathBuf>("model-dir") {
+    let mut engine = match args.get_one::<PathBuf>("model-dir") {
         Some(dir) => Engine::open_dir_with(dir, &selection)?,
         None => Engine::load_default_with(&selection)?,
     };
+    if args.get_flag("trim-line-margins") {
+        engine = engine.with_trimmed_line_margins();
+    }
     let page = match &given {
         Some(regions) => engine.recognize_lines(&image, regions, &opts)?,
         None => engine.recognize(&image, &opts)?,

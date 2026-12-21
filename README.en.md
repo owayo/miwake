@@ -217,6 +217,8 @@ The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese
 
 When the positions of the lines are known (a subtitle area, the labels of a UI, the output of another detector), read them without detecting lines. `miwake recognize page.png --regions regions.json` reads each listed region as one line, and `miwake recognize line.png --line` reads the whole image as one line (`--line=vertical` for a vertical line). The output has one line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions, &options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers `engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
 
+If wide margins make the text in a horizontal label too small, add `--trim-line-margins` to `--line` or `--regions`. This reduces the top and bottom margins slightly when both have a nearly uniform background. The output boxes stay the same. In Rust, use `engine.with_trimmed_line_margins()`.
+
 ### Line detection and model selection
 
 Both models use MWK v2.0. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads them with a classifier fine-tuned for Japanese kanji. On 605 lines from 23 screens with annotated line positions, the character error rate fell from 1.56% to 1.50% after fine-tuning. Scoring normalizes character widths and ignores spaces. [Evaluation (Japanese)](docs/model-format-design.ja.md#pp-ocrv6-medium-の追加学習) · [Model format](docs/model-format.md)

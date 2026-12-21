@@ -19,7 +19,7 @@ use crate::diagnostics::{
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
-use crate::input::line_input;
+use crate::input::{line_input, trim_row_margins};
 use crate::kana;
 use crate::layout::{self, Bar, Bars, Candidate, Lines};
 use crate::model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, DefaultSet};
@@ -135,6 +135,7 @@ pub struct Engine {
     spec: InputSpec,
     classes: Classes,
     dictionary: Option<Dictionary>,
+    trim_line_margins: bool,
     detector: Option<crate::detector::Detector>,
     /// 認識モデルを読んだファイル。
     model_path: Option<PathBuf>,
@@ -284,6 +285,7 @@ impl Engine {
             spec,
             classes,
             dictionary: None,
+            trim_line_margins: false,
             detector: None,
             model_path: None,
             workspaces: Workspaces::default(),
@@ -321,6 +323,16 @@ impl Engine {
     /// 呼び出しでは、辞書を使わない。
     pub fn with_dictionary(mut self, dictionary: Dictionary) -> Engine {
         self.dictionary = Some(dictionary);
+        self
+    }
+
+    /// 横書きの指定領域に広い上下の余白があるとき、余白を少し詰めて読む。既定は無効。
+    ///
+    /// 余白が広く、モデルの入力に合わせて縮小すると字が小さくなりすぎる場合に使う。
+    /// [`Engine::recognize_line`]、[`Engine::recognize_lines`] と [`Engine::prepare_lines`] の
+    /// モデル入力だけを調整する。結果の矩形、縦書きの列、自動検出した行は変えない。
+    pub fn with_trimmed_line_margins(mut self) -> Engine {
+        self.trim_line_margins = true;
         self
     }
 
@@ -387,7 +399,8 @@ impl Engine {
     /// 入力)、推論、復号、空白の復元、辞書、文字の幅は [`Engine::recognize`] と同じで、設定も同じに
     /// 効く。その行の矩形と書字方向を渡せば、同じ入力を読む。違いは次のとおり。
     ///
-    /// - 矩形はそのまま切り出す (インクに合わせて詰め直さない)。縦書きの行は、検出した行と同じく、
+    /// - 既定では矩形をそのまま切り出す。[`Engine::with_trimmed_line_margins`] を指定したときは
+    ///   横書きの行の広い余白を詰めることがある。縦書きの行は、検出した行と同じく、
     ///   句読点とかっこを認識用の字形に直し、列の左右に地の色の余白を足す (矩形の外の画素は
     ///   写さない)。横書きの行には、余白を足さない (検出した行の矩形は、検出のときに含めた
     ///   余白を含むので、その矩形を渡せば、同じ範囲を読む。字が並ぶ行では、字のインクぎりぎりの
@@ -454,7 +467,7 @@ impl Engine {
         let keep_traces = !end_marks.is_empty();
         let read = parallel::try_map_gated(execution.parallelism, gate, |candidate| {
             execution.check()?;
-            let line = self.prepare_line(&variants, candidate, options.mode)?;
+            let line = self.prepare_line(&variants, candidate, options.mode, source)?;
             let trace = self.read_line(&line, kana_page, options, mask.as_deref(), false)?;
             Ok(if keep_traces {
                 Read::Trace(Box::new(trace))
@@ -561,7 +574,7 @@ impl Engine {
             .into_iter()
             .map(|candidate| {
                 execution.check()?;
-                self.prepare_line(&variants, candidate, options.mode)
+                self.prepare_line(&variants, candidate, options.mode, source)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Preparation {
@@ -760,6 +773,7 @@ impl Engine {
         page: &[Plane],
         candidate: Candidate,
         mode: Mode,
+        source: LineSource<'_>,
     ) -> Result<PreparedLine> {
         let Candidate {
             rect,
@@ -790,7 +804,14 @@ impl Engine {
             }
             Ok::<_, Error>((inputs, content_width))
         };
-        let (inputs, content_width) = inputs_of(normalized, rect)?;
+        // 入力面が複数あるときも、太らせたり細らせたりする前の面で一度だけ決める。
+        let area = if self.trim_line_margins && !vertical && matches!(source, LineSource::Given(_))
+        {
+            trim_row_margins(&page[0], rect)
+        } else {
+            rect
+        };
+        let (inputs, content_width) = inputs_of(normalized, area)?;
         let unextended = match unextended {
             Some(shorter) => {
                 let (inputs, content_width) = inputs_of(shorter.normalized, shorter.rect)?;
@@ -2832,6 +2853,52 @@ mod tests {
                 let expected: Vec<_> = page.lines.iter().rev().cloned().collect();
                 assert_eq!(backwards.lines, expected);
             }
+        }
+    }
+
+    #[test]
+    fn trimming_changes_only_the_input_of_given_horizontal_lines() {
+        let image = crate::testutil::plane(64, 24, |x, y| {
+            if (5..19).contains(&y) && x % 8 == 3 {
+                0
+            } else {
+                255
+            }
+        })
+        .to_image()
+        .unwrap();
+        let original = tiny_engine();
+        let trimmed = tiny_engine().with_trimmed_line_margins();
+        let whole = LineRegion::new(image.bounds());
+        let inner = LineRegion::new(Rect::new(0, 2, 64, 20));
+        let vertical = whole.direction(Direction::Vertical);
+        for mode in [Mode::Auto, Mode::Accurate] {
+            let options = Options {
+                mode,
+                ..Options::default()
+            };
+            let before = original
+                .prepare_lines(&image, &[whole, vertical, inner], &options)
+                .unwrap();
+            let after = trimmed
+                .prepare_lines(&image, &[whole, vertical], &options)
+                .unwrap();
+            assert_ne!(before.lines[0].content_width, after.lines[0].content_width);
+            assert_eq!(after.lines[0].inputs, before.lines[2].inputs);
+            assert_eq!(after.lines[0].rect, whole.rect);
+            assert_eq!(after.lines[1].inputs, before.lines[1].inputs);
+            let page = trimmed
+                .recognize_lines(&image, &[whole, vertical], &options)
+                .unwrap();
+            assert_eq!(page.lines[0].bbox, whole.rect);
+            assert_eq!(
+                trimmed.trace_line(&after, 0, &options).unwrap().line,
+                page.lines[0]
+            );
+            assert_eq!(
+                original.recognize(&image, &options).unwrap().lines,
+                trimmed.recognize(&image, &options).unwrap().lines
+            );
         }
     }
 

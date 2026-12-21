@@ -19,6 +19,42 @@ pub(crate) struct LineInput {
     pub content_width: usize,
 }
 
+/// 横書きの指定領域で、上下に同じ地が広く残るときだけ、拡縮する範囲を狭める。
+/// `rect` は画像内に収まることを呼び出し側で確認済み。返す行の座標は変えない。
+pub(crate) fn trim_row_margins(gray: &Plane, rect: Rect) -> Rect {
+    let h = rect.height;
+    // 1 字に近い枠や、上下から 1/12 ずつ取れない小さな枠はそのまま読む。
+    if h < 12 || rect.width / 2 < h {
+        return rect;
+    }
+    let row = |y: u32| &gray.row((rect.y + y) as usize)[rect.x as usize..rect.right() as usize];
+    // 上下各 1/5 の全画素が同じ明るさの範囲にあること。緩やかな濃淡を許し、
+    // 端に文字の一部や枠線があれば詰めない。
+    let mut low = u8::MAX;
+    let mut high = u8::MIN;
+    for y in 0..h.div_ceil(5) {
+        for &v in row(y).iter().chain(row(h - 1 - y)) {
+            low = low.min(v);
+            high = high.max(v);
+            if high - low > 24 {
+                return rect;
+            }
+        }
+    }
+    // 中央に横棒や点しかない行を避ける。上下両方に、地と区別できる画が要る。
+    for y in [h / 3, h - 1 - h / 3] {
+        if !row(y)
+            .iter()
+            .any(|&v| v.saturating_sub(high) >= 64 || low.saturating_sub(v) >= 64)
+        {
+            return rect;
+        }
+    }
+    // 詰めた後も入力の高さの 1/8 以上の余白を上下に残す。
+    let trim = h / 12;
+    Rect::new(rect.x, rect.y + trim, rect.width, h - 2 * trim)
+}
+
 /// グレー `gray` の矩形 `rect` を入力にする。`vertical` なら 90° 回す。矩形が画像に重ならなければ
 /// `None`。
 pub(crate) fn line_input(
@@ -88,6 +124,56 @@ mod tests {
 
     fn spec() -> InputSpec {
         tiny_model().meta().recognition().unwrap().input.clone()
+    }
+
+    #[test]
+    fn wide_margins_are_trimmed_inside_the_given_row_on_light_and_dark_backgrounds() {
+        let rect = Rect::new(4, 3, 64, 24);
+        for background in [0, 255] {
+            let page = plane(72, 30, |x, y| {
+                let outside = !(4..68).contains(&x) || !(3..27).contains(&y);
+                if outside || ((8..22).contains(&y) && x % 8 == 5) {
+                    255 - background
+                } else {
+                    background
+                }
+            });
+            assert_eq!(trim_row_margins(&page, rect), Rect::new(4, 5, 64, 20));
+        }
+    }
+
+    #[test]
+    fn keep_tight_noisy_faint_or_ambiguous_rows_intact() {
+        let rect = Rect::new(0, 0, 64, 24);
+        for (top, bottom, ink, speck) in [
+            (4, 19, 0, None),
+            (5, 20, 0, None),
+            (5, 19, 0, Some((63, 23))),
+            (5, 19, 200, None),
+            (11, 13, 0, None),
+            (5, 12, 0, None),
+            (5, 19, 255, None),
+        ] {
+            let page = plane(64, 24, |x, y| {
+                if ((top..bottom).contains(&y) && x % 8 == 3) || speck == Some((x, y)) {
+                    ink
+                } else {
+                    255
+                }
+            });
+            assert_eq!(trim_row_margins(&page, rect), rect);
+        }
+        for (w, h) in [(24, 24), (64, 11)] {
+            let rect = Rect::new(0, 0, w, h);
+            let page = plane(w as usize, h as usize, |_, y| {
+                if (h / 4..h - h / 4).contains(&(y as u32)) {
+                    0
+                } else {
+                    255
+                }
+            });
+            assert_eq!(trim_row_margins(&page, rect), rect);
+        }
     }
 
     #[test]

@@ -511,7 +511,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 ## recognize
 
-`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--format text|json] [--mode auto|accurate] [--charset ja|full|jis] [--ruby] [--threads N]`
+`miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--trim-line-margins] [--format text|json] [--mode auto|accurate] [--charset ja|full|jis] [--ruby] [--threads N]`
 
 既定の `--charset ja` は、復号の候補を日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白に絞る。中国語と共通の漢字も残る。モデルの全候補を使うには `--charset full` を指定する。従来の `--charset jis` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。
 
@@ -561,7 +561,9 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 一覧は、領域の配列か、1 枚の画像を読んだ `recognize` の JSON の出力 (その `pages[0].lines`)。領域は `bbox` (`x`・`y`・`width`・`height`。EXIF の向きを反映した後の画像の画素) と `direction` (`horizontal` か `vertical`。省くと `horizontal`) を持つ。ほかのキーは読まない。空の矩形、画像の外に出る矩形、形の違う一覧は、何番目の領域かを添えたエラーになる (`regions[2]`)。
 
-領域は渡した矩形のまま切り出し、検出した行と同じに読む (`--mode`・`--charset`・`--threads` が効く)。ルビは分けず、1 文字の仮名を位置から小書きに直すこともしない。`recognize` が検出した行の矩形と向きを渡すと、同じ入力を読む (色面から取り出したラベルの行を除く)。横書きの領域には余白を足さないので、字が 2 つ以上並ぶ領域は、字の上下に、行の高さの 1/8 ほどの地を含めるとよい (字のインクぎりぎりの矩形は、小さい字を読み違えやすい)。縦書きの領域は、検出した縦書きの行と同じに整える。縦書き用の字形の句読点とかぎかっこを認識用の字形に直し、列の左右に地の色の余白を足す (矩形の外の画素は写さない) ので、矩形は字のインクぎりぎりでよい。ページと明暗が逆の面 (明るいページの中の暗い面、暗いページの中の明るい面) の縦書きの領域をこのように整えるには、矩形の高さを幅の 2 倍より大きくし、矩形の中で字のまわりに面の地を 2 画素以上残す。これは目安で、字が 1〜2 つの列や、字どうし・字と枠が触れている列は、整えないことがある。`--regions` と `--line` は、互いに、また `--detector`・`--no-detector`・`--detector-scale`・`--ruby` と同時には書けない。検出モデルは読み込まない。
+既定では領域を渡した矩形のまま切り出し、検出した行と同じに読む (`--mode`・`--charset`・`--threads` が効く)。ルビは分けず、1 文字の仮名を位置から小書きに直すこともしない。`recognize` が検出した行の矩形と向きを渡すと、同じ入力を読む (色面から取り出したラベルの行を除く)。横書きの領域には余白を足さないので、字が 2 つ以上並ぶ領域は、字の上下に、行の高さの 1/8 ほどの地を含めるとよい (字のインクぎりぎりの矩形は、小さい字を読み違えやすい)。縦書きの領域は、検出した縦書きの行と同じに整える。縦書き用の字形の句読点とかぎかっこを認識用の字形に直し、列の左右に地の色の余白を足す (矩形の外の画素は写さない) ので、矩形は字のインクぎりぎりでよい。ページと明暗が逆の面 (明るいページの中の暗い面、暗いページの中の明るい面) の縦書きの領域をこのように整えるには、矩形の高さを幅の 2 倍より大きくし、矩形の中で字のまわりに面の地を 2 画素以上残す。これは目安で、字が 1〜2 つの列や、字どうし・字と枠が触れている列は、整えないことがある。`--regions` と `--line` は、互いに、また `--detector`・`--no-detector`・`--detector-scale`・`--ruby` と同時には書けない。検出モデルは読み込まない。
+
+横書きの行で余白が広く、字が小さくなりすぎるときは、`--line` または `--regions` に `--trim-line-margins` を加える。横長で文字の上下の背景がほぼ一様な行では、行の高さの 1/12 ずつを上下から除いてから拡縮する。出力の矩形と縦書きの行は変えない。まとめて読む前に、手元の画像で指定の有無による違いを確かめるとよい。
 
 ## エラー
 
