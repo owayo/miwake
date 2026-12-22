@@ -169,7 +169,8 @@ OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equ
 import miwake as mw
 
 screen = mw.open("screen.png")
-hit = screen.find(mw.open("icon.png"), threshold=0.9)
+icon = mw.open("icon.png")
+hit = screen.find(icon, threshold=0.9)
 if hit:
     print(hit.x, hit.y, hit.center_pixel, hit.score)
     marked = screen.draw_circle(hit.center_pixel, 12, (1.0, 0.0, 0.0), thickness=3)
@@ -177,6 +178,8 @@ if hit:
 
 screen.crop(x=0, y=0, width=640, height=480).gray().resize(width=320).save("out.png")
 ```
+
+Use `screen.score_map(icon, metric="pixel_rms")` to check every position. Each pixel in the returned 32-bit floating-point grayscale image gives the score for placing the top-left corner of the icon at that point.
 
 To check for a red notification dot, use `screen.count_color((10, 20, 5, 5), lower=(220, 0, 0), upper=(255, 60, 60))`. It counts pixels in the 5×5 region whose RGB channels fall within the specified ranges.
 

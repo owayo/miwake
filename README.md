@@ -169,7 +169,8 @@ miwake recognize page.png --regions regions.json
 import miwake as mw
 
 screen = mw.open("screen.png")
-hit = screen.find(mw.open("icon.png"), threshold=0.9)
+icon = mw.open("icon.png")
+hit = screen.find(icon, threshold=0.9)
 if hit:
     print(hit.x, hit.y, hit.center_pixel, hit.score)
     marked = screen.draw_circle(hit.center_pixel, 12, (1.0, 0.0, 0.0), thickness=3)
@@ -177,6 +178,8 @@ if hit:
 
 screen.crop(x=0, y=0, width=640, height=480).gray().resize(width=320).save("out.png")
 ```
+
+全位置のスコアを調べるには `screen.score_map(icon, metric="pixel_rms")` を使います。戻り値は 32 ビット浮動小数点のグレースケール画像で、各画素の値はその位置にアイコンの左上を置いたときのスコアです。
 
 赤い画素が点在する通知マークは、`screen.count_color((10, 20, 5, 5), lower=(220, 0, 0), upper=(255, 60, 60))` で調べられます。指定した 5×5 画素のうち、RGB の各値が範囲に入る画素数を返します。
 

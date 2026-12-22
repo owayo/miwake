@@ -25,6 +25,9 @@ make ci
 `cargo test --locked -p miwake-match --lib pixel` で、同点の順序、しきい値、完全一致で探索を打ち切る条件を確認する。
 小さなテンプレートの計測には `cargo run --locked --release -p miwake-match --example bench_ties -- pixel` を使う。末尾を `pixel_rms` に替えると同じ画像で両指標を比較できる。
 
+スコアマップは `MIWAKE_THREADS=1` を設定し、`cargo run --locked --release -p miwake-match --example bench_pixel_map` で計測する。
+同じベンチマークを変更前後で交互に 7 回ずつ実行し、画像のレイアウト、指標、画像とテンプレートの幅・高さごとに `us_per_map` の中央値を比べる。縦長と横長は別々に集計する。
+
 ## 設計判断の記録
 
 重要な設計判断は `docs/adr/` に連番で追加し、[一覧](docs/adr/README.md) に番号、題名、状態、本文へのリンクを記載する。背景、採用理由、見送った案、影響、見直す条件を残す。方針を変更するときは以前の記録を残し、新旧の記録を相互にリンクする。

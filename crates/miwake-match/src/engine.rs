@@ -546,18 +546,25 @@ impl<'a, 'm> Sink<'a, 'm> {
             && !(self.job.mode == Mode::Best && self.best.is_some_and(|b| key < b.key))
     }
 
+    /// 出力の行 `y` のうち、このタイルが書き込む部分。
+    #[inline]
+    fn map_row(&mut self, y: usize) -> &mut [f32] {
+        let yy = y - self.ys;
+        match &mut self.part {
+            MapPart::Band(b) => &mut b[yy * self.tw..(yy + 1) * self.tw],
+            MapPart::Rows(r) => r[yy],
+            MapPart::Off => unreachable!("a map tile always has its part of the map"),
+        }
+    }
+
     /// 位置 (x, y) のスコアを受け取る。`tie` は `pixel` と `pixel_rms` の同点を決める値で、`None` なら要る
     /// ときにここで求める (結果に入りえない位置では求めない。[`Sink::wants`])。
     #[inline]
     fn offer(&mut self, x: usize, y: usize, score: f64, tie: Option<Tie>) {
         match self.job.mode {
             Mode::Map => {
-                let (xx, yy) = (x - self.xs, y - self.ys);
-                match &mut self.part {
-                    MapPart::Band(b) => b[yy * self.tw + xx] = score as f32,
-                    MapPart::Rows(r) => r[yy][xx] = score as f32,
-                    MapPart::Off => unreachable!("a map tile always has its part of the map"),
-                }
+                let xx = x - self.xs;
+                self.map_row(y)[xx] = score as f32;
             }
             Mode::Best | Mode::All => {
                 if !self.wants(score) {
@@ -1114,7 +1121,7 @@ fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]
 
 /// 出力の行 `y` の、`x` から並ぶ `sums.len()` 個の位置について、要素の差の二乗和を `sums` に足す。
 /// [`pixel_row_u8`] と同じ並べ方で、隣り合う位置をまとめて計算する。1 位置の和は `u32` に収まること
-/// (4 画素以下のテンプレートで使う)。
+/// (要素数の上限は [`pixel_map_row_u8`] で確認する)。
 fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32]) {
     let p = job.prep;
     for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
@@ -1312,8 +1319,41 @@ fn best_pixel_rms_u8(
     Ok(sink.finish(t, counts))
 }
 
+/// マスクなしの 8 ビット画像で、タイルの 1 行をスコアマップに書き込む。
+/// 全位置の値が要るので、しきい値による打ち切りも同点の判定も行わない。
+fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut [f32]) {
+    let p = job.prep;
+    // 1 行が 8 要素以上なら、窓の中で 8・16 要素ずつまとめて計算できる。
+    // 細長い窓でも、二乗和が u32 に収まらないときは u64 で集計する窓のカーネルを使う。
+    if job.metric == Metric::PixelRms
+        && (p.row_len() >= 8 || p.t8.len() > (u32::MAX / (255 * 255)) as usize)
+    {
+        for (xx, out) in output.iter_mut().enumerate() {
+            let window = win_u8(job, (x + xx) * C, y);
+            let (diff, squares) = kernels::max_squares_win_both(&window, u8::MAX, u64::MAX)
+                .expect("unlimited window evaluation always completes");
+            *out = pixel_rms_score(u64::from(diff), squares, &p.ts) as f32;
+        }
+        return;
+    }
+
+    let mut errors = [0; TILE_W];
+    let errors = &mut errors[..output.len()];
+    pixel_row_u8::<C>(job, x, y, errors);
+    if job.metric == Metric::PixelRms {
+        let mut squares = [0; TILE_W];
+        squares_row_u8::<C>(job, x, y, &mut squares[..output.len()]);
+        for ((out, &diff), &total) in output.iter_mut().zip(errors.iter()).zip(&squares) {
+            *out = pixel_rms_score(u64::from(diff), u64::from(total), &p.ts) as f32;
+        }
+    } else {
+        for (out, &diff) in output.iter_mut().zip(errors.iter()) {
+            *out = pixel_score(u64::from(diff), 255) as f32;
+        }
+    }
+}
+
 /// マスクのない 8 ビット画像の `pixel` と `pixel_rms` を、1 行ずつまとめて照合する。
-/// 二乗和を使うのは 4 画素以下のテンプレートだけ。大きなものは `pixel` のスコアマップに限る。
 fn pixel_rows_u8<const C: usize>(
     job: &Job,
     bar: &AtomicKey,
@@ -1330,18 +1370,15 @@ fn pixel_rows_u8<const C: usize>(
     };
     for y in ys..ys + th {
         job.check()?;
-        let mut errors = [0; TILE_W];
-        let errors = &mut errors[..tw];
-        pixel_row_u8::<C>(job, xs, y, errors);
         counts.evaluated += tw as u64;
-
         if job.mode == Mode::Map {
-            for (xx, &diff) in errors.iter().enumerate() {
-                sink.put(xs + xx, y, pixel_score(u64::from(diff), 255));
-            }
+            pixel_map_row_u8::<C>(job, xs, y, sink.map_row(y));
             continue;
         }
 
+        let mut errors = [0; TILE_W];
+        let errors = &mut errors[..tw];
+        pixel_row_u8::<C>(job, xs, y, errors);
         let lowest = *errors.iter().min().unwrap();
         // どちらの指標でも、完全一致なら二乗和も 0。最良の 1 件はこの行の左端の一致で決まる。
         if job.mode == Mode::Best && lowest == 0 {
@@ -1419,25 +1456,21 @@ fn tile_int<S: Elem>(
         && prep.bmask.is_none()
         && matches!(prep.cpp, 1 | 3)
     {
-        let small = prep.w * prep.h <= 4;
-        if job.mode == Mode::Best && !small {
-            match job.metric {
-                Metric::Pixel => return best_pixels_u8(job, bar, t, sink),
-                Metric::PixelRms => return best_pixel_rms_u8(job, bar, t, sink),
-                _ => {}
-            }
-        }
-        let by_row = match job.metric {
-            Metric::Pixel => small || job.mode == Mode::Map,
-            Metric::PixelRms => small && job.mode != Mode::Map,
-            _ => false,
-        };
-        if by_row {
+        if (job.mode == Mode::Map || prep.w * prep.h <= 4)
+            && matches!(job.metric, Metric::Pixel | Metric::PixelRms)
+        {
             return if prep.cpp == 1 {
                 pixel_rows_u8::<1>(job, bar, scr, t, sink)
             } else {
                 pixel_rows_u8::<3>(job, bar, scr, t, sink)
             };
+        }
+        if job.mode == Mode::Best {
+            match job.metric {
+                Metric::Pixel => return best_pixels_u8(job, bar, t, sink),
+                Metric::PixelRms => return best_pixel_rms_u8(job, bar, t, sink),
+                _ => {}
+            }
         }
     }
     let mut edges = match job.map_edges {

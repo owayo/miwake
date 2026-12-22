@@ -1889,6 +1889,53 @@ fn score_map_matches_reference_bits() {
     }
 }
 
+/// 幅 257 の出力では、最後のタイルに 1 列だけ残る。切り抜いた画像の行間の余白や、
+/// 同じ画素数でも縦横の違うテンプレートで、二乗和と最大差が混ざらないことを確かめる。
+#[test]
+fn pixel_maps_match_reference_across_row_and_tile_boundaries() {
+    let mut rng = Rng(85);
+    for layout in [Layout::Gray, Layout::Rgb] {
+        let img = make_u8(&mut rng, 300, 48, layout, Kind::Noise);
+        for (w, h) in [(2, 2), (3, 3), (2, 5), (4, 4), (1, 16), (16, 1), (8, 8)] {
+            let t = img.crop(Rect::new(8, 5, w, h)).unwrap();
+            for nx in [1, 256, 257] {
+                let roi = Some(Rect::new(3, 2, nx + w - 1, 40));
+                for metric in [Metric::Pixel, Metric::PixelRms] {
+                    check_score_map_tiles(&img, &t, metric, roi);
+                }
+            }
+        }
+    }
+
+    // 1 要素だけが違うと RMS 側の値が採用される。最後の 1 列でも二乗和が要る。
+    let (img, t) = blocks_u8((258, 4), Layout::Rgb, 2, &[((256, 1), &[100])]);
+    check_score_map_tiles(&img, &t, Metric::PixelRms, None);
+}
+
+/// 1 列の窓でも、高さが 66,052 になると 255² の合計は u32 に収まらない。
+#[test]
+fn pixel_rms_map_handles_both_sides_of_the_u32_square_sum_limit() {
+    let limit = u32::MAX / (255 * 255);
+    for height in [limit, limit + 1] {
+        let img = Image::from_fn_u8(
+            2,
+            height,
+            Layout::Gray,
+            |x, _, _| {
+                if x == 0 { 255 } else { 0 }
+            },
+        )
+        .unwrap();
+        let t = img.crop(Rect::new(1, 0, 1, height)).unwrap();
+        let opts = MatchOptions {
+            metric: Metric::PixelRms,
+            ..MatchOptions::default()
+        };
+        let map = score_map(&img, &t, &opts).unwrap();
+        assert_eq!(map.row_f32(0), &[0.0, 1.0]);
+    }
+}
+
 /// スコアマップは、タイルが直接書く。タイルの切れ目 (幅 256 ごとの列と、複数の行の帯) をまたいでも、
 /// 各位置に基準実装の値 (`f32` に丸めたもの) が入る。ROI があれば ROI の中の大きさになる。
 /// 出力の幅は、帯を横に分けない 1・2・256 と、分ける 257・580・595 (端のタイルの幅が 1 のものを含む)。
