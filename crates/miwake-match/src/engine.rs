@@ -1105,16 +1105,41 @@ fn eval_rms<S: Elem>(job: &Job<'_>, x: usize, y: usize, limits: RmsLimits) -> Op
 /// 入れる (`errors` の初期値との最大を取る)。隣り合う位置をまとめて比べ、内側のループを SIMD にしやすくする。
 fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]) {
     let p = job.prep;
+    // RGB はチャネルごとの最大差を最後にまとめる。画素を分解せず、画像の並びのまま
+    // 16 画素 (48 バイト) ずつ差を取れる。端の余りは直接 errors に集計する。
+    let mut peaks = [[0u8; C]; TILE_W];
+    let full = if C == 3 { errors.len() / 16 * 16 } else { 0 };
+    let peaks = &mut peaks[..full];
     for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
         let row = job.img.row((y + dy) as u32);
         for (dx, color) in template_row.as_chunks::<C>().0.iter().enumerate() {
             let start = (x + dx) * C;
             let pixels = row[start..start + errors.len() * C].as_chunks::<C>().0;
-            for (worst, sample) in errors.iter_mut().zip(pixels) {
+            if C == 3 {
+                let colors = [*color; 16];
+                for (block, samples) in peaks
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<16>().0)
+                {
+                    let block = block.as_flattened_mut();
+                    let samples = samples.as_flattened();
+                    for i in 0..16 * C {
+                        block[i] = block[i].max(colors.as_flattened()[i].abs_diff(samples[i]));
+                    }
+                }
+            }
+            for (worst, sample) in errors[full..].iter_mut().zip(&pixels[full..]) {
                 for c in 0..C {
                     *worst = (*worst).max(color[c].abs_diff(sample[c]));
                 }
             }
+        }
+    }
+    for (worst, channels) in errors.iter_mut().zip(peaks) {
+        for &diff in channels.iter() {
+            *worst = (*worst).max(diff);
         }
     }
 }

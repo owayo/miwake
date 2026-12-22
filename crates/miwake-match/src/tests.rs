@@ -1898,7 +1898,7 @@ fn pixel_maps_match_reference_across_row_and_tile_boundaries() {
         let img = make_u8(&mut rng, 300, 48, layout, Kind::Noise);
         for (w, h) in [(2, 2), (3, 3), (2, 5), (4, 4), (1, 16), (16, 1), (8, 8)] {
             let t = img.crop(Rect::new(8, 5, w, h)).unwrap();
-            for nx in [1, 256, 257] {
+            for nx in [1, 15, 16, 17, 31, 255, 256, 257] {
                 let roi = Some(Rect::new(3, 2, nx + w - 1, 40));
                 for metric in [Metric::Pixel, Metric::PixelRms] {
                     check_score_map_tiles(&img, &t, metric, roi);
