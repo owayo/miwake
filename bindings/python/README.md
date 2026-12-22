@@ -2,7 +2,7 @@
 
 miwake provides image processing, template matching and offline Japanese OCR for CPython 3.11 and later. The package includes a Rust extension. NumPy and Pillow are optional.
 
-```sh
+```bash
 python -m pip install miwake
 ```
 
@@ -10,7 +10,7 @@ python -m pip install miwake
 
 **The Python package does not include the OCR models.** Before using `miwake.OcrEngine()`, run this command once in the same Python environment. Image processing and template matching work without the models.
 
-```sh
+```bash
 python -m miwake models install
 ```
 
@@ -24,7 +24,7 @@ The command downloads the Japanese recognition model, line detector and settings
 
 For a custom location, set `MIWAKE_MODEL_DIR` before running both the installer and your Python program.
 
-For manual installation, download `miwake-ocr-ja.mwk`, `miwake-det-db-small.mwk` and `OCR-DEFAULT-SET.txt` from the same release. Check them against its `SHA256SUMS` and place them in the model directory. Rename `OCR-DEFAULT-SET.txt` to `miwake-ocr-default.txt` so the engine uses the line detector.
+For manual installation, follow the [model download and naming instructions](https://github.com/owayo/miwake/blob/main/docs/ocr.md#download-and-install-the-ocr-models) for the release matching your installed package.
 
 ```python
 import miwake as mw

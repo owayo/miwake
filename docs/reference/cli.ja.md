@@ -56,7 +56,7 @@
 
 `INPUT` を読み、操作のオプションをコマンドラインに出てきた順に当てて、`OUTPUT` に書き出す。操作のオプション 1 つは Pipeline の JSON (版 1) の操作 1 つで、既定値も同じ。結果は、`miwake::ImageExt` のメソッドを同じ順に呼んだものと画素まで同じになる。`--pipeline FILE` は、Pipeline の JSON ファイルの操作を、その位置で当てる。何度でも指定でき、操作のオプションと混ぜてよい。
 
-```sh
+```bash
 miwake convert in.jpg out.png --crop 100,80,640,360 --levels 0.05,0.95,1.2 --resize 320x
 miwake convert in.png out.webp --pipeline recipe.json --gray
 ```
@@ -439,7 +439,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 
 `IMAGE` から `TEMPLATE` を探す。最良の 1 件 (`find`)、`--all` なら良い順のすべての一致 (`find_all`) を返す。
 
-```sh
+```bash
 miwake find screen.png icon.png --threshold 0.9 --all --json
 ```
 
@@ -503,11 +503,11 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `miwake models install [--model-dir DIR]`
 
-この版の miwake に対応する GitHub Release から、認識モデル、行検出モデル、既定の設定をダウンロードする。3 ファイルとも `SHA256SUMS` と照合してから置き換える。一致するファイルは再取得しない。
+この版の miwake に対応する GitHub Release から、認識モデル、行検出モデル、既定の設定をダウンロードする。3 ファイルとも `SHA256SUMS-<バージョン>.txt` と照合してから置き換える。一致するファイルは再取得しない。
 
 配置先は `recognize` と同じく、`--model-dir DIR`、`MIWAKE_MODEL_DIR`、ユーザーデータディレクトリ下の `miwake/models` の順で決まる。`--json` のときは配置先を `model_dir` に出力する。
 
-ミラーを使う場合は、配布ファイルと `SHA256SUMS` を置いたディレクトリの HTTPS またはローカルの `file:///` URL を `MIWAKE_OCR_RELEASE_URL` に指定する。
+ミラーを使う場合は、配布ファイルと `SHA256SUMS-<バージョン>.txt` を置いた `v<バージョン>` ディレクトリの HTTPS またはローカルの `file:///` URL を `MIWAKE_OCR_RELEASE_URL` に指定する。
 
 ## recognize
 

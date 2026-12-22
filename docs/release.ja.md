@@ -1,6 +1,6 @@
 # miwake の配布
 
-[English](release.md) · [README](../README.md#開発)
+[English](release.md) · [開発ガイド](development.ja.md)
 
 ## 実行前の確認
 
@@ -9,24 +9,27 @@
 | 入力 | 動作 |
 |---|---|
 | `dry_run` | ビルド、モデルと配布物の検証、チェックサムの作成、モデルのインストール試験まで実行します。コミット、タグ、公開は行いません。 |
-| `use_manifest_version` | `Cargo.toml` に記録した版を使います。版を更新済みのコミットにタグを付ける場合に選びます。 |
-| `macos_runner` | macOS の両ターゲットをビルドするランナーを選びます。ARM のランナーが空いていなければ Intel を指定できます。 |
+| `use_manifest_version` | `Cargo.toml` の版を使います。HEAD がその版の更新コミットで、まだタグを付けていない場合に限ります。 |
 
-通常は、実行を開始した日本時間の年と月、100 から始まる月内連番で版を決めます。版の計算と、ワークスペース内の依存関係の更新は [release_version.py](../.github/scripts/release_version.py) が担当します。
+## 版とタグの確定
+
+通常は実行を開始した日本時間の年月と、100 から始まる月内連番で版を決めます。`prepare-release` は同名のタグがあれば停止します。ワークスペースと内部依存の版を更新し、`cargo update --workspace` で `Cargo.lock` を同期します。[版更新スクリプト](../.github/scripts/release_version.py) が試行用に作る内容と比較し、外部依存などに差分があれば停止します。
+
+本番はビルドに先立ち、版の更新コミットと注釈付きタグを `git push --atomic` でまとめて送ります。たとえばコミットは `chore(release): v26.12.120` の 1 行、タグ名・注釈・GitHub Release のタイトルはいずれも `v26.12.120` です。以後のジョブはこのタグを取得します。試行時だけ実行開始時のコミットに予定の版を適用します。[設計判断の記録](adr/0001-release-assets.md)
 
 ## 配布物の検証
 
-Linux と macOS は x86-64 と ARM64、Windows は x64 向けに CLI と Python wheel をビルドします。公開対象の Rust クレートは、パッケージに収めたソースからビルドできることを確かめます。
+CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
 
 認識モデルは PP-OCRv6 medium の公式 ONNX に、特定のコミットで固定した漢字分類層の差分を適用して作ります。文字表は、公式 ONNX と同じ版の設定から取り出します。上流ファイル、差分、復元した ONNX、変換後の重み、MWK 全体の SHA-256 を[変換設定](../.github/model-inputs/pp-ocrv6-medium.json)と照合します。
 
-ONNX Runtime で推論結果を検証した後、Rust で文字認識と行検出を試験します。配布する CLI と Python パッケージは [MWK モデル](model-format.ja.md) を Rust で実行します。配布物には認識モデルと行検出モデルを 1 つずつ、[既定の組](../.github/model-inputs/OCR-DEFAULT-SET.txt)を `OCR-DEFAULT-SET.txt` として添付します。
+ONNX Runtime で推論結果を検証した後、Rust で文字認識と行検出を試験します。配布する CLI と Python パッケージは [MWK モデル](model-format.ja.md) を Rust で実行します。配布物には認識モデルと行検出モデルを 1 つずつ、[既定の組](../.github/model-inputs/OCR-DEFAULT-SET.txt)を `OCR-DEFAULT-SET-<バージョン>.txt` として添付します。
 
 ## パッケージの公開
 
-チェックサムの照合とインストール試験が通ると、版の更新コミットと注釈付きタグをまとめて push します。たとえばコミットの件名は `chore(release): v26.12.120`、タグ名と GitHub Release のタイトルは `v26.12.120` です。コミットの本文には、版を揃えたパッケージとロックファイルの検証内容を記載します。版が更新済みならコミットは追加しません。
+[配布物の検査](../.github/scripts/release_assets.py)で CLI のアーカイブ、wheel、認識モデルの SHA-256、設定ファイルを確認します。モデルと設定には版を付け、個別の gzip 圧縮版も添付します。`SHA256SUMS-<バージョン>.txt` を作成した後、配布用のファイルからモデルをインストールし、元のファイルと照合します。
 
-GitHub Release には[インストール手順](../.github/release-notes.md)と自動生成した変更点を載せます。アップロードしたファイルのダイジェストを確認してから公開します。
+GitHub Release には[インストール手順](../.github/release-notes.md)と自動生成した変更点を載せます。すべてのアップロードが完了し、ファイル名、サイズ、SHA-256 が手元の配布物と一致したら公開します。
 
 - PyPI には GitHub Release と同じ wheel をアップロードします。公開元に `release.yml` の環境 `PyPI` を登録してください。
 - crates.io にはタグの Rust クレートを依存順に公開します。初回は対象を絞ったトークンを GitHub の環境 `crates-io` に登録します。初回公開後、各クレートに同じワークフローと環境を Trusted Publisher として登録すれば、初回用のトークンを削除できます。

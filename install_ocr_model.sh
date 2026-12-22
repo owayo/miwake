@@ -9,7 +9,14 @@
 # replaced. If a replacement fails, the files that were already replaced are put back.
 set -eu
 
-base=${MIWAKE_OCR_RELEASE_URL:-https://github.com/owayo/miwake/releases/latest/download}
+base=${MIWAKE_OCR_RELEASE_URL:-}
+if [ -z "$base" ]; then
+    # Pin all downloads to the same tag even if a new release appears mid-install.
+    latest=$(curl -fsSIL --retry 3 --connect-timeout 20 -o /dev/null -w '%{url_effective}' \
+        https://github.com/owayo/miwake/releases/latest)
+    base="https://github.com/owayo/miwake/releases/download/${latest##*/}"
+fi
+base=${base%/}
 dir=${MIWAKE_MODEL_DIR-"$HOME/Library/Application Support/miwake/models"}
 recognition=miwake-ocr-ja.mwk
 detector=miwake-det-db-small.mwk
@@ -96,16 +103,24 @@ place() {
     printf 'Installed: %s\n' "$dir/$1"
 }
 
-fetch SHA256SUMS SHA256SUMS
+suffix=
+version=$(printf '%s\n' "${base##*/}" | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+if [ -n "$version" ]; then
+    if fetch "SHA256SUMS-$version.txt" SHA256SUMS; then
+        suffix="-$version"
+    fi
+fi
+# Releases before versioned filenames and mirrors of those releases.
+if [ -z "$suffix" ]; then fetch SHA256SUMS SHA256SUMS; fi
 
-stage_file "$set_asset" "$set_file"
+stage_file "${set_asset%.txt}$suffix.txt" "$set_file"
 config="$dir/$set_file"
 if [ -f "$stage/new-$set_file" ]; then config="$stage/new-$set_file"; fi
 if [ "$(set_value recognition)" != "$recognition" ] || [ "$(set_value detector)" != "$detector" ]; then
     fail 'This installer requires a release with miwake-ocr-ja.mwk and miwake-det-db-small.mwk in its default set.'
 fi
-stage_file "$recognition" "$recognition"
-stage_file "$detector" "$detector"
+stage_file "${recognition%.mwk}$suffix.mwk" "$recognition"
+stage_file "${detector%.mwk}$suffix.mwk" "$detector"
 
 place "$recognition"
 place "$detector"

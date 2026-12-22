@@ -26,7 +26,7 @@ const MODEL_LIMIT: u64 = 512 * 1024 * 1024;
 ///
 /// `None` なら [`default_model_dir`] を使う。通常は GitHub Release から取得し、
 /// `MIWAKE_OCR_RELEASE_URL` があればその配布元 (HTTPS またはローカルの `file:///`)
-/// を使う。`SHA256SUMS` に一致するファイルは再取得しない。
+/// を使う。配布元の SHA-256 と一致するファイルは再取得しない。
 /// [`crate::Engine::load_default`] などの読み込みがこの関数を呼ぶことはない。
 pub fn install_models(directory: Option<&Path>) -> Result<PathBuf> {
     let dir = match directory {
@@ -55,7 +55,15 @@ fn install(dir: &Path, base: &str) -> Result<()> {
         .prefix(".miwake-install-")
         .tempdir_in(dir)?;
     let sums = stage.path().join("SHA256SUMS");
-    source.fetch("SHA256SUMS", &sums, TEXT_LIMIT)?;
+    // タグ付きのミラーではその版、それ以外ではこのライブラリの版を探す。
+    // 旧形式を試すのは、版入りの一覧が存在しない場合だけ。
+    let version = release_version(base).unwrap_or(env!("CARGO_PKG_VERSION"));
+    let versioned = source
+        .try_fetch(&format!("SHA256SUMS-{version}.txt"), &sums, TEXT_LIMIT)?
+        .is_some();
+    if !versioned {
+        source.fetch("SHA256SUMS", &sums, TEXT_LIMIT)?;
+    }
     let sums = fs::read_to_string(sums)?;
     let mut changes = Vec::new();
     for (asset, name, limit) in [
@@ -63,6 +71,14 @@ fn install(dir: &Path, base: &str) -> Result<()> {
         (DEFAULT_MODEL_FILE, DEFAULT_MODEL_FILE, MODEL_LIMIT),
         (DEFAULT_DETECTOR_FILE, DEFAULT_DETECTOR_FILE, MODEL_LIMIT),
     ] {
+        let remote;
+        let asset = if versioned {
+            let (stem, extension) = asset.rsplit_once('.').unwrap();
+            remote = format!("{stem}-{version}.{extension}");
+            remote.as_str()
+        } else {
+            asset
+        };
         let expected = checksum(&sums, asset)?;
         let target = dir.join(name);
         let current =
@@ -92,6 +108,22 @@ fn install(dir: &Path, base: &str) -> Result<()> {
     // 組の設定は最後に切り替える。
     changes.reverse();
     replace(dir, stage, &changes)
+}
+
+fn release_version(base: &str) -> Option<&str> {
+    let tag = base
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?
+        .strip_prefix('v')?;
+    let mut parts = tag.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(tag)
 }
 
 /// 同じファイルの行が複数あると、どちらを採用しても誤った版を入れるおそれがある。
@@ -179,16 +211,34 @@ impl Source {
     }
 
     fn fetch(&self, asset: &str, dest: &Path, limit: u64) -> Result<String> {
-        let read = || -> io::Result<String> {
-            let file = File::create_new(dest)?;
+        self.try_fetch(asset, dest, limit)?.ok_or_else(|| {
+            Error::from(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("cannot fetch {asset}"),
+            ))
+        })
+    }
+
+    fn try_fetch(&self, asset: &str, dest: &Path, limit: u64) -> Result<Option<String>> {
+        let read = || -> io::Result<Option<String>> {
             match self {
-                Self::Local(dir) => copy_and_hash(File::open(dir.join(asset))?, file, limit),
+                Self::Local(dir) => match File::open(dir.join(asset)) {
+                    Ok(file) => copy_and_hash(file, File::create_new(dest)?, limit).map(Some),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                },
                 Self::Https { base, agent } => {
-                    let response = agent
-                        .get(format!("{base}/{asset}"))
-                        .call()
-                        .map_err(io::Error::other)?;
-                    copy_and_hash(response.into_body().into_reader(), file, limit)
+                    let response = match agent.get(format!("{base}/{asset}")).call() {
+                        Ok(response) => response,
+                        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+                        Err(e) => return Err(io::Error::other(e)),
+                    };
+                    copy_and_hash(
+                        response.into_body().into_reader(),
+                        File::create_new(dest)?,
+                        limit,
+                    )
+                    .map(Some)
                 }
             }
         };

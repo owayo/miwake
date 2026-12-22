@@ -1,2 +1,12 @@
 bindings/python
+bindings/ruby/ext/miwake
+crates/miwake
+crates/miwake-cli
+crates/miwake-codec
+crates/miwake-core
+crates/miwake-match
+crates/miwake-nn
+crates/miwake-ocr
+crates/miwake-ops
 tools/model-convert
+xtask

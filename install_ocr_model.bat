@@ -10,7 +10,9 @@ rem replaced. If a replacement fails, the files that were already replaced are p
 setlocal DisableDelayedExpansion
 powershell.exe -NoLogo -NoProfile -Command ^
   "$ErrorActionPreference = 'Stop';" ^
-  "$base = $env:MIWAKE_OCR_RELEASE_URL; if (-not $base) { $base = 'https://github.com/owayo/miwake/releases/latest/download' };" ^
+  "$base = $env:MIWAKE_OCR_RELEASE_URL; if (-not $base) {" ^
+  "  $latest = curl.exe -fsSIL --retry 3 --connect-timeout 20 -o NUL -w '%%{url_effective}' https://github.com/owayo/miwake/releases/latest; if ($LASTEXITCODE) { throw 'Cannot resolve the latest release' };" ^
+  "  $base = 'https://github.com/owayo/miwake/releases/download/' + ($latest -split '/')[-1] }; $base = $base.TrimEnd('/');" ^
   "$dir = $env:MIWAKE_MODEL_DIR; if ($null -eq $dir) { $dir = Join-Path $env:LOCALAPPDATA 'miwake\models' };" ^
   "$dir = [IO.Directory]::CreateDirectory($dir).FullName;" ^
   "$recognition = 'miwake-ocr-ja.mwk'; $detector = 'miwake-det-db-small.mwk'; $setAsset = 'OCR-DEFAULT-SET.txt'; $setFile = 'miwake-ocr-default.txt';" ^
@@ -28,10 +30,12 @@ powershell.exe -NoLogo -NoProfile -Command ^
   "  if ([IO.File]::Exists($dest)) { [IO.File]::Move($dest, (Join-Path $stage ('old-' + $name))) }; $global:placed += $name;" ^
   "  [IO.File]::Move($new, $dest); Write-Host ('Installed: ' + $dest) };" ^
   "try {" ^
-  "  $sums = @(curl.exe -fsSL --retry 3 --connect-timeout 20 ($base + '/SHA256SUMS')); if ($LASTEXITCODE) { throw 'Cannot download SHA256SUMS' };" ^
-  "  Get-Staged $setAsset $setFile; $config = Join-Path $stage ('new-' + $setFile); if (-not [IO.File]::Exists($config)) { $config = Join-Path $dir $setFile };" ^
+  "  $suffix = ''; if ($base -cmatch '/v([0-9]+\.[0-9]+\.[0-9]+)$') { $version = $Matches[1];" ^
+  "    $sums = @(curl.exe -fsSL --retry 3 --connect-timeout 20 ($base + '/SHA256SUMS-' + $version + '.txt')); if ($LASTEXITCODE -eq 0) { $suffix = '-' + $version } };" ^
+  "  if (-not $suffix) { $sums = @(curl.exe -fsSL --retry 3 --connect-timeout 20 ($base + '/SHA256SUMS')); if ($LASTEXITCODE) { throw 'Cannot download SHA256SUMS' } };" ^
+  "  Get-Staged ($setAsset.Replace('.txt', $suffix + '.txt')) $setFile; $config = Join-Path $stage ('new-' + $setFile); if (-not [IO.File]::Exists($config)) { $config = Join-Path $dir $setFile };" ^
   "  $setLines = [IO.File]::ReadAllLines($config); if ((Get-SetValue 'recognition') -cne $recognition -or (Get-SetValue 'detector') -cne $detector) { throw 'This installer requires a release with miwake-ocr-ja.mwk and miwake-det-db-small.mwk in its default set.' };" ^
-  "  Get-Staged $recognition $recognition; Get-Staged $detector $detector;" ^
+  "  foreach ($name in @($recognition, $detector)) { Get-Staged ($name.Replace('.mwk', $suffix + '.mwk')) $name };" ^
   "  Set-Installed $recognition; Set-Installed $detector; Set-Installed $setFile;" ^
   "} catch {" ^
   "  foreach ($name in @($recognition, $detector, $setFile)) { $old = Join-Path $stage ('old-' + $name); $dest = Join-Path $dir $name;" ^

@@ -32,7 +32,7 @@ Each directory entry contains kind and flags (32 bits each), absolute offset, st
 | 5 | PROVENANCE, the JSON `provenance` value |
 | 6 | WEIGHTS, the final section, containing raw tensor data |
 
-GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other fields are required. Each JSON section uses the schema below. The four fields assigned to separate sections cannot appear in GRAPH. The 64 MiB metadata limit applies across all non-weight sections combined. The 4 GiB weight limit and tensor alignment apply to WEIGHTS. It ends exactly at EOF. Tensor offsets are relative to WEIGHTS. Each release ships one recognizer and one line detector in this format. PP-OCRv6 medium recognition uses `miwake-ocr-ja.mwk`. PP-OCRv6 small line detection uses `miwake-det-db-small.mwk`. The release records the recognition model, line detector and detector scale in `OCR-DEFAULT-SET.txt`. The installers place the set in the model directory as `miwake-ocr-default.txt`. Upgrade the engine before installing a v2 model. [Storage and measurements (Japanese)](model-format-design.ja.md)
+GRAPH, TENSORS and WEIGHTS are mandatory. The graph kind determines which other fields are required. Each JSON section uses the schema below. The four fields assigned to separate sections cannot appear in GRAPH. The 64 MiB metadata limit applies across all non-weight sections combined. The 4 GiB weight limit and tensor alignment apply to WEIGHTS. It ends exactly at EOF. Tensor offsets are relative to WEIGHTS. Each release ships one recognizer and one line detector in this format. PP-OCRv6 medium recognition uses `miwake-ocr-ja.mwk`. PP-OCRv6 small line detection uses `miwake-det-db-small.mwk`. The release records the recognition model, line detector and detector scale in `OCR-DEFAULT-SET-<version>.txt`. The installers place the set in the model directory as `miwake-ocr-default.txt`. Upgrade the engine before installing a v2 model. [Storage and measurements (Japanese)](model-format-design.ja.md)
 
 ## Versions
 
@@ -271,7 +271,7 @@ The `resize_nearest2d` operator takes positive integer scales `[sy,sx]`. Output 
 
 Each detection golden record contains a `seed`, `symbols: [H,W]`, `output_shape: [1,1,H,W]` and a row-major `probabilities` array. The converter records two non-square maps with transposed dimensions and checks every pixel against the source ONNX using the recorded absolute and relative tolerances.
 
-```sh
+```bash
 miwake-model-convert convert-detection inference.onnx --license Apache-2.0 -o detector.mwk
 miwake-model-convert verify detector.mwk --onnx inference.onnx
 cargo run --release -p miwake-nn --example model_check -- detector.mwk --threads 4 --bench 1280x736,1920x1088
@@ -351,7 +351,7 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 
 `tools/model-convert` is a Python package. The versions of Python and uv are pinned by `mise.toml`, and those of the libraries (including ONNX Runtime 1.32.0) by `pyproject.toml` and `uv.lock`.
 
-```sh
+```bash
 cd tools/model-convert
 mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o miwake-ocr-ja.mwk \
     --license Apache-2.0 \
@@ -429,7 +429,7 @@ Path("charset.txt").write_text("".join(f"{c}\n" for c in chars), encoding="utf-8
 
 ### Tests
 
-```sh
+```bash
 cd tools/model-convert
 mise exec -- uv run pytest
 ```
@@ -440,7 +440,7 @@ The Rust tests and the converter tests both read `crates/miwake-nn/tests/data/me
 
 To check a converted model with the Rust reader:
 
-```sh
+```bash
 mise exec -- cargo run --release -p miwake-nn --example model_check -- miwake-ocr-ja.mwk --bench 104,320
 MIWAKE_MODEL_DIR=<directory with miwake-ocr-ja.mwk> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
 ```

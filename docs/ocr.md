@@ -1,0 +1,101 @@
+# Japanese OCR
+
+[README](../README.en.md) · [日本語](ocr.ja.md) · [CLI reference](reference/cli.md) · [Python guide](python.md)
+
+## Download and install the OCR models
+
+**OCR requires a separate model download.** The Rust crates, Python package and CLI ship without the weights. Skip this step for image processing and template matching.
+
+Run the installer once with the CLI. For Rust, use the CLI version matching your library.
+
+```bash
+miwake models install
+```
+
+For Python, run the installer in the environment where you installed `miwake`.
+
+```bash
+python -m miwake models install
+```
+
+Either command downloads the recognition model, line detector and settings from the matching [GitHub Release](https://github.com/owayo/miwake/releases). It checks `SHA256SUMS-<version>.txt` and skips files that already match. Rust's `miwake::ocr::Engine::load_default()`, Python's `miwake.OcrEngine()` and `miwake recognize` share the installed files and work offline.
+
+| System | Default model directory |
+|---|---|
+| Windows | `%LOCALAPPDATA%\miwake\models` |
+| macOS | `~/Library/Application Support/miwake/models` |
+| Linux | `$XDG_DATA_HOME/miwake/models` or `~/.local/share/miwake/models` if unset |
+
+To use another directory, set `MIWAKE_MODEL_DIR` for both installation and OCR. Use `--model-dir DIR` to override it for a single command.
+
+**Manual installation.** Create the directory above. Download these three files from the [release matching your version](https://github.com/owayo/miwake/releases), verify them against its `SHA256SUMS-<version>.txt` and save them together. Use the local names shown below.
+
+| Release asset | Save as | Purpose |
+|---|---|---|
+| `miwake-ocr-ja-<version>.mwk` | `miwake-ocr-ja.mwk` | Recognition model that reads Japanese text one line at a time |
+| `miwake-det-db-small-<version>.mwk` | `miwake-det-db-small.mwk` | Line detector that locates lines of text in an image |
+| `OCR-DEFAULT-SET-<version>.txt` | `miwake-ocr-default.txt` | Settings file that specifies the default recognition model, line detector and image scale for line detection |
+
+Older releases use `SHA256SUMS` and omit the version from the model and settings filenames. The installers support both layouts.
+
+The standalone [Windows](../install_ocr_model.bat) and [macOS](../install_ocr_model.sh) scripts use the latest release by default. To choose a specific release for the scripts or `models install`, set `MIWAKE_OCR_RELEASE_URL` to `https://github.com/owayo/miwake/releases/download/<tag>`.
+
+## Reading text
+
+Once the model is installed, run `miwake recognize page.png` for plain text or add `--format json` for line positions and confidence scores. Rust callers can reuse loaded models with `miwake::ocr::Engine::load_default()` and `engine.recognize(&image, &options)`. `Engine::open(path)` loads one recognition model without the default set. OCR returns narrow Latin letters, digits, spaces and punctuation with narrow equivalents, and full-width katakana. For example, `￥９，０００　ﾎﾟｲﾝﾄ` becomes `¥9,000 ポイント`.
+
+The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces. This helps prevent misreading 縮 as 缩 while retaining kanji shared with Chinese. For names or other text with characters outside this set, use `--charset full` (`charset="full"` in Python or `Charset::Full` in Rust) to enable all model classes.
+
+`ja` also leaves out some old forms of kanji (kyūjitai). It excludes 95 forms listed alongside modern forms in the Jōyō kanji table, including 戰, 步 and 學. This keeps a small 戦 from being read as 戰. The list has the old forms that are confused with their current forms, and those that are still read as the current form without them. Old forms that look very different from the current form (龍, 澤, 國) stay available with `ja`. A character written in an excluded old form ([list](../crates/miwake-ocr/src/ja_old_forms.txt)) is usually read as its current form, but it can also become another character or be dropped. Use `--charset full` to keep the old forms available.
+
+## Reading specific regions and lines
+
+When the positions of the lines are known (a subtitle area, the labels of a UI, the output of another detector), read them without detecting lines. `miwake recognize page.png --regions regions.json` reads each listed region as one line, and `miwake recognize line.png --line` reads the whole image as one line (`--line=vertical` for a vertical line). The output has one line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions, &options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers `engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
+
+If wide margins make the text in a horizontal label too small, add `--trim-line-margins` to `--line` or `--regions`. This reduces the top and bottom margins slightly when both have a nearly uniform background. The output boxes stay the same. In Rust, use `engine.with_trimmed_line_margins()`.
+
+## Line detection and model selection
+
+Both models use MWK v2.0. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads them with a classifier fine-tuned for Japanese kanji. On 605 lines from 23 screens with annotated line positions, the character error rate fell from 1.56% to 1.50% after fine-tuning. Scoring normalizes character widths and ignores spaces. [Evaluation (Japanese)](model-format-design.ja.md#pp-ocrv6-medium-の追加学習) · [Model format](model-format.md)
+
+The CLI (with or without `--model-dir`), Rust's `Engine::load_default()` and `Engine::open_dir()`, and Python's `OcrEngine()` read `miwake-ocr-default.txt` in the model directory.
+
+| Condition | Line detection |
+|---|---|
+| Page with the default settings | PP-OCRv6 small at scale 1 |
+| Short side at most 64 px or long side at most 96 px | Projection and connected components |
+| No settings file | Projection and connected components, even with a detector file present |
+| `--no-detector` or Python's `OcrEngine(detector=False)` | Projection and connected components even for full pages |
+
+If the settings name a missing or broken model, miwake returns an error without switching models.
+
+Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).
+
+## Furigana and line boundaries
+
+To get the bounding boxes of furigana attached to each line, run `miwake recognize page.png --ruby --format json`. The learned detector can also attach furigana inside a dark panel on a light page or a light panel on a dark page.
+
+When a vertical column and its final punctuation get separate boxes, the learned detector can join them if the outline and reading agree. Ambiguous symbols keep their own line. When the detector leaves a `一` or `ー` at the start or end of a horizontal line out of the box, the line is also read with the box extended to the bar, and the extended box is used only when the bar reads as a bar character (`一`, `ー`, or a hyphen or dash) and the rest of the reading is unchanged.
+
+## Projection and connected components
+
+With projection and connected components, a horizontal line at least 8 px tall whose ink is wider than 1.5 times its height gets a box that includes the same number of ink-free rows above and below it. The usual limit on each side is one eighth of the original box height, rounded up.
+
+Two exceptions apply when the binarized strokes reach both the top and bottom of the box. A 6–7 px line with a glyph gets up to 1 px on each side. A 10–12 px line gets up to 4 px on each side if it has at least two glyphs and the ink covers at least half of its bounding box.
+
+A line taken as a single glyph (ink no wider than 1.5 times its height), a line with no ink-free row on one of the two sides, the band of a panel whose brightness is the reverse of the page's, and a line with an input image of its own (such as a label taken from a color panel) keep their boxes. A box that ends at the ink makes small text easier to misread as similar glyphs.
+
+This method skips long solid rules separated from the text. This method recognizes vertical text beside rules even on wide pages. When a frame encloses multiple columns and its lines are separated from the text, it returns each column separately from right to left. On vertical pages it can also separate columns inside a panel with inverted contrast. On a dark page with a wide light panel, it looks for lines of light text above the panel as well.
+
+A small row above a line (a column to its right, in vertical text) is taken out as furigana only when the line has a glyph that the small row is not over, when the line is long, or when the ink of the small row has the shape of glyphs (kana furigana, or a small caption over a value). In an image made only of glyphs with an upper and a lower part (the single glyph 岩, or the word 草花), the upper parts form such a small row, so the row is kept in the line. For the same reason, furigana over every glyph of a short line is not separated when its glyphs are so small that they touch, or when it is a single glyph over two or more glyphs of text, and `--ruby` returns no box for it.
+
+OCR can invert light text on a uniform dark background even when JPEG compression leaves shallow dark fringes around the strokes.
+
+## Timing by detection method
+
+We compared the two detection methods on 23 screens with miwake 26.12.105 and the PP-OCRv6 small recognizer (Ryzen 7 5700X, 4 threads). These times include CLI startup and model loading.
+
+| Detector | Median time per screen | Peak working set |
+|---|---|---|
+| Projection and connected components | 0.26 s | 97 MiB |
+| PP-OCRv6 small | 0.79 s | 259 MiB |

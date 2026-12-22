@@ -56,7 +56,7 @@ Channels an operation changes: `color` (the color channels; alpha is left as is;
 
 Reads `INPUT`, applies the operation options in the order they appear on the command line, and writes `OUTPUT`. Each operation option is one operation of pipeline JSON version 1 with the same defaults, and the result is pixel-for-pixel the same as calling the methods of `miwake::ImageExt` in the same order. `--pipeline FILE` applies the operations of a pipeline JSON file at its place in that order; it can be given more than once and mixed with operation options.
 
-```sh
+```bash
 miwake convert in.jpg out.png --crop 100,80,640,360 --levels 0.05,0.95,1.2 --resize 320x
 miwake convert in.png out.webp --pipeline recipe.json --gray
 ```
@@ -439,7 +439,7 @@ Nothing is written on success. With `--json`:
 
 Finds `TEMPLATE` in `IMAGE`: the best match (`find`), or with `--all` every match, best first (`find_all`).
 
-```sh
+```bash
 miwake find screen.png icon.png --threshold 0.9 --all --json
 ```
 
@@ -503,11 +503,11 @@ A file that cannot be read is reported on standard error and the other files are
 
 `miwake models install [--model-dir DIR]`
 
-Download the recognition model, line detector and default settings from the GitHub Release matching this version of miwake. The installer verifies all three files against `SHA256SUMS` before replacing any files. It skips files that already match.
+Download the recognition model, line detector and default settings from the GitHub Release matching this version of miwake. The installer verifies all three files against `SHA256SUMS-<version>.txt` before replacing any files. It skips files that already match.
 
 The destination follows the same rules as `recognize`. Use `--model-dir DIR`, set `MIWAKE_MODEL_DIR` or accept the default `miwake/models` under the user data directory. The command prints the directory as `model_dir` with `--json`.
 
-To install from a mirror, set `MIWAKE_OCR_RELEASE_URL` to the HTTPS or local `file:///` URL of the directory containing the release assets and `SHA256SUMS`.
+To install from a mirror, set `MIWAKE_OCR_RELEASE_URL` to the HTTPS or local `file:///` URL of the directory named `v<version>` containing the release assets and `SHA256SUMS-<version>.txt`.
 
 ## recognize
 

@@ -2,19 +2,30 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'README.*.md']
   pull_request:
+    branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'README.*.md']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 env:
+  CARGO_TERM_COLOR: always
   MISE_LOCKED: "1"
-  MISE_DISABLE_TOOLS: ruby,maturin
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  quality:
+    name: Quality (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      MISE_DISABLE_TOOLS: ruby,maturin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,3 +35,43 @@ jobs:
           tools: make rust python uv
       - run: make setup
       - run: make ci
+
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust
+      - run: rustup target add ${{ matrix.target }}
+      - name: Install musl-tools
+        if: endsWith(matrix.target, '-linux-musl')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --no-fail-fast
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p miwake-cli

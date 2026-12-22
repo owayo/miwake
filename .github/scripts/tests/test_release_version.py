@@ -138,6 +138,35 @@ class ReleaseVersionTest(unittest.TestCase):
             expected = expected.replace(old, old.replace("26.12.104", "26.12.105"))
         self.assertEqual(ws.text("Cargo.toml"), expected)
 
+    def test_check_matches_trial_and_rejects_unrelated_changes(self):
+        ws = self.workspace()
+        for args in (
+            ["init", "-q"],
+            ["add", "."],
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Initial",
+            ],
+        ):
+            subprocess.run(["git", *args], cwd=ws.root, check=True)
+        self.assertEqual(ws.run("--apply", "26.12.105").returncode, 0)
+        result = ws.run("--check", "26.12.105")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        for file in ["Cargo.toml", "Cargo.lock"]:
+            text = ws.text(file)
+            ws.write(file, text.replace("26.12.104", "26.12.106"))
+            self.assert_error(
+                ws.run("--check", "26.12.105"), f"unexpected changes in {file}"
+            )
+            ws.write(file, text)
+
     def test_apply_of_the_current_version_changes_nothing(self):
         ws = self.workspace()
         result = ws.run("--apply", "26.12.104")

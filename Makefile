@@ -70,7 +70,7 @@ check: fmt-check codegen-check lint ## 整形と静的検査 (書き換えない
 ci: check test ## CI と同じ検査 (書き換えない)
 
 # 同じディレクトリに一時ファイルを作り、コピーが済んでから入れ替える。
-install: release ## リリース版を INSTALL_PATH に入れる
+install: release ## リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる。Windows の既定は %USERPROFILE%/.local/bin
 ifeq ($(OS),Windows_NT)
 	$(RUN) python -c "import os, pathlib, shutil; dest = pathlib.Path(os.environ['INSTALL_PATH']) / '$(BINARY_NAME).exe'; dest.parent.mkdir(parents=True, exist_ok=True); tmp = dest.with_suffix('.exe.new'); shutil.copy2('target/release/' + dest.name, tmp); tmp.replace(dest)"
 else

@@ -8,7 +8,7 @@ Rust and in pipeline JSON; see the [operation reference](reference/operations.md
 - No runtime dependencies. NumPy and Pillow are used only when you pass their objects.
 - Type stubs (`.pyi`) and docstrings are included; `py.typed` marks the package as typed.
 
-```sh
+```bash
 python -m pip install miwake
 ```
 
@@ -65,7 +65,7 @@ We searched 96×96 RGB regions from 175 pairs of frames (336 distinct screenshot
 
 For cross-frame cases, pixels outside the template identified a unique location. For rejection cases, we shifted each channel by +50 or −50 and verified that no location differed by at most 12 in every channel of every pixel.
 
-miwake's `auto` accepted a maximum channel difference of 12. OpenCV's `TM_CCOEFF_NORMED` required a correlation of at least 0.8. For `TM_SQDIFF` we required an RMS difference of at most 12.75 across all pixels and channels. [Time per search by version](../README.en.md#small-template-accuracy-and-speed) · [Earlier measurements including full score maps](https://github.com/owayo/miwake/blob/v26.12.112/docs/python.md#small-template-results)
+miwake's `auto` accepted a maximum channel difference of 12. OpenCV's `TM_CCOEFF_NORMED` required a correlation of at least 0.8. For `TM_SQDIFF` we required an RMS difference of at most 12.75 across all pixels and channels. [Time per search by version](benchmarks.md#small-template-accuracy-and-speed) · [Earlier measurements including full score maps](https://github.com/owayo/miwake/blob/v26.12.112/docs/python.md#small-template-results)
 
 ## Images and operations
 
@@ -176,11 +176,11 @@ Colors replace pixels as in `draw_rect`. Clipping at the image edges keeps the c
 
 The wheel ships without OCR models. Run this once in the same Python environment to download the matching models and install them where `OcrEngine()` looks for them.
 
-```sh
+```bash
 python -m miwake models install
 ```
 
-Set `MIWAKE_MODEL_DIR` for both commands and Python programs to use another directory. The installer also accepts `--model-dir DIR` for a single installation. [Manual installation and default paths](../README.en.md#download-and-install-the-ocr-models)
+Set `MIWAKE_MODEL_DIR` for both commands and Python programs to use another directory. The installer also accepts `--model-dir DIR` for a single installation. [Manual installation and default paths](ocr.md#download-and-install-the-ocr-models)
 
 Load the models once and reuse them for multiple images. With no path, `OcrEngine()` reads the default set that the installer placed in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`: the recognition model, the line detector and its scale. A directory without the set file (`miwake-ocr-default.txt`) loads its recognition model alone and finds lines by projection and connected components.
 
@@ -377,7 +377,7 @@ attributes of `Image`, `Rect`, `Match` and so on) are declared in the template
 
 With [mise](https://mise.jdx.dev) (Python, uv and maturin are pinned in `mise.toml`):
 
-```sh
+```bash
 cd bindings/python
 mise exec -- uv sync                       # test dependencies into .venv
 mise exec -- maturin develop --uv          # build the extension into .venv

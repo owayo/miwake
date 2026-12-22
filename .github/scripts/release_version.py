@@ -3,6 +3,7 @@
 import argparse
 import copy
 import re
+import subprocess
 import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -24,16 +25,16 @@ def next_version(old, timestamp):
 def replace_in_table(manifest, table, old_field, new_field):
     """Replace the line `old_field` of `[table]`, which must have it exactly once."""
     pattern = rf"^\[{re.escape(table)}\][ \t]*(?:#.*)?$"
-    header = re.search(pattern, manifest, flags=re.M)
+    header = re.search(pattern, manifest, flags=re.MULTILINE)
     if header is None:
         raise ManifestError(f"Cargo.toml has no [{table}] header line")
-    following = re.search(r"^\[", manifest[header.end() :], flags=re.M)
+    following = re.search(r"^\[", manifest[header.end() :], flags=re.MULTILINE)
     end = header.end() + following.start() if following else len(manifest)
     body, count = re.subn(
         rf"^{re.escape(old_field)}(?=[ \t]*(?:#.*)?$)",
         new_field,
         manifest[header.end() : end],
-        flags=re.M,
+        flags=re.MULTILINE,
     )
     if count != 1:
         raise ManifestError(
@@ -75,7 +76,7 @@ def updated_manifest(manifest, version):
                 pattern,
                 lambda m: m[0].replace(old_field, new_field),
                 text,
-                flags=re.M,
+                flags=re.MULTILINE,
             )
             if count != 1 or dep.get("version") != old:
                 raise ManifestError(
@@ -119,13 +120,22 @@ def updated_lock(lock, members, old, version):
     return text
 
 
-def apply(root, version):
+def apply(root, version, *, check=False):
     """Set the workspace under `root` to `version`.
 
+    In check mode, compare the working tree to the expected changes from HEAD.
     Nothing is written unless both Cargo.toml and Cargo.lock pass their checks.
     """
+
+    def original(path):
+        if check:
+            return subprocess.check_output(
+                ["git", "show", f"HEAD:{path.name}"], cwd=root, encoding="utf-8"
+            )
+        return path.read_text(encoding="utf-8")
+
     path = root / "Cargo.toml"
-    manifest = path.read_text(encoding="utf-8")
+    manifest = original(path)
     workspace = tomllib.loads(manifest)["workspace"]
     members = {
         tomllib.loads((root / p / "Cargo.toml").read_text(encoding="utf-8"))["package"][
@@ -136,11 +146,16 @@ def apply(root, version):
     lock_path = root / "Cargo.lock"
     new_manifest = updated_manifest(manifest, version)
     new_lock = updated_lock(
-        lock_path.read_text(encoding="utf-8"),
+        original(lock_path),
         members,
         workspace["package"]["version"],
         version,
     )
+    if check:
+        for file, expected in [(path, new_manifest), (lock_path, new_lock)]:
+            if file.read_text(encoding="utf-8") != expected:
+                raise ManifestError(f"unexpected changes in {file.name} for {version}")
+        return
     path.write_text(new_manifest, encoding="utf-8", newline="\n")
     lock_path.write_text(new_lock, encoding="utf-8", newline="\n")
 
@@ -150,6 +165,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--next-at", metavar="TIMESTAMP")
     mode.add_argument("--apply", metavar="VERSION")
+    mode.add_argument("--check", metavar="VERSION")
     args = parser.parse_args()
     root = Path()
     if args.next_at:
@@ -158,11 +174,11 @@ def main():
         print(next_version(old, args.next_at))
         return
 
-    version = args.apply
+    version = args.apply or args.check
     if not re.fullmatch(r"\d{2}\.(?:[1-9]|1[0-2])\.[1-9]\d{2,}", version):
         parser.error("invalid release version")
     try:
-        apply(root, version)
+        apply(root, version, check=args.check is not None)
     except ManifestError as e:
         sys.exit(f"error: {e}")
 

@@ -19,7 +19,7 @@
 
 ### v2
 
-認識用の PP-OCRv6 medium（`miwake-ocr-ja.mwk`）と行検出用の PP-OCRv6 small（`miwake-det-db-small.mwk`）を1つずつ、この形式で配布する。`OCR-DEFAULT-SET.txt` に既定の組 (認識モデル・行の検出モデル・検出の倍率) を記録する。インストーラは、組をモデルのディレクトリの `miwake-ocr-default.txt` に置く。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
+認識用の PP-OCRv6 medium（`miwake-ocr-ja.mwk`）と行検出用の PP-OCRv6 small（`miwake-det-db-small.mwk`）を1つずつ、この形式で配布する。`OCR-DEFAULT-SET-<バージョン>.txt` に既定の組 (認識モデル・行の検出モデル・検出の倍率) を記録する。インストーラは、組をモデルのディレクトリの `miwake-ocr-default.txt` に置く。エンジンを更新してからモデルを配置する。64バイトのヘッダーに続けて40バイトのディレクトリエントリを並べ、各セクションを64バイト境界に置く。GRAPH、TENSORS、WEIGHTS は必須で、WEIGHTS は最後に置く。OCR、GOLDEN、PROVENANCE はそれぞれ独立した JSON セクションで、以下のメタデータと同じ型を使う。テンソルのオフセットは WEIGHTS の先頭が基準。ヘッダー、ディレクトリ、各セクションを個別の CRC-32 で検証する。フィールドの配置と制限は[英語の仕様](model-format.md#version-2)、比較条件と実測値は[設計記録](model-format-design.ja.md)を参照。
 
 ## 版
 
@@ -285,7 +285,7 @@ CTC の貪欲な復号は、フレームごとに値が最大のクラス (同�
 
 検出の golden は `seed`、`symbols: [H,W]`、`output_shape: [1,1,H,W]`、行優先に並べた `probabilities` を持つ。変換時に縦横を入れ替えた2件を記録し、全画素を元の ONNX と指定の絶対・相対許容誤差で照合する。
 
-```sh
+```bash
 miwake-model-convert convert-detection inference.onnx --license Apache-2.0 -o detector.mwk
 miwake-model-convert verify detector.mwk --onnx inference.onnx
 cargo run --release -p miwake-nn --example model_check -- detector.mwk --threads 4 --bench 1280x736,1920x1088
@@ -374,7 +374,7 @@ let output = model.run(&Tensor::new(shape.to_vec(), data)?, &RunOptions::default
 
 `tools/model-convert` は Python のパッケージ。Python と uv の版は `mise.toml`、ライブラリ (ONNX Runtime 1.32.0 を含む) の版は `pyproject.toml` と `uv.lock` で固定する。
 
-```sh
+```bash
 cd tools/model-convert
 mise exec -- uv run miwake-model-convert convert rec.onnx --charset dict.txt -o miwake-ocr-ja.mwk \
     --license Apache-2.0 \
@@ -452,7 +452,7 @@ Path("charset.txt").write_text("".join(f"{c}\n" for c in chars), encoding="utf-8
 
 ### 試験
 
-```sh
+```bash
 cd tools/model-convert
 mise exec -- uv run pytest
 ```
@@ -463,7 +463,7 @@ Rust の試験と変換器の試験は、どちらも `crates/miwake-nn/tests/da
 
 変換したモデルを Rust の読み手で確かめる:
 
-```sh
+```bash
 mise exec -- cargo run --release -p miwake-nn --example model_check -- miwake-ocr-ja.mwk --bench 104,320
 MIWAKE_MODEL_DIR=<miwake-ocr-ja.mwk のあるディレクトリ> mise exec -- cargo test --release -p miwake-nn --test real_model -- --ignored
 ```

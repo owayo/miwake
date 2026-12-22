@@ -18,9 +18,13 @@ make ci
 ## ヒストグラム
 
 `cargo test --locked -p miwake-ops --lib stats::tests` で、16 ビットの全階調とビンの境界、切り抜き画像でのチャネルごとの NaN の扱い、スレッド数による結果の違いを確認する。
-速度を比べるときは [README の計測手順](README.md#ヒストグラムの計測) に従い、変更前後で同じベンチマークとビルド設定を使う。CSV はサンプル型、画像サイズ、ビン数に加えて `layout` ごとに集計する。
+速度を比べるときは [開発ガイドの計測手順](docs/development.ja.md#ヒストグラムの計測) に従い、変更前後で同じベンチマークとビルド設定を使う。CSV はサンプル型、画像サイズ、ビン数に加えて `layout` ごとに集計する。
 
 ## テンプレート照合
 
 `cargo test --locked -p miwake-match --lib pixel` で、同点の順序、しきい値、完全一致で探索を打ち切る条件を確認する。
 小さなテンプレートの計測には `cargo run --locked --release -p miwake-match --example bench_ties -- pixel` を使う。末尾を `pixel_rms` に替えると同じ画像で両指標を比較できる。
+
+## 設計判断の記録
+
+重要な設計判断は `docs/adr/` に連番で追加し、[一覧](docs/adr/README.md) に番号、題名、状態、本文へのリンクを記載する。背景、採用理由、見送った案、影響、見直す条件を残す。方針を変更するときは以前の記録を残し、新旧の記録を相互にリンクする。

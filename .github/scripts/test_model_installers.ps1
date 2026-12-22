@@ -92,7 +92,15 @@ try {
     $next = $withSet.Clone()
     $next['miwake-ocr-ja.mwk'] = 'recognition, next release'
     $next['miwake-det-db-small.mwk'] = 'detector, next release'
-    $second = New-Release 'second' $next
+    # Versioned downloads must still be installed with the names from the default set.
+    $versioned = @{
+        'miwake-ocr-ja-27.1.100.mwk' = $next['miwake-ocr-ja.mwk']
+        'miwake-det-db-small-27.1.100.mwk' = $next['miwake-det-db-small.mwk']
+        'OCR-DEFAULT-SET-27.1.100.txt' = $releasedSet
+    }
+    $second = New-Release 'v27.1.100' $versioned
+    $secondDir = Join-Path $work 'v27.1.100'
+    Rename-Item -LiteralPath (Join-Path $secondDir 'SHA256SUMS') -NewName 'SHA256SUMS-27.1.100.txt'
     $broken = New-Release 'broken detector' $next @{ 'miwake-det-db-small.mwk' = 'another detector' }
     $withoutSet = $withSet.Clone()
     $withoutSet.Remove('OCR-DEFAULT-SET.txt')

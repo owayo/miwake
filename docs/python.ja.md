@@ -8,7 +8,7 @@ CPython 3.11 以降は、同じ `abi3` ビルドを使える。実行時に必�
 
 パッケージには型スタブ (`.pyi`) と docstring を同梱し、型情報があることを `py.typed` で示す。
 
-```sh
+```bash
 python -m pip install miwake
 ```
 
@@ -65,7 +65,7 @@ out.save("out.png")
 
 別フレームの正解位置はテンプレートの外側の画素で一意に特定しました。「該当なし」の試験では各色の値を 50 増減し、全画素の全チャネルで差が 12 以下になる候補がないことを確認しました。
 
-miwake の `auto` は最大色差が 12 以下、OpenCV の `TM_CCOEFF_NORMED` は相関が 0.8 以上、`TM_SQDIFF` は全画素・全チャネルで計算した RMS 色差が 12.75 以下なら一致としました。[各版の探索時間](../README.md#小さなテンプレートの照合精度と速度)・[スコアマップを含む以前の計測](https://github.com/owayo/miwake/blob/v26.12.112/docs/python.ja.md#小さいテンプレートの照合例)
+miwake の `auto` は最大色差が 12 以下、OpenCV の `TM_CCOEFF_NORMED` は相関が 0.8 以上、`TM_SQDIFF` は全画素・全チャネルで計算した RMS 色差が 12.75 以下なら一致としました。[各版の探索時間](benchmarks.ja.md#小さなテンプレートの照合精度と速度)・[スコアマップを含む以前の計測](https://github.com/owayo/miwake/blob/v26.12.112/docs/python.ja.md#小さいテンプレートの照合例)
 
 ## 画像と操作
 
@@ -175,11 +175,11 @@ if hit is not None:
 
 wheel に OCR モデルは含まれていません。次のコマンドを同じ Python 環境で一度実行すると、パッケージの版に合うモデルをダウンロードし、`OcrEngine()` が読み込む場所に配置します。
 
-```sh
+```bash
 python -m miwake models install
 ```
 
-配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](../README.md#ocr-モデルのダウンロードと配置)
+配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](ocr.ja.md#ocr-モデルのダウンロードと配置)
 
 モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から、インストーラが置いた既定の組 (認識モデル・行の検出モデル・検出の倍率) を読む。組の設定 (`miwake-ocr-default.txt`) が無いディレクトリでは、認識モデルだけを読み、行は射影と連結成分で検出する。
 
@@ -341,7 +341,7 @@ miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ご�
 
 [mise](https://mise.jdx.dev) を使う場合 (Python、uv、maturin の版は `mise.toml` で固定している):
 
-```sh
+```bash
 cd bindings/python
 mise exec -- uv sync                       # 試験の依存を .venv に入れる
 mise exec -- maturin develop --uv          # 拡張をビルドして .venv に入れる

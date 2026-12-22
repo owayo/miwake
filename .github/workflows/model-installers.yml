@@ -9,6 +9,7 @@ on:
       - .github/scripts/test_model_installers.ps1
       - .github/model-inputs/OCR-DEFAULT-SET.txt
   pull_request:
+    branches: [main]
     paths:
       - install_ocr_model.bat
       - install_ocr_model.sh
@@ -26,6 +27,7 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
