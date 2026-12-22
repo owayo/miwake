@@ -16,7 +16,7 @@ miwake-model-convert = "miwake_model_convert.cli:entrypoint"
 
 [dependency-groups]
 dev = ["pytest==9.2.0"]
-release = ["pyyaml==6.0.4"]
+release = ["pyyaml==6.0.5"]
 
 [build-system]
 requires = ["uv_build>=0.13.12,<0.14"]
