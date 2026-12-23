@@ -280,6 +280,12 @@ impl Row {
     /// 続く、枠の外のインクの列が、ふつうの字間 (行のインクの高さの 30%) までの長さで、棒の形に
     /// ならないときは、その列を行のインクの続きとして、そこから間を測り直す (片側につき 1 回だけ)。
     /// その先の棒は、枠の外の棒 (枠の中の続きは数えない)。
+    ///
+    /// 枠が切った字の横の画 (「ナ」「オ」「サ」の、縦の画の先へ出る横画) は、枠の中の続きを足すと、
+    /// 細い横棒の形になることがある。枠の外の列がふつうの字間までの長さで、枠の中の続きが、インクの
+    /// 無い列でなく、棒の太さに収まらない列 (字の本体) で終わるときは、同じように、先に字の端として
+    /// その先を探す。先に棒があれば、その棒を返す。無ければ、枠が切った棒として返す (棒の字は 1 つの
+    /// 字なので、続きは、ふつう、前の字との間で終わる。前の字に触れている棒も、これまでどおり棒)。
     pub(super) fn scan(&self, side: Side) -> Option<Found> {
         let column = |x: usize, rows: &Range<usize>| column(&self.local.ink, x, rows);
         let (first, last) = (self.own.x as usize, self.own.right() as usize - 1);
@@ -838,10 +844,12 @@ fn search(
     let rows = run
         .iter()
         .fold(first.1.rows, |rows, (_, column)| union(rows, column.rows));
-    // 細い横棒。枠が棒を切っていたら、枠の中の続き (足しても、棒の太さに収まる列) も棒に数える
+    // 細い横棒。枠が棒を切っていたら、枠の中の続き (足しても、棒の太さに収まる列) も棒に数える。
+    // `attached` は、続きが、インクの無い列でなく、棒の太さに収まらない列 (字の本体) で終わったか
     let mut inside = 0;
     let mut whole = rows;
     let mut innermost = near;
+    let mut attached = false;
     if touching && limits.thin(rows) {
         for x in inward.clone() {
             let Some(column) = column(x) else {
@@ -849,6 +857,7 @@ fn search(
             };
             let grown = union(whole, column.rows);
             if !limits.thin(grown) {
+                attached = true;
                 break;
             }
             whole = grown;
@@ -863,6 +872,16 @@ fn search(
         && limits.length.contains(&(length + inside))
         && Limits::centered(whole, &limits.band);
     let shape = if bar {
+        // 枠の外の列がふつうの字間までで、枠の中の続きが字の本体につながる棒は、枠が切った字の
+        // 横の画 (「ナ」「オ」の横画の端) かもしれない。先に、字の端として、その先を探す。先に棒が
+        // あれば、その棒 (この画は、字の端)。無ければ、枠が切った棒
+        let stub = attached && !skipped && ended && length <= limits.gap;
+        let beyond = stub
+            .then(|| search(side, outward.clone(), inward.clone(), ink, limits, 1, true))
+            .flatten();
+        if beyond.is_some() {
+            return beyond;
+        }
         Shape {
             inner: innermost,
             inside,
@@ -1439,6 +1458,45 @@ mod tests {
         fill(&mut loose, 129..130, 30..32, 30);
         fill(&mut loose, 133..146, 26..28, 30);
         assert_eq!(stretch(&loose), None);
+    }
+
+    #[test]
+    fn the_stroke_of_a_glyph_cut_by_the_frame_is_not_taken_for_a_cut_bar() {
+        // 右の字を、縦の画 (x = 117..119) と、その先へ出る横の画 (y = 25..27。x = 112 から `end`
+        // まで) にする。横の画は、枠 (x = 129 まで) の外へ出て、枠の中の続き (x = 119..129) は、縦の
+        // 画につながる。`bar` は、その先の横棒
+        let draw = |end: usize, bar: Option<Range<usize>>| {
+            let mut plane = page(230);
+            glyphs(&mut plane, 30);
+            fill(&mut plane, 112..126, 20..34, 230);
+            fill(&mut plane, 117..119, 20..34, 30);
+            fill(&mut plane, 112..end, 25..27, 30);
+            if let Some(bar) = bar {
+                fill(&mut plane, bar, 26..28, 30);
+            }
+            stretch(&plane)
+        };
+        // 横の画が枠の外に 2 列。枠の中の続き (10 列) を足すと、細い横棒の形 (長さ 12) になるが、
+        // 先に棒 (x = 134..147) があれば、横の画は字の端で、先の棒まで延ばす
+        let found = draw(131, Some(134..147)).unwrap();
+        assert_eq!(found.ends, ends(None, Some(Bar::Outside)));
+        assert_eq!(found.frame, Rect::new(77, 17, 73, 20));
+        // 先に棒が無ければ、これまでどおり、枠が切った棒
+        let found = draw(131, None).unwrap();
+        assert_eq!(found.ends, ends(None, Some(Bar::Cut)));
+        assert_eq!(found.frame, Rect::new(77, 17, 57, 20));
+        // 枠の外の列が、ふつうの字間 (4) より長い画は、字の端として読み飛ばさない (先の棒は、棒の
+        // 先に続く字に当たり、行の端の棒にならない)
+        assert!(draw(133, Some(136..149)).is_some());
+        assert_eq!(draw(134, Some(137..150)), None);
+        // 字の本体から離れた棒 (枠の中の続きが、インクの無い列で終わる) は、枠の外が 2 列でも、
+        // 枠が切った棒。その先に別の棒が続けば、行の端の棒ではない
+        let mut twice = page(230);
+        glyphs(&mut twice, 30);
+        fill(&mut twice, 114..126, 20..34, 230);
+        fill(&mut twice, 118..131, 26..28, 30);
+        fill(&mut twice, 134..147, 26..28, 30);
+        assert_eq!(stretch(&twice), None);
     }
 
     #[test]
