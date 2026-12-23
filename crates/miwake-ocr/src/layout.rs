@@ -204,6 +204,7 @@ impl Lines {
                 Some(EndBar {
                     line: moved(pair.line)?,
                     bar: moved(pair.bar)?,
+                    trailing: pair.trailing,
                 })
             })
             .collect();

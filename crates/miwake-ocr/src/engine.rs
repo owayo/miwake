@@ -649,9 +649,10 @@ impl Engine {
     /// 結果の `i` 番目は、`preparation.lines[i]` の行の結果。行末の句読点だけを囲む枠の行を、読みで
     /// 確かめて外したときは `None` で、その組の列は延ばした枠の行 (`traces[i].line`)。外さなかった
     /// 組の列は、延ばす前の枠の行 ([`Extension::unextended`])、句読点の行は `traces[i].line` (決まりは
-    /// [`EndMark`])。横棒だけを囲む枠の行を外したときも `None` で、その組の行は延ばした枠の行。
-    /// 延ばした行が延長を採ったのに、棒の枠の読みが 2 字以上のときは、延ばす前の枠の行
-    /// (決まりは [`EndBar`])。組に入らない行は `traces[i].line`。何も読めなかった行 (文字列が空か、
+    /// [`EndMark`])。横棒だけを囲む枠の行を外したときも `None` で、その組の行は `traces[i].line`
+    /// (延長を採った行は、延ばした枠の行。延ばす前の枠が切っていた棒を、その読みが横棒の字として
+    /// 読んでいた行は、延ばす前の枠の行)。延ばした行が延長を採ったのに、棒の枠の読みが 2 字以上の
+    /// ときは、延ばす前の枠の行 (決まりは [`EndBar`])。組に入らない行は `traces[i].line`。何も読めなかった行 (文字列が空か、
     /// 空白だけ) も `None`。`None` を除いて順に並べると、同じ画像と設定の [`Engine::recognize`] の
     /// 行と同じ。
     /// 領域を渡した記録 ([`Engine::prepare_lines`]) には組が無く、何も読めなかった領域の行も
@@ -1059,6 +1060,7 @@ fn settle(extended: LineTrace, unextended: LineTrace, cut: bool, bars: Option<Ba
         kept,
         mark_appended_before_dictionary,
         raw_end_mark,
+        bars,
     });
     let chosen = if kept { extended } else { unextended };
     LineTrace {
@@ -1107,18 +1109,28 @@ fn settle_marks(
 ///
 /// 延ばした行が延長を採り、その行と組にした棒の枠を単独で読んだ文字列が、どれも空か 1 字のとき
 /// だけ、棒の枠の行を外す (棒は、延ばした行が読む)。延長を採ったのに、棒の枠の読みが 2 字以上の
-/// ときは、延ばした行を、延ばす前の枠の行に戻す (同じ字が 2 つの行に出ないようにする)。延長を
-/// 採らなかった行は、延ばす前の枠の行になっているので、何も変えない。組の番号が行の外を指すとき、
-/// 延ばした行に延長の記録が無いときも、何も変えない。
+/// ときは、延ばした行を、延ばす前の枠の行に戻す (同じ字が 2 つの行に出ないようにする)。
+///
+/// 延長を採らなかった行は、延ばす前の枠の行になっている。延ばす前の枠が、その棒を切っていて、
+/// 延ばす前の枠の読みも、延ばした枠の読みも、棒の側の端が横棒の字なら ([`reads_the_cut_bar`])、
+/// 棒は、その行が読んでいるので、棒の枠の読みが空か 1 字のとき、棒の枠の行を外す。そうで
+/// なければ、何も変えない。組の番号が行の外を指す
+/// とき、延ばした行に延長の記録が無いときも、何も変えない。
 fn settle_bars(lines: &mut [Option<TextLine>], traces: &[LineTrace], end_bars: &[EndBar]) {
     let single = |trace: &LineTrace| trace.line.text.chars().nth(1).is_none();
     for pair in end_bars {
-        let (Some(line), Some(_)) = (traces.get(pair.line), traces.get(pair.bar)) else {
+        let (Some(line), Some(bar)) = (traces.get(pair.line), traces.get(pair.bar)) else {
             continue;
         };
-        let Some(extension) = line.extension.as_ref().filter(|extension| extension.kept) else {
+        let Some(extension) = line.extension.as_ref() else {
             continue;
         };
+        if !extension.kept {
+            if single(bar) && reads_the_cut_bar(extension, pair.trailing) {
+                lines[pair.bar] = None;
+            }
+            continue;
+        }
         let lone = end_bars
             .iter()
             .filter(|other| other.line == pair.line)
@@ -1129,6 +1141,35 @@ fn settle_bars(lines: &mut [Option<TextLine>], traces: &[LineTrace], end_bars: &
             lines[pair.line] = Some(extension.unextended.clone());
         }
     }
+}
+
+/// 延長を採らなかった行の記録 `extension` で、延ばす前の枠が、行末の側 (`trailing`。偽なら先頭の
+/// 側) の棒を切っていて ([`Bar::Cut`])、延ばす前の枠の読みも、延ばした枠の読みも、その側の端が、
+/// 横棒の字か。
+///
+/// 枠が切っていた棒を、延ばす前の枠の読みが、もう棒の字として読んでいる行。延ばした枠の読みも、
+/// 端が横棒の字なら、延ばした先にあるのは棒で、延長を採らなかったのは、本文の読みが乱れたため。
+/// 棒は、この行にある。延ばす前の枠の読みの端の棒の字だけでは、決めない (枠の中の別の棒の字かも
+/// しれない。延ばした先が棒でない字なら、延ばした枠の読みの端は、棒の字にならない)。
+fn reads_the_cut_bar(extension: &Extension, trailing: bool) -> bool {
+    let Some(bars) = extension.bars else {
+        return false;
+    };
+    let end = |text: &str| {
+        if trailing {
+            text.chars().next_back()
+        } else {
+            text.chars().next()
+        }
+    };
+    let cut = if trailing {
+        bars.trailing
+    } else {
+        bars.leading
+    };
+    cut == Some(Bar::Cut)
+        && end(&extension.unextended.text).is_some_and(is_bar)
+        && end(&extension.extended.text).is_some_and(is_bar)
 }
 
 /// 延長を確かめた列の記録 `extension` と、句読点だけを囲む枠を単独で読んだ記録 `mark` から、句読点の
@@ -1189,6 +1230,12 @@ fn adds_an_end_mark(extended: &str, unextended: &str, cut: bool) -> bool {
     !body.is_empty() && extended != unextended && (tail.is_empty() || (cut && symbol))
 }
 
+/// 横棒の字か (漢数字の「一」、長音符、ハイフン・ダッシュ・マイナスの類。文字の幅をそろえた後の形)。
+fn is_bar(c: char) -> bool {
+    const BARS: [char; 9] = ['一', 'ー', '-', '‐', '–', '—', '―', '−', '─'];
+    BARS.contains(&c)
+}
+
 /// 横書きの行の端の横棒まで延ばした枠の読み `extended` が、延ばす前の枠の読み `unextended` の、
 /// 延ばした側 (`bars`) の端に、横棒の字を 1 字ずつ足したものか。
 ///
@@ -1206,8 +1253,6 @@ fn adds_an_end_mark(extended: &str, unextended: &str, cut: bool) -> bool {
 ///
 /// 文字列は、文字の幅をそろえた後のもの ([`crate::width::normalize`])。
 fn adds_bars(extended: &str, unextended: &str, bars: Bars) -> bool {
-    const BARS: [char; 9] = ['一', 'ー', '-', '‐', '–', '—', '―', '−', '─'];
-    let is_bar = |c: char| BARS.contains(&c);
     // 延ばした側の端の、横棒の字を除いた本文
     let mut body = extended;
     if bars.leading.is_some() {
@@ -1746,7 +1791,13 @@ mod tests {
         let options = Options::default();
         let mut prep = engine.prepare(&two_lines(), &options).unwrap();
         // 1 行目を、2 行目の枠の棒まで延ばした行とし、2 行目と組にする
-        prep.end_bars = vec![EndBar { line: 0, bar: 1 }];
+        // 棒は、行末の側
+        let pair = |line: usize, bar: usize| EndBar {
+            line,
+            bar,
+            trailing: true,
+        };
+        prep.end_bars = vec![pair(0, 1)];
         let (long, bar_rect) = (prep.lines[0].rect, prep.lines[1].rect);
         let short = Rect::new(long.x, long.y, long.width - 1, long.height);
         let read = |index: usize, text: &str| {
@@ -1784,8 +1835,58 @@ mod tests {
         let refused = stretched("あa▼", "あa");
         let found = lines(&refused, &read(1, "_"));
         assert_eq!(found, [line("あa", short), line("_", bar_rect)]);
+        // 延ばす前の枠が棒を切っていて、その読みが棒の字で終わる行は、延ばした枠の読みが乱れて延長を
+        // 採らなくても、棒を読んでいる。棒の枠の読みが 1 字以下なら、棒の行を外す
+        let cut = Some(Bars {
+            leading: None,
+            trailing: Some(Bar::Cut),
+        });
+        let read_cut = |extended: &str, unextended: &str| {
+            let mut shorter = read(0, unextended);
+            shorter.line.bbox = short;
+            settle(read(0, extended), shorter, true, cut)
+        };
+        let garbled = read_cut("xa1ー", "あaー");
+        assert!(!garbled.extension.as_ref().unwrap().kept);
+        let found = lines(&garbled, &read(1, "0"));
+        assert_eq!(found, [line("あaー", short), None]);
+        let found = lines(&garbled, &read(1, "00"));
+        assert_eq!(found, [line("あaー", short), line("00", bar_rect)]);
+        // 延ばす前の読みが棒の字で終わらない行と、棒が枠の外にあった行は、棒の行も返す
+        let found = lines(&read_cut("xa1ー", "あa"), &read(1, "0"));
+        assert_eq!(found, [line("あa", short), line("0", bar_rect)]);
+        let found = lines(&stretched("xa1ー", "あaー"), &read(1, "0"));
+        assert_eq!(found, [line("あaー", short), line("0", bar_rect)]);
+        // 延ばした枠の読みが棒の字で終わらない行 (延ばした先は、棒でない字。延ばす前の読みの
+        // 「ー」は、枠の中の別の字) も、棒の行を返す
+        let found = lines(&read_cut("あaー0", "あaー"), &read(1, "0"));
+        assert_eq!(found, [line("あaー", short), line("0", bar_rect)]);
+        // 先頭の側の棒は、読みの先頭の字で見る
+        let lead = Some(Bars {
+            leading: Some(Bar::Cut),
+            trailing: None,
+        });
+        let read_lead = |extended: &str, unextended: &str| {
+            let mut shorter = read(0, unextended);
+            shorter.line.bbox = short;
+            settle(read(0, extended), shorter, true, lead)
+        };
+        let dropped = |line: &LineTrace, trailing: bool| {
+            let traces = [line.clone(), read(1, "0")];
+            let mut lines: Vec<_> = traces.iter().map(|t| Some(t.line.clone())).collect();
+            let pair = EndBar {
+                line: 0,
+                bar: 1,
+                trailing,
+            };
+            settle_bars(&mut lines, &traces, &[pair]);
+            lines[1].is_none()
+        };
+        assert!(dropped(&read_lead("一x1a", "一あa"), false));
+        assert!(!dropped(&read_lead("一x1a", "一あa"), true));
+        assert!(!dropped(&read_lead("0x1a", "一あa"), false));
         // 両端の棒がそれぞれ枠を持つ行は、どちらの読みも 1 字以下のときだけ、両方を外す
-        let pairs = [EndBar { line: 0, bar: 1 }, EndBar { line: 0, bar: 2 }];
+        let pairs = [pair(0, 1), pair(0, 2)];
         let settled = |second: &str| {
             let traces = [kept.clone(), read(1, "_"), read(1, second)];
             let mut lines: Vec<_> = traces.iter().map(|t| Some(t.line.clone())).collect();
@@ -1799,7 +1900,7 @@ mod tests {
         // 組の番号が行の外を指すとき、延長の記録が無い行は、何も変えない
         let traces = [read(0, "あa"), read(1, "_")];
         let mut lines: Vec<_> = traces.iter().map(|t| Some(t.line.clone())).collect();
-        settle_bars(&mut lines, &traces, &[pairs[0], EndBar { line: 0, bar: 7 }]);
+        settle_bars(&mut lines, &traces, &[pairs[0], pair(0, 7)]);
         assert!(lines.iter().all(Option::is_some));
     }
 
