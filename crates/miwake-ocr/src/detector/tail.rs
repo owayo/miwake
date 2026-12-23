@@ -765,7 +765,7 @@ mod tests {
 
     /// 色の無いページの [`crate::detector::arrange`]。
     fn arrange(bounds: &[Rect], gray: &Plane, binary: &Plane, include_ruby: bool) -> Lines {
-        crate::detector::arrange(bounds, gray, None, binary, include_ruby)
+        crate::detector::arrange(bounds, &[], gray, None, binary, include_ruby)
     }
 
     /// 幅 20・高さ 20 の升目を上から並べた列を、幅 40 のページの x 10 から描く。ページの上と下に
@@ -1146,7 +1146,7 @@ mod tests {
     fn ink_that_differs_only_in_color_keeps_the_column_from_growing() {
         let (body, extended) = (frame_of(4), Rect::new(7, 8, 26, 103));
         let lines = |gray: &Plane, colors: Option<&Image>| {
-            crate::detector::arrange(&[body], gray, colors, &binary_of(gray), true)
+            crate::detector::arrange(&[body], &[], gray, colors, &binary_of(gray), true)
                 .layout
                 .lines
         };

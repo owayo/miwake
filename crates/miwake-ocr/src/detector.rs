@@ -1,6 +1,7 @@
 //! DB の確率を元の画像上の行に戻す。認識用の画素は元の解像度のまま使う。
 
 mod bars;
+mod bridges;
 mod columns;
 mod merged;
 mod order;
@@ -15,7 +16,9 @@ use miwake_nn::{Model, RunOptions, Symbol, Tensor};
 use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
-use crate::diagnostics::{DetectionInfo, EndMark, LayoutInfo, LineMethod, RubySplit};
+use crate::diagnostics::{
+    BarJoin, DetectionInfo, EndBar, EndMark, LayoutInfo, LineMethod, RubySplit,
+};
 use crate::layout::{Candidate, Lines, Shorter, orientation_of};
 use crate::plane::Plane;
 use crate::ruby;
@@ -95,16 +98,25 @@ impl Detector {
                 "detector output must be a page-sized probability map",
             ));
         }
-        let regions = regions(map.data(), width, height, image.width(), image.height())?;
-        let bounds = regions.iter().map(|&(rect, _)| rect).collect::<Vec<_>>();
+        let found = regions(map.data(), width, height, image.width(), image.height())?;
+        let bounds = found.strong.iter().map(|r| r.rect).collect::<Vec<_>>();
         // 色のチャネルが無い画像では、色を見ない
         let colors = image.format().layout.rgb_indices().map(|_| &bgr);
-        let lines = arrange(&bounds, gray, colors, binary, options.ruby_separation);
+        let lines = arrange(
+            &bounds,
+            &found.weak,
+            gray,
+            colors,
+            binary,
+            options.ruby_separation,
+        );
+        let scored = |regions: &[Region]| regions.iter().map(|r| (r.rect, r.score)).collect();
         let info = record.then(|| DetectionInfo {
             width,
             height,
             probabilities: map.into_parts().1,
-            regions,
+            regions: scored(&found.strong),
+            weak: scored(&found.weak),
         });
         Ok((lines, info))
     }
@@ -221,14 +233,37 @@ fn nearest(value: f32) -> usize {
     (floor + u32::from(up)).min(255) as usize
 }
 
+/// 確率の地図の成分から作った枠。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Region {
+    /// 成分の外接矩形を広げた枠 (ページの座標)。
+    rect: Rect,
+    /// 広げる前の、成分の外接矩形 (ページの座標)。
+    core: Rect,
+    /// 成分の外接矩形の中の、確率の平均 (採点)。
+    score: f32,
+}
+
+/// 確率の地図の成分の枠。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Regions {
+    /// 採点を通った成分 (見つけた順)。行の枠になる。
+    strong: Vec<Region>,
+    /// 採点で落ちた成分 (見つけた順)。行にはならない。横棒をはさんで切れた行をつなぐときに、棒の
+    /// 先に字があることの根拠にする ([`bridges::join`])。
+    weak: Vec<Region>,
+}
+
+/// 採点を通った成分と、採点で落ちた成分の、それぞれの数の上限。
+const REGION_LIMIT: usize = 3000;
+
 /// 水平・垂直の行を想定し、確率の成分を軸に平行な矩形として広げる。
-fn regions(
-    map: &[f32],
-    width: usize,
-    height: usize,
-    page_w: u32,
-    page_h: u32,
-) -> Result<Vec<(Rect, f32)>> {
+///
+/// 成分は、確率が 0.20 を超える画素の、8 近傍のつながり。外接矩形の短い辺が 4 に満たない成分は
+/// 捨てる。外接矩形の中の確率の平均が 0.45 以上の成分 (採点を通った成分) が、行の枠になる。届かない
+/// 成分は、同じ広げ方の矩形と一緒に、別に返す。採点を通った成分が上限 ([`REGION_LIMIT`]) に
+/// 達したら、そこで止める (それより後の成分は、どちらにも入らない)。
+fn regions(map: &[f32], width: usize, height: usize, page_w: u32, page_h: u32) -> Result<Regions> {
     let mask = Image::from_fn_u8(width as u32, height as u32, Layout::Gray, |x, y, _| {
         u8::from(map[y as usize * width + x as usize] > 0.20)
     })?;
@@ -238,7 +273,7 @@ fn regions(
             .round()
             .clamp(0.0, f64::from(page)) as u32
     };
-    let mut found = Vec::new();
+    let mut found = Regions::default();
     for component in labels.components() {
         let r = component.bounds;
         if r.width.min(r.height) < 4 {
@@ -253,9 +288,6 @@ fn regions(
             })
             .sum();
         let score = (total / r.area() as f64) as f32;
-        if score < 0.45 {
-            continue;
-        }
         // 輪郭の端は端の画素の中心どうし。右・下端を半開区間の端と混同しない。
         let (w, h) = (f64::from(r.width - 1), f64::from(r.height - 1));
         let pad = 1.4 * w * h / (2.0 * (w + h));
@@ -264,8 +296,29 @@ fn regions(
         let y = axis(f64::from(r.y) - pad, height, page_h);
         let bottom = axis(f64::from(r.y) + h + pad, height, page_h);
         if right - x > 3 && bottom - y > 3 {
-            found.push((Rect::new(x, y, right - x, bottom - y), score));
-            if found.len() == 3000 {
+            let (left, top) = (
+                axis(f64::from(r.x), width, page_w),
+                axis(f64::from(r.y), height, page_h),
+            );
+            let core = Rect::new(
+                left,
+                top,
+                (axis(f64::from(r.x) + w, width, page_w) - left).max(1),
+                (axis(f64::from(r.y) + h, height, page_h) - top).max(1),
+            );
+            let region = Region {
+                rect: Rect::new(x, y, right - x, bottom - y),
+                core,
+                score,
+            };
+            if score < 0.45 {
+                if found.weak.len() < REGION_LIMIT {
+                    found.weak.push(region);
+                }
+                continue;
+            }
+            found.strong.push(region);
+            if found.strong.len() == REGION_LIMIT {
                 break;
             }
         }
@@ -330,12 +383,18 @@ fn without_ruby(
 /// 延ばし、その枠の行は、行のまま残して、列と組にする ([`EndMark`]。外すかは読みで決める)。延ばした
 /// 列の候補には、延ばす前の枠 (ルビを切った後、延ばす前。[`Candidate::unextended`]) を付ける。
 ///
-/// 横書きの行の枠は、行の端の横棒 (「一」「ー」) まで延ばす ([`bars::find`])。ルビの枠、縦書きの行、
+/// 横書きの行の枠は、行の端の横棒 (「一」「ー」) まで延ばす ([`bars::Ends`])。ルビの枠、縦書きの行、
 /// 列と組にした行末の字だけを囲む枠は、延ばさない。棒や、延ばした枠が新しく囲む範囲が、ほかの
-/// 行の枠に重なる側も、延ばさない (先頭と行末は、別々に決める)。延ばした行の候補にも、延ばす前の
-/// 枠を付ける。
+/// 行の枠に重なる側も、延ばさない (先頭と行末は、別々に決める)。ただし、重なる枠が、その棒だけを
+/// 囲む枠 1 つのときは延ばし、その枠の行は、行のまま残して、延ばした行と組にする ([`EndBar`]。
+/// 外すかは読みで決める)。延ばした行の候補にも、延ばす前の枠を付ける。
+///
+/// 語の中の横棒の所で切れた横書きの行の枠は、列にまとめた後、向きとルビを決める前に、1 つの枠に
+/// まとめる ([`bridges::join`]。`weak` は、採点で落ちた成分)。以下は、まとめた後の枠で行を組む。
+/// まとめた枠の組は、診断の [`LayoutInfo::joined`] に残す。
 fn arrange(
     bounds: &[Rect],
+    weak: &[Region],
     gray: &Plane,
     colors: Option<&Image>,
     binary: &Plane,
@@ -349,8 +408,28 @@ fn arrange(
         .iter()
         .map(|group| columns::frame(detected, &group.members))
         .collect();
-    let pitches: Vec<_> = groups.iter().map(|group| group.pitch).collect();
-    let bounds = gathered.as_slice();
+    // 横棒をはさんで切れた横書きの行の枠を、1 つの枠にまとめる。以下の `bounds` は、まとめた後の枠
+    let bridgeable = bridgeable(&gathered, &groups, weak, binary);
+    let joined = bridges::join(gray, &gathered, &bridgeable, weak);
+    let pitches: Vec<_> = joined
+        .sources
+        .iter()
+        .map(|sources| match sources[..] {
+            [i] => groups[i].pitch,
+            _ => None,
+        })
+        .collect();
+    let bar_joins: Vec<_> = joined
+        .frames
+        .iter()
+        .zip(&joined.sources)
+        .filter(|&(&frame, sources)| sources.len() > 1 || frame != gathered[sources[0]])
+        .map(|(&frame, sources)| BarJoin {
+            frame,
+            parts: sources.iter().map(|&i| gathered[i]).collect(),
+        })
+        .collect();
+    let bounds = joined.frames.as_slice();
     let dirs = order::directions(bounds);
     // 認識用には広げた枠を使うが、その余白は隣のルビや本文に重なる。枠ごとに、その行自身の
     // インクの範囲を取り出して、古典検出と同じ親子判定をする。インクは、枠ごとの極性で見る
@@ -466,26 +545,69 @@ fn arrange(
     // 範囲が、ほかの行の枠 (検出の枠と、ここまでに延ばした枠) に重なる側も延ばさない (先に延ばした
     // 行が棒を取る)。延ばした行にも、延ばす前の枠を残す。延ばした先が横棒の字かは、両方の枠を
     // 読んで確かめる
+    //
+    // 重なる枠が、その棒だけを囲む枠 1 つのときは延ばし、その枠の行を、延ばした行と組にする。棒の
+    // 枠は、横書きの行で、ルビの枠 (親子とも)、行末の句読点の枠、延ばした枠、ほかの行と組にした
+    // 枠のどれでもないこと
+    let mut bar_pairs: Vec<(usize, usize)> = Vec::new();
     for i in 0..bounds.len() {
-        let end_mark = pairs.iter().any(|&(_, mark, ..)| mark == i);
+        let end_mark = |j: usize| pairs.iter().any(|&(_, mark, ..)| mark == j);
         if dirs[i] != Direction::Horizontal
             || owners[i].is_some()
             || shorter[i].is_some()
-            || end_mark
+            || end_mark(i)
+            || bar_pairs.iter().any(|&(_, bar)| bar == i)
         {
             continue;
         }
-        let taken = |r: Rect| {
-            (0..bounds.len()).any(|j| {
-                j != i
-                    && [bounds[j], rects[j]]
-                        .iter()
-                        .any(|other| other.intersection(&r).is_some())
-            })
+        let Some(ends) = bars::Ends::find(gray, rects[i]) else {
+            continue;
         };
-        if let Some(stretch) = bars::find(gray, rects[i], taken) {
+        // 矩形に重なる、ほかの行の枠 (検出の枠と、ここまでに延ばした枠)
+        let over = |r: Rect| -> Vec<usize> {
+            (0..bounds.len())
+                .filter(|&j| {
+                    j != i
+                        && [bounds[j], rects[j]]
+                            .iter()
+                            .any(|other| other.intersection(&r).is_some())
+                })
+                .collect()
+        };
+        let lone_bar = |j: usize| {
+            let ruby = owners[j].is_some() || owners.contains(&Some(j)) || rubies[j].is_some();
+            let paired = bar_pairs.iter().any(|&(line, bar)| line == j || bar == j);
+            dirs[j] == Direction::Horizontal
+                && !ruby
+                && shorter[j].is_none()
+                && !end_mark(j)
+                && !paired
+        };
+        // 延ばせる側と、その棒だけを囲む枠
+        let free = |end: &Option<bars::End>| {
+            let end = end.as_ref()?;
+            let mut blocking = over(end.added);
+            blocking.extend(end.held.into_iter().flat_map(&over));
+            blocking.sort_unstable();
+            blocking.dedup();
+            match blocking[..] {
+                [] => Some(None),
+                [j] if lone_bar(j) && ends.holds_only(end, rects[j]) => Some(Some(j)),
+                _ => None,
+            }
+        };
+        let (leading, trailing) = (free(&ends.leading), free(&ends.trailing));
+        // 両端の棒を、同じ枠 1 つが囲むことは無い (棒の列の半分より多くを囲む枠)
+        if let Some(stretch) = ends.stretch(leading.is_some(), trailing.is_some()) {
             shorter[i] = Some((rects[i], stretch.ends.cut(), Some(stretch.ends)));
             rects[i] = stretch.frame;
+            bar_pairs.extend(
+                [leading, trailing]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|bar| (i, bar)),
+            );
         }
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
@@ -507,6 +629,17 @@ fn arrange(
         })
         .collect();
     end_marks.sort_by_key(|pair| pair.column);
+    // 組の行と棒の枠の行も、どちらもルビではない
+    let mut end_bars: Vec<_> = bar_pairs
+        .iter()
+        .filter_map(|&(i, j)| {
+            Some(EndBar {
+                line: position[i]?,
+                bar: position[j]?,
+            })
+        })
+        .collect();
+    end_bars.sort_by_key(|pair| (pair.line, pair.bar));
     let candidates: Vec<_> = order
         .into_iter()
         .map(|i| Candidate {
@@ -540,6 +673,7 @@ fn arrange(
     let layout = LayoutInfo {
         method: LineMethod::Learned,
         detected: detected.to_vec(),
+        joined: bar_joins,
         ruby,
         after_ruby: lines.clone(),
         merged_strokes: false,
@@ -557,7 +691,47 @@ fn arrange(
         layout,
         candidates,
         end_marks,
+        end_bars,
     }
+}
+
+/// 横棒をはさんでつなぐ候補にする枠 ([`bridges::join`])。`frames` は、列にまとめた後の枠、`groups`
+/// は、そのまとめ方、`weak` は、採点で落ちた成分。
+///
+/// そばに、相手になりうる枠も成分も無い枠 ([`bridges::neighbored`])、列にまとめた枠、向きが
+/// 縦書きの枠 (形が縦長の枠と、近くの縦長の枠から縦書きを借りた枠)、ルビの子の枠、ルビの位置と
+/// 大きさにある枠 (親が決まらないものを含む) は、候補にしない。向きとルビの親子は、つなぐ前の枠で、
+/// ページの二値の画像から仮に決める ([`columns::gather`] と同じ。つないだ後の枠で、改めて決める)。
+fn bridgeable(
+    frames: &[Rect],
+    groups: &[columns::Group],
+    weak: &[Region],
+    binary: &Plane,
+) -> Vec<bool> {
+    let near = bridges::neighbored(frames, weak);
+    if !near.contains(&true) {
+        return near;
+    }
+    let dirs = order::directions(frames);
+    let ink: Vec<_> = frames
+        .iter()
+        .zip(&dirs)
+        .map(|(&r, &d)| ruby::own_ink(binary, r, d))
+        .collect();
+    let owners = ruby::parents(&ink, |i| dirs[i]);
+    let ruby_like = |i: usize| {
+        (0..frames.len())
+            .any(|j| j != i && dirs[i] == dirs[j] && ruby::can_attach(ink[i], ink[j], dirs[i]))
+    };
+    (0..frames.len())
+        .map(|i| {
+            near[i]
+                && groups[i].members.len() == 1
+                && dirs[i] == Direction::Horizontal
+                && owners[i].is_none()
+                && !ruby_like(i)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -570,7 +744,7 @@ mod tests {
 
     /// 色の無いページの [`super::arrange`]。
     fn arrange(bounds: &[Rect], gray: &Plane, binary: &Plane, include_ruby: bool) -> Lines {
-        super::arrange(bounds, gray, None, binary, include_ruby)
+        super::arrange(bounds, &[], gray, None, binary, include_ruby)
     }
 
     #[test]
@@ -585,9 +759,16 @@ mod tests {
         }
         map[31 * 32 + 31] = 1.0;
         let result = regions(&map, 32, 32, 64, 96).unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, Rect::new(0, 17, 23, 29));
-        assert!((result[0].1 - 0.8).abs() < 1e-5);
+        assert_eq!(result.strong.len(), 1);
+        assert_eq!(result.strong[0].rect, Rect::new(0, 17, 23, 29));
+        assert_eq!(result.strong[0].core, Rect::new(0, 24, 18, 15));
+        assert!((result.strong[0].score - 0.8).abs() < 1e-5);
+        // 採点に届かない成分は、同じ広げ方の矩形と、広げる前の矩形と一緒に、別に返す。小さすぎる
+        // 成分は、どちらにも入らない
+        assert_eq!(result.weak.len(), 1);
+        assert_eq!(result.weak[0].rect, Rect::new(32, 56, 12, 17));
+        assert_eq!(result.weak[0].core, Rect::new(34, 60, 8, 9));
+        assert!((result.weak[0].score - 0.3).abs() < 1e-5);
     }
 
     #[test]
@@ -815,6 +996,7 @@ mod tests {
         });
         let lines = super::arrange(
             &frames,
+            &[],
             &turned_gray,
             image.as_ref(),
             &turned_binary,
@@ -1571,12 +1753,46 @@ mod tests {
                 trailing: None
             })
         );
-        // 棒が、ほかの行の枠に入っていれば、延ばさない (その枠の行が棒を読む)
+        assert!(lines.end_bars.is_empty());
+        // 棒が、棒だけを囲む枠に入っていれば、延ばして、その枠の行と組にする (棒の枠の行を外すかは、
+        // 読みで決める)
         let other = Rect::new(60, 22, 18, 10);
         let lines = arrange(&[frame, other], &page, &binary, false);
         let kept: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(kept, [other, Rect::new(61, 17, 68, 20)]);
+        assert!(lines.candidates[0].unextended.is_none());
+        assert_eq!(lines.candidates[1].unextended.as_ref().unwrap().rect, frame);
+        assert_eq!(lines.end_bars, [EndBar { line: 1, bar: 0 }]);
+        // 棒のほかの画も囲む枠に入っていれば、延ばさない (その枠の行が棒を読む)
+        let mut marked = page.clone();
+        paint(&mut marked, 62..66, 18..20, 30);
+        let other = Rect::new(60, 17, 18, 15);
+        let lines = arrange(&[frame, other], &marked, &binary_of(&marked), false);
+        let kept: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
         assert!(kept.contains(&frame) && kept.contains(&other));
         assert!(lines.candidates.iter().all(|c| c.unextended.is_none()));
+        assert!(lines.end_bars.is_empty());
+        // 棒の先に、字間の上限までに別の行が続けば、棒は語の中の棒。2 つの行の枠と、棒だけの枠を、
+        // 1 つの行にまとめる (読みでは確かめない)
+        let mut both = page.clone();
+        for k in 0..3 {
+            paint(&mut both, 16 * k + 15..16 * k + 29, 20..34, 30);
+        }
+        let (left, lone) = (Rect::new(12, 17, 52, 20), Rect::new(62, 22, 16, 10));
+        let lines = arrange(&[left, frame, lone], &both, &binary_of(&both), false);
+        let whole = Rect::new(12, 17, 117, 20);
+        let kept: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(kept, [whole]);
+        assert!(lines.candidates[0].unextended.is_none() && lines.end_bars.is_empty());
+        assert_eq!(lines.layout.detected, [left, frame, lone]);
+        assert_eq!(
+            lines.layout.joined,
+            [BarJoin {
+                frame: whole,
+                parts: vec![left, frame, lone]
+            }]
+        );
+        assert_eq!(lines.layout.lines, [whole]);
         // 縦書きの列は、横棒では延ばさない
         let mut column = Plane::from_vec(60, 200, vec![230; 60 * 200]);
         for k in 0..5 {
@@ -1592,6 +1808,105 @@ mod tests {
                 .as_ref()
                 .is_none_or(|s| s.bars.is_none())
         );
+    }
+
+    #[test]
+    fn a_word_split_at_its_bars_is_joined_and_then_stretched_to_the_bar_at_its_end() {
+        // 字 (x = 80)・棒・字 (x = 113)・行末の棒。検出の枠は左の字だけで、右の字には、採点で落ちた
+        // 成分がかかる
+        let mut page = Plane::from_vec(200, 60, vec![230; 200 * 60]);
+        paint(&mut page, 80..94, 20..34, 30);
+        paint(&mut page, 97..110, 26..28, 30);
+        paint(&mut page, 113..127, 20..34, 30);
+        paint(&mut page, 130..143, 26..28, 30);
+        let binary = binary_of(&page);
+        let frame = Rect::new(77, 17, 20, 20);
+        let weak = Region {
+            rect: Rect::new(110, 17, 20, 20),
+            core: Rect::new(116, 23, 8, 8),
+            score: 0.3,
+        };
+        let lines = super::arrange(&[frame], &[weak], &page, None, &binary, false);
+        // まとめた枠 (x = 77..130) から、行末の棒まで延ばす。延ばす前の枠は、まとめた枠
+        let joined = Rect::new(77, 17, 53, 20);
+        let line = &lines.candidates[0];
+        assert_eq!(line.rect, Rect::new(77, 17, 69, 20));
+        let shorter = line.unextended.as_ref().unwrap();
+        assert_eq!((shorter.rect, shorter.cut), (joined, false));
+        assert_eq!(
+            shorter.bars,
+            Some(Bars {
+                leading: None,
+                trailing: Some(Bar::Outside)
+            })
+        );
+        assert_eq!(lines.layout.detected, [frame]);
+        assert_eq!(
+            lines.layout.joined,
+            [BarJoin {
+                frame: joined,
+                parts: vec![frame]
+            }]
+        );
+        // 成分が無ければ、もとの枠のまま (棒の先に字が続くので、棒までも延ばさない)
+        let lines = arrange(&[frame], &page, &binary, false);
+        assert_eq!(lines.candidates[0].rect, frame);
+        assert!(lines.candidates[0].unextended.is_none() && lines.layout.joined.is_empty());
+        // ルビを返すかどうかで、まとめ方は変わらない
+        let with_ruby = super::arrange(&[frame], &[weak], &page, None, &binary, true);
+        assert_eq!(with_ruby.candidates[0].rect, Rect::new(77, 17, 69, 20));
+    }
+
+    #[test]
+    fn columns_vertical_frames_and_ruby_are_not_joined_at_bars() {
+        // 横書きの本文 (y = 100..120) と、その上のルビ (y = 89..96)、形が縦長の枠と、そのそばの 1 字の枠
+        let mut page = Plane::from_vec(400, 200, vec![230; 400 * 200]);
+        paint(&mut page, 100..180, 100..120, 30);
+        paint(&mut page, 102..158, 89..96, 30);
+        paint(&mut page, 300..320, 50..150, 30);
+        paint(&mut page, 330..350, 60..80, 30);
+        let binary = binary_of(&page);
+        let frames = [
+            Rect::new(100, 100, 80, 20),
+            Rect::new(102, 89, 56, 7),
+            Rect::new(300, 50, 20, 100),
+            Rect::new(330, 60, 20, 20),
+        ];
+        let single = |i: usize| columns::Group {
+            members: vec![i],
+            pitch: None,
+        };
+        let groups: Vec<_> = (0..4).map(single).collect();
+        // 本文は、そばに枠 (右の縦長の枠) があるので、候補。ほかに枠の無いページでは、測らない
+        assert_eq!(
+            bridgeable(&frames, &groups, &[], &binary),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            bridgeable(&frames[..1], &groups[..1], &[], &binary),
+            [false]
+        );
+        let weak = Region {
+            rect: Rect::new(190, 100, 30, 20),
+            core: Rect::new(196, 104, 18, 12),
+            score: 0.3,
+        };
+        assert_eq!(
+            bridgeable(&frames[..1], &groups[..1], &[weak], &binary),
+            [true]
+        );
+        // そばは、上下に重なり、間が、高い方の高さの 3 倍まで
+        let far = |x: u32, y: u32| bridges::neighbored(&[frames[0], Rect::new(x, y, 20, 20)], &[]);
+        assert_eq!(far(240, 100), [true, true]);
+        assert_eq!(far(241, 100), [false, false]);
+        assert_eq!(far(190, 120), [false, false]);
+        // 列にまとめた枠は、候補にしない
+        let mut gathered = groups.clone();
+        gathered[0] = columns::Group {
+            members: vec![0, 4],
+            pitch: Some(20),
+        };
+        assert!(!bridgeable(&frames, &gathered, &[], &binary)[0]);
     }
 
     #[test]
