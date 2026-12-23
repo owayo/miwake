@@ -37,7 +37,8 @@ pub struct Preparation {
     /// 行の検出の各段の矩形。
     pub layout: LayoutInfo,
     /// 認識する行 (読む順)。読みで確かめる前の行で、行末の句読点だけを囲む枠の行
-    /// ([`Preparation::end_marks`]) も、読んでみると何も読めない枠の行も含む。
+    /// ([`Preparation::end_marks`]) も、横棒だけを囲む枠の行 ([`Preparation::end_bars`]) も、読んで
+    /// みると何も読めない枠の行も含む。
     /// [`Engine::recognize`](crate::Engine::recognize) は、何も読めなかった行を結果に入れないので、
     /// その行は `lines` より少ないことがある。行ごとの対応は
     /// [`Engine::result_lines`](crate::Engine::result_lines) が返す。
@@ -49,6 +50,36 @@ pub struct Preparation {
     /// [`Engine::recognize`](crate::Engine::recognize) の行は `lines` より少ない。行ごとの対応は
     /// [`Engine::result_lines`](crate::Engine::result_lines) が返す。
     pub end_marks: Vec<EndMark>,
+    /// 横棒だけを囲む枠の行と、その棒まで延ばした横書きの行の組 (延ばした行の順)。組の無いページ
+    /// (古典的な検出と、渡した領域では、いつも) は空。
+    ///
+    /// 組の棒の枠の行は、読みで確かめて、結果から外すことがある ([`EndBar`])。そのときも、
+    /// [`Engine::recognize`](crate::Engine::recognize) の行は `lines` より少ない。
+    pub end_bars: Vec<EndBar>,
+}
+
+/// 横棒だけを囲む枠の行と、その棒まで延ばした横書きの行の組。番号は [`Preparation::lines`] の添字。
+///
+/// 学習した検出は、行の先頭や行末の細い横棒の字 (「一」「ー」) に、行とは別の枠を出すことがある
+/// (棒は 1 字だけの別の行になり、「_」「1」と読まれる)。行の枠を棒まで延ばすと新しく囲む範囲に
+/// 重なる枠が、この枠 1 つだけで、枠の中の地でない画素が、どれも、その棒とその縁 (まわりの
+/// 1 画素) にあり、枠が棒の列の半分より多くを囲むなら、行を棒まで延ばし
+/// ([`PreparedLine::unextended`])、棒の枠の行は、行のまま残して、延ばした行と組にする。ルビの枠
+/// (親子とも)、縦書きの行、それ自身も延ばした枠、行末の句読点の組に入った枠、すでに別の行と
+/// 組にした枠は、組にしない。
+///
+/// 延ばした行が延長を採り ([`Extension::kept`])、その行と組にした棒の枠を単独で読んだ文字列が、
+/// どれも空か 1 字のときだけ、棒の枠の行を結果から外す (棒は、延ばした行が読む)。延長を採ったのに、
+/// 棒の枠の読みが 2 字以上のときは、延ばした行を、延ばす前の枠の行にする
+/// ([`Extension::unextended`])。延長を採らなかった行は、延ばす前の枠の行のまま。どちらも、棒の枠の
+/// 行を返す (同じ字が 2 つの行に出ないようにする)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndBar {
+    /// 棒まで延ばした行の番号。
+    pub line: usize,
+    /// 棒だけを囲む枠の行の番号。
+    pub bar: usize,
 }
 
 /// 行末の句読点だけを囲む枠の行と、その句読点まで延ばした縦書きの列の組。番号は
@@ -102,6 +133,10 @@ pub struct DetectionInfo {
     pub probabilities: Vec<f32>,
     /// ルビを付ける前の候補の矩形と、その成分の外接矩形内の平均確率。
     pub regions: Vec<(Rect, f32)>,
+    /// 採点で落ちた成分 (大きさの条件は満たし、平均確率が採点に届かないもの) の、広げた矩形と、
+    /// その成分の外接矩形内の平均確率。行にはならない。横棒をはさんで切れた行をつなぐときに、棒の
+    /// 先に字があることの根拠にする ([`LayoutInfo::joined`])。
+    pub weak: Vec<(Rect, f32)>,
 }
 
 /// 暗い背景の反転の判定。
@@ -247,6 +282,9 @@ pub struct LayoutInfo {
     pub ruled_columns: Option<RuledColumns>,
     /// 検出した行。
     pub detected: Vec<Rect>,
+    /// 学習済み検出で、横棒をはさんで 1 つの行にまとめた、検出の枠の組 (まとめた行の、検出の順)。
+    /// まとめた行が無ければ空 (古典的な検出と、渡した領域では、いつも)。
+    pub joined: Vec<BarJoin>,
     /// ルビを記録したときの、親となる本文の行ごとの矩形とそのルビ。分けないときは `None`。
     pub ruby: Option<Vec<RubySplit>>,
     /// ルビを分けた後の行 (本文の矩形)。
@@ -282,9 +320,32 @@ pub struct LayoutInfo {
     /// 含める前のもの。学習済みの検出が、行末の小さい字まで延ばした縦書きの行と、端の横棒まで
     /// 延ばした横書きの行は、延ばした枠 (読みで確かめる前の枠)。確かめて延ばす前の枠に戻した行は、
     /// 結果の行の矩形が、この枠より短い ([`PreparedLine::unextended`]、[`LineTrace::extension`])。
-    /// 行末の句読点だけを囲む枠の行 ([`Preparation::end_marks`]) も、読みで確かめて外す前の行として
+    /// 行末の句読点だけを囲む枠の行 ([`Preparation::end_marks`]) と、横棒だけを囲む枠の行
+    /// ([`Preparation::end_bars`]) も、読みで確かめて外す前の行として
     /// 含む。
     pub lines: Vec<Rect>,
+}
+
+/// 横棒をはさんで 1 つの行にまとめた、検出の枠。
+///
+/// 学習した検出は、語の中の細い横棒の字 (「ー」「一」) の所で、行の枠を切ることがある (字ごとの
+/// 枠になり、その一部は、確率が足りずに枠にならない)。行の枠の端の先に横棒があり、その先、字と
+/// 棒の間の上限 (行のインクの高さの 60%) までに字が続くとき、その字と行を、1 つの枠 (外接矩形) に
+/// まとめる。
+/// 棒の先の字は、検出が字と見た所であること: 採点を通った別の枠の中にあるか、採点で落ちた成分
+/// ([`DetectionInfo::weak`]) の、広げる前の矩形がかかっていること。インクがあるだけでは、
+/// まとめない。採点で落ちた成分だけでは、行を作らない。
+///
+/// まとめた枠は、検出の枠と同じに扱う (読みで確かめ直さない)。行の端に残る横棒は、まとめた枠から
+/// 延ばして、読みで確かめる ([`PreparedLine::unextended`])。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BarJoin {
+    /// まとめた後の枠 (縦に並んだ 1 字の枠を列にまとめた後、行末や横棒まで延ばす前の枠)。
+    pub frame: Rect,
+    /// まとめた検出の枠 ([`LayoutInfo::detected`] の順。間の横棒だけを囲む枠を含む)。採点で落ちた
+    /// 成分だけをつないだ行では、1 つ。
+    pub parts: Vec<Rect>,
 }
 
 /// 1 行の本文とルビ。
@@ -323,7 +384,8 @@ pub struct PreparedLine {
     /// 記録は [`LineTrace::extension`])。
     ///
     /// 延ばした先の字を、検出が句読点だけを囲む別の枠に入れていた列は、その枠の行と組になる
-    /// ([`EndMark`])。組の列は、句読点の枠の行と合わせて、ページの単位で決まる。
+    /// ([`EndMark`])。組の列は、句読点の枠の行と合わせて、ページの単位で決まる。延ばした先の横棒を、
+    /// 検出が棒だけを囲む別の枠に入れていた横書きの行も、その枠の行と組になる ([`EndBar`])。
     pub unextended: Option<Unextended>,
 }
 
@@ -367,7 +429,8 @@ pub struct LineTrace {
     /// 文字列が空で、`recognize` の結果には入らない。行末の句読点の行と
     /// 列の組 ([`EndMark`]) の行は、この行だけでは決まらない。句読点の行は、その枠を単独で読んだ
     /// もの。列の行は、延長を確かめたもの。結果から外すか、延ばす前の枠の行に戻すかは、ページの
-    /// 単位で決まる ([`Engine::result_lines`](crate::Engine::result_lines))。
+    /// 単位で決まる ([`Engine::result_lines`](crate::Engine::result_lines))。横棒の枠の行と、その
+    /// 棒まで延ばした行の組 ([`EndBar`]) の行も、同じ。
     pub line: TextLine,
     /// 枠の外の字まで延ばした行 ([`PreparedLine::unextended`]) を、読みで確かめた記録。延ばして
     /// いない行は `None`。ほかの値 (`outputs` から `line` まで) は、採った側の行のもの。

@@ -14,8 +14,8 @@ use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions};
 use crate::diagnostics::{
-    Binarization, DecodeTrace, Decoded, EndMark, Extension, Inversion, LineMethod, LineTrace,
-    Preparation, PreparedLine, SmallKana, Spaces, Unextended, Vote,
+    Binarization, DecodeTrace, Decoded, EndBar, EndMark, Extension, Inversion, LineMethod,
+    LineTrace, Preparation, PreparedLine, SmallKana, Spaces, Unextended, Vote,
 };
 use crate::dictionary::Dictionary;
 use crate::gray::to_gray;
@@ -356,8 +356,10 @@ impl Engine {
     ///
     /// 学習した検出が、縦書きの列の行末の句読点に、列とは別の枠を出したときは、枠の中が句読点だけ
     /// なら、列を句読点まで延ばして読み、読みで確かめて、句読点の枠の行を返さないことがある
-    /// ([`EndMark`])。そのとき、行の数は、同じ画像と設定の [`Engine::prepare`] の行の数より少ない
-    /// (行の対応は [`Engine::result_lines`])。
+    /// ([`EndMark`])。横書きの行の端の横棒 (「一」「ー」) に、行とは別の枠を出したときも、行を棒まで
+    /// 延ばして読み、読みで確かめて、棒の枠の行を返さないことがある ([`EndBar`])。そのとき、行の
+    /// 数は、同じ画像と設定の [`Engine::prepare`] の行の数より少ない (行の対応は
+    /// [`Engine::result_lines`])。
     ///
     /// 設定の誤りは [`Error::InvalidArgument`]。中断と期限は、入口、前処理の後、行ごとの認識の前と
     /// モデルの実行の中、結果を返す前に確かめ、[`Error::Cancelled`] か [`Error::TimeLimit`] を返す
@@ -457,14 +459,15 @@ impl Engine {
             lines: source.detected_lines(page.lines.candidates.len()),
         };
         let end_marks = page.lines.end_marks;
+        let end_bars = page.lines.end_bars;
         // 短い行を並べて読むときの行の数は、スレッドの数まで
         let most = parallel::thread_count_hint(execution.parallelism);
         // 行の入力とモデルの出力を抱える数を抑えながら、行を、入力を作るところから読む。行を 1 つ
         // 読み終えるたびに、次に読める行を始める ([`LineGate`])
         let gate = LineGate::new(self, page.lines.candidates, most);
-        // 行末の句読点の行と列の組があるページだけ、全部の行を読んだ後に組を決めるので、行の記録を
-        // 残す。ほかのページは、行の結果だけを残す
-        let keep_traces = !end_marks.is_empty();
+        // 行末の句読点の行と列の組か、横棒の枠の行と延ばした行の組があるページだけ、全部の行を
+        // 読んだ後に組を決めるので、行の記録を残す。ほかのページは、行の結果だけを残す
+        let keep_traces = !end_marks.is_empty() || !end_bars.is_empty();
         let read = parallel::try_map_gated(execution.parallelism, gate, |candidate| {
             execution.check()?;
             let line = self.prepare_line(&variants, candidate, options.mode, source)?;
@@ -484,7 +487,7 @@ impl Engine {
             }
         }
         if keep_traces {
-            lines = settle_marks(&traces, &end_marks, |pair, column| {
+            let mut settled = settle_marks(&traces, &end_marks, |pair, column| {
                 let gray = &variants[0];
                 self.confirm_full_stop(
                     pair.ink,
@@ -493,10 +496,9 @@ impl Engine {
                     |x, y| gray.at(x as usize, y as usize),
                     options,
                 )
-            })?
-            .into_iter()
-            .flatten()
-            .collect();
+            })?;
+            settle_bars(&mut settled, &traces, &end_bars);
+            lines = settled.into_iter().flatten().collect();
         }
         // 行を検出して読むときは、何も読めなかった枠の行を返さない (渡した領域は、領域ごとに返す)
         if matches!(source, LineSource::Detect(_)) {
@@ -520,7 +522,8 @@ impl Engine {
     /// `layout.trimmed` は色面の分割前の、`after_tiny_mark` の各要素に対応する。
     ///
     /// 行 (`lines`) は、読みで確かめる前の候補。行末の句読点だけを囲む枠の行は、その句読点まで
-    /// 延ばした列と組にして残す (`end_marks`。[`EndMark`])。[`Engine::recognize`] は、読みで
+    /// 延ばした列と組にして残す (`end_marks`。[`EndMark`])。横棒だけを囲む枠の行も、その棒まで
+    /// 延ばした横書きの行と組にして残す (`end_bars`。[`EndBar`])。[`Engine::recognize`] は、読みで
     /// 確かめてその行を外すことがあり、何も読めなかった行も返さないので、`recognize` の行の数は、
     /// `lines` の数より少なくなりうる。行の対応は [`Engine::result_lines`] で決める。
     pub fn prepare(&self, image: &Image, options: &Options) -> Result<Preparation> {
@@ -590,6 +593,7 @@ impl Engine {
             layout: page.lines.layout,
             lines,
             end_marks: page.lines.end_marks,
+            end_bars: page.lines.end_bars,
         })
     }
 
@@ -599,9 +603,10 @@ impl Engine {
     /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ (領域を渡した記録では、
     /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。ただし、`recognize` は、
     /// 何も読めなかった行 (文字列が空) を結果に入れない。また、行末の句読点の行と列の組
-    /// ([`Preparation::end_marks`]) の行は、ページの単位で決まる。句読点の行の記録は、その枠を
-    /// 単独で読んだもの (列は読み直さない)。列の行の記録は、延ばした枠と延ばす前の枠を読んで延長を
-    /// 確かめたもの ([`LineTrace::extension`])。`index` は [`Preparation::lines`] の添字で、
+    /// ([`Preparation::end_marks`]) の行と、横棒の枠の行と延ばした行の組
+    /// ([`Preparation::end_bars`]) の行は、ページの単位で決まる。句読点の行と、棒の枠の行の記録は、
+    /// その枠を単独で読んだもの (延ばした側は読み直さない)。延ばした列と行の記録は、延ばした枠と
+    /// 延ばす前の枠を読んで延長を確かめたもの ([`LineTrace::extension`])。`index` は [`Preparation::lines`] の添字で、
     /// `recognize` の行の添字とは限らない。`recognize` の行にするには、全部の行の記録を
     /// [`Engine::result_lines`] に渡す。
     ///
@@ -644,8 +649,11 @@ impl Engine {
     /// 結果の `i` 番目は、`preparation.lines[i]` の行の結果。行末の句読点だけを囲む枠の行を、読みで
     /// 確かめて外したときは `None` で、その組の列は延ばした枠の行 (`traces[i].line`)。外さなかった
     /// 組の列は、延ばす前の枠の行 ([`Extension::unextended`])、句読点の行は `traces[i].line` (決まりは
-    /// [`EndMark`])。組に入らない行は `traces[i].line`。何も読めなかった行 (文字列が空か、空白だけ)
-    /// も `None`。`None` を除いて順に並べると、同じ画像と設定の [`Engine::recognize`] の行と同じ。
+    /// [`EndMark`])。横棒だけを囲む枠の行を外したときも `None` で、その組の行は延ばした枠の行。
+    /// 延ばした行が延長を採ったのに、棒の枠の読みが 2 字以上のときは、延ばす前の枠の行
+    /// (決まりは [`EndBar`])。組に入らない行は `traces[i].line`。何も読めなかった行 (文字列が空か、
+    /// 空白だけ) も `None`。`None` を除いて順に並べると、同じ画像と設定の [`Engine::recognize`] の
+    /// 行と同じ。
     /// 領域を渡した記録 ([`Engine::prepare_lines`]) には組が無く、何も読めなかった領域の行も
     /// 返すので、どの行も `traces[i].line`。
     ///
@@ -679,6 +687,7 @@ impl Engine {
                 options,
             )
         })?;
+        settle_bars(&mut lines, traces, &preparation.end_bars);
         // 検出した行は、何も読めなければ結果に入らない ([`Engine::recognize`] と同じ)
         if preparation.layout.method != LineMethod::Given {
             for line in &mut lines {
@@ -1091,6 +1100,35 @@ fn settle_marks(
         }
     }
     Ok(lines)
+}
+
+/// 行ごとの読み `traces` (行の順) と、横棒だけを囲む枠の行と、その棒まで延ばした行の組 `end_bars`
+/// から、結果の行 `lines` (`i` 番目は `traces[i]` の行の結果) を直す。
+///
+/// 延ばした行が延長を採り、その行と組にした棒の枠を単独で読んだ文字列が、どれも空か 1 字のとき
+/// だけ、棒の枠の行を外す (棒は、延ばした行が読む)。延長を採ったのに、棒の枠の読みが 2 字以上の
+/// ときは、延ばした行を、延ばす前の枠の行に戻す (同じ字が 2 つの行に出ないようにする)。延長を
+/// 採らなかった行は、延ばす前の枠の行になっているので、何も変えない。組の番号が行の外を指すとき、
+/// 延ばした行に延長の記録が無いときも、何も変えない。
+fn settle_bars(lines: &mut [Option<TextLine>], traces: &[LineTrace], end_bars: &[EndBar]) {
+    let single = |trace: &LineTrace| trace.line.text.chars().nth(1).is_none();
+    for pair in end_bars {
+        let (Some(line), Some(_)) = (traces.get(pair.line), traces.get(pair.bar)) else {
+            continue;
+        };
+        let Some(extension) = line.extension.as_ref().filter(|extension| extension.kept) else {
+            continue;
+        };
+        let lone = end_bars
+            .iter()
+            .filter(|other| other.line == pair.line)
+            .all(|other| traces.get(other.bar).is_some_and(single));
+        if lone {
+            lines[pair.bar] = None;
+        } else {
+            lines[pair.line] = Some(extension.unextended.clone());
+        }
+    }
 }
 
 /// 延長を確かめた列の記録 `extension` と、句読点だけを囲む枠を単独で読んだ記録 `mark` から、句読点の
@@ -1700,6 +1738,69 @@ mod tests {
         assert_eq!(replaced, (true, false));
         let appended = flags(read("あa｡", "あa｡"), read("あa", "あa"), true);
         assert_eq!(appended, (true, true));
+    }
+
+    #[test]
+    fn a_bar_line_is_dropped_only_when_the_stretched_line_reads_the_bar() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        let mut prep = engine.prepare(&two_lines(), &options).unwrap();
+        // 1 行目を、2 行目の枠の棒まで延ばした行とし、2 行目と組にする
+        prep.end_bars = vec![EndBar { line: 0, bar: 1 }];
+        let (long, bar_rect) = (prep.lines[0].rect, prep.lines[1].rect);
+        let short = Rect::new(long.x, long.y, long.width - 1, long.height);
+        let read = |index: usize, text: &str| {
+            let mut trace = engine.trace_line(&prep, index, &options).unwrap();
+            trace.line.text = text.into();
+            trace
+        };
+        let ends = Some(Bars {
+            leading: None,
+            trailing: Some(Bar::Outside),
+        });
+        // 延ばした枠と延ばす前の枠の読みから、延長を確かめた行の記録
+        let stretched = |extended: &str, unextended: &str| {
+            let mut shorter = read(0, unextended);
+            shorter.line.bbox = short;
+            settle(read(0, extended), shorter, false, ends)
+        };
+        let lines = |line: &LineTrace, bar: &LineTrace| -> Vec<Option<(String, Rect)>> {
+            let found = engine.result_lines(&prep, &[line.clone(), bar.clone()]);
+            let found = found.unwrap().into_iter();
+            found.map(|l| l.map(|l| (l.text, l.bbox))).collect()
+        };
+        let line = |text: &str, rect: Rect| Some((text.to_string(), rect));
+        // 延長を採り、棒の枠を単独で読んだ文字列が 1 字か空なら、棒の行を外し、行は延ばした枠の行
+        let kept = stretched("あaー", "あa");
+        for bar in ["_", "1", "ー", ""] {
+            let found = lines(&kept, &read(1, bar));
+            assert_eq!(found, [line("あaー", long), None], "{bar}");
+        }
+        // 棒の枠の読みが 2 字以上なら、別の文字列の行。行は延ばす前の枠の行に戻す (同じ字が 2 度
+        // 出ない)
+        let found = lines(&kept, &read(1, "aa"));
+        assert_eq!(found, [line("あa", short), line("aa", bar_rect)]);
+        // 延長を採らなかった行 (増えた字が横棒の字でない) は、延ばす前の枠の行のまま。棒の行も返す
+        let refused = stretched("あa▼", "あa");
+        let found = lines(&refused, &read(1, "_"));
+        assert_eq!(found, [line("あa", short), line("_", bar_rect)]);
+        // 両端の棒がそれぞれ枠を持つ行は、どちらの読みも 1 字以下のときだけ、両方を外す
+        let pairs = [EndBar { line: 0, bar: 1 }, EndBar { line: 0, bar: 2 }];
+        let settled = |second: &str| {
+            let traces = [kept.clone(), read(1, "_"), read(1, second)];
+            let mut lines: Vec<_> = traces.iter().map(|t| Some(t.line.clone())).collect();
+            settle_bars(&mut lines, &traces, &pairs);
+            let texts = lines.into_iter().map(|l| l.map(|l| l.text));
+            texts.collect::<Vec<_>>()
+        };
+        let text = |text: &str| Some(text.to_string());
+        assert_eq!(settled("-"), [text("あaー"), None, None]);
+        assert_eq!(settled("aa"), [text("あa"), text("_"), text("aa")]);
+        // 組の番号が行の外を指すとき、延長の記録が無い行は、何も変えない
+        let traces = [read(0, "あa"), read(1, "_")];
+        let mut lines: Vec<_> = traces.iter().map(|t| Some(t.line.clone())).collect();
+        settle_bars(&mut lines, &traces, &[pairs[0], EndBar { line: 0, bar: 7 }]);
+        assert!(lines.iter().all(Option::is_some));
     }
 
     #[test]

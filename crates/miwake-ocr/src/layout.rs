@@ -14,7 +14,7 @@ use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::binarize::Ink;
 use crate::diagnostics::{
-    EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
+    EndBar, EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
 };
 use crate::geometry::union;
 use crate::plane::{Plane, ink_bounds};
@@ -159,11 +159,16 @@ pub(crate) struct Lines {
     /// の添字。列の順)。句読点の行は、読みで確かめて結果から外すことがある ([`EndMark`])。
     /// `candidates` を並べ替えたり減らしたりするときは、番号も合わせる ([`Lines::retain`])。
     pub end_marks: Vec<EndMark>,
+    /// 横棒だけを囲む枠の行と、その棒まで延ばした横書きの行の組 (番号は `candidates` の添字。
+    /// 延ばした行の順)。棒の枠の行は、読みで確かめて結果から外すことがある ([`EndBar`])。番号は、
+    /// [`Lines::end_marks`] と同じに合わせる。
+    pub end_bars: Vec<EndBar>,
 }
 
 impl Lines {
     /// 候補のうち `keep` が真のものだけを、順を保って残す。行末の句読点の組 ([`Lines::end_marks`])
-    /// は、両端の番号を残した候補の番号に振り直し、片方でも候補が消えた組は外す。
+    /// と、横棒の枠の組 ([`Lines::end_bars`]) は、両端の番号を残した候補の番号に振り直し、片方でも
+    /// 候補が消えた組は外す。
     pub(crate) fn retain(&mut self, keep: impl Fn(&Candidate) -> bool) {
         let kept: Vec<bool> = self.candidates.iter().map(keep).collect();
         // 元の番号ごとの、残した候補の中の番号
@@ -189,6 +194,16 @@ impl Lines {
                     column: moved(pair.column)?,
                     mark: moved(pair.mark)?,
                     ..*pair
+                })
+            })
+            .collect();
+        self.end_bars = self
+            .end_bars
+            .iter()
+            .filter_map(|pair| {
+                Some(EndBar {
+                    line: moved(pair.line)?,
+                    bar: moved(pair.bar)?,
                 })
             })
             .collect();
@@ -397,6 +412,7 @@ fn detect_page_lines(
         layout: LayoutInfo {
             method,
             detected: detected_rects,
+            joined: Vec::new(),
             ruby,
             after_ruby,
             merged_strokes,
@@ -411,6 +427,7 @@ fn detect_page_lines(
         },
         candidates,
         end_marks: Vec::new(),
+        end_bars: Vec::new(),
     })
 }
 
@@ -1557,6 +1574,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
         layout: LayoutInfo {
             method: LineMethod::Given,
             detected: Vec::new(),
+            joined: Vec::new(),
             ruby: None,
             after_ruby: Vec::new(),
             merged_strokes: false,
@@ -1580,6 +1598,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
             })
             .collect(),
         end_marks: Vec::new(),
+        end_bars: Vec::new(),
     }
 }
 
