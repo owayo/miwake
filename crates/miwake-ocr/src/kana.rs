@@ -69,6 +69,37 @@ fn small_form(c: char) -> Option<char> {
     })
 }
 
+/// 小書きの仮名の、大きい形 ([`small_form`] の逆)。小書きの仮名でなければ `None`。
+pub(crate) fn large_form(c: char) -> Option<char> {
+    Some(match c {
+        'ぁ' => 'あ',
+        'ぃ' => 'い',
+        'ぅ' => 'う',
+        'ぇ' => 'え',
+        'ぉ' => 'お',
+        'っ' => 'つ',
+        'ゃ' => 'や',
+        'ゅ' => 'ゆ',
+        'ょ' => 'よ',
+        'ゎ' => 'わ',
+        'ゕ' => 'か',
+        'ゖ' => 'け',
+        'ァ' => 'ア',
+        'ィ' => 'イ',
+        'ゥ' => 'ウ',
+        'ェ' => 'エ',
+        'ォ' => 'オ',
+        'ッ' => 'ツ',
+        'ャ' => 'ヤ',
+        'ュ' => 'ユ',
+        'ョ' => 'ヨ',
+        'ヮ' => 'ワ',
+        'ヵ' => 'カ',
+        'ヶ' => 'ケ',
+        _ => return None,
+    })
+}
+
 /// 1 文字の行の、ページの高さに対する行の中心の位置。1 文字でないか、ページの高さが 0 なら `None`。
 pub(crate) fn line_center(text: &str, bbox: &Rect, page_height: u32) -> Option<f32> {
     let mut chars = text.chars();
@@ -115,6 +146,16 @@ mod tests {
     /// 横書きの行の補正。
     fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
         super::correct_small_kana(text, bbox, Direction::Horizontal, page)
+    }
+
+    #[test]
+    fn the_large_form_undoes_the_small_form() {
+        for c in "あいうえおつやゆよわかけアイウエオツヤユヨワカケ".chars()
+        {
+            assert_eq!(small_form(c).and_then(large_form), Some(c), "{c}");
+        }
+        assert_eq!(large_form('あ'), None);
+        assert_eq!(large_form('ー'), None);
     }
 
     #[test]
