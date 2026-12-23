@@ -387,7 +387,8 @@ fn without_ruby(
 /// 列と組にした行末の字だけを囲む枠は、延ばさない。棒や、延ばした枠が新しく囲む範囲が、ほかの
 /// 行の枠に重なる側も、延ばさない (先頭と行末は、別々に決める)。ただし、重なる枠が、その棒だけを
 /// 囲む枠 1 つのときは延ばし、その枠の行は、行のまま残して、延ばした行と組にする ([`EndBar`]。
-/// 外すかは読みで決める)。延ばした行の候補にも、延ばす前の枠を付ける。
+/// 外すかは読みで決める)。両端で、同じ 1 つの枠がその枠に当たるとき (短い行の全体に重なる枠) は、
+/// どちらの棒の枠でもないので、どちらの側も延ばさない。延ばした行の候補にも、延ばす前の枠を付ける。
 ///
 /// 語の中の横棒の所で切れた横書きの行の枠は、列にまとめた後、向きとルビを決める前に、1 つの枠に
 /// まとめる ([`bridges::join`]。`weak` は、採点で落ちた成分)。以下は、まとめた後の枠で行を組む。
@@ -549,14 +550,15 @@ fn arrange(
     // 重なる枠が、その棒だけを囲む枠 1 つのときは延ばし、その枠の行を、延ばした行と組にする。棒の
     // 枠は、横書きの行で、ルビの枠 (親子とも)、行末の句読点の枠、延ばした枠、ほかの行と組にした
     // 枠のどれでもないこと
-    let mut bar_pairs: Vec<(usize, usize)> = Vec::new();
+    // 延ばした行、棒の枠、棒が行末の側か
+    let mut bar_pairs: Vec<(usize, usize, bool)> = Vec::new();
     for i in 0..bounds.len() {
         let end_mark = |j: usize| pairs.iter().any(|&(_, mark, ..)| mark == j);
         if dirs[i] != Direction::Horizontal
             || owners[i].is_some()
             || shorter[i].is_some()
             || end_mark(i)
-            || bar_pairs.iter().any(|&(_, bar)| bar == i)
+            || bar_pairs.iter().any(|&(_, bar, _)| bar == i)
         {
             continue;
         }
@@ -576,7 +578,9 @@ fn arrange(
         };
         let lone_bar = |j: usize| {
             let ruby = owners[j].is_some() || owners.contains(&Some(j)) || rubies[j].is_some();
-            let paired = bar_pairs.iter().any(|&(line, bar)| line == j || bar == j);
+            let paired = bar_pairs
+                .iter()
+                .any(|&(line, bar, _)| line == j || bar == j);
             dirs[j] == Direction::Horizontal
                 && !ruby
                 && shorter[j].is_none()
@@ -596,18 +600,21 @@ fn arrange(
                 _ => None,
             }
         };
-        let (leading, trailing) = (free(&ends.leading), free(&ends.trailing));
-        // 両端の棒を、同じ枠 1 つが囲むことは無い (棒の列の半分より多くを囲む枠)
+        let (mut leading, mut trailing) = (free(&ends.leading), free(&ends.trailing));
+        // 両端の棒を、同じ枠 1 つが囲むとき (字が 1 つだけの短い行で、棒の隣の字の縁が、両側から
+        // 行の字の全体にかかる)。その枠は、行の全体に重なる別の枠で、どちらの棒の枠でもないので、
+        // どちらの側も延ばさない
+        if matches!((leading, trailing), (Some(Some(a)), Some(Some(b))) if a == b) {
+            (leading, trailing) = (None, None);
+        }
         if let Some(stretch) = ends.stretch(leading.is_some(), trailing.is_some()) {
             shorter[i] = Some((rects[i], stretch.ends.cut(), Some(stretch.ends)));
             rects[i] = stretch.frame;
-            bar_pairs.extend(
-                [leading, trailing]
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|bar| (i, bar)),
-            );
+            let pairs = [(leading, false), (trailing, true)];
+            let pairs = pairs
+                .into_iter()
+                .filter_map(|(bar, trailing)| Some((i, bar??, trailing)));
+            bar_pairs.extend(pairs);
         }
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
@@ -632,10 +639,11 @@ fn arrange(
     // 組の行と棒の枠の行も、どちらもルビではない
     let mut end_bars: Vec<_> = bar_pairs
         .iter()
-        .filter_map(|&(i, j)| {
+        .filter_map(|&(i, j, trailing)| {
             Some(EndBar {
                 line: position[i]?,
                 bar: position[j]?,
+                trailing,
             })
         })
         .collect();
@@ -1762,7 +1770,12 @@ mod tests {
         assert_eq!(kept, [other, Rect::new(61, 17, 68, 20)]);
         assert!(lines.candidates[0].unextended.is_none());
         assert_eq!(lines.candidates[1].unextended.as_ref().unwrap().rect, frame);
-        assert_eq!(lines.end_bars, [EndBar { line: 1, bar: 0 }]);
+        let pair = EndBar {
+            line: 1,
+            bar: 0,
+            trailing: false,
+        };
+        assert_eq!(lines.end_bars, [pair]);
         // 棒のほかの画も囲む枠に入っていれば、延ばさない (その枠の行が棒を読む)
         let mut marked = page.clone();
         paint(&mut marked, 62..66, 18..20, 30);
@@ -1808,6 +1821,81 @@ mod tests {
                 .as_ref()
                 .is_none_or(|s| s.bars.is_none())
         );
+    }
+
+    #[test]
+    fn a_line_is_stretched_to_an_outlined_bar_and_paired_with_a_frame_over_its_end() {
+        // 高さ 14 の字が 3 つの行 (x = 80..126、y = 20..34) と、その右の、縁取りの付いた横棒 (インクの
+        // 輪。x = 129..142、y = 24..30。中の面は、インクにならない明るさ)
+        let mut page = Plane::from_vec(200, 60, vec![230; 200 * 60]);
+        for k in 0..3 {
+            paint(&mut page, 80 + 16 * k..94 + 16 * k, 20..34, 30);
+        }
+        paint(&mut page, 129..142, 24..30, 30);
+        paint(&mut page, 131..140, 26..28, 200);
+        let binary = binary_of(&page);
+        let frame = Rect::new(77, 17, 52, 20);
+        let stretched = Rect::new(77, 17, 68, 20);
+        let lines = arrange(&[frame], &page, &binary, false);
+        let line = &lines.candidates[0];
+        assert_eq!(line.rect, stretched);
+        let shorter = line.unextended.as_ref().unwrap();
+        assert_eq!((shorter.rect, shorter.cut), (frame, false));
+        assert!(lines.end_bars.is_empty());
+        // 輪を囲む枠が、行の枠の端に重なって、棒の隣の字の縁 (x = 125) も囲む。棒から、ふつうの
+        // 字間 (4 列) までの列は、字の縁なので、棒だけの枠として、延ばした行と組にする
+        let other = Rect::new(125, 22, 19, 10);
+        let lines = arrange(&[frame, other], &page, &binary, false);
+        let kept: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(kept, [stretched, other]);
+        assert_eq!(lines.candidates[0].unextended.as_ref().unwrap().rect, frame);
+        let pair = EndBar {
+            line: 0,
+            bar: 1,
+            trailing: true,
+        };
+        assert_eq!(lines.end_bars, [pair]);
+        // それより内側の字のインク (x = 122 から) も囲む枠と、輪のほかの画も囲む枠なら、延ばさない
+        let other = Rect::new(122, 22, 22, 10);
+        let lines = arrange(&[frame, other], &page, &binary, false);
+        assert!(lines.candidates.iter().all(|c| c.unextended.is_none()));
+        assert!(lines.end_bars.is_empty());
+        let mut marked = page.clone();
+        paint(&mut marked, 134..138, 18..20, 30);
+        let other = Rect::new(125, 17, 19, 15);
+        let lines = arrange(&[frame, other], &marked, &binary_of(&marked), false);
+        assert!(lines.candidates.iter().all(|c| c.unextended.is_none()));
+        assert!(lines.end_bars.is_empty());
+    }
+
+    #[test]
+    fn a_frame_over_the_bars_of_both_ends_is_not_the_frame_of_either_bar() {
+        // 字が 1 つの行 (x = 101..105) の両端に、枠が切った棒 (x = 68..100 と 106..138。字の側の
+        // 端が太い)。別の枠 (x = 82..124) は、どちらの棒の半分より多くも囲み、中のインクは、どちらの
+        // 棒から見ても、棒とその隣の字の縁の列にある
+        let mut page = Plane::from_vec(200, 70, vec![230; 200 * 70]);
+        paint(&mut page, 101..105, 20..52, 30);
+        paint(&mut page, 68..100, 32..34, 30);
+        paint(&mut page, 98..100, 34..40, 30);
+        paint(&mut page, 106..138, 32..34, 30);
+        paint(&mut page, 106..108, 34..40, 30);
+        let binary = binary_of(&page);
+        let frame = Rect::new(74, 18, 58, 36);
+        // 行の枠だけなら、両端の棒まで延ばす
+        let lines = arrange(&[frame], &page, &binary, false);
+        let shorter = lines.candidates[0].unextended.as_ref().unwrap();
+        assert_eq!(
+            shorter.bars,
+            Some(Bars {
+                leading: Some(Bar::Cut),
+                trailing: Some(Bar::Cut)
+            })
+        );
+        // 両端の棒を囲む枠があると、どちらの側も延ばさない (その枠と組にもしない)
+        let other = Rect::new(82, 34, 42, 6);
+        let lines = arrange(&[frame, other], &page, &binary, false);
+        assert!(lines.candidates.iter().all(|c| c.unextended.is_none()));
+        assert!(lines.end_bars.is_empty());
     }
 
     #[test]

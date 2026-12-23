@@ -386,7 +386,7 @@ fn link(
         {
             continue;
         }
-        if bar_frame.is_some() || found.inside() > 0 || !row.holds_only(bar, other) {
+        if bar_frame.is_some() || found.inside() > 0 || !row.holds_only(bar, other, None) {
             return None;
         }
         bar_frame = Some(k);
@@ -557,6 +557,19 @@ mod tests {
             // 窓 (枠の行) からはみ出す枠は、中を確かめられないので、つながない
             let frames = [frame(80), Rect::new(95, 10, 17, 30), frame(113)];
             assert_eq!(joined(&page, &frames, &[]).frames, frames);
+            // 左の行の枠 (x = 77..97) の中の別の字 (小さい「1」。x = 91..93) も囲む枠は、棒の半分より
+            // 多くを囲んでいても、棒だけの枠ではない (まとめた行は、読みで確かめない)
+            let mut other = Plane::from_vec(300, 60, vec![ground; 300 * 60]);
+            paint(&mut other, 80..88, 20..34, ink);
+            paint(&mut other, 91..93, 24..30, ink);
+            bar(&mut other, 97..110, ink);
+            glyph(&mut other, 113, ink);
+            let frames = [
+                Rect::new(77, 17, 20, 20),
+                Rect::new(89, 22, 16, 10),
+                frame(113),
+            ];
+            assert_eq!(joined(&other, &frames, &[]).frames, frames);
         }
     }
 
@@ -697,6 +710,13 @@ mod tests {
             // 行の端の棒が、枠の中まで入っていれば、取りこぼした棒は無い
             let whole = [frame(80), Rect::new(94, 17, 52, 20)];
             assert_eq!(joined(&page, &whole, &[]).frames, whole);
+            // 行の端の先の、中が空の小さい四角い印 (面が横長でない) は、取りこぼした棒の根拠に
+            // ならない
+            let mut marked = word(ground, ink);
+            paint(&mut marked, 130..136, 24..30, ink);
+            paint(&mut marked, 132..134, 26..28, ground);
+            let frames = [line, frame(113)];
+            assert_eq!(joined(&marked, &frames, &[]).frames, frames);
             // 枠の中の棒に重なる枠 (もとから、行の枠に重なっている) は、まとめる妨げにならない。
             // その枠は、行のまま残る
             let over = Rect::new(95, 23, 12, 8);
