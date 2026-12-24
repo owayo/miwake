@@ -14,6 +14,10 @@
 //! まとめた枠は、検出の枠と同じに扱う (読みで確かめ直さない。まとめる前の字 1 つの枠の読みは、
 //! 比べる相手にならない)。行の端に残る棒は、まとめた枠から、[`super::bars::Ends`] が延ばして、
 //! 読みで確かめる。
+//!
+//! 検出が棒まで行の枠に入れていて、棒の先の 1 字だけが枠の外にある形 (「スター」と「ト」) は、
+//! 棒で終わる行の直後の印と見分けられないので、ここではつながず、読みで確かめる候補にする
+//! ([`glyphs`])。この形では、棒を含む側の枠の読みが 2 字以上あり、比べる相手になる。
 use std::ops::Range;
 
 use miwake_core::Rect;
@@ -127,7 +131,7 @@ pub(super) fn join(gray: &Plane, frames: &[Rect], eligible: &[bool], weak: &[Reg
     for (i, row) in rows.iter().enumerate() {
         let Some(row) = row else { continue };
         for side in [Side::Leading, Side::Trailing] {
-            links.extend(link(i, side, row, frames, &rows, weak, gray));
+            links.extend(link(Search::Join, i, side, row, frames, &rows, weak, gray));
         }
     }
     let links = settle(links);
@@ -232,11 +236,20 @@ fn settle(mut links: Vec<Link>) -> Vec<Link> {
 /// 2 つの字の並びの、インクの上端から下端までの行 `a` と `b` が、同じ行の高さと位置にあるか。
 /// 高さは、小さい方が大きい方の 3/4 以上。上下の中心のずれは、小さい方の高さの 1/4 以内。
 fn level(a: &Range<u32>, b: &Range<u32>) -> bool {
+    leveled(a, b, (3, 4))
+}
+
+/// [`level`] の、高さの比の下限 `ratio` (分子, 分母) を選べる形。
+///
+/// 片仮名の高さは、字ごとに違う。ゴシック体 6 書体の 20〜32 px で、片仮名 2 字の組の高さの比
+/// (低い方 / 高い方) を測ると、3/4 以上の組は 90% (書体によって 75%〜99%。「ル」と「ト」、「コ」と
+/// 「ド」は届かない)、3/5 以上の組は 98.5%。上下の中心のずれは、どの組も、低い方の 1/4 に収まる。
+fn leveled(a: &Range<u32>, b: &Range<u32>, ratio: (u32, u32)) -> bool {
     let (ha, hb) = (a.end - a.start, b.end - b.start);
     let (small, large) = (ha.min(hb), ha.max(hb));
     // 中心の差の 2 倍
     let offset = (a.start + a.end).abs_diff(b.start + b.end);
-    4 * small >= 3 * large && 2 * offset <= small
+    ratio.1 * small >= ratio.0 * large && 2 * offset <= small
 }
 
 /// 棒の先の字 (インクの列の範囲 `glyph`。`next` は、棒に近い側の端の列) の中か先に、行の端の棒
@@ -269,8 +282,19 @@ fn bar_past(row: &Row, glyph: &Range<u32>, next: u32, side: Side) -> bool {
     }
 }
 
-/// 枠 `i` の `side` の側の端から、つなぐ相手を探す ([`join`])。
+/// 相手の探し方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    /// 検出が棒を取りこぼした行を、相手とつなぐ ([`join`])。
+    Join,
+    /// 行のインクの端の棒 (枠の中) の隣の字 1 つを、読みで確かめる候補にする ([`glyphs`])。
+    Glyph,
+}
+
+/// 枠 `i` の `side` の側の端から、相手を探す ([`join`] と [`glyphs`])。
+#[allow(clippy::too_many_arguments)]
 fn link(
+    search: Search,
     i: usize,
     side: Side,
     row: &Row,
@@ -280,19 +304,74 @@ fn link(
     gray: &Plane,
 ) -> Option<Link> {
     let page = gray.bounds();
-    // 枠の外の棒 (枠が切っていた棒を含む)。無ければ、行のインクの端の棒 (枠の中)
-    let found = row.scan(side).or_else(|| row.inner(side))?;
-    let next = row.continues(&found)?;
+    let (found, next) = match search {
+        // 枠の外の棒 (枠が切っていた棒を含む)。無ければ、行のインクの端の棒 (枠の中)。棒の先、
+        // 字と棒の間の上限までに、次の字が始まること
+        Search::Join => {
+            let found = row.scan(side).or_else(|| row.inner(side))?;
+            (found, row.continues(&found)?)
+        }
+        // 行のインクの端の棒 (枠の中) だけ。枠の外に棒がある行は、つなぐ決まりが見る。棒と字の
+        // 間は、字の高さを測ってから確かめる
+        Search::Glyph => {
+            let found = row.inner_far(side).filter(|_| row.scan(side).is_none())?;
+            (found, row.next(&found)?)
+        }
+    };
     let bar = row.bar(&found);
     let band = row.band();
     let height = band.end - band.start;
     let within = |r: Rect, x: u32| r.x <= x && u64::from(x) < r.right();
     let banded = |xs: Range<u32>| Rect::new(xs.start, band.start, xs.end - xs.start, height);
+    // 棒の先から続くインクの列
+    let run = row.run(next, side);
+    let columns = row.columns();
+    // 棒の先の字のインクの列と行。字は、棒の先の次のインクの列から、矩形 `extent` (相手の枠か、
+    // 弱い成分の、広げる前の矩形) の端まで。端の列から続くインクの列までを、字に数える。インクは、
+    // この行の明暗で見る。読みで確かめる候補は、そこから、つながるインクの全体を字に数える (行の
+    // 帯の中では、字の一部しか見えないことがある。[`Row::whole`])
+    let glyph_in = |extent: Rect| {
+        let reach = match side {
+            Side::Leading => extent.x.max(columns.start).min(run.start)..next + 1,
+            Side::Trailing => {
+                next..(extent.right().min(u64::from(columns.end)) as u32).max(run.end)
+            }
+        };
+        let glyph = match side {
+            Side::Leading => {
+                let first = reach.clone().find(|&x| row.inked(x))?;
+                row.run(first, side).start..next + 1
+            }
+            Side::Trailing => {
+                let last = reach.clone().rev().find(|&x| row.inked(x))?;
+                next..row.run(last, side).end
+            }
+        };
+        match search {
+            Search::Join => {
+                let rows = row.glyph(gray, glyph.clone())?;
+                Some((glyph, rows))
+            }
+            Search::Glyph => row.whole(gray, glyph),
+        }
+    };
+    // 読みで確かめる候補の、相手の字。行と同じ高さと位置にあり (高さの比は、つなぐ決まりより
+    // ゆるい)、棒の長さと、棒と字の間が、高い方の高さで測った上限に収まり、棒が、字の帯でも中ほどにあり、
+    // 字は 1 つ (インクの幅が、行のインクの高さの 1.5 倍まで) で、図形の印と見分けられない形で
+    // ないこと
+    let candidate = |glyph: &Range<u32>, theirs: &Range<u32>| {
+        leveled(&band, theirs, (3, 5))
+            && row.fits(&found, theirs)
+            && bars::centered(bar, theirs)
+            && 2 * (glyph.end - glyph.start) <= 3 * height
+            && !row.plain(gray, glyph.clone(), theirs.clone())
+    };
     // まとめた枠が新しく囲む列 (行のインクの端の先から、棒の先の字の手前まで。枠の外の棒と、
-    // その前後の間)
+    // その前後の間)。枠の縁が、棒の先の字の端を切っている行では、空
+    let edge = row.edge(side);
     let added = match side {
-        Side::Leading => next + 1..row.edge(side),
-        Side::Trailing => row.edge(side) + 1..next,
+        Side::Leading => (next + 1).min(edge)..edge,
+        Side::Trailing => edge + 1..next.max(edge + 1),
     };
     // 棒の先の字を囲む、採点を通った枠
     let holders: Vec<usize> = (0..frames.len())
@@ -308,49 +387,70 @@ fn link(
     let dropped = |row: &Row, side: Side| row.scan(side).is_some_and(|bar| row.ends(&bar));
     let (to, extent, claimed) = match holders[..] {
         [j] => {
+            // 相手の枠も、候補の枠であること
             let other = rows[j].as_ref()?;
-            let theirs = other.band();
-            if !level(&band, &theirs) || !bars::centered(bar, &theirs) {
-                return None;
-            }
-            // 棒まで検出されている行は、まとめた行のどちらかの端の先に、行の端の棒があること
-            if (holds(row.frame()) || holds(frames[j]))
-                && !dropped(other, side)
-                && !dropped(row, side.other())
-            {
-                return None;
+            match search {
+                Search::Join => {
+                    let theirs = other.band();
+                    if !level(&band, &theirs) || !bars::centered(bar, &theirs) {
+                        return None;
+                    }
+                    // 棒まで検出されている行は、まとめた行のどちらかの端の先に、行の端の棒が
+                    // あること
+                    if (holds(row.frame()) || holds(frames[j]))
+                        && !dropped(other, side)
+                        && !dropped(row, side.other())
+                    {
+                        return None;
+                    }
+                }
+                // 相手の字は、この行の明暗で測る (字 1 つを囲む枠の中の明暗は、輪の形の字では、
+                // 地と字が逆に分かれることがある)。相手の枠は、測った字を囲む枠であること (字の
+                // インクの外接矩形の、半分より多くを囲む。行の帯に端だけがかかる、別の行の枠を、
+                // 字の枠にしない)
+                Search::Glyph => {
+                    let (glyph, theirs) = glyph_in(frames[j])?;
+                    let ink = Rect::new(
+                        glyph.start,
+                        theirs.start,
+                        glyph.end - glyph.start,
+                        theirs.end - theirs.start,
+                    );
+                    let encloses = frames[j]
+                        .intersection(&ink)
+                        .is_some_and(|shared| 2 * shared.area() > ink.area());
+                    if !encloses || !candidate(&glyph, &theirs) {
+                        return None;
+                    }
+                }
             }
             (Node::Frame(j), None, added)
         }
         [] => {
-            // 棒の先から続くインクの列に、広げる前の矩形がかかる、弱い成分
-            let run = row.run(next, side);
-            let columns = row.columns();
-            let (k, glyph) = weak.iter().enumerate().find_map(|(k, region)| {
+            // 棒の先から続くインクの列に、広げる前の矩形がかかる、弱い成分と、その字
+            let mut regions = weak.iter().enumerate().filter_map(|(k, region)| {
                 region.core.intersection(&banded(run.clone()))?;
-                // 棒の先から、成分の端までの列。端の列から続くインクの列までを、字に数える
-                let reach = match side {
-                    Side::Leading => region.core.x.max(columns.start).min(run.start)..next + 1,
-                    Side::Trailing => {
-                        next..(region.core.right().min(u64::from(columns.end)) as u32).max(run.end)
-                    }
+                let (glyph, theirs) = glyph_in(region.core)?;
+                let fits = match search {
+                    Search::Join => level(&band, &theirs) && bars::centered(bar, &theirs),
+                    Search::Glyph => candidate(&glyph, &theirs),
                 };
-                let glyph = match side {
-                    Side::Leading => {
-                        let first = reach.clone().find(|&x| row.inked(x))?;
-                        row.run(first, side).start..next + 1
+                fits.then_some((k, glyph))
+            });
+            let (k, glyph) = regions.next()?;
+            match search {
+                // 棒まで検出されている行は、相手の字の中か先に、行の端の棒があること
+                Search::Join => {
+                    if holds(row.frame()) && !bar_past(row, &glyph, next, side) {
+                        return None;
                     }
-                    Side::Trailing => {
-                        let last = reach.clone().rev().find(|&x| row.inked(x))?;
-                        next..row.run(last, side).end
+                }
+                // 相手になる成分が 2 つあるときは、決めない
+                Search::Glyph => {
+                    if regions.next().is_some() {
+                        return None;
                     }
-                };
-                let rows = row.glyph(gray, glyph.clone())?;
-                (level(&band, &rows) && bars::centered(bar, &rows)).then_some((k, glyph))
-            })?;
-            // 棒まで検出されている行は、相手の字の中か先に、行の端の棒があること
-            if holds(row.frame()) && !bar_past(row, &glyph, next, side) {
-                return None;
+                }
             }
             // まとめた枠に足す範囲。字の先に、枠の上下の余白と同じだけ足す (成分の枠が、それより
             // 先まであれば、そこまで)。上下は、この枠のまま
@@ -382,7 +482,10 @@ fn link(
     // この枠の中なので、見ない
     let mut bar_frame = None;
     for (k, &other) in frames.iter().enumerate() {
-        if k == i || to == Node::Frame(k) || other.intersection(&banded(claimed.clone())).is_none()
+        if k == i
+            || to == Node::Frame(k)
+            || claimed.is_empty()
+            || other.intersection(&banded(claimed.clone())).is_none()
         {
             continue;
         }
@@ -402,6 +505,96 @@ fn link(
         bar_frame,
         extent,
     })
+}
+
+/// 行の端の横棒 (枠の中) の隣の字 1 つまで延ばす候補。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Beside {
+    /// 延ばす行の枠の添字。
+    pub line: usize,
+    /// 字が、行末の側 (右) にあるか。偽なら、行の先頭の側 (左)。
+    pub trailing: bool,
+    /// 字を囲む、採点を通った枠の添字。採点で落ちた成分だけがかかる字は `None`。
+    pub glyph: Option<usize>,
+    /// 延ばした枠 (字の枠があれば、行の枠との外接矩形。無ければ、[`join`] が弱い成分をつないだ
+    /// 枠と同じ作り)。
+    pub frame: Rect,
+}
+
+/// 横書きの行の枠 `frames` のうち、`eligible` が真の枠から、行のインクの端の横棒 (枠の中) の隣の
+/// 字 1 つまで延ばす候補を探す。`weak` は、採点で落ちた成分、`gray` は、ページのグレー。
+///
+/// 検出が棒まで行の枠に入れていて、その先の 1 字だけが、別の枠か、採点で落ちた成分になっている形
+/// (「スター」と「ト」)。[`join`] は、この形を、検出が棒を取りこぼした根拠がもう 1 つあるとき
+/// だけつなぐ (棒で終わる行の直後の印を、字として足さないため)。ここでは、根拠が無くても候補に
+/// して、延ばした枠の読みで確かめる (延ばす前の枠の読みに、仮名が 1 字増えるときだけ採る。
+/// [`crate::diagnostics::Extension`])。候補にするのは、次のすべてが成り立つとき。
+///
+/// - 行のインクの端が、枠の中の細い横棒で ([`Row::inner_far`]。枠の縁が、隣の字の手前の端を、
+///   ふつうの字間までの長さだけ切っていてもよい)、枠の外に、[`Row::scan`] が見つける棒が無い。
+///   棒の先に、次のインクの列がある。
+/// - 次のインクの列が、採点を通った別の枠 1 つ (`eligible` が真) の中にあるか、どの枠の中にも
+///   無く、その列から続くインクの列に、弱い成分の、広げる前の矩形がかかる。弱い成分は、下の
+///   条件を満たすものが、1 つだけであること。
+/// - 相手の字は、この行の明暗で測る。棒の先の次のインクの列から、相手の枠 (弱い成分は、広げる
+///   前の矩形) の端までのインクと、そこにつながるインクの全体 ([`Row::whole`])。相手の枠は、
+///   その字のインクの外接矩形の、半分より多くを囲むこと。
+/// - 相手の字が、行と同じ高さと位置にあり (高さは、小さい方が大きい方の 3/5 以上。[`leveled`])、
+///   棒が、相手の字の帯でも、中ほどにある。
+/// - 棒の長さと、棒と字の間が、横棒の長さの上限 (130%) と、字と棒の間の上限 (60%) に収まる。
+///   上限は、行のインクと相手の字の、高い方の高さで測る ([`Row::fits`])。
+/// - 相手の字は 1 つ (インクの幅が、行のインクの高さの 1.5 倍まで) で、図形の印と見分けられない
+///   形 (中の空いた矩形の輪と、離れた横の画だけの形。[`Row::plain`]) でない。「□」「≡」は、
+///   読みでも、片仮名の「ロ」「ミ」と見分けられない。
+/// - 棒の先から字の手前までの列 (弱い成分の字は、字のインクの列も) に、ほかの枠が重ならず、
+///   棒の前後の間に、行を区切る縦の画が無い ([`join`] と同じ)。
+///
+/// 1 つの行の両端に候補があるとき、1 つの相手に 2 つの行から候補が付くとき、相手の枠が、別の
+/// 候補の行でもあるときは、どれも候補にしない (枠の順によらない)。
+pub(super) fn glyphs(
+    gray: &Plane,
+    frames: &[Rect],
+    eligible: &[bool],
+    weak: &[Region],
+) -> Vec<Beside> {
+    let rows: Vec<Option<Row>> = frames
+        .iter()
+        .zip(eligible)
+        .map(|(&frame, &ok)| ok.then(|| Row::along(gray, frame)).flatten())
+        .collect();
+    let mut links = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(row) = row else { continue };
+        for side in [Side::Leading, Side::Trailing] {
+            links.extend(link(Search::Glyph, i, side, row, frames, &rows, weak, gray));
+        }
+    }
+    let lone = |link: &Link| {
+        let from = links.iter().filter(|other| other.from == link.from).count();
+        let to = links.iter().filter(|other| other.to == link.to).count();
+        // 行が、別の候補の相手でもある。相手の枠が、別の候補の行でもある
+        let chained = links
+            .iter()
+            .any(|other| other.to == Node::Frame(link.from) || Node::Frame(other.from) == link.to);
+        from == 1 && to == 1 && !chained
+    };
+    links
+        .iter()
+        .filter(|link| lone(link))
+        .filter_map(|link| {
+            let (glyph, frame) = match (link.to, link.extent) {
+                (Node::Frame(j), _) => (Some(j), union(frames[link.from], frames[j])),
+                (Node::Weak(_), Some(extent)) => (None, union(frames[link.from], extent)),
+                (Node::Weak(_), None) => return None,
+            };
+            Some(Beside {
+                line: link.from,
+                trailing: link.side == Side::Trailing,
+                glyph,
+                frame,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -802,5 +995,232 @@ mod tests {
         assert!(!level(&(20..37), &(22..34)));
         assert!(level(&(20..34), &(23..37)));
         assert!(!level(&(20..34), &(24..38)));
+    }
+    /// x = 80 の字と、その右の棒 (x = 97..110) までを囲む枠 (棒は、枠の中)。
+    const ENDS_WITH_BAR: Rect = Rect {
+        x: 77,
+        y: 17,
+        width: 36,
+        height: 20,
+    };
+
+    /// 棒 (x = 97..110) と、その右の x = 113 の字を囲む枠 (棒は、枠の中)。
+    const STARTS_WITH_BAR: Rect = Rect {
+        x: 94,
+        y: 17,
+        width: 36,
+        height: 20,
+    };
+
+    /// どの枠も候補にした [`glyphs`]。
+    fn beside(page: &Plane, frames: &[Rect], weak: &[Region]) -> Vec<Beside> {
+        glyphs(page, frames, &vec![true; frames.len()], weak)
+    }
+
+    #[test]
+    fn the_glyph_beside_a_bar_inside_the_frame_is_a_candidate_to_check_by_reading() {
+        for (ground, ink) in SHADES {
+            let page = word(ground, ink);
+            // 行の枠が棒で終わり、その先の字が、別の枠にある。つなぐ決まりは、根拠が無いので、
+            // つながない。読みで確かめる候補になり、延ばした枠は、2 つの枠の外接矩形
+            let frames = [ENDS_WITH_BAR, frame(113)];
+            assert_eq!(joined(&page, &frames, &[]).frames, frames);
+            let whole = Rect::new(77, 17, 53, 20);
+            let found = beside(&page, &frames, &[]);
+            let wanted = Beside {
+                line: 0,
+                trailing: true,
+                glyph: Some(1),
+                frame: whole,
+            };
+            assert_eq!(found, [wanted]);
+            // 枠の順を逆にしても、同じ候補
+            let found = beside(&page, &[frame(113), ENDS_WITH_BAR], &[]);
+            let reversed = Beside {
+                line: 1,
+                glyph: Some(0),
+                ..wanted
+            };
+            assert_eq!(found, [reversed]);
+            // 字に、採点で落ちた成分だけがかかるとき。字の枠は無い
+            let found = beside(&page, &[ENDS_WITH_BAR], &[weak(113)]);
+            let unframed = Beside {
+                glyph: None,
+                ..wanted
+            };
+            assert_eq!(found, [unframed]);
+            // 行の先頭の側
+            let found = beside(&page, &[STARTS_WITH_BAR, frame(80)], &[]);
+            let leading = Beside {
+                trailing: false,
+                ..wanted
+            };
+            assert_eq!(found, [leading]);
+            let found = beside(&page, &[STARTS_WITH_BAR], &[weak(80)]);
+            let wanted = Beside {
+                glyph: None,
+                ..leading
+            };
+            assert_eq!(found, [wanted]);
+        }
+    }
+
+    #[test]
+    fn a_glyph_beside_a_bar_needs_a_response_of_the_detector_and_an_eligible_frame() {
+        for (ground, ink) in SHADES {
+            let page = word(ground, ink);
+            let frames = [ENDS_WITH_BAR, frame(113)];
+            // 字に、枠も成分も無い。成分が、字にかからない
+            assert_eq!(beside(&page, &[ENDS_WITH_BAR], &[]), []);
+            let elsewhere = Region {
+                core: Rect::new(116, 40, 8, 8),
+                ..weak(113)
+            };
+            assert_eq!(beside(&page, &[ENDS_WITH_BAR], &[elsewhere]), []);
+            // 相手になる成分が 2 つあるときは、決めない
+            let again = Region {
+                core: Rect::new(118, 24, 6, 6),
+                ..weak(113)
+            };
+            assert_eq!(beside(&page, &[ENDS_WITH_BAR], &[weak(113), again]), []);
+            // 候補でない枠 (縦書きの列、ルビ、延ばした枠) は、行にも、字の枠にもしない
+            for eligible in [[true, false], [false, true], [false, false]] {
+                assert_eq!(glyphs(&page, &frames, &eligible, &[]), []);
+            }
+            // 棒が枠の外にある行は、つなぐ決まりが見る (ここでは、候補にしない)
+            assert_eq!(beside(&page, &[frame(80), frame(113)], &[]), []);
+            assert_eq!(beside(&page, &[frame(80)], &[weak(113)]), []);
+            // 行のインクの端が棒でない行
+            assert_eq!(
+                beside(&page, &[frame(80), Rect::new(94, 17, 17, 20)], &[]),
+                []
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_shaped_glyph_or_more_than_one_glyph_is_not_a_candidate() {
+        for (ground, ink) in SHADES {
+            // 棒の先が、中の空いた矩形 (「□」)。別の枠でも、成分でも、候補にしない
+            let mut boxed = word(ground, ink);
+            paint(&mut boxed, 115..125, 22..32, ground);
+            assert_eq!(beside(&boxed, &[ENDS_WITH_BAR, frame(113)], &[]), []);
+            assert_eq!(beside(&boxed, &[ENDS_WITH_BAR], &[weak(113)]), []);
+            // 棒の先が、離れた横の画だけの形 (「≡」)
+            let mut stacked = word(ground, ink);
+            paint(&mut stacked, 113..127, 22..26, ground);
+            paint(&mut stacked, 113..127, 28..32, ground);
+            assert_eq!(beside(&stacked, &[ENDS_WITH_BAR, frame(113)], &[]), []);
+            assert_eq!(beside(&stacked, &[ENDS_WITH_BAR], &[weak(113)]), []);
+            // 棒の先の字が、2 つぶんの幅 (x = 113..141)
+            let mut wide = word(ground, ink);
+            paint(&mut wide, 127..141, 20..34, ink);
+            let frames = [ENDS_WITH_BAR, Rect::new(110, 17, 34, 20)];
+            assert_eq!(beside(&wide, &frames, &[]), []);
+            let over = Region {
+                rect: Rect::new(110, 17, 34, 20),
+                core: Rect::new(116, 23, 22, 8),
+                score: 0.3,
+            };
+            assert_eq!(beside(&wide, &[ENDS_WITH_BAR], &[over]), []);
+            // 字の高さが違う (行の字の 3/5 に満たない)
+            let mut small = word(ground, ink);
+            paint(&mut small, 113..127, 20..26, ground);
+            assert_eq!(beside(&small, &[ENDS_WITH_BAR, frame(113)], &[]), []);
+        }
+    }
+
+    #[test]
+    fn candidates_that_share_a_line_or_a_glyph_are_all_left_out() {
+        for (ground, ink) in SHADES {
+            // 字 (x = 47)・棒 (x = 64..77)・字 (x = 80)・棒 (x = 97..110)・字 (x = 113)。中の字の
+            // 枠が、両側の棒までを囲む
+            let mut page = word(ground, ink);
+            glyph(&mut page, 47, ink);
+            bar(&mut page, 64..77, ink);
+            let middle = Rect::new(61, 17, 52, 20);
+            // 片側にだけ相手があれば、候補は 1 つ
+            let found = beside(&page, &[middle, frame(113)], &[]);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].line, found[0].trailing), (0, true));
+            let found = beside(&page, &[middle, frame(47)], &[]);
+            assert_eq!((found[0].line, found[0].trailing), (0, false));
+            // 両端に相手があると、どちらも候補にしない
+            assert_eq!(beside(&page, &[middle, frame(47), frame(113)], &[]), []);
+            assert_eq!(beside(&page, &[middle], &[weak(47), weak(113)]), []);
+            // 1 つの字を、両側の行が相手にするとき (字 80 の左右に、棒で終わる枠と、棒から始まる枠)
+            let left = Rect::new(44, 17, 36, 20);
+            let right = Rect::new(94, 17, 36, 20);
+            let lone = Rect::new(77, 17, 20, 20);
+            assert_eq!(beside(&page, &[left, lone], &[]).len(), 1);
+            assert_eq!(beside(&page, &[right, lone], &[]).len(), 1);
+            assert_eq!(beside(&page, &[left, lone, right], &[]), []);
+            assert_eq!(beside(&page, &[left, right], &[weak(80)]), []);
+        }
+    }
+    #[test]
+    fn a_mark_taller_than_the_line_is_measured_as_a_whole() {
+        for (ground, ink) in SHADES {
+            // 棒の先の、行の字より高い「□」(x = 113..131、y = 18..36。太さ 2)。行の帯 (y = 20..34)
+            // には、左右の縦の画だけが見える。成分の矩形は、左の画にだけかかる
+            let mut right = page(ground);
+            glyph(&mut right, 80, ink);
+            bar(&mut right, 97..110, ink);
+            paint(&mut right, 113..131, 18..36, ink);
+            paint(&mut right, 115..129, 20..34, ground);
+            let part = Region {
+                rect: Rect::new(110, 15, 24, 24),
+                core: Rect::new(114, 21, 14, 12),
+                score: 0.3,
+            };
+            assert_eq!(beside(&right, &[ENDS_WITH_BAR], &[part]), []);
+            let framed = [ENDS_WITH_BAR, Rect::new(110, 15, 24, 24)];
+            assert_eq!(beside(&right, &framed, &[]), []);
+            // 左右を逆にした配置 (「□」は x = 76..94。成分の矩形は、右の画にだけかかる)
+            let mut left = page(ground);
+            glyph(&mut left, 113, ink);
+            bar(&mut left, 97..110, ink);
+            paint(&mut left, 76..94, 18..36, ink);
+            paint(&mut left, 78..92, 20..34, ground);
+            let part = Region {
+                rect: Rect::new(73, 15, 24, 24),
+                core: Rect::new(80, 21, 13, 12),
+                score: 0.3,
+            };
+            assert_eq!(beside(&left, &[STARTS_WITH_BAR], &[part]), []);
+            // 同じ高さの、塗りつぶした字なら、候補になる (字の全体は、x = 113..131)
+            let mut solid = page(ground);
+            glyph(&mut solid, 80, ink);
+            bar(&mut solid, 97..110, ink);
+            paint(&mut solid, 113..131, 18..36, ink);
+            let part = Region {
+                rect: Rect::new(110, 15, 24, 24),
+                core: Rect::new(114, 21, 14, 12),
+                score: 0.3,
+            };
+            let found = beside(&solid, &[ENDS_WITH_BAR], &[part]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].frame, Rect::new(77, 17, 57, 20));
+        }
+    }
+
+    #[test]
+    fn the_frame_of_another_line_is_not_the_frame_of_the_glyph() {
+        for (ground, ink) in SHADES {
+            // 棒の先の字 (x = 113..127、y = 20..33) には、枠も成分も無い。下の行の字 (y = 42..56) の
+            // 枠 (y = 33..59) が、行の帯に、インクの無い 1 行だけかかる
+            let mut page = page(ground);
+            glyph(&mut page, 80, ink);
+            bar(&mut page, 97..110, ink);
+            paint(&mut page, 113..127, 20..33, ink);
+            paint(&mut page, 113..127, 42..56, ink);
+            let below = Rect::new(110, 33, 20, 26);
+            assert_eq!(beside(&page, &[ENDS_WITH_BAR, below], &[]), []);
+            // 字を囲む枠なら、候補になる
+            let around = Rect::new(110, 17, 20, 19);
+            let found = beside(&page, &[ENDS_WITH_BAR, around], &[]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].glyph, Some(1));
+        }
     }
 }

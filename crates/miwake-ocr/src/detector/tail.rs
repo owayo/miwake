@@ -1646,7 +1646,7 @@ mod tests {
         let page = column(&[Full, Full, Full, Full, Low], 245, 15);
         let lines = arrange(&[frame_of(4)], &page, &binary_of(&page), true);
         let line = &lines.candidates[0];
-        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.cut));
+        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.target.cut()));
         assert_eq!(line.rect, Rect::new(7, 8, 26, 103));
         assert_eq!(shorter, Some((frame_of(4), false)));
         // 枠の下端 (y 94) が行末の字 (y 92..96) を切っていた列は、そのことも残す
@@ -1654,7 +1654,7 @@ mod tests {
         let cut = Rect::new(7, 8, 26, 86);
         let lines = arrange(&[cut], &page, &binary_of(&page), true);
         let line = &lines.candidates[0];
-        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.cut));
+        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.target.cut()));
         assert_eq!(line.rect, Rect::new(7, 8, 26, 92));
         assert_eq!(shorter, Some((cut, true)));
         // 延ばさない列 (行末の字が無い列、枠の下端が最後の字を切っているだけの列) は、検出の枠のまま

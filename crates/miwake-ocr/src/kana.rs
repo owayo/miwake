@@ -69,6 +69,24 @@ fn small_form(c: char) -> Option<char> {
     })
 }
 
+/// 仮名の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Script {
+    /// 平仮名。
+    Hiragana,
+    /// 片仮名。
+    Katakana,
+}
+
+/// 仮名の字 `c` の種類。長音符、中黒、踊り字 (「ゝ」「ヽ」) と、仮名でない字は `None`。
+pub(crate) fn script(c: char) -> Option<Script> {
+    match c {
+        'ぁ'..='ゖ' => Some(Script::Hiragana),
+        'ァ'..='ヺ' => Some(Script::Katakana),
+        _ => None,
+    }
+}
+
 /// 小書きの仮名の、大きい形 ([`small_form`] の逆)。小書きの仮名でなければ `None`。
 pub(crate) fn large_form(c: char) -> Option<char> {
     Some(match c {
@@ -146,6 +164,19 @@ mod tests {
     /// 横書きの行の補正。
     fn correct_small_kana(text: &str, bbox: &Rect, page: Page) -> Option<String> {
         super::correct_small_kana(text, bbox, Direction::Horizontal, page)
+    }
+
+    #[test]
+    fn kana_have_a_script_and_marks_have_none() {
+        for c in "あぁんゔゖ".chars() {
+            assert_eq!(script(c), Some(Script::Hiragana), "{c}");
+        }
+        for c in "アァンヴヶヺ".chars() {
+            assert_eq!(script(c), Some(Script::Katakana), "{c}");
+        }
+        for c in "ー・ゝヽ゛一口A1ｱ".chars() {
+            assert_eq!(script(c), None, "{c}");
+        }
     }
 
     #[test]

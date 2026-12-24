@@ -17,9 +17,9 @@ use miwake_ops::color::{depth, premultiply, to_layout};
 use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{
-    BarJoin, DetectionInfo, EndBar, EndMark, LayoutInfo, LineMethod, RubySplit,
+    BarJoin, DetectionInfo, EndBar, EndGlyph, EndMark, LayoutInfo, LineMethod, RubySplit,
 };
-use crate::layout::{Candidate, Lines, Shorter, orientation_of};
+use crate::layout::{Candidate, Lines, Shorter, Target, orientation_of};
 use crate::plane::Plane;
 use crate::ruby;
 use crate::{Direction, Options};
@@ -390,6 +390,13 @@ fn without_ruby(
 /// 外すかは読みで決める)。両端で、同じ 1 つの枠がその枠に当たるとき (短い行の全体に重なる枠) は、
 /// どちらの棒の枠でもないので、どちらの側も延ばさない。延ばした行の候補にも、延ばす前の枠を付ける。
 ///
+/// 横書きの行の枠が、語の中の横棒で終わり (棒は枠の中)、その先の 1 字が、別の枠か、採点で落ちた
+/// 成分になっているときは、行を、その字まで延ばす ([`bridges::glyphs`])。延ばした行の候補にも、
+/// 延ばす前の枠を付ける (延ばした先が仮名かは、読みで確かめる)。字が別の枠にあるときは、その枠の
+/// 行を、行のまま残して、延ばした行と組にする ([`EndGlyph`]。外すかは読みで決める)。ルビの枠、
+/// 縦書きの行、行末の句読点の枠、ここまでに延ばした枠、棒の枠の組に入った枠は、延ばさず、字の
+/// 枠にもしない。
+///
 /// 語の中の横棒の所で切れた横書きの行の枠は、列にまとめた後、向きとルビを決める前に、1 つの枠に
 /// まとめる ([`bridges::join`]。`weak` は、採点で落ちた成分)。以下は、まとめた後の枠で行を組む。
 /// まとめた枠の組は、診断の [`LayoutInfo::joined`] に残す。
@@ -536,7 +543,7 @@ fn arrange(
             _ => continue,
         };
         let cut = u64::from(tail.mark().y) < rects[i].bottom();
-        shorter[i] = Some((rects[i], cut, None));
+        shorter[i] = Some((rects[i], Target::EndMark { cut }));
         rects[i] = tail.frame;
         pairs.extend(mark.map(|(j, reading)| (i, j, tail.mark(), reading)));
     }
@@ -608,13 +615,40 @@ fn arrange(
             (leading, trailing) = (None, None);
         }
         if let Some(stretch) = ends.stretch(leading.is_some(), trailing.is_some()) {
-            shorter[i] = Some((rects[i], stretch.ends.cut(), Some(stretch.ends)));
+            shorter[i] = Some((rects[i], Target::Bars(stretch.ends)));
             rects[i] = stretch.frame;
             let pairs = [(leading, false), (trailing, true)];
             let pairs = pairs
                 .into_iter()
                 .filter_map(|(bar, trailing)| Some((i, bar??, trailing)));
             bar_pairs.extend(pairs);
+        }
+    }
+    // 行の端の横棒 (枠の中) の隣の字 1 つ。検出が、語の中の棒の所で枠を切り、その先の 1 字を、
+    // 別の枠か、採点で落ちた成分にしたもの ([`bridges::glyphs`])。行を、その字まで延ばし、延ばす
+    // 前の枠を残す。延ばした先が仮名かは、両方の枠を読んで確かめる。字が別の枠にあるときは、
+    // その枠の行を、延ばした行と組にする。行も、字の枠も、横書きで、ルビの枠 (親子とも)、行末の
+    // 句読点の枠、ここまでに延ばした枠、棒の枠の組に入った枠の、どれでもないこと
+    let plain: Vec<bool> = (0..bounds.len())
+        .map(|i| {
+            let ruby = owners[i].is_some() || owners.contains(&Some(i)) || rubies[i].is_some();
+            let paired = pairs.iter().any(|&(_, mark, ..)| mark == i)
+                || bar_pairs.iter().any(|&(_, bar, _)| bar == i);
+            dirs[i] == Direction::Horizontal && !ruby && shorter[i].is_none() && !paired
+        })
+        .collect();
+    // 延ばした行と、字の枠
+    let mut glyph_pairs: Vec<(usize, usize)> = Vec::new();
+    if plain.contains(&true) {
+        let near = bridges::neighbored(&rects, weak);
+        let eligible: Vec<bool> = plain.iter().zip(&near).map(|(&a, &b)| a && b).collect();
+        for beside in bridges::glyphs(gray, &rects, &eligible, weak) {
+            let target = Target::Glyph {
+                trailing: beside.trailing,
+            };
+            shorter[beside.line] = Some((rects[beside.line], target));
+            rects[beside.line] = beside.frame;
+            glyph_pairs.extend(beside.glyph.map(|glyph| (beside.line, glyph)));
         }
     }
     // 読む順は、検出の枠で決める (延ばした枠で、列の並びの判定を変えない)
@@ -648,6 +682,17 @@ fn arrange(
         })
         .collect();
     end_bars.sort_by_key(|pair| (pair.line, pair.bar));
+    // 組の行と字の枠の行も、どちらもルビではない
+    let mut end_glyphs: Vec<_> = glyph_pairs
+        .iter()
+        .filter_map(|&(i, j)| {
+            Some(EndGlyph {
+                line: position[i]?,
+                glyph: position[j]?,
+            })
+        })
+        .collect();
+    end_glyphs.sort_by_key(|pair| (pair.line, pair.glyph));
     let candidates: Vec<_> = order
         .into_iter()
         .map(|i| Candidate {
@@ -659,11 +704,10 @@ fn arrange(
                 vec![]
             },
             normalized: None,
-            unextended: shorter[i].map(|(rect, cut, bars)| Shorter {
+            unextended: shorter[i].map(|(rect, target)| Shorter {
                 rect,
                 normalized: None,
-                cut,
-                bars,
+                target,
             }),
         })
         .collect();
@@ -700,6 +744,7 @@ fn arrange(
         candidates,
         end_marks,
         end_bars,
+        end_glyphs,
     }
 }
 
@@ -1291,7 +1336,7 @@ mod tests {
         let lines = arrange(&[frame], &page, &page, true);
         let line = &lines.candidates[0];
         assert_eq!(line.rect, Rect::new(7, 8, 24, 103));
-        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.cut));
+        let shorter = line.unextended.as_ref().map(|s| (s.rect, s.target.cut()));
         assert_eq!(shorter, Some((cut, false)));
         assert_eq!(line.ruby, [ruby]);
         // 句読点が無ければ延ばさない。そのときの枠は、延ばす前の枠と同じ (延ばす前の行の入力は、
@@ -1598,7 +1643,10 @@ mod tests {
                 assert_eq!(lines.end_marks, [pair]);
                 // 列は、延ばす前の枠を持つ。字の枠の行は、検出の枠のまま
                 let shorter = lines.candidates[0].unextended.as_ref();
-                assert_eq!(shorter.map(|s| (s.rect, s.cut)), Some((body, false)));
+                assert_eq!(
+                    shorter.map(|s| (s.rect, s.target.cut())),
+                    Some((body, false))
+                );
                 assert_eq!(lines.candidates[1].unextended, None);
                 assert_eq!(lines.layout.detected, frames);
             }
@@ -1753,9 +1801,9 @@ mod tests {
         let line = &lines.candidates[0];
         assert_eq!(line.rect, Rect::new(61, 17, 68, 20));
         let shorter = line.unextended.as_ref().unwrap();
-        assert_eq!((shorter.rect, shorter.cut), (frame, false));
+        assert_eq!((shorter.rect, shorter.target.cut()), (frame, false));
         assert_eq!(
-            shorter.bars,
+            shorter.target.bars(),
             Some(Bars {
                 leading: Some(Bar::Outside),
                 trailing: None
@@ -1819,7 +1867,7 @@ mod tests {
             lines.candidates[0]
                 .unextended
                 .as_ref()
-                .is_none_or(|s| s.bars.is_none())
+                .is_none_or(|s| s.target.bars().is_none())
         );
     }
 
@@ -1840,7 +1888,7 @@ mod tests {
         let line = &lines.candidates[0];
         assert_eq!(line.rect, stretched);
         let shorter = line.unextended.as_ref().unwrap();
-        assert_eq!((shorter.rect, shorter.cut), (frame, false));
+        assert_eq!((shorter.rect, shorter.target.cut()), (frame, false));
         assert!(lines.end_bars.is_empty());
         // 輪を囲む枠が、行の枠の端に重なって、棒の隣の字の縁 (x = 125) も囲む。棒から、ふつうの
         // 字間 (4 列) までの列は、字の縁なので、棒だけの枠として、延ばした行と組にする
@@ -1885,7 +1933,7 @@ mod tests {
         let lines = arrange(&[frame], &page, &binary, false);
         let shorter = lines.candidates[0].unextended.as_ref().unwrap();
         assert_eq!(
-            shorter.bars,
+            shorter.target.bars(),
             Some(Bars {
                 leading: Some(Bar::Cut),
                 trailing: Some(Bar::Cut)
@@ -1920,9 +1968,9 @@ mod tests {
         let line = &lines.candidates[0];
         assert_eq!(line.rect, Rect::new(77, 17, 69, 20));
         let shorter = line.unextended.as_ref().unwrap();
-        assert_eq!((shorter.rect, shorter.cut), (joined, false));
+        assert_eq!((shorter.rect, shorter.target.cut()), (joined, false));
         assert_eq!(
-            shorter.bars,
+            shorter.target.bars(),
             Some(Bars {
                 leading: None,
                 trailing: Some(Bar::Outside)
@@ -1943,6 +1991,52 @@ mod tests {
         // ルビを返すかどうかで、まとめ方は変わらない
         let with_ruby = super::arrange(&[frame], &[weak], &page, None, &binary, true);
         assert_eq!(with_ruby.candidates[0].rect, Rect::new(77, 17, 69, 20));
+    }
+
+    #[test]
+    fn a_line_that_ends_with_a_bar_is_stretched_to_the_glyph_beside_it() {
+        // 字 (x = 80)・棒 (x = 97..110)・字 (x = 113)。左の枠は棒までを囲み、右の字は別の枠
+        let mut page = Plane::from_vec(200, 60, vec![230; 200 * 60]);
+        paint(&mut page, 80..94, 20..34, 30);
+        paint(&mut page, 97..110, 26..28, 30);
+        paint(&mut page, 113..127, 20..34, 30);
+        let binary = binary_of(&page);
+        let (line, glyph) = (Rect::new(77, 17, 36, 20), Rect::new(110, 17, 20, 20));
+        let whole = Rect::new(77, 17, 53, 20);
+        // 行を字まで延ばし、延ばす前の枠を残す。字の枠の行は、行のまま残して、組にする
+        let lines = arrange(&[line, glyph], &page, &binary, false);
+        let rects: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(rects, [whole, glyph]);
+        let shorter = lines.candidates[0].unextended.as_ref().unwrap();
+        let target = Target::Glyph { trailing: true };
+        assert_eq!((shorter.rect, shorter.target), (line, target));
+        assert_eq!(lines.candidates[1].unextended, None);
+        assert_eq!(lines.end_glyphs, [EndGlyph { line: 0, glyph: 1 }]);
+        assert!(lines.end_bars.is_empty() && lines.layout.joined.is_empty());
+        assert_eq!(lines.layout.detected, [line, glyph]);
+        // 字に、採点で落ちた成分だけがかかるときは、延ばすだけで、組は無い
+        let weak = Region {
+            rect: glyph,
+            core: Rect::new(116, 23, 8, 8),
+            score: 0.3,
+        };
+        let lines = super::arrange(&[line], &[weak], &page, None, &binary, false);
+        assert_eq!(lines.candidates.len(), 1);
+        assert_eq!(lines.candidates[0].rect, whole);
+        let shorter = lines.candidates[0].unextended.as_ref().unwrap();
+        assert_eq!((shorter.rect, shorter.target), (line, target));
+        assert!(lines.end_glyphs.is_empty());
+        // 字に、枠も成分も無ければ、延ばさない
+        let lines = arrange(&[line], &page, &binary, false);
+        assert_eq!(lines.candidates[0].rect, line);
+        assert_eq!(lines.candidates[0].unextended, None);
+        // 棒の先が、中の空いた矩形なら、延ばさない (印と見分けられない)
+        let mut boxed = page.clone();
+        paint(&mut boxed, 115..125, 22..32, 230);
+        let lines = arrange(&[line, glyph], &boxed, &binary_of(&boxed), false);
+        let rects: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(rects, [line, glyph]);
+        assert!(lines.end_glyphs.is_empty());
     }
 
     #[test]
