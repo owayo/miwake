@@ -527,12 +527,17 @@ impl Row {
     ///
     /// 検出が棒だけに出した枠を見分ける。枠が窓に収まらないときは、中を確かめられないので偽。
     ///
-    /// `beside` が、棒のある側 (行の端の棒) のときは、行の枠の中の列のうち、棒の内側の端の左右、
-    /// ふつうの字間 (行のインクの高さの 30%) までの列にある画素を、数えない。検出が棒に出した枠は、
-    /// 行の枠の端に重なって、棒の隣の字の縁を囲むことがある (縁取りの付いた字では、字の縁取りと
-    /// 影が、棒の輪につながり、輪の端の列の上下にも重なる)。それより内側の画素 (別の字) も囲む
-    /// 枠は、棒だけの枠ではない。語の中の棒 (`None`。まとめた行は読みで確かめない) では、数えない
-    /// 列は無い。
+    /// `beside` が、棒のある側 (行の端の棒) のときは、次の画素も、数えない。語の中の棒 (`None`。
+    /// まとめた行は読みで確かめない) では、数えない画素は、棒とその縁だけ。
+    ///
+    /// - 行の枠の中の列のうち、棒の内側の端の左右、ふつうの字間 (行のインクの高さの 30%) までの
+    ///   列にある画素。検出が棒に出した枠は、行の枠の端に重なって、棒の隣の字の縁を囲むことがある
+    ///   (縁取りの付いた字では、字の縁取りと影が、棒の輪につながり、輪の端の列の上下にも重なる)。
+    ///   それより内側の画素 (別の字) も囲む枠は、棒だけの枠ではない。
+    /// - 棒の飾り (縁取りと落ち影)。棒とその縁に、8 近傍でつながる、地でないがインクでもない画素
+    ///   ([`Row::decoration`])。字の塗りがインクになる描き方 (明るい塗りに暗い縁取り) では、棒の
+    ///   まわりの縁取りと影が、縁の 1 画素より広い。棒から離れた画と、棒のほかのインク (別の字の
+    ///   塗り) は、つながらない。
     pub(super) fn holds_only(&self, bar: Rect, other: Rect, beside: Option<Side>) -> bool {
         if !self.window().contains(&other) {
             return false;
@@ -540,14 +545,11 @@ impl Row {
         let enclosed = other
             .intersection(&bar)
             .is_some_and(|shared| 2 * shared.width > bar.width);
-        // 棒とその縁 (ページの縁では、ページの中だけ)
-        let inside = |x: u32, y: u32| {
-            let (x, y) = (u64::from(x), u64::from(y));
-            x + 1 >= u64::from(bar.x)
-                && x <= bar.right()
-                && y + 1 >= u64::from(bar.y)
-                && y <= bar.bottom()
-        };
+        if !enclosed {
+            return false;
+        }
+        let inside = |x: u32, y: u32| around(bar, x, y);
+        let marked = |x: u32, y: u32| self.local.marked_at(x as usize, y as usize);
         // 棒の隣の字の縁 (行の枠の中の、棒の内側の端の左右、ふつうの字間までの列)
         let gap = self.limits.gap as u64;
         let neighbor = |x: u32| {
@@ -561,13 +563,72 @@ impl Row {
             };
             own && inner <= x + gap && x < inner + gap
         };
-        enclosed
-            && (other.y..other.y + other.height).all(|y| {
-                (other.x..other.x + other.width).all(|x| {
-                    inside(x, y) || neighbor(x) || !self.local.marked_at(x as usize, y as usize)
-                })
-            })
+        // 棒とその縁、棒の隣の字の縁のほかにある、地でない画素。インクの画素は、棒の飾りではない
+        let pixels = || {
+            (other.y..other.y + other.height)
+                .flat_map(|y| (other.x..other.x + other.width).map(move |x| (x, y)))
+        };
+        let rest = |&(x, y): &(u32, u32)| marked(x, y) && !inside(x, y) && !neighbor(x);
+        let mut faint = false;
+        for (x, y) in pixels().filter(rest) {
+            if beside.is_none() || self.ink_at(x, y) {
+                return false;
+            }
+            faint = true;
+        }
+        if !faint {
+            return true;
+        }
+        let decoration = self.decoration(bar, other);
+        pixels()
+            .zip(&decoration)
+            .all(|(pixel, &attached)| attached || !rest(&pixel))
     }
+
+    /// ページの画素 `(x, y)` (窓の中) が、インクか。
+    fn ink_at(&self, x: u32, y: u32) -> bool {
+        let (column, row) = ((x - self.left) as usize, (y - self.frame.y) as usize);
+        self.local.ink.at(column, row) == 0
+    }
+
+    /// 枠 `other` (窓の中) の画素ごとの、棒 `bar` の飾りか (行ごとに、左から)。
+    ///
+    /// 棒の飾りは、棒とその縁 (まわりの 1 画素) と、そこから、地でないがインクでもない画素
+    /// ([`Local::marked`] で、[`Local::ink`] でない画素) を、`other` の中で 8 近傍にたどって届く
+    /// 画素。字の塗りがインクになる描き方の、縁取りと落ち影に当たる。インクの画素 (別の字の塗り) は
+    /// たどらないので、縁取りがつながった隣の字の塗りには、届かない。
+    fn decoration(&self, bar: Rect, other: Rect) -> Vec<bool> {
+        let width = other.width as usize;
+        let at = |x: u32, y: u32| (y - other.y) as usize * width + (x - other.x) as usize;
+        let faint =
+            |x: u32, y: u32| self.local.marked_at(x as usize, y as usize) && !self.ink_at(x, y);
+        let mut reached: Vec<(u32, u32)> = (other.y..other.y + other.height)
+            .flat_map(|y| (other.x..other.x + other.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| around(bar, x, y))
+            .collect();
+        let mut decoration = vec![false; width * other.height as usize];
+        for &(x, y) in &reached {
+            decoration[at(x, y)] = true;
+        }
+        while let Some((x, y)) = reached.pop() {
+            let xs = x.max(other.x + 1) - 1..(x + 2).min(other.x + other.width);
+            let ys = y.max(other.y + 1) - 1..(y + 2).min(other.y + other.height);
+            for (nx, ny) in ys.flat_map(|ny| xs.clone().map(move |nx| (nx, ny))) {
+                if !decoration[at(nx, ny)] && faint(nx, ny) {
+                    decoration[at(nx, ny)] = true;
+                    reached.push((nx, ny));
+                }
+            }
+        }
+        decoration
+    }
+}
+
+/// 画素 `(x, y)` が、矩形 `bar` か、その縁 (まわりの 1 画素。ページの縁では、ページの中だけ) に
+/// あるか。
+fn around(bar: Rect, x: u32, y: u32) -> bool {
+    let (x, y) = (u64::from(x), u64::from(y));
+    x + 1 >= u64::from(bar.x) && x <= bar.right() && y + 1 >= u64::from(bar.y) && y <= bar.bottom()
 }
 
 /// 端の横棒まで延ばした行の枠。
@@ -692,7 +753,7 @@ impl Ends {
     }
 
     /// 枠 `other` (ページの座標) が、棒 `end` だけを囲む枠か ([`Row::holds_only`]。行の枠の端に
-    /// 重なって、棒の隣の字の縁も囲む枠を含む)。
+    /// 重なって、棒の隣の字の縁も囲む枠と、棒の縁取りと落ち影も囲む枠を含む)。
     pub(super) fn holds_only(&self, end: &End, other: Rect) -> bool {
         self.row.holds_only(end.ink, other, Some(end.side))
     }
@@ -1782,6 +1843,47 @@ mod tests {
     }
 
     #[test]
+    fn the_outline_and_the_shadow_of_a_bar_belong_to_the_bar() {
+        // 棒 (x = 129..142、y = 26..28) のまわりに、2 画素の縁取りと、下へ 3 画素の影 (どちらも、
+        // インクにならない、地と違う明るさ)。`mark` は、ほかの画 (同じ明るさ)
+        let draw = |mark: Option<(Range<usize>, Range<usize>)>| {
+            let mut plane = page(230);
+            glyphs(&mut plane, 30);
+            fill(&mut plane, 127..144, 24..33, 180);
+            fill(&mut plane, 129..142, 26..28, 30);
+            if let Some((xs, ys)) = mark {
+                fill(&mut plane, xs, ys, 180);
+            }
+            plane
+        };
+        // 縁取りと影を囲む枠は、棒の枠 (縁の 1 画素より広い飾りも、棒につながっていれば、棒のもの)
+        let (plain, other) = (draw(None), Rect::new(126, 22, 20, 15));
+        let ends = Ends::find(&plain, FRAME).unwrap();
+        let end = ends.trailing.as_ref().unwrap();
+        assert_eq!(end.ink, Rect::new(129, 26, 13, 2));
+        assert!(ends.holds_only(end, other));
+        // 語の中の棒 (読みで確かめない) では、棒とその縁だけ
+        let row = Row::along(&plain, FRAME).unwrap();
+        assert!(!row.holds_only(end.ink, other, None));
+        // 飾りから離れた画 (y = 35..37。間に、地の行が 2 つ) があれば、棒だけの枠ではない。飾りに
+        // 触れている画 (y = 33..35) は、飾りの続き
+        let apart = draw(Some((138..141, 35..37)));
+        let ends = Ends::find(&apart, FRAME).unwrap();
+        assert!(!ends.holds_only(ends.trailing.as_ref().unwrap(), other));
+        let joined = draw(Some((138..141, 33..35)));
+        let ends = Ends::find(&joined, FRAME).unwrap();
+        assert!(ends.holds_only(ends.trailing.as_ref().unwrap(), other));
+        // 飾りに触れていても、棒のほかのインク (帯の下の、別の画) は、棒のものではない。影を
+        // y = 36 まで延ばして、その中に、インクの画 (y = 34..36) を置く
+        let mut inked = draw(Some((127..144, 33..36)));
+        let ends = Ends::find(&inked, FRAME).unwrap();
+        assert!(ends.holds_only(ends.trailing.as_ref().unwrap(), other));
+        fill(&mut inked, 138..141, 34..36, 30);
+        let ends = Ends::find(&inked, FRAME).unwrap();
+        assert!(!ends.holds_only(ends.trailing.as_ref().unwrap(), other));
+    }
+
+    #[test]
     fn a_frame_holds_only_the_bar_when_nothing_else_is_marked_in_it() {
         let mut plane = page(230);
         glyphs(&mut plane, 30);
@@ -1811,7 +1913,7 @@ mod tests {
         assert!(!ends.holds_only(end, Rect::new(127, 19, 17, 12)));
         assert!(ends.holds_only(end, Rect::new(127, 23, 17, 8)));
         // ページの左の縁の棒 (x = 0..13) でも、棒の縁は、まわりの 1 画素 (x = 13 まで)。行の枠は
-        // x = 15 から
+        // x = 15 から。返すのは、行の端の棒としての判定と、語の中の棒としての判定
         let draw = |mark: usize| {
             let mut plane = page(230);
             for k in 0..3 {
@@ -1819,14 +1921,20 @@ mod tests {
             }
             fill(&mut plane, 0..13, 26..28, 30);
             fill(&mut plane, mark..mark + 1, 26..28, 200);
-            let ends = Ends::find(&plane, Rect::new(15, 17, 52, 20)).unwrap();
+            let frame = Rect::new(15, 17, 52, 20);
+            let ends = Ends::find(&plane, frame).unwrap();
             let end = ends.leading.as_ref().unwrap();
             assert_eq!(end.ink, Rect::new(0, 26, 13, 2));
-            ends.holds_only(end, Rect::new(0, 23, 16, 8))
+            let (row, other) = (Row::along(&plane, frame).unwrap(), Rect::new(0, 23, 16, 8));
+            (
+                ends.holds_only(end, other),
+                row.holds_only(end.ink, other, None),
+            )
         };
-        assert!(draw(13));
-        assert!(!draw(14));
+        assert_eq!(draw(13), (true, true));
+        // 縁の外 (x = 14) の薄い画は、縁につながっているので、行の端の棒では、棒の飾り
+        assert_eq!(draw(14), (true, false));
         // 行の枠の中の、棒の隣の列 (x = 15) の薄い画は、行の字の縁
-        assert!(draw(15));
+        assert_eq!(draw(15), (true, false));
     }
 }
