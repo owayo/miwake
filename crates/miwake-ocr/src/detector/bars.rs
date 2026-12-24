@@ -228,6 +228,34 @@ impl Row {
         )
     }
 
+    /// ページの列 `xs` と行 `ys` の範囲 (字 1 つのインクの外接矩形) のインクが、図形の印と
+    /// 見分けられない形か。中の空いた矩形の輪 ([`is_box`]) と、離れた横の画だけの形 ([`is_bars`])。
+    ///
+    /// `gray` はページのグレー。インクは、この枠の明暗で分ける ([`Local`])。範囲が空か、ページの
+    /// 外に出るとき、明暗を分けられないときは、形を確かめられないので、真。
+    pub(super) fn plain(&self, gray: &Plane, xs: Range<u32>, ys: Range<u32>) -> bool {
+        if xs.is_empty() || ys.is_empty() {
+            return true;
+        }
+        let area = Rect::new(xs.start, ys.start, xs.end - xs.start, ys.end - ys.start);
+        if !gray.bounds().contains(&area) {
+            return true;
+        }
+        Local::new(gray, self.frame, area).is_none_or(|local| {
+            let ink = &local.ink;
+            let found = ink_bounds(ink, local.local(area));
+            if found.is_empty() {
+                return true;
+            }
+            // インクの外接矩形に詰めて見る
+            let (x, y) = (found.x as usize, found.y as usize);
+            let (width, height) = (found.width as usize, found.height as usize);
+            let rows = (y..y + height).flat_map(|y| ink.row(y)[x..x + width].iter().copied());
+            let tight = Plane::from_vec(width, height, rows.collect());
+            is_box(&tight) || is_bars(&tight)
+        })
+    }
+
     /// 行のインクの、`side` の側の端の列 (ページの座標)。
     pub(super) fn edge(&self, side: Side) -> u32 {
         match side {
@@ -366,44 +394,107 @@ impl Row {
     /// 横棒と同じ決まり (縁取りの付いた字の輪は、見ない)。枠の縁をまたいでインクが続く行 (間が 0)
     /// は、[`Row::scan`] が見る。
     pub(super) fn inner(&self, side: Side) -> Option<Found> {
-        let limits = &self.limits;
+        self.inner_within(side, self.limits.reach, *self.limits.length.end())
+    }
+
+    /// 行のインクの `side` の側の端の横棒 (枠の中) の隣の字を探すための [`Row::inner`]。
+    ///
+    /// 棒と低い字だけの行 (「ルー」「コー」) は、行のインクの高さが、字の高さ (その書体の、高い字の
+    /// インクの高さ) に届かない。棒の長さの上限と、棒の先の次のインクの列を見る幅を、行のインクの
+    /// 高さの 5/3 倍の高さの字に合わせて広げる (隣の字は、高さの比が 3/5 までなら、行と同じ高さと
+    /// 見る)。棒の長さと、字と棒の間は、隣の字の高さを測ってから、[`Row::fits`] で確かめる。
+    ///
+    /// 枠の縁が、隣の字の端を切っている行も見る。行のインクの端から内へ続くインクの列が、枠の縁を
+    /// またいで外へ続き、ふつうの字間 (行のインクの高さの 30%) までの長さで、その内側に、インクの
+    /// 無い列をはさんで横棒があるとき、その棒を返す。次のインクの列は、切れた字の、内側の端の列
+    /// (枠の中)。
+    pub(super) fn inner_far(&self, side: Side) -> Option<Found> {
+        let taller = Limits::new(0..self.limits.band.len() * 5 / 3);
+        let (reach, longest) = (taller.reach, *taller.length.end());
+        self.inner_within(side, reach, longest)
+            .or_else(|| self.inner_behind(side, reach, longest))
+    }
+
+    /// 棒の先の、次のインクの列 (ページの座標)。見た範囲にインクが無ければ `None`。
+    pub(super) fn next(&self, found: &Found) -> Option<u32> {
+        found.next.map(|x| self.page_column(x))
+    }
+
+    /// [`Row::inner_far`] の棒 `found` の長さと、行の範囲 `glyph` にある次の字までの間が、横棒の
+    /// 長さの上限と、字と棒の間の上限に収まるか。上限は、行のインクの高さと、字の高さの、大きい方
+    /// から決める (棒の長さは 130% まで、間は 60% まで。[`Limits`])。
+    ///
+    /// どちらの上限も、字の高さ (その書体の、高い字のインクの高さ) に対するもの。ゴシック体 6 書体の
+    /// 16〜40 px で、長音符と片仮名の間 (5,112 組) を、その書体の最も高い片仮名の高さで測ると、
+    /// 60% を超える組は 2 つ (MS ゴシックの「ート」「ード」)。
+    pub(super) fn fits(&self, found: &Found, glyph: &Range<u32>) -> bool {
+        let height = (glyph.end - glyph.start) as usize;
+        let taller = Limits::new(0..height.max(self.limits.band.len()));
+        found.clear <= taller.reach && found.inside <= *taller.length.end()
+    }
+
+    /// 行のインクの端から内へ `k` 列めの列 (窓の座標)。行のインクの外へは出ない。
+    fn inward(&self, side: Side, k: usize) -> Option<usize> {
         let (first, last) = (self.own.x as usize, self.own.right() as usize - 1);
-        let width = self.local.ink.width;
-        // 端から内へ `k` 列めと、外へ `k` 列め (窓の外は `None`)
-        let inward = |k: usize| match side {
-            Side::Leading => first + k,
-            Side::Trailing => last - k,
-        };
-        let outward = |k: usize| match side {
+        match side {
+            Side::Leading => Some(first + k).filter(|&x| x <= last),
+            Side::Trailing => last.checked_sub(k).filter(|&x| x >= first),
+        }
+    }
+
+    /// 行のインクの端から外へ `k` 列めの列 (窓の座標)。窓の外は `None`。
+    fn outward(&self, side: Side, k: usize) -> Option<usize> {
+        let (first, last) = (self.own.x as usize, self.own.right() as usize - 1);
+        match side {
             Side::Leading => first.checked_sub(k),
-            Side::Trailing => Some(last + k).filter(|&x| x < width),
-        };
-        // 端から内へ続くインクの列
-        let mut rows = self.column(inward(0))?.rows;
+            Side::Trailing => Some(last + k).filter(|&x| x < self.local.ink.width),
+        }
+    }
+
+    /// 行のインクの端から内へ `skip` 列めの列から、内へ続くインクの列が、横棒か。横棒なら、その
+    /// 長さ (列の数) と、インクの上端と下端の行。太さ・長さの下限・上下の位置は、[`Row::scan`] の
+    /// 細い横棒と同じ決まり。長さの上限は `longest`。
+    fn bar_inward(
+        &self,
+        side: Side,
+        skip: usize,
+        longest: usize,
+    ) -> Option<(usize, (usize, usize))> {
+        let limits = &self.limits;
+        let mut rows = self.column(self.inward(side, skip)?)?.rows;
         let mut length = 1;
-        while length <= last - first {
-            let Some(column) = self.column(inward(length)) else {
-                break;
-            };
+        while let Some(column) = self
+            .inward(side, skip + length)
+            .and_then(|x| self.column(x))
+        {
             rows = union(rows, column.rows);
             length += 1;
-            if length > *limits.length.end() {
+            if length > longest {
                 return None;
             }
         }
         let bar = limits.thin(rows)
-            && limits.length.contains(&length)
+            && length >= *limits.length.start()
             && Limits::centered(rows, &limits.band);
+        bar.then_some((length, rows))
+    }
+
+    /// [`Row::inner`] の本体。棒の長さは `longest` まで。棒の先の、次のインクの列を、`reach` 列
+    /// まで見る。
+    fn inner_within(&self, side: Side, reach: usize, longest: usize) -> Option<Found> {
+        let (length, rows) = self.bar_inward(side, 0, longest)?;
         // 縁をまたいで続くインクは、枠が切った棒か字 ([`Row::scan`] が見る)
-        let touching = outward(1).is_some_and(|x| self.column(x).is_some());
-        if !bar || touching {
+        let touching = self
+            .outward(side, 1)
+            .is_some_and(|x| self.column(x).is_some());
+        if touching {
             return None;
         }
         // 棒の先の、字と棒の間の上限までに始まるインクの列と、そこまでの間の列の数
-        let (next, clear) = (2..=limits.reach + 1)
-            .filter_map(|k| Some((outward(k)?, k - 1)))
+        let (next, clear) = (2..=reach + 1)
+            .filter_map(|k| Some((self.outward(side, k)?, k - 1)))
             .find(|&(x, _)| self.column(x).is_some())?;
-        let (edge, innermost) = (inward(0), inward(length - 1));
+        let (edge, innermost) = (self.inward(side, 0)?, self.inward(side, length - 1)?);
         Some(Found {
             side,
             columns: (edge.min(innermost), edge.max(innermost)),
@@ -413,6 +504,37 @@ impl Row {
             before: 0,
             clear,
             next: Some(next),
+        })
+    }
+
+    /// 枠の縁が、棒の先の字の端を切っている行の、枠の中の棒 ([`Row::inner_far`])。
+    fn inner_behind(&self, side: Side, reach: usize, longest: usize) -> Option<Found> {
+        // 行のインクの端のインクが、枠の縁をまたいで外へ続く
+        self.column(self.outward(side, 1)?)?;
+        // 端から内へ続くインクの列 (切れた字の端)。ふつうの字間までの長さ
+        let cut = (0..=self.limits.gap).find(|&k| {
+            self.inward(side, k)
+                .is_none_or(|x| self.column(x).is_none())
+        })?;
+        // その内側の、インクの無い列 (字と棒の間)
+        let clear = (0..=reach)
+            .find(|&k| {
+                self.inward(side, cut + k)
+                    .is_none_or(|x| self.column(x).is_some())
+            })
+            .filter(|&k| k > 0)?;
+        let (length, rows) = self.bar_inward(side, cut + clear, longest)?;
+        let edge = self.inward(side, cut + clear)?;
+        let innermost = self.inward(side, cut + clear + length - 1)?;
+        Some(Found {
+            side,
+            columns: (edge.min(innermost), edge.max(innermost)),
+            outer: edge,
+            inside: length,
+            rows,
+            before: 0,
+            clear,
+            next: self.inward(side, cut - 1),
         })
     }
 
@@ -502,6 +624,68 @@ impl Row {
         let cut = (found.y == 0 && top > 0)
             || (found.bottom() == u64::from(window.height) && u64::from(bottom) < page.bottom());
         (!found.is_empty() && !cut).then(|| top + found.y..top + found.y + found.height)
+    }
+
+    /// ページの列の範囲 `xs` にインクのある字の、インクの外接矩形 (列の範囲と、行の範囲。ページの
+    /// 座標)。`gray` はページのグレー。
+    ///
+    /// [`Row::glyph`] と同じ行の範囲 (帯の上下に、帯の高さの半分ずつ広げたもの) を、この枠の明暗で
+    /// 分けて見る。`xs` の列のインクの外接矩形から始めて、矩形の左右の隣の列に、矩形の行の中の
+    /// インクがあれば、その列へ、上下の隣の行に、矩形の列の中のインクがあれば、その行へ、矩形を
+    /// 広げる (広がらなくなるまで)。帯の中では離れて見える画 (行の字より高い「□」の、左右の縦の
+    /// 画) も、帯の外でつながっていれば、1 つの字になる。左右は、`xs` の両側に、帯の高さの 2 倍
+    /// まで見る。
+    ///
+    /// 範囲がページの外に出るとき、インクが無いとき、矩形が、見る範囲の上端か下端の行 (帯の 1.5 倍
+    /// より高い画) か、左端か右端の列 (ページの縁を除く) に届くときは `None`。
+    pub(super) fn whole(&self, gray: &Plane, xs: Range<u32>) -> Option<(Range<u32>, Range<u32>)> {
+        let page = gray.bounds();
+        if xs.is_empty() || u64::from(xs.end) > page.right() {
+            return None;
+        }
+        let band = self.band();
+        let height = band.end - band.start;
+        let spare = height.div_ceil(2);
+        let top = band.start.saturating_sub(spare);
+        let bottom = (u64::from(band.end + spare)).min(page.bottom()) as u32;
+        let left = xs.start.saturating_sub(2 * height);
+        let right = (u64::from(xs.end) + u64::from(2 * height)).min(page.right()) as u32;
+        let window = Rect::new(left, top, right - left, bottom - top);
+        let local = Local::new(gray, self.frame, window)?;
+        let ink = &local.ink;
+        // 以下は、窓の座標
+        let columns = Rect::new(xs.start - left, 0, xs.end - xs.start, window.height);
+        let start = ink_bounds(ink, columns);
+        if start.is_empty() {
+            return None;
+        }
+        let (mut x0, mut x1) = (start.x as usize, start.right() as usize);
+        let (mut y0, mut y1) = (start.y as usize, start.bottom() as usize);
+        let inked = |x: usize, y: usize| ink.at(x, y) == 0;
+        loop {
+            if x0 > 0 && (y0..y1).any(|y| inked(x0 - 1, y)) {
+                x0 -= 1;
+            } else if x1 < ink.width && (y0..y1).any(|y| inked(x1, y)) {
+                x1 += 1;
+            } else if y0 > 0 && (x0..x1).any(|x| inked(x, y0 - 1)) {
+                y0 -= 1;
+            } else if y1 < ink.height && (x0..x1).any(|x| inked(x, y1)) {
+                y1 += 1;
+            } else {
+                break;
+            }
+        }
+        // 見る範囲の端に届く字は、測りきれない
+        let cut = (y0 == 0 && top > 0)
+            || (y1 == ink.height && u64::from(bottom) < page.bottom())
+            || (x0 == 0 && left > 0)
+            || (x1 == ink.width && u64::from(right) < page.right());
+        (!cut).then(|| {
+            (
+                left + x0 as u32..left + x1 as u32,
+                top + y0 as u32..top + y1 as u32,
+            )
+        })
     }
 
     /// ページの列の範囲 `xs` (窓の中) に、行を区切る縦の画 (罫線、面の境) があるか。
@@ -622,6 +806,60 @@ impl Row {
         }
         decoration
     }
+}
+
+/// インクの面 `ink` (字 1 つのインクの外接矩形。0 がインク) が、中の空いた矩形の輪か。
+///
+/// 図形の「□」と、片仮名の「ロ」は、画素でも読みでも見分けられない。四辺のそれぞれで、外から、
+/// 短い辺の 1/4 までの帯にインクのある位置が、辺の長さの 15/16 以上あり (円や、角の大きく丸い形は、
+/// 角で届かない)、帯より内側に、インクが無いこと。
+fn is_box(ink: &Plane) -> bool {
+    let (width, height) = (ink.width, ink.height);
+    let band = width.min(height) / 4;
+    if band == 0 {
+        return false;
+    }
+    let inked = |x: usize, y: usize| ink.at(x, y) == 0;
+    let closed = |length: usize, hit: &dyn Fn(usize) -> bool| {
+        16 * (0..length).filter(|&k| hit(k)).count() >= 15 * length
+    };
+    closed(width, &|x| (0..band).any(|y| inked(x, y)))
+        && closed(width, &|x| (height - band..height).any(|y| inked(x, y)))
+        && closed(height, &|y| (0..band).any(|x| inked(x, y)))
+        && closed(height, &|y| (width - band..width).any(|x| inked(x, y)))
+        && (band..height - band).all(|y| (band..width - band).all(|x| !inked(x, y)))
+}
+
+/// インクの面 `ink` (字 1 つのインクの外接矩形。0 がインク) が、離れた横の画 2 本か 3 本だけの形か。
+///
+/// 図形の「≡」「=」と、片仮名の「ニ」は、画素でも読みでも見分けにくい。インクのある行の並び
+/// (並びの間に、インクの無い行がある) が 2 つか 3 つで、どの並びも、横に長く (幅が太さの 2 倍
+/// 以上)、まっすぐな画 (並びのインクの外接矩形の 7/8 以上がインク。斜めの画や、縦の画の付いた
+/// 画は、当たらない) であること。
+fn is_bars(ink: &Plane) -> bool {
+    let (width, height) = (ink.width, ink.height);
+    let inked = |x: usize, y: usize| ink.at(x, y) == 0;
+    // インクのある行の並び
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for y in (0..height).filter(|&y| (0..width).any(|x| inked(x, y))) {
+        match runs.last_mut() {
+            Some(run) if run.end == y => run.end = y + 1,
+            _ => runs.push(y..y + 1),
+        }
+    }
+    let stroke = |rows: &Range<usize>| {
+        let column = |x: &usize| rows.clone().any(|y| inked(*x, y));
+        let (Some(first), Some(last)) = ((0..width).find(column), (0..width).rfind(column)) else {
+            return false;
+        };
+        let (length, thickness) = (last - first + 1, rows.len());
+        let filled: usize = rows
+            .clone()
+            .map(|y| (first..=last).filter(|&x| inked(x, y)).count())
+            .sum();
+        length >= 2 * thickness && 8 * filled >= 7 * length * thickness
+    };
+    (2..=3).contains(&runs.len()) && runs.iter().all(stroke)
 }
 
 /// 画素 `(x, y)` が、矩形 `bar` か、その縁 (まわりの 1 画素。ページの縁では、ページの中だけ) に
@@ -1840,6 +2078,122 @@ mod tests {
         fill(&mut stroke, 126..139, 24..30, 30);
         fill(&mut stroke, 124..137, 26..28, 200);
         assert_eq!(stretch(&stroke), None);
+    }
+
+    /// `inked(x, y)` が真の画素をインクにした、幅 `width`・高さ `height` のインクの面。
+    fn shape(width: usize, height: usize, inked: impl Fn(usize, usize) -> bool) -> Plane {
+        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let data = pixels.map(|(x, y)| if inked(x, y) { 0 } else { 255 });
+        Plane::from_vec(width, height, data.collect())
+    }
+
+    #[test]
+    fn a_hollow_rectangle_is_the_shape_of_a_mark() {
+        // 太さ 2 の、中の空いた矩形 (「□」と、片仮名の「ロ」)。縦長でも横長でも
+        let edge =
+            |x: usize, y: usize, w: usize, h: usize| x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
+        for (w, h) in [(16, 16), (12, 18), (20, 14)] {
+            let hollow = shape(w, h, |x, y| edge(x, y, w, h));
+            assert!(is_box(&hollow) && !is_bars(&hollow), "{w}x{h}");
+        }
+        // 辺が 1 つ無い形 (「コ」)、中に画のある形 (「ヨ」「日」)、塗りつぶした形は、当たらない
+        let open = shape(16, 16, |x, y| !(2..14).contains(&y) || x >= 14);
+        let barred = shape(16, 16, |x, y| edge(x, y, 16, 16) || (7..9).contains(&y));
+        let solid = shape(16, 16, |_, _| true);
+        assert!(!is_box(&open) && !is_box(&barred) && !is_box(&solid));
+        // 円の輪は、角にインクが無い
+        let ring = shape(16, 16, |x, y| {
+            let distance = (x as f64 - 7.5).hypot(y as f64 - 7.5);
+            (5.5..=8.0).contains(&distance)
+        });
+        assert!(!is_box(&ring));
+        // 小さすぎる面は、形を決めない
+        assert!(!is_box(&shape(3, 3, |x, y| x != 1 || y != 1)));
+    }
+
+    #[test]
+    fn stacked_bars_are_the_shape_of_a_mark() {
+        // 横の画 3 本 (「≡」) と 2 本 (「=」)。長さが違っても (片仮名の「ニ」)、太くても (「〓」)
+        let three = shape(16, 16, |_, y| y < 2 || (7..9).contains(&y) || y >= 14);
+        let two = shape(16, 10, |_, y| !(2..8).contains(&y));
+        let uneven = shape(16, 14, |x, y| (y < 2 && (3..13).contains(&x)) || y >= 12);
+        let thick = shape(16, 14, |_, y| !(6..8).contains(&y));
+        for bars in [&three, &two, &uneven, &thick] {
+            assert!(is_bars(bars) && !is_box(bars));
+        }
+        // 1 本だけ、4 本、点の並び (「:」) は、当たらない
+        let one = shape(16, 2, |_, _| true);
+        let four = shape(16, 14, |_, y| y % 4 < 2);
+        let dots = shape(2, 10, |_, y| !(2..8).contains(&y));
+        assert!(!is_bars(&one) && !is_bars(&four) && !is_bars(&dots));
+        // 斜めの画 (「ミ」) と、縦の画でつながる形 (「エ」「コ」) は、当たらない
+        let slanted = shape(16, 17, |x, y| {
+            [0, 6, 12]
+                .iter()
+                .any(|base| (base + x / 4..base + x / 4 + 2).contains(&y))
+        });
+        let joined = shape(16, 16, |x, y| !(2..14).contains(&y) || (7..9).contains(&x));
+        assert!(!is_bars(&slanted) && !is_bars(&joined));
+    }
+
+    #[test]
+    fn the_shape_of_a_glyph_is_told_on_the_ink_of_the_row() {
+        for (ground, ink) in [(230, 30), (30, 230)] {
+            // 行 (x = 80..126) の右に、中の空いた矩形 (x = 140..154)、横の画 2 本 (x = 160..174)、
+            // 塗りつぶした字 (x = 180..194)
+            let mut plane = page(ground);
+            glyphs(&mut plane, ink);
+            fill(&mut plane, 140..154, 20..34, ink);
+            fill(&mut plane, 142..152, 22..32, ground);
+            fill(&mut plane, 160..174, 21..23, ink);
+            fill(&mut plane, 160..174, 31..33, ink);
+            fill(&mut plane, 180..194, 20..34, ink);
+            let row = Row::along(&plane, FRAME).unwrap();
+            assert!(row.plain(&plane, 140..154, 20..34));
+            assert!(row.plain(&plane, 160..174, 20..34));
+            assert!(!row.plain(&plane, 180..194, 20..34));
+            // 範囲がインクより広くても、インクの外接矩形で見る
+            assert!(row.plain(&plane, 138..156, 18..36));
+            // 空の範囲、インクの無い範囲、ページの外に出る範囲は、確かめられない
+            assert!(row.plain(&plane, 140..140, 20..34));
+            assert!(row.plain(&plane, 130..136, 20..34));
+            assert!(row.plain(&plane, 190..201, 20..34));
+        }
+    }
+
+    #[test]
+    fn the_whole_glyph_is_followed_past_the_band_but_not_past_the_window() {
+        for (ground, ink) in [(230, 30), (30, 230)] {
+            // 行 (x = 80..126、y = 20..34) の右の、行の字より高い輪 (x = 140..158、y = 18..36。太さ 2)
+            let mut plane = page(ground);
+            glyphs(&mut plane, ink);
+            fill(&mut plane, 140..158, 18..36, ink);
+            fill(&mut plane, 142..156, 20..34, ground);
+            let row = Row::along(&plane, FRAME).unwrap();
+            // 片側の縦の画だけの列から始めても、輪の全体になる
+            assert_eq!(row.whole(&plane, 140..142), Some((140..158, 18..36)));
+            assert_eq!(row.whole(&plane, 156..158), Some((140..158, 18..36)));
+            // インクの無い列、空の範囲、ページの外に出る範囲
+            assert_eq!(row.whole(&plane, 130..136), None);
+            assert_eq!(row.whole(&plane, 140..140), None);
+            assert_eq!(row.whole(&plane, 190..201), None);
+            // 見る範囲 (帯の上下に 7 行ずつ。y = 13..41) の端に届く画は、測りきれない
+            let mut tall = plane.clone();
+            fill(&mut tall, 140..142, 13..36, ink);
+            let row = Row::along(&tall, FRAME).unwrap();
+            assert_eq!(row.whole(&tall, 140..142), None);
+            // 左右に見る範囲 (帯の高さの 2 倍。x = 112..170) の端に届く画も、測りきれない
+            let mut wide = plane.clone();
+            fill(&mut wide, 158..172, 18..20, ink);
+            let row = Row::along(&wide, FRAME).unwrap();
+            assert_eq!(row.whole(&wide, 140..142), None);
+            // ページの縁は、見る範囲の端に数えない (ページの右の縁まで続く字)
+            let mut edge = page(ground);
+            glyphs(&mut edge, ink);
+            fill(&mut edge, 186..200, 20..34, ink);
+            let row = Row::along(&edge, FRAME).unwrap();
+            assert_eq!(row.whole(&edge, 186..188), Some((186..200, 20..34)));
+        }
     }
 
     #[test]

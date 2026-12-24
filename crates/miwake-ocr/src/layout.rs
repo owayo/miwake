@@ -14,7 +14,7 @@ use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::binarize::Ink;
 use crate::diagnostics::{
-    EndBar, EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
+    EndBar, EndGlyph, EndMark, LayoutInfo, LineMethod, Orientation, OrientationInfo, RubySplit,
 };
 use crate::geometry::union;
 use crate::plane::{Plane, ink_bounds};
@@ -92,9 +92,10 @@ pub(crate) struct Candidate {
     /// ページのグレーではインクが分かれない行の、行ごとに作り直した入力面 (明るい地に暗い文字)。
     pub normalized: Option<Plane>,
     /// 枠の外の字まで延ばした行の、延ばす前の行。縦書きの行は、行末の小さい字 (句読点) まで、
-    /// 横書きの行は、行の端の横棒 (「一」「ー」) まで延ばす。延ばした先の字を、読みで確かめるために
-    /// 残す (延ばした枠の読みが、延ばす前の枠の読みの、延ばした端に、その字を足したものと認められ
-    /// なければ、延ばす前の行を返す。決まりは [`crate::diagnostics::Extension`])。
+    /// 横書きの行は、行の端の横棒 (「一」「ー」) か、枠の中の横棒の隣の字 1 つまで延ばす
+    /// ([`Target`])。延ばした先の字を、読みで確かめるために残す (延ばした枠の読みが、延ばす前の
+    /// 枠の読みの、延ばした端に、その字を足したものと認められなければ、延ばす前の行を返す。決まりは
+    /// [`crate::diagnostics::Extension`])。
     pub unextended: Option<Shorter>,
 }
 
@@ -104,11 +105,43 @@ pub(crate) struct Shorter {
     pub rect: Rect,
     /// 延ばす前の矩形から作った入力面 ([`Candidate::normalized`] と同じ作り方)。
     pub normalized: Option<Plane>,
-    /// 延ばす前の矩形の端が、延ばした先の字を切っていたか (字の一部が、延ばす前の矩形の中にある)。
-    /// 横書きの行は、どちらかの側の棒を切っていたか ([`Bars::cut`])。
-    pub cut: bool,
-    /// 横書きの行の、横棒まで延ばした側。縦書きの行末まで延ばした行は `None`。
-    pub bars: Option<Bars>,
+    /// 延ばした先。
+    pub target: Target,
+}
+
+/// 行の枠を延ばした先。読みで確かめる決まりは、延ばした先ごとに違う
+/// ([`crate::diagnostics::Extension`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// 縦書きの列の、行末の小さい字 (句読点)。`cut` は、延ばす前の矩形の端が、その字を切って
+    /// いたか (字の一部が、延ばす前の矩形の中にある)。
+    EndMark { cut: bool },
+    /// 横書きの行の、端の横棒 (延ばした側ごと)。
+    Bars(Bars),
+    /// 横書きの行の、端の横棒 (枠の中) の隣の字 1 つ。`trailing` は、字が行末の側 (右) か。偽なら、
+    /// 行の先頭の側 (左)。
+    Glyph { trailing: bool },
+}
+
+impl Target {
+    /// 延ばす前の矩形の端が、延ばした先の字を切っていたか。横棒まで延ばした行は、どちらかの側の
+    /// 棒を切っていたか ([`Bars::cut`])。横棒の隣の字まで延ばした行は、偽 (枠の縁が字の端を切って
+    /// いても、切れた字の読みの置き換えは許さない)。
+    pub(crate) fn cut(&self) -> bool {
+        match self {
+            Target::EndMark { cut } => *cut,
+            Target::Bars(bars) => bars.cut(),
+            Target::Glyph { .. } => false,
+        }
+    }
+
+    /// 横棒まで延ばした側。ほかの字まで延ばした行は `None`。
+    pub(crate) fn bars(&self) -> Option<Bars> {
+        match self {
+            Target::Bars(bars) => Some(*bars),
+            _ => None,
+        }
+    }
 }
 
 /// 横書きの行の、端の横棒まで延ばした側。延ばしていない側は `None`。
@@ -163,12 +196,16 @@ pub(crate) struct Lines {
     /// 延ばした行の順)。棒の枠の行は、読みで確かめて結果から外すことがある ([`EndBar`])。番号は、
     /// [`Lines::end_marks`] と同じに合わせる。
     pub end_bars: Vec<EndBar>,
+    /// 横棒の隣の字 1 つを囲む枠の行と、その字まで延ばした横書きの行の組 (番号は `candidates` の
+    /// 添字。延ばした行の順)。字の枠の行は、読みで確かめて結果から外すことがある ([`EndGlyph`])。
+    /// 番号は、[`Lines::end_marks`] と同じに合わせる。
+    pub end_glyphs: Vec<EndGlyph>,
 }
 
 impl Lines {
-    /// 候補のうち `keep` が真のものだけを、順を保って残す。行末の句読点の組 ([`Lines::end_marks`])
-    /// と、横棒の枠の組 ([`Lines::end_bars`]) は、両端の番号を残した候補の番号に振り直し、片方でも
-    /// 候補が消えた組は外す。
+    /// 候補のうち `keep` が真のものだけを、順を保って残す。行末の句読点の組 ([`Lines::end_marks`])、
+    /// 横棒の枠の組 ([`Lines::end_bars`])、横棒の隣の字の枠の組 ([`Lines::end_glyphs`]) は、両端の
+    /// 番号を残した候補の番号に振り直し、片方でも候補が消えた組は外す。
     pub(crate) fn retain(&mut self, keep: impl Fn(&Candidate) -> bool) {
         let kept: Vec<bool> = self.candidates.iter().map(keep).collect();
         // 元の番号ごとの、残した候補の中の番号
@@ -205,6 +242,16 @@ impl Lines {
                     line: moved(pair.line)?,
                     bar: moved(pair.bar)?,
                     trailing: pair.trailing,
+                })
+            })
+            .collect();
+        self.end_glyphs = self
+            .end_glyphs
+            .iter()
+            .filter_map(|pair| {
+                Some(EndGlyph {
+                    line: moved(pair.line)?,
+                    glyph: moved(pair.glyph)?,
                 })
             })
             .collect();
@@ -429,6 +476,7 @@ fn detect_page_lines(
         candidates,
         end_marks: Vec::new(),
         end_bars: Vec::new(),
+        end_glyphs: Vec::new(),
     })
 }
 
@@ -1600,6 +1648,7 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
             .collect(),
         end_marks: Vec::new(),
         end_bars: Vec::new(),
+        end_glyphs: Vec::new(),
     }
 }
 
@@ -2284,18 +2333,32 @@ mod tests {
         };
         let mut lines = given_lines(&blank, &regions);
         lines.end_marks = vec![pair(0, 1), pair(2, 4), pair(3, 4)];
+        // 横棒の枠の組と、横棒の隣の字の枠の組も、同じに振り直す
+        let bar = |line, bar| EndBar {
+            line,
+            bar,
+            trailing: true,
+        };
+        let glyph = |line, glyph| EndGlyph { line, glyph };
+        lines.end_bars = vec![bar(0, 1), bar(2, 4)];
+        lines.end_glyphs = vec![glyph(1, 0), glyph(4, 2)];
         // 何も落とさなければ、組はそのまま
         lines.retain(|_| true);
         assert_eq!(lines.end_marks, [pair(0, 1), pair(2, 4), pair(3, 4)]);
+        assert_eq!(lines.end_bars, [bar(0, 1), bar(2, 4)]);
+        assert_eq!(lines.end_glyphs, [glyph(1, 0), glyph(4, 2)]);
         // x 20 と 60 の行を落とす。句読点の行が消えた (0, 1) と、列が消えた (3, 4) は外れ、(2, 4) は
         // 残した行の番号 (1, 2) になる。行の順は変わらない
         lines.retain(|c| ![20, 60].contains(&c.rect.x));
         let xs: Vec<_> = lines.candidates.iter().map(|c| c.rect.x).collect();
         assert_eq!(xs, [0, 40, 80]);
         assert_eq!(lines.end_marks, [pair(1, 2)]);
+        assert_eq!(lines.end_bars, [bar(1, 2)]);
+        assert_eq!(lines.end_glyphs, [glyph(2, 1)]);
         // 全部を落とすと、組も無い
         lines.retain(|_| false);
         assert!(lines.candidates.is_empty() && lines.end_marks.is_empty());
+        assert!(lines.end_bars.is_empty() && lines.end_glyphs.is_empty());
     }
 
     #[test]
