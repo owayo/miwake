@@ -12,12 +12,14 @@ pub(crate) struct Greedy {
     pub spans: Vec<Span>,
 }
 
-/// `data` は `[T, C]` (C = `class_count`)。`mask` が偽のクラスは選ばない。
+/// `data` は `[T, C]` (C = `class_count`)。`mask` が偽のクラスは選ばない。`unlisted` が真のフレームでは
+/// 文字を選ばず、blank のフレームとして扱う (前後の同じクラスをつながない。値も blank のもの)。
 pub(crate) fn decode(
     data: &[f32],
     class_count: usize,
     classes: &Classes,
     mask: Option<&[bool]>,
+    unlisted: Option<&[bool]>,
 ) -> Greedy {
     let blank = classes.blank();
     let mut text = String::new();
@@ -26,7 +28,11 @@ pub(crate) fn decode(
     let mut count = 0u32;
     let mut previous = None;
     for (time, frame) in data.chunks_exact(class_count).enumerate() {
-        let (id, value) = argmax(frame, mask);
+        let (id, value) = if unlisted.is_some_and(|u| u[time]) {
+            (blank, frame[blank])
+        } else {
+            argmax(frame, mask)
+        };
         if value.is_finite() {
             total += value;
             count += 1;
@@ -64,7 +70,7 @@ pub(crate) fn decode(
 /// 最大の値のクラスと値。同じ値なら小さい ID。有限でない値と、マスクで禁じたクラスは `-∞` として
 /// 比べる。どれも `-∞` なら `(0, -∞)`。
 #[inline]
-fn argmax(frame: &[f32], mask: Option<&[bool]>) -> (usize, f32) {
+pub(super) fn argmax(frame: &[f32], mask: Option<&[bool]>) -> (usize, f32) {
     let mut best = (0, f32::NEG_INFINITY);
     // マスクとフレームが重なる範囲だけを比べる。
     let frame = match mask {
@@ -120,7 +126,7 @@ mod tests {
     fn repeats_collapse_and_blanks_separate() {
         let table = classes(&["a", "b", " "]);
         let data = one_hot(&[1, 1, 0, 1, 3, 3, 2, 2], 4, 1.0, -1.0);
-        let g = decode(&data, 4, &table, None);
+        let g = decode(&data, 4, &table, None, None);
         assert_eq!(g.text, "aa b");
         assert_eq!(g.confidence, 1.0);
         assert_eq!(
@@ -137,8 +143,8 @@ mod tests {
     fn masked_classes_are_never_chosen() {
         let table = classes(&["a", "b"]);
         let data = [-10.0, 5.0, 10.0];
-        assert_eq!(decode(&data, 3, &table, None).text, "b");
-        let g = decode(&data, 3, &table, Some(&[true, true, false]));
+        assert_eq!(decode(&data, 3, &table, None, None).text, "b");
+        let g = decode(&data, 3, &table, Some(&[true, true, false]), None);
         assert_eq!(g.text, "a");
         assert_eq!(g.confidence, 5.0);
     }
@@ -153,8 +159,8 @@ mod tests {
             0.7, 0.1, 0.0, 0.2, // blank
             0.1, 0.1, 0.5, 0.3, // b
         ];
-        let all = decode(&data, 4, &table, None);
-        let masked = decode(&data, 4, &table, Some(&[true, true, true, false]));
+        let all = decode(&data, 4, &table, None, None);
+        let masked = decode(&data, 4, &table, Some(&[true, true, true, false]), None);
         assert_eq!(all.text, "ab");
         assert_eq!(masked.text, all.text);
         assert_eq!(spans(&masked.spans), spans(&all.spans));
@@ -164,11 +170,11 @@ mod tests {
     #[test]
     fn ties_take_the_smaller_id_and_non_finite_values_are_ignored() {
         let table = classes(&["a", "b"]);
-        assert_eq!(decode(&[0.0, 2.0, 2.0], 3, &table, None).text, "a");
-        let g = decode(&[f32::NAN, 1.0, f32::INFINITY], 3, &table, None);
+        assert_eq!(decode(&[0.0, 2.0, 2.0], 3, &table, None, None).text, "a");
+        let g = decode(&[f32::NAN, 1.0, f32::INFINITY], 3, &table, None, None);
         assert_eq!((g.text.as_str(), g.confidence), ("a", 1.0));
         // 有限の値が無いフレームは blank (ID 0) で、確信度に数えない
-        let g = decode(&[f32::NAN; 6], 3, &table, None);
+        let g = decode(&[f32::NAN; 6], 3, &table, None, None);
         assert_eq!((g.text.as_str(), g.confidence), ("", 0.0));
     }
 
@@ -232,7 +238,7 @@ mod tests {
         // ID 2 は表の外
         let table = classes(&["a"]);
         let data = [0., 1., 0., 0., 0., 1., 0., 0., 1.];
-        let g = decode(&data, 3, &table, None);
+        let g = decode(&data, 3, &table, None, None);
         assert_eq!(g.text, "a");
         assert_eq!(spans(&g.spans), [('a', 0, 1)]);
     }
@@ -240,7 +246,7 @@ mod tests {
     #[test]
     fn the_confidence_is_the_mean_of_the_frame_maxima() {
         let table = classes(&["a"]);
-        let g = decode(&[0.2, 0.8, 0.9, 0.1, 0.3, 0.7], 2, &table, None);
+        let g = decode(&[0.2, 0.8, 0.9, 0.1, 0.3, 0.7], 2, &table, None, None);
         assert_eq!(g.text, "aa");
         assert_eq!(g.confidence, (0.8f32 + 0.9 + 0.7) / 3.0);
     }

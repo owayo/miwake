@@ -12,7 +12,7 @@ use miwake_nn::{
 
 use crate::binarize::{Ink, binarize_page};
 use crate::classes::Classes;
-use crate::decode::{self, DecodeOptions};
+use crate::decode::{self, DecodeOptions, ListedFrom};
 use crate::diagnostics::{
     Binarization, DecodeTrace, Decoded, EndBar, EndGlyph, EndMark, Extension, Inversion,
     LineMethod, LineTrace, Preparation, PreparedLine, SmallKana, Spaces, Unextended, Vote,
@@ -916,6 +916,10 @@ impl Engine {
         let run = run_options(&options.execution);
         let decode_options = DecodeOptions {
             mask,
+            // 文字の指定で外れた字だけを見分ける。文字集合で外れた字 (旧字体など) は対象にしない
+            listed_from: options.allowed_chars.is_some().then(|| ListedFrom {
+                charset: self.classes.mask(options.charset),
+            }),
             // JIS と文字の個別指定では、従来どおりビーム探索を使わない。
             beam_width: if options.charset == Charset::Jis || options.allowed_chars.is_some() {
                 1

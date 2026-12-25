@@ -7,6 +7,10 @@
 //! フレームと見る (文字の無い領域では、blank でないクラスの確率はどれも小さい。その小さい確率を
 //! フレームの数だけ集めて文字にしない)。
 //!
+//! 文字を指定して絞ったときに、指定の外の字が写っているフレーム (`unlisted`) も、blank だけの
+//! フレームと見る。別の字があることは分かっているので、飛ばさずに、前後の区間を切る (飛ばすと、
+//! 離れたフレームの弱い支持が 1 つの区間につながる)。
+//!
 //! その上で、1 文字だけの文字列のうち、いちばん確からしいものを選び、空の文字列より確からしい
 //! ときだけ返す。CTC では、文字列の確率は、その文字列になるフレームの並びの確率の合計になる。空の
 //! 文字列になる並びは、全部のフレームが blank の 1 つだけ。1 文字 c の文字列になる並びは、c のクラスが
@@ -45,12 +49,13 @@ struct Frame {
 }
 
 /// `data` は `[T, C]` (C = `class_count`) の確率。`mask` が偽のクラスは選ばず、確率を 0 として扱う。
-/// 有限でない値と負の値も 0 として扱う。
+/// 有限でない値と負の値も 0 として扱う。`unlisted` が真のフレームは、blank だけのフレームとして扱う。
 pub(crate) fn decode(
     data: &[f32],
     class_count: usize,
     classes: &Classes,
     mask: Option<&[bool]>,
+    unlisted: Option<&[bool]>,
 ) -> Decoded {
     let blank = classes.blank();
     let probability = |id: usize, v: f32| {
@@ -68,6 +73,15 @@ pub(crate) fn decode(
     let mut listed = vec![false; class_count];
     let mut candidates: Vec<usize> = Vec::new();
     for (at, frame) in data.chunks_exact(class_count).enumerate() {
+        if unlisted.is_some_and(|u| u[at]) {
+            frames.push(Frame {
+                at,
+                sum: 1.0,
+                blank: 1.0,
+                informative: false,
+            });
+            continue;
+        }
         let sum: f64 = frame
             .iter()
             .enumerate()
@@ -186,14 +200,17 @@ mod tests {
         // どのフレームでも blank が最大だが、'a' も近い。'a' になる並び (1 つ目だけ、2 つ目だけ、両方) の
         // 確率の合計 0.39×0.6×2 + 0.39² = 0.62 は、空の文字列の 0.6² = 0.36 より大きい
         let data = [0.6, 0.39, 0.01, 0.6, 0.39, 0.01];
-        let d = decode(&data, 3, &table, None);
+        let d = decode(&data, 3, &table, None, None);
         assert_eq!(d.text, "a");
         assert_eq!(d.confidence, 0.39);
         // 1 フレームだけなら、空の文字列 (0.6) の方が確からしい
-        assert_eq!(decode(&data[..3], 3, &table, None), Decoded::default());
+        assert_eq!(
+            decode(&data[..3], 3, &table, None, None),
+            Decoded::default()
+        );
         // 離れたフレームの支持も足す (どちらかのフレームが 'a' の並び)
         let apart = [0.6, 0.39, 0.01, 1.0, 0.0, 0.0, 0.6, 0.39, 0.01];
-        assert_eq!(decode(&apart, 3, &table, None).text, "a");
+        assert_eq!(decode(&apart, 3, &table, None, None).text, "a");
     }
 
     #[test]
@@ -201,24 +218,24 @@ mod tests {
         let table = classes(&["a", "b"]);
         // blank がやや低いフレームがあっても、文字への支持が小さければ、何も返さない
         let faint = [0.9, 0.06, 0.04].repeat(12);
-        assert_eq!(decode(&faint, 3, &table, None), Decoded::default());
+        assert_eq!(decode(&faint, 3, &table, None, None), Decoded::default());
         // blank だけのフレームでは何も選ばない
         assert_eq!(
-            decode(&[1.0, 0.0, 0.0], 3, &table, None),
+            decode(&[1.0, 0.0, 0.0], 3, &table, None, None),
             Decoded::default()
         );
-        assert_eq!(decode(&[], 3, &table, None), Decoded::default());
+        assert_eq!(decode(&[], 3, &table, None, None), Decoded::default());
     }
 
     #[test]
     fn padding_frames_are_not_counted_in_the_confidence() {
         let table = classes(&["a"]);
-        let single = decode(&[0.3, 0.7], 2, &table, None);
-        let padded = decode(&[0.3, 0.7, 0.99, 0.01, 0.99, 0.01], 2, &table, None);
+        let single = decode(&[0.3, 0.7], 2, &table, None, None);
+        let padded = decode(&[0.3, 0.7, 0.99, 0.01, 0.99, 0.01], 2, &table, None, None);
         assert_eq!((single.text.as_str(), single.confidence), ("a", 0.7));
         assert_eq!(single, padded);
         // 同じフレームを繰り返しても確信度は変わらない
-        let repeated = decode(&[0.3, 0.7, 0.3, 0.7], 2, &table, None);
+        let repeated = decode(&[0.3, 0.7, 0.3, 0.7], 2, &table, None, None);
         assert_eq!(single, repeated);
     }
 
@@ -226,14 +243,17 @@ mod tests {
     fn masked_classes_and_invalid_values_have_no_probability() {
         let table = classes(&["a", "b"]);
         let data = [0.5, 0.05, 0.45, 0.5, 0.05, 0.45];
-        assert_eq!(decode(&data, 3, &table, None).text, "b");
+        assert_eq!(decode(&data, 3, &table, None, None).text, "b");
         // 'b' を禁じると、残りの中では blank の割合が 0.95 に届かないので 'a' が候補になるが、空の
         // 文字列より確からしくはない
         let no_b = [true, true, false];
-        assert_eq!(decode(&data, 3, &table, Some(&no_b)), Decoded::default());
+        assert_eq!(
+            decode(&data, 3, &table, Some(&no_b), None),
+            Decoded::default()
+        );
         // blank を除く確率は、選んでよいクラスの合計が 1 になるように直してから数える
         let data = [0.2, 0.3, 0.5, 0.2, 0.3, 0.5];
-        let d = decode(&data, 3, &table, Some(&no_b));
+        let d = decode(&data, 3, &table, Some(&no_b), None);
         assert_eq!((d.text.as_str(), d.confidence), ("a", 0.6));
         // 有限でない値と負の値は、確率が 0
         let d = decode(
@@ -241,12 +261,19 @@ mod tests {
             3,
             &table,
             None,
+            None,
         );
         assert_eq!(d.text, "a");
         assert!(d.confidence.is_finite());
         // 選んでよいクラスに確率が無いフレームは飛ばす
         let only_a = [false, true, false];
-        let d = decode(&[0.5, 0.0, 0.5, 0.0, 0.9, 0.1], 3, &table, Some(&only_a));
+        let d = decode(
+            &[0.5, 0.0, 0.5, 0.0, 0.9, 0.1],
+            3,
+            &table,
+            Some(&only_a),
+            None,
+        );
         assert_eq!((d.text.as_str(), d.confidence), ("a", 1.0));
     }
 
@@ -296,7 +323,7 @@ mod tests {
         let (a, space) = (run(1), run(2));
         assert!(a.is_finite() && space.is_finite());
         assert!((a - space - (0.4f64 / (0.6 * 0.51)).ln()).abs() < 1e-6);
-        assert_eq!(decode(&data, 3, &table, None).text, "a");
+        assert_eq!(decode(&data, 3, &table, None, None).text, "a");
     }
 
     #[test]
@@ -304,7 +331,7 @@ mod tests {
         // 'a' のクラスが 2 つ。どちらも単独では候補の目安 (0.625 / 3) に届かないが、合わせた
         // 'a' の文字列 (0.539) は、空の文字列 (0.391) より確からしい
         let table = classes(&["a", "a"]);
-        let d = decode(&[0.625, 0.1875, 0.1875].repeat(2), 3, &table, None);
+        let d = decode(&[0.625, 0.1875, 0.1875].repeat(2), 3, &table, None, None);
         assert_eq!(d.text, "a");
         assert!((d.confidence - 0.375).abs() < 1e-6);
     }
@@ -314,7 +341,7 @@ mod tests {
         // どのフレームも空白が最大で、blank の確率はほとんど無い。空白の文字列がいちばん確からしい
         let table = classes(&["a", " "]);
         let data = [1e-22, 0.1, 0.9].repeat(20);
-        assert_eq!(decode(&data, 3, &table, None).text, " ");
+        assert_eq!(decode(&data, 3, &table, None, None).text, " ");
     }
 
     #[test]
@@ -323,7 +350,7 @@ mod tests {
         // 票 (余白でないフレームの確率の合計) は 'b' の 0.54 が 'a' の 0.52 より多い。文字列の確率は
         // 'a' が 0.2723、空が 0.2606、'b' が 0.2341 で、'a' がいちばん確からしい
         let data = [0.51, 0.49, 0.0, 0.70, 0.03, 0.27, 0.73, 0.0, 0.27];
-        let d = decode(&data, 3, &table, None);
+        let d = decode(&data, 3, &table, None, None);
         assert_eq!(d.text, "a");
         assert!((d.confidence - 0.52 / 3.0).abs() < 1e-6);
     }
@@ -333,12 +360,12 @@ mod tests {
         // 'a' のクラスが 2 つ。どちらか 1 つでは空の文字列に届かない (0.3 / 0.4 = 0.75) が、
         // 'a' の文字列になる並びは 2 つあり、合わせて 1.5
         let table = classes(&["a", "a"]);
-        let d = decode(&[0.4, 0.3, 0.3], 3, &table, None);
+        let d = decode(&[0.4, 0.3, 0.3], 3, &table, None, None);
         assert_eq!(d.text, "a");
         assert!((d.confidence - 0.6).abs() < 1e-6);
         // 違うクラスが続く並びは 2 文字になるので、1 文字の分には数えない。クラスごとの確率は
         // 0.3 × 0.4 × 2 + 0.3² = 0.33
-        let d = decode(&[0.4, 0.3, 0.3, 0.4, 0.3, 0.3], 3, &table, None);
+        let d = decode(&[0.4, 0.3, 0.3, 0.4, 0.3, 0.3], 3, &table, None, None);
         assert_eq!(d.text, "a");
         let one = single_run([(0.3, 0.4), (0.3, 0.4)].into_iter()).exp();
         assert!((one - 0.33).abs() < 1e-15);
@@ -350,10 +377,10 @@ mod tests {
         let table = classes(&["a", " "]);
         let mut data = [0.6, 0.4, 0.0].repeat(3);
         data.extend([0.0, 0.0, 1.0]);
-        let d = decode(&data, 3, &table, None);
+        let d = decode(&data, 3, &table, None, None);
         assert_ne!(d.text, "a");
         // 空白のフレームが無ければ 'a'
-        assert_eq!(decode(&data[..9], 3, &table, None).text, "a");
+        assert_eq!(decode(&data[..9], 3, &table, None, None).text, "a");
     }
 
     #[test]
@@ -361,10 +388,10 @@ mod tests {
         let table = classes(&["a", "b"]);
         // blank が 0.95 を超えるフレームは余白。何フレーム続いても、文字にしない
         let wide = [0.97, 0.02, 0.01].repeat(400);
-        assert_eq!(decode(&wide, 3, &table, None), Decoded::default());
+        assert_eq!(decode(&wide, 3, &table, None, None), Decoded::default());
         // 余白でないフレームの弱い支持は、区間の数だけ足す (20 フレームで比が 1 を超える)
         let faint = [0.9, 0.06, 0.04];
-        assert_eq!(decode(&faint.repeat(12), 3, &table, None).text, "");
-        assert_eq!(decode(&faint.repeat(20), 3, &table, None).text, "a");
+        assert_eq!(decode(&faint.repeat(12), 3, &table, None, None).text, "");
+        assert_eq!(decode(&faint.repeat(20), 3, &table, None, None).text, "a");
     }
 }

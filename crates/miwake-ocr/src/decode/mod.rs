@@ -14,6 +14,11 @@
 //! ([`tla`])。blank の確率が 0 のフレームがある行と、空白の文字がいちばん確からしい行では、2 文字
 //! 以上の文字列の方が確からしいことがある。そういう行も、文字の無い行として扱う。
 //!
+//! 文字を指定して候補を絞ったとき ([`crate::Options::allowed_chars`]) は、指定の外の字が写っている
+//! フレームを先に見分け ([`unlisted_frames`])、そこでは文字を選ばない。候補から外した字の確率を除いた
+//! 残りは、どれもほぼ 0 で、その中の最大は字の形と関係が無い (「1,000」の「,」のフレームでは、残りの
+//! 最大が 1e-5 の「5」で、数字だけに絞ると「15000」になっていた)。
+//!
 //! ビーム探索は、旧エンジンと同じく、値を Softmax の前の値として扱い、もう一度 Softmax をかける。
 //! 確率に Softmax をかけるとクラスの差が小さくなり、選んでよいクラスが多いとき (既定の日本語の
 //! 文字集合など) は、ビーム探索の確信度が貪欲な復号を上回らず、結果は貪欲な復号のままになる。選んで
@@ -51,8 +56,54 @@ fn frames(output: &Tensor) -> Option<(&[f32], usize, usize)> {
 pub(crate) struct DecodeOptions<'a> {
     /// 選んでよいクラス (`None` ならすべて)。長さはクラスの数。
     pub mask: Option<&'a [bool]>,
+    /// 利用者が文字を指定したときの、指定で絞る前の候補。`Some` なら、指定の外の字が写っている
+    /// フレームで文字を選ばない。文字集合だけで絞るとき (旧字体を外した「戦」など) は `None` で、
+    /// 残りの候補の最大を選ぶ。
+    pub listed_from: Option<ListedFrom<'a>>,
     pub beam_width: usize,
     pub beam_threshold: f32,
+}
+
+/// 指定で絞る前の候補 (文字集合のクラス)。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListedFrom<'a> {
+    /// 文字集合で選んでよいクラス (`None` ならすべて)。長さはクラスの数。
+    pub charset: Option<&'a [bool]>,
+}
+
+/// 指定の字の確率が、いちばん確からしい字の確率のこの割合に届かないフレームでは、指定の字を選ばない。
+///
+/// 形の近い字への置き換え (数字だけを指定したときの「o」を「0」) は残し、関係の無い字の挿入 (「,」を
+/// 「5」、「/」を「7」) は止める。置き換えたい所の割合は 0.04〜0.7、止めたい所の割合は 99% が 0.004
+/// 以下に分かれ、0.01〜0.1 のどこに置いても、正しく読めた行の数はほとんど変わらない。
+const LISTED_RATIO: f32 = 0.03;
+
+/// 指定の外の字が写っているフレーム (フレームの順)。
+///
+/// 文字集合の中でいちばん確からしいクラスが、blank でも指定の字でもなく、指定の字の最大の確率が、
+/// その [`LISTED_RATIO`] 倍に届かないとき。
+fn unlisted_frames(
+    data: &[f32],
+    class_count: usize,
+    classes: &Classes,
+    mask: Option<&[bool]>,
+    charset: Option<&[bool]>,
+) -> Vec<bool> {
+    let listed = |id: usize| mask.is_none_or(|m| m[id]);
+    data.chunks_exact(class_count)
+        .map(|frame| {
+            let (best, value) = greedy::argmax(frame, charset);
+            if best == classes.blank() || listed(best) || !value.is_finite() {
+                return false;
+            }
+            let nearest = frame
+                .iter()
+                .enumerate()
+                .filter(|&(id, v)| id != classes.blank() && listed(id) && v.is_finite())
+                .fold(0.0f32, |most, (_, &v)| most.max(v));
+            nearest < LISTED_RATIO * value
+        })
+        .collect()
 }
 
 /// 1 つの出力を復号する。
@@ -77,7 +128,11 @@ pub(crate) fn decode(
     let mask = options.mask.filter(|m| m.len() == c);
     debug_assert_eq!(options.mask.is_some(), mask.is_some());
 
-    let greedy = greedy::decode(data, c, classes, mask);
+    let unlisted = options
+        .listed_from
+        .map(|from| unlisted_frames(data, c, classes, mask, from.charset));
+    let unlisted = unlisted.as_deref();
+    let greedy = greedy::decode(data, c, classes, mask, unlisted);
     let mut trace = DecodeTrace {
         greedy: Decoded::new(greedy.text.clone(), greedy.confidence),
         spans: greedy.spans,
@@ -92,7 +147,7 @@ pub(crate) fn decode(
     // どのフレームでも blank が最大でも、文字への支持をフレームを通して集計すると読めることがある
     let empty = greedy.text.chars().all(char::is_whitespace);
     if empty {
-        let tla = tla::decode(data, c, classes, mask);
+        let tla = tla::decode(data, c, classes, mask, unlisted);
         let found = !tla.text.chars().all(char::is_whitespace);
         trace.tla = Some(tla.clone());
         if found {
@@ -145,6 +200,7 @@ mod tests {
     fn options(mask: Option<&[bool]>) -> DecodeOptions<'_> {
         DecodeOptions {
             mask,
+            listed_from: None,
             beam_width: 5,
             beam_threshold: 0.5,
         }
@@ -289,6 +345,122 @@ mod tests {
         let searched = japanese.beam.expect("beam search was tried");
         assert!(!searched.text.contains('戰'));
         assert!(!japanese.result.text.contains('戰'));
+    }
+
+    /// blank、数字の「1」「5」「0」、「,」「o」の順の出力を、`listed` の字に絞って復号する。
+    fn read_listed(frames: &[[f32; 6]], listed: &str) -> DecodeTrace {
+        let classes = classes(&["1", "5", "0", ",", "o"]);
+        let mask = classes.character_mask(listed, crate::Charset::Full);
+        let out = output(frames.as_flattened().to_vec(), frames.len(), 6);
+        let options = DecodeOptions {
+            mask: Some(&mask),
+            listed_from: Some(ListedFrom { charset: None }),
+            beam_width: 1,
+            beam_threshold: 0.5,
+        };
+        decode(&out, &classes, options)
+    }
+
+    const ONE: [f32; 6] = [0.01, 0.98, 0.0, 0.01, 0.0, 0.0];
+    const GAP: [f32; 6] = [0.99, 0.01, 0.0, 0.0, 0.0, 0.0];
+    /// 「,」のフレーム。数字の最大 (「5」) は、blank をわずかに上回るだけ
+    const COMMA: [f32; 6] = [1.1e-7, 1e-8, 1.5e-7, 9e-8, 0.9999, 1e-5];
+
+    #[test]
+    fn a_character_outside_the_list_is_not_read_as_an_unrelated_one() {
+        let trace = read_listed(&[ONE, GAP, COMMA, GAP, ONE], "0123456789");
+        assert_eq!(trace.result.text, "11");
+        assert_eq!(trace.decoder, Decoder::Greedy);
+        // 「,」を指定に含めれば、そのまま読む
+        assert_eq!(
+            read_listed(&[ONE, GAP, COMMA, GAP, ONE], "0123456789,")
+                .result
+                .text,
+            "1,1"
+        );
+        // 確信度には、その所の blank の確率を数える (指定の外の字がある行は、低くなる)
+        let expected = (0.98 + 0.99 + 1.1e-7 + 0.99 + 0.98) / 5.0;
+        assert!((trace.result.confidence - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_character_outside_the_list_separates_equal_neighbors() {
+        // 前後のフレームに blank が無くても、同じ数字を 1 字に畳まない
+        let trace = read_listed(&[ONE, COMMA, ONE], "0123456789");
+        assert_eq!(trace.result.text, "11");
+        let places: Vec<_> = trace.spans.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(places, [(0, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn a_similar_character_of_the_list_still_replaces_the_one_outside() {
+        // 「0」を「o」と読んだフレーム。「0」の確率は「o」の 0.4 倍
+        let zero = [0.01, 0.0, 0.0, 0.28, 0.0, 0.70];
+        assert_eq!(
+            read_listed(&[ONE, GAP, zero], "0123456789").result.text,
+            "10"
+        );
+        // 割合が境目に届いても、blank の方が確からしければ、何も読まない
+        let faint = [0.10, 0.0, 0.0, 0.05, 0.0, 0.85];
+        assert_eq!(
+            read_listed(&[ONE, GAP, faint], "0123456789").result.text,
+            "1"
+        );
+    }
+
+    #[test]
+    fn the_frame_votes_do_not_bring_back_a_character_outside_the_list() {
+        // 「,」だけの行。集計も、残りの最大の「5」を返さない
+        let trace = read_listed(&[GAP, COMMA, COMMA, GAP], "0123456789");
+        assert_eq!(trace.greedy.text, "");
+        assert_eq!(trace.tla, Some(Decoded::default()));
+        assert_eq!(trace.result.text, "");
+        // 離れたフレームの「1」への支持 (blank との比が 0.45 ずつ) は、間の「,」でつながない。
+        // つなぐと 0.45 + 0.45 + 0.45² = 1.10 で、空の文字列より確からしいことになる
+        let weak = [0.68, 0.306, 0.007, 0.007, 0.0, 0.0];
+        assert_eq!(
+            read_listed(&[weak, COMMA, weak], "0123456789").result.text,
+            ""
+        );
+        // つながったフレームなら、これまでどおり集計で読む
+        let trace = read_listed(&[weak, weak], "0123456789");
+        assert_eq!(
+            (trace.decoder, trace.result.text.as_str()),
+            (Decoder::Tla, "1")
+        );
+    }
+
+    #[test]
+    fn the_charset_alone_keeps_choosing_the_next_class() {
+        // 文字を指定しないときは、文字集合が外した字のフレームでも、残りの最大を選ぶ
+        let classes = classes(&["1", "5", "0", ",", "o"]);
+        let mask = [true, true, true, true, false, true];
+        let out = output(COMMA.to_vec(), 1, 6);
+        assert_eq!(
+            decode(&out, &classes, options(Some(&mask))).greedy.text,
+            "o"
+        );
+    }
+
+    #[test]
+    fn a_class_outside_the_charset_does_not_hide_a_listed_character() {
+        // 文字集合が外した旧字体「戰」が最大のフレームは、文字集合の中の最大 (「戦」) で決める
+        let classes = old_form_classes();
+        let values = [0.001, 0.0, 0.009, 0.99, 0.0];
+        let out = output(values.to_vec(), 1, 5);
+        let read = |charset: crate::Charset| {
+            let mask = classes.character_mask("戦", charset);
+            let options = DecodeOptions {
+                listed_from: Some(ListedFrom {
+                    charset: classes.mask(charset),
+                }),
+                ..options(Some(&mask))
+            };
+            decode(&out, &classes, options).greedy.text
+        };
+        assert_eq!(read(crate::Charset::Japanese), "戦");
+        // 全部のクラスを使うときは「戰」と読めているので、100 分の 1 の「戦」にはしない
+        assert_eq!(read(crate::Charset::Full), "");
     }
 
     #[test]
