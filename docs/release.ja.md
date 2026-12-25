@@ -21,7 +21,7 @@
 
 CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
 
-認識モデルは PP-OCRv6 medium の公式 ONNX に、特定のコミットで固定した漢字分類層の差分を適用して作ります。文字表は、公式 ONNX と同じ版の設定から取り出します。上流ファイル、差分、復元した ONNX、変換後の重み、MWK 全体の SHA-256 を[変換設定](../.github/model-inputs/pp-ocrv6-medium.json)と照合します。
+認識モデルは PP-OCRv6 medium の公式 ONNX に、特定のコミットで固定した、追加学習した重みの差分を適用して作ります。文字表は、公式 ONNX と同じ版の設定から取り出します。上流ファイル、差分、復元した ONNX、変換後の重み、MWK 全体の SHA-256 を[変換設定](../.github/model-inputs/pp-ocrv6-medium.json)と照合します。
 
 ONNX Runtime で推論結果を検証した後、Rust で文字認識と行検出を試験します。配布する CLI と Python パッケージは [MWK モデル](model-format.ja.md) を Rust で実行します。配布物には認識モデルと行検出モデルを 1 つずつ、[既定の組](../.github/model-inputs/OCR-DEFAULT-SET.txt)を `OCR-DEFAULT-SET-<バージョン>.txt` として添付します。
 

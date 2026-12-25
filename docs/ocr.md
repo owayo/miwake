@@ -56,7 +56,7 @@ If wide margins make the text in a horizontal label too small, add `--trim-line-
 
 ## Line detection and model selection
 
-Both models use MWK v2.0. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads them with a classifier fine-tuned for Japanese kanji. On 605 lines from 23 screens with annotated line positions, the character error rate fell from 1.56% to 1.50% after fine-tuning. Scoring normalizes character widths and ignores spaces. [Evaluation (Japanese)](model-format-design.ja.md#pp-ocrv6-medium-の追加学習) · [Model format](model-format.md)
+Both models use MWK v2.0. PP-OCRv6 small (`miwake-det-db-small.mwk`) locates text lines. PP-OCRv6 medium (`miwake-ocr-ja.mwk`) reads them after fine-tuning on images of Japanese characters and text lines. On 605 lines from 23 screens with annotated line positions, the character error rate is 0.86%, against 1.20% for the official model. Scoring normalizes character widths and ignores spaces. [Evaluation (Japanese)](model-format-design.ja.md#pp-ocrv6-medium-の追加学習) · [Model format](model-format.md)
 
 The CLI (with or without `--model-dir`), Rust's `Engine::load_default()` and `Engine::open_dir()`, and Python's `OcrEngine()` read `miwake-ocr-default.txt` in the model directory.
 

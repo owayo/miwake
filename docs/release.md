@@ -21,7 +21,7 @@ Before building, the workflow pushes the release commit and annotated tag togeth
 
 Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The workflow also checks that every publishable Rust crate builds from its packaged sources.
 
-For recognition, the workflow applies a kanji classifier patch from a pinned commit to the official PP-OCRv6 medium ONNX graph. It extracts the character table from the matching upstream configuration. The [recognition recipe](../.github/model-inputs/pp-ocrv6-medium.json) pins the SHA-256 digests of the upstream files, patch, fine-tuned ONNX graph, converted weights and final MWK.
+For recognition, the workflow applies a patch with the fine-tuned weights from a pinned commit to the official PP-OCRv6 medium ONNX graph. It extracts the character table from the matching upstream configuration. The [recognition recipe](../.github/model-inputs/pp-ocrv6-medium.json) pins the SHA-256 digests of the upstream files, patch, fine-tuned ONNX graph, converted weights and final MWK.
 
 The workflow checks inference against ONNX Runtime and tests recognition and line detection in Rust. The distributed CLI and Python package run the [MWK models](model-format.md) in Rust. Each release includes one recognizer, one line detector and the [default set](../.github/model-inputs/OCR-DEFAULT-SET.txt) as `OCR-DEFAULT-SET-<version>.txt`.
 
