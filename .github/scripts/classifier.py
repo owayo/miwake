@@ -1,8 +1,12 @@
-"""Reconstruct the pinned ONNX recognition model with the trained CTC weights."""
+"""Reconstruct the pinned ONNX recognition model with the weights that miwake trained."""
 
 import hashlib
 from compression import zstd
 from pathlib import Path
+
+
+# The patch holds every trained layer, two bytes per weight.
+PATCH_LIMIT = 32 << 20
 
 
 def restore_classifier(upstream: Path, patch: Path, adapter: dict) -> None:
@@ -12,7 +16,7 @@ def restore_classifier(upstream: Path, patch: Path, adapter: dict) -> None:
         ValueError: If the input or restored bytes disagree with the recipe.
 
     """
-    if patch.stat().st_size > 16 << 20:
+    if patch.stat().st_size > PATCH_LIMIT:
         raise ValueError("classifier patch exceeds size limit")
     delta = patch.read_bytes()
     if hashlib.sha256(delta).hexdigest() != adapter["sha256"]:

@@ -57,7 +57,7 @@ def release_bytes(model: mwk.Container, recipe: dict) -> bytes:
     if adapter is not None:
         # Keep the digest of the actual converter input for verify --onnx.
         provenance["fine_tuning"] = {
-            "method": "PP-OCRv6 medium CTC classifier fine-tuning (kanji only)",
+            "method": "PP-OCRv6 medium fine-tuning (last stage, neck and kanji classifier columns)",
             "base_repository": recipe["repository"],
             "base_revision": revision,
             "base_model": recipe["model"],
@@ -90,10 +90,10 @@ def build(source: Path, output: Path, work: Path, patch: Path | None = None) -> 
     adapter = recipe.get("adapter")
     if adapter is not None:
         if patch is None:
-            raise ValueError("missing classifier patch for fine-tuned recognizer")
+            raise ValueError("missing weight patch for fine-tuned recognizer")
         restore_classifier(weights, patch, adapter)
     elif patch is not None:
-        raise ValueError("unexpected classifier patch for base recognizer")
+        raise ValueError("unexpected weight patch for base recognizer")
     output.parent.mkdir(parents=True, exist_ok=True)
     settings = work / "inference.yml"
     download(base, recipe["settings"], settings)

@@ -8,7 +8,7 @@ from compression import zstd
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from classifier import restore_classifier
+from classifier import PATCH_LIMIT, restore_classifier
 
 
 class ClassifierTests(unittest.TestCase):
@@ -45,6 +45,14 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaises(ValueError):
                 restore_classifier(self.base, self.patch, self.recipe | override)
             self.assertEqual(self.base.read_bytes(), self.original)
+
+    def test_refuses_an_oversized_patch(self):
+        with self.patch.open("r+b") as stream:
+            stream.truncate(PATCH_LIMIT + 1)
+        self.recipe["sha256"] = hashlib.sha256(self.patch.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            restore_classifier(self.base, self.patch, self.recipe)
+        self.assertEqual(self.base.read_bytes(), self.original)
 
     def test_refuses_unconsumed_frame(self):
         self.patch.write_bytes(self.frame * 2)

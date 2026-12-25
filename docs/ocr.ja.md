@@ -58,7 +58,7 @@ python -m miwake models install
 
 ## 行検出とモデルの選択
 
-2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が行を検出し、漢字の分類層を追加学習した PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を読みます。23 画面の 605 行で正解の行位置を指定し、文字幅をそろえて空白を除くと、文字誤り率は追加学習前の 1.56% から 1.50% に下がりました。[評価条件と結果](model-format-design.ja.md#pp-ocrv6-medium-の追加学習)・[モデル形式](model-format.ja.md)
+2 つのモデルは MWK v2.0 形式です。PP-OCRv6 small（`miwake-det-db-small.mwk`）が行を検出し、日本語の文字と行の画像で追加学習した PP-OCRv6 medium（`miwake-ocr-ja.mwk`）が各行を読みます。23 画面の 605 行で正解の行位置を指定し、文字幅をそろえて空白を除くと、文字誤り率は公式モデルの 1.20% に対して 0.86% でした。[評価条件と結果](model-format-design.ja.md#pp-ocrv6-medium-の追加学習)・[モデル形式](model-format.ja.md)
 
 CLI の既定の動作と `--model-dir`、Rust の `Engine::load_default()` と `Engine::open_dir()`、Python の `OcrEngine()` は、モデルのディレクトリにある `miwake-ocr-default.txt` を参照します。
 
