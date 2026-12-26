@@ -2,6 +2,7 @@
 
 mod bars;
 mod bridges;
+mod buttons;
 mod columns;
 mod merged;
 mod order;
@@ -99,7 +100,7 @@ impl Detector {
             ));
         }
         let found = regions(map.data(), width, height, image.width(), image.height())?;
-        let bounds = found.strong.iter().map(|r| r.rect).collect::<Vec<_>>();
+        let bounds = buttons::complete(&bgr, &found);
         // 色のチャネルが無い画像では、色を見ない
         let colors = image.format().layout.rgb_indices().map(|_| &bgr);
         let lines = arrange(
@@ -249,8 +250,8 @@ struct Region {
 struct Regions {
     /// 採点を通った成分 (見つけた順)。行の枠になる。
     strong: Vec<Region>,
-    /// 採点で落ちた成分 (見つけた順)。行にはならない。横棒をはさんで切れた行をつなぐときに、棒の
-    /// 先に字があることの根拠にする ([`bridges::join`])。
+    /// 採点で落ちた成分 (見つけた順)。横棒の先の字 ([`bridges::join`]) や
+    /// ボタンの中の字の並び ([`buttons::complete`]) を確かめるときに使う。
     weak: Vec<Region>,
 }
 
