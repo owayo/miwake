@@ -1395,19 +1395,27 @@ fn pixel_rows_u8<const C: usize>(
     };
     for y in ys..ys + th {
         job.check()?;
-        counts.evaluated += tw as u64;
         if job.mode == Mode::Map {
             pixel_map_row_u8::<C>(job, xs, y, sink.map_row(y));
+            counts.evaluated += tw as u64;
             continue;
         }
 
         let mut errors = [0; TILE_W];
         let errors = &mut errors[..tw];
         pixel_row_u8::<C>(job, xs, y, errors);
+        // pixel は最大の差だけで全位置のスコアが決まる。
+        if job.metric == Metric::Pixel {
+            counts.evaluated += tw as u64;
+        }
         let lowest = *errors.iter().min().unwrap();
         // どちらの指標でも、完全一致なら二乗和も 0。最良の 1 件はこの行の左端の一致で決まる。
         if job.mode == Mode::Best && lowest == 0 {
             let xx = errors.iter().position(|&v| v == 0).unwrap();
+            if job.metric == Metric::PixelRms {
+                // 二乗和を求めずにスコアが決まるのは、完全一致の位置だけ。
+                counts.evaluated += errors[xx..].iter().filter(|&&v| v == 0).count() as u64;
+            }
             sink.put_tied(xs + xx, y, 1.0, mean_square(0, ts));
             break;
         }
@@ -1423,6 +1431,7 @@ fn pixel_rows_u8<const C: usize>(
                 for (xx, (&diff, &total)) in errors.iter().zip(squares.iter()).enumerate() {
                     let (diff, total) = (u64::from(diff), u64::from(total));
                     if !limits.exclude(diff, total) {
+                        counts.evaluated += 1;
                         sink.put_tied(
                             xs + xx,
                             y,

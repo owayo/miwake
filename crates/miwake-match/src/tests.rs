@@ -893,12 +893,46 @@ fn multiple_tiles() {
 }
 
 #[test]
+fn pixel_rms_rows_count_only_positions_with_a_score() {
+    let template = Image::from_fn_u8(2, 2, Layout::Rgb, |_, _, _| 255).unwrap();
+    let opts = MatchOptions {
+        metric: Metric::PixelRms,
+        ..MatchOptions::default()
+    };
+    // 行全体を捨てる場合と、二乗和の判定または完全一致で片方だけ残る場合を比べる。
+    for (columns, evaluated) in [
+        ([0; 3], 0),
+        ([0, 254, 254], 1),
+        ([0, 255, 255], 1),
+        ([255; 3], 2),
+    ] {
+        let img = Image::from_fn_u8(3, 2, Layout::Rgb, |x, _, _| columns[x as usize]).unwrap();
+        let (_, best) = find_with_report(&img, &template, &opts).unwrap();
+        let (_, all) = find_all_with_report(&img, &template, &opts).unwrap();
+        for report in [best, all] {
+            assert_eq!(
+                (report.positions, report.evaluated, report.pruned),
+                (2, evaluated, 2 - evaluated),
+                "{columns:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pixel_rows_stop_only_after_the_first_exact_row_in_best_mode() {
     for layout in [Layout::Gray, Layout::Rgb] {
         let template = Image::from_fn_u8(2, 2, layout, |_, _, _| 90).unwrap();
         // 1 タイルに収め、2 行目以降に完全一致が複数並ぶようにする。
         let img = Image::from_fn_u8(8, 5, layout, |_, y, _| if y == 0 { 200 } else { 90 }).unwrap();
         for metric in [Metric::Pixel, Metric::PixelRms] {
+            // RGB の pixel_rms は最初の 7 位置を二乗和の計算前に捨てる。
+            // グレーの 2×2 は 9 要素以下なので、pixel_rms も pixel として探す。
+            let (best_counts, all_counts) = if layout == Layout::Rgb && metric == Metric::PixelRms {
+                ((28, 7, 21), (28, 21, 7))
+            } else {
+                ((28, 14, 14), (28, 28, 0))
+            };
             let opts = MatchOptions {
                 metric,
                 path: Path::Direct,
@@ -909,10 +943,10 @@ fn pixel_rows_stop_only_after_the_first_exact_row_in_best_mode() {
             let (hit, best) = find_with_report(&img, &template, &opts).unwrap();
             let hit = hit.unwrap();
             assert_eq!((hit.x, hit.y, hit.score), (0, 1, 1.0));
-            assert_eq!((best.positions, best.evaluated, best.pruned), (28, 14, 14));
+            assert_eq!((best.positions, best.evaluated, best.pruned), best_counts);
 
             let (hits, all) = find_all_with_report(&img, &template, &opts).unwrap();
-            assert_eq!((all.positions, all.evaluated, all.pruned), (28, 28, 0));
+            assert_eq!((all.positions, all.evaluated, all.pruned), all_counts);
             assert_eq!(hits.len(), 21);
             assert_eq!((hits[20].x, hits[20].y), (6, 3));
         }
