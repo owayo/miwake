@@ -18,6 +18,7 @@ mod bytes;
 mod convert;
 mod exif;
 mod jpeg;
+mod output;
 mod png;
 mod webp;
 
@@ -214,6 +215,10 @@ pub fn encode(img: &Image, format: FileFormat, opts: &EncodeOptions) -> Result<V
 }
 
 /// ファイルに書き出す。`format` が `None` なら拡張子から決める。
+///
+/// 通常ファイルは同じディレクトリに一時ファイルを書き終えてから入れ替える。
+/// そのため、保存先のディレクトリにも書き込み権限が要る。シンボリックリンクでは
+/// リンク先を入れ替え、リンク先が存在しなければエラーを返す。他のハードリンクは元のまま。
 pub fn write_file(
     img: &Image,
     path: impl AsRef<Path>,
@@ -231,7 +236,7 @@ pub fn write_file(
         })?,
     };
     let bytes = encode(img, format, opts)?;
-    std::fs::write(path, bytes).map_err(|e| with_path(e, path))?;
+    output::write(path, &bytes).map_err(|e| with_path(e, path))?;
     Ok(())
 }
 

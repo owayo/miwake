@@ -106,10 +106,19 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
     let steps = steps(m)?;
 
     let img = apply(&steps, input::image(input_path)?)?;
-    let bytes = img
-        .encode_with(format, &encode)
-        .map_err(|e| e.with_context(input::output_name(output)))?;
-    input::write(output, &bytes)?;
+    if input::is_std(output) {
+        let bytes = img
+            .encode_with(format, &encode)
+            .map_err(|e| e.with_context("standard output"))?;
+        report::print_bytes(&bytes)?;
+    } else {
+        img.save_with(output, Some(format), &encode)
+            .map_err(|e| match e {
+                // ファイルの入出力エラーには保存先が付いている。
+                Error::Io(_) => e,
+                _ => e.with_context(output.display().to_string()),
+            })?;
+    }
 
     // 要約は画像を書けた後に作る (書けなければ要約は書かない)
     if json {

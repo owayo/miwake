@@ -1,4 +1,4 @@
-//! 入力の読み込みと、出力の書き出し。ファイル名の `-` は標準入出力。
+//! 入力の読み込み。ファイル名の `-` は標準入出力。
 
 use std::io::Read as _;
 use std::path::Path;
@@ -19,15 +19,6 @@ pub(crate) fn is_std(path: &Path) -> bool {
 pub(crate) fn input_name(path: &Path) -> String {
     if is_std(path) {
         "standard input".to_string()
-    } else {
-        path.display().to_string()
-    }
-}
-
-/// エラーの文に添える出力の名前。
-pub(crate) fn output_name(path: &Path) -> String {
-    if is_std(path) {
-        "standard output".to_string()
     } else {
         path.display().to_string()
     }
@@ -83,16 +74,6 @@ pub(crate) fn only_one_stdin<'a>(
         ));
     }
     Ok(())
-}
-
-/// 書き出す。`-` なら標準出力。エラーには出力の名前を添える。
-pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::result::Result<(), Failure> {
-    if is_std(path) {
-        crate::report::print_bytes(bytes)
-    } else {
-        std::fs::write(path, bytes)
-            .map_err(|e| Failure::Error(Error::from(e).with_context(output_name(path))))
-    }
 }
 
 #[cfg(test)]

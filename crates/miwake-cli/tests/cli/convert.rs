@@ -6,6 +6,64 @@ use miwake::{Channels, GrayWeights, Levels, NamedChannels, ResizeOptions};
 
 use crate::{Dir, with_input};
 
+/// 同じ名前に変換結果を保存しても、入れ替え前の画像を指す別名は変えない。
+#[test]
+fn in_place_conversion_replaces_only_the_output_path() {
+    let (dir, img) = with_input("convert_in_place");
+    std::fs::hard_link(dir.path("in.png"), dir.path("original.png")).unwrap();
+    dir.run(&["convert", "in.png", "in.png", "--gray"])
+        .success();
+    assert!(dir.open("in.png").same_pixels(&img.gray().unwrap()));
+    assert!(dir.open("original.png").same_pixels(&img));
+    assert_eq!(std::fs::read_dir(dir.path("")).unwrap().count(), 2);
+}
+
+/// リンク自体は残し、リンク先の画像だけを入れ替える。
+#[cfg(unix)]
+#[test]
+fn save_through_a_symlink_keeps_the_link_and_permissions() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let (dir, img) = with_input("convert_symlink");
+    let path = dir.path("in.png");
+    // 作成時の umask でグループの書き込み権限が落ちる環境でも維持する。
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    symlink("in.png", dir.path("link.png")).unwrap();
+    dir.run(&["convert", "in.png", "link.png", "--gray"])
+        .success();
+    assert!(dir.path("link.png").is_symlink());
+    assert!(dir.open("in.png").same_pixels(&img.gray().unwrap()));
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o660);
+}
+
+/// Windows で書き込みは許可し、完成後の入れ替えだけを失敗させる。
+#[cfg(windows)]
+#[test]
+fn failed_in_place_conversion_preserves_the_input() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let (dir, _) = with_input("convert_in_place_error");
+    let path = dir.path("in.png");
+    let before = std::fs::read(&path).unwrap();
+    let _reader = std::fs::File::options()
+        .read(true)
+        .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .open(&path)
+        .unwrap();
+    let run = dir.run(&["convert", "in.png", "in.png", "--gray", "--json"]);
+    let error = run.error_json();
+    assert_eq!(error["error"]["kind"], "io");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("in.png: ")
+    );
+    assert!(run.stdout.is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path("")).unwrap().count(), 1);
+}
+
 /// 結果の画像が、即時のメソッドを同じ順に呼んだものと画素まで同じ。
 #[test]
 fn the_result_is_the_methods_in_the_same_order() {
