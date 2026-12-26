@@ -558,7 +558,7 @@ pub struct Extension {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DecodeTrace {
-    /// 貪欲な復号 (フレームごとの最大のクラス)。
+    /// 貪欲な復号。横書きの数字の間で「1」と「/」を画の傾きで見分けた結果も含む。
     pub greedy: Decoded,
     /// 貪欲な復号の文字の位置 (フレーム)。
     pub spans: Vec<Span>,

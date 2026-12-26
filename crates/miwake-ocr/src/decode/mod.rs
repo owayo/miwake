@@ -15,9 +15,9 @@
 //! 以上の文字列の方が確からしいことがある。そういう行も、文字の無い行として扱う。
 //!
 //! 文字を指定して候補を絞ったとき ([`crate::Options::allowed_chars`]) は、指定の外の字が写っている
-//! フレームを先に見分け ([`unlisted_frames`])、そこでは文字を選ばない。候補から外した字の確率を除いた
-//! 残りは、どれもほぼ 0 で、その中の最大は字の形と関係が無い (「1,000」の「,」のフレームでは、残りの
-//! 最大が 1e-5 の「5」で、数字だけに絞ると「15000」になっていた)。
+//! フレームを先に見分け ([`unlisted_frames`])、そこでは文字を選ばない。「1,000」の「,」のように
+//! 残りの候補の確率がどれもほぼ 0 になることも、「2/7」の「/」のように「1」と確率が近いこともある。
+//! 文字を絞る前から「1」の方が確からしい場合は、横書きの数字の間で画の傾きを確かめる ([`slash`])。
 //!
 //! ビーム探索は、旧エンジンと同じく、値を Softmax の前の値として扱い、もう一度 Softmax をかける。
 //! 確率に Softmax をかけるとクラスの差が小さくなり、選んでよいクラスが多いとき (既定の日本語の
@@ -28,6 +28,7 @@
 
 mod beam;
 mod greedy;
+mod slash;
 mod tla;
 
 use miwake_nn::Tensor;
@@ -54,6 +55,8 @@ fn frames(output: &Tensor) -> Option<(&[f32], usize, usize)> {
 /// 復号の設定。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeOptions<'a> {
+    /// 横書きの行の入力。「1」と「/」の候補があるときに画の傾きを確かめる。
+    pub horizontal_input: Option<&'a Tensor>,
     /// 選んでよいクラス (`None` ならすべて)。長さはクラスの数。
     pub mask: Option<&'a [bool]>,
     /// 利用者が文字を指定したときの、指定で絞る前の候補。`Some` なら、指定の外の字が写っている
@@ -73,15 +76,14 @@ pub(crate) struct ListedFrom<'a> {
 
 /// 指定の字の確率が、いちばん確からしい字の確率のこの割合に届かないフレームでは、指定の字を選ばない。
 ///
-/// 形の近い字への置き換え (数字だけを指定したときの「o」を「0」) は残し、関係の無い字の挿入 (「,」を
-/// 「5」、「/」を「7」) は止める。置き換えたい所の割合は 0.04〜0.7、止めたい所の割合は 99% が 0.004
-/// 以下に分かれ、0.01〜0.1 のどこに置いても、正しく読めた行の数はほとんど変わらない。
+/// 形の近い字を拾うための下限 (数字だけを指定したときの「o」を「0」など)。数値や日時の区切りは
+/// この割合だけでは見分けられないので、指定の外にあれば割合によらず除く。
 const LISTED_RATIO: f32 = 0.03;
 
 /// 指定の外の字が写っているフレーム (フレームの順)。
 ///
-/// 文字集合の中でいちばん確からしいクラスが、blank でも指定の字でもなく、指定の字の最大の確率が、
-/// その [`LISTED_RATIO`] 倍に届かないとき。
+/// 文字集合の中でいちばん確からしい字が指定の外にあり、数値や日時の区切りであるか、指定の字の
+/// 最大の確率がその [`LISTED_RATIO`] 倍に届かないとき。
 fn unlisted_frames(
     data: &[f32],
     class_count: usize,
@@ -95,6 +97,14 @@ fn unlisted_frames(
             let (best, value) = greedy::argmax(frame, charset);
             if best == classes.blank() || listed(best) || !value.is_finite() {
                 return false;
+            }
+            // 「/」と「1」は確率が接近する。区切りを除くときは、次の候補を桁として足さない。
+            // 記号すべてを除くと、縦棒「|」と読んだ「1」を数字の指定で拾えなくなる。
+            if matches!(
+                classes.char(best).map(crate::width::fold),
+                Some('/' | ',' | '.' | ':')
+            ) {
+                return true;
             }
             let nearest = frame
                 .iter()
@@ -132,7 +142,10 @@ pub(crate) fn decode(
         .listed_from
         .map(|from| unlisted_frames(data, c, classes, mask, from.charset));
     let unlisted = unlisted.as_deref();
-    let greedy = greedy::decode(data, c, classes, mask, unlisted);
+    let mut greedy = greedy::decode(data, c, classes, mask, unlisted);
+    if let Some(input) = options.horizontal_input {
+        slash::resolve(&mut greedy, input, data, c, classes, options);
+    }
     let mut trace = DecodeTrace {
         greedy: Decoded::new(greedy.text.clone(), greedy.confidence),
         spans: greedy.spans,
@@ -199,6 +212,7 @@ mod tests {
 
     fn options(mask: Option<&[bool]>) -> DecodeOptions<'_> {
         DecodeOptions {
+            horizontal_input: None,
             mask,
             listed_from: None,
             beam_width: 5,
@@ -353,6 +367,7 @@ mod tests {
         let mask = classes.character_mask(listed, crate::Charset::Full);
         let out = output(frames.as_flattened().to_vec(), frames.len(), 6);
         let options = DecodeOptions {
+            horizontal_input: None,
             mask: Some(&mask),
             listed_from: Some(ListedFrom { charset: None }),
             beam_width: 1,
@@ -390,6 +405,51 @@ mod tests {
         assert_eq!(trace.result.text, "11");
         let places: Vec<_> = trace.spans.iter().map(|s| (s.start, s.end)).collect();
         assert_eq!(places, [(0, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn an_unlisted_separator_is_blank_even_when_a_digit_is_almost_as_likely() {
+        for separator in ["/", "／", ",", "．", ":"] {
+            let classes = classes(&["1", "2", separator]);
+            let digits = classes.character_mask("12", crate::Charset::Full);
+            let opts = DecodeOptions {
+                listed_from: Some(ListedFrom { charset: None }),
+                beam_width: 1,
+                ..options(Some(&digits))
+            };
+            let two = [0.01, 0.00, 0.99, 0.00];
+            let mark = [0.01, 0.48, 0.00, 0.51];
+            let out = output([two, mark, two].concat(), 3, 4);
+            let read = decode(&out, &classes, opts);
+            assert_eq!(read.result.text, "22", "{separator}");
+            assert_eq!(read.spans[1].start, 2);
+            assert!((read.result.confidence - 1.99 / 3.0).abs() < 1e-6);
+            // 区切りだけの行では、空の結果の再判定でも「1」を返さない。
+            let alone = output(mark.to_vec(), 1, 4);
+            assert_eq!(decode(&alone, &classes, opts).result.text, "");
+            let listed = classes.character_mask("12/,.:", crate::Charset::Full);
+            let opts = DecodeOptions {
+                mask: Some(&listed),
+                ..opts
+            };
+            assert_eq!(
+                decode(&out, &classes, opts).result.text,
+                format!("2{separator}2")
+            );
+        }
+    }
+
+    #[test]
+    fn a_vertical_bar_can_still_stand_for_a_listed_one() {
+        let classes = classes(&["1", "|"]);
+        let digits = classes.character_mask("1", crate::Charset::Full);
+        let opts = DecodeOptions {
+            listed_from: Some(ListedFrom { charset: None }),
+            beam_width: 1,
+            ..options(Some(&digits))
+        };
+        let out = output(vec![0.01, 0.30, 0.69], 1, 3);
+        assert_eq!(decode(&out, &classes, opts).result.text, "1");
     }
 
     #[test]

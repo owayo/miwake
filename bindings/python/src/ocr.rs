@@ -144,7 +144,8 @@ impl PyOcrEngine {
     /// With roi, detect lines only in the intersection with the image. An empty intersection
     /// raises InvalidArgumentError. Page dimensions and line and ruby boxes refer to the input
     /// image. Set allowed_chars to restrict the decoder to the characters of a counter or label.
-    /// Any other character is read as a listed one that looks like it, or left out.
+    /// Include separators (comma, period, colon or slash) to keep them. With digits only,
+    /// "2/2" becomes "22". Other unlisted characters may be read as similar listed ones.
     #[pyo3(
         signature = (image, *, roi = Kw::omitted(), mode = Kw::omitted(), charset = Kw::omitted(), ruby_separation = Kw::omitted(), beam_width = Kw::omitted(), beam_threshold = Kw::omitted(), allowed_chars = Kw::omitted()),
         text_signature = "($self, image, *, roi=None, mode='auto', charset='ja', ruby_separation=False, beam_width=5, beam_threshold=0.5, allowed_chars=None)"

@@ -279,7 +279,8 @@ class OcrEngine:
         With roi, detect lines only in the intersection with the image. An empty intersection
         raises InvalidArgumentError. Page dimensions and line and ruby boxes refer to the input
         image. Set allowed_chars to restrict the decoder to the characters of a counter or label.
-        Any other character is read as a listed one that looks like it, or left out.
+        Include separators (comma, period, colon or slash) to keep them. With digits only,
+        "2/2" becomes "22". Other unlisted characters may be read as similar listed ones.
         """
 
     def recognize_lines(
