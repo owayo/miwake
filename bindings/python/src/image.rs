@@ -165,7 +165,13 @@ enum PilInput {
     Unsupported,
 }
 
-/// Pillow の mode と、info に transparency があるかから読み方を決める。
+/// RGBA 画像を量子化した P 画像では、info に transparency がなくてもパレットがアルファを持つ。
+fn pil_palette_has_alpha(im: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let palette = im.getattr("palette")?;
+    Ok(!palette.is_none() && palette.getattr("mode")?.eq("RGBA")?)
+}
+
+/// Pillow の mode と透過情報から読み方を決める。
 fn pil_input(mode: &str, has_transparency: bool) -> PilInput {
     match mode {
         "I;16L" => PilInput::Direct(PilMode::u16_gray(false)),
@@ -277,7 +283,8 @@ impl PyImage {
         let py = im.py();
         let mode: String = im.getattr("mode")?.extract()?;
         let info = im.getattr("info")?;
-        let has_transparency = info.contains("transparency")?;
+        let has_transparency =
+            info.contains("transparency")? || (mode == "P" && pil_palette_has_alpha(im)?);
         let (im, spec) = match pil_input(&mode, has_transparency) {
             PilInput::Direct(spec) => (im.clone(), spec),
             PilInput::Convert(target, spec) => (im.call_method1("convert", (target,))?, spec),

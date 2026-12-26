@@ -24,7 +24,7 @@ fn can_separate(left: char, right: char) -> bool {
 }
 
 fn mixed_script_boundary(left: char, right: char) -> bool {
-    let japanese = |c| matches!(c, 'ぁ'..='ヿ' | '㐀'..='鿿');
+    let japanese = |c| matches!(c, '々' | 'ぁ'..='ヿ' | '㐀'..='鿿');
     (japanese(left) && is_word_character(right)) || (is_word_character(left) && japanese(right))
 }
 
@@ -41,8 +41,11 @@ fn identifier_boundaries(spans: &[Span]) -> Vec<bool> {
             end += 1;
         }
         if end > start {
+            // 末尾のピリオドは句点とみなし、識別子の判定から外す。
             if spans[start..end]
                 .iter()
+                .rev()
+                .skip_while(|span| span.character == '.')
                 .any(|span| "_./@".contains(span.character))
             {
                 protected[start + 1..end].fill(true);
@@ -237,8 +240,31 @@ mod tests {
     }
 
     #[test]
+    fn sentence_punctuation_does_not_hide_word_gaps() {
+        for text in [
+            "Hello world!",
+            "Hello world.",
+            "Hello world...",
+            "Helloworld.",
+        ] {
+            let (plain, spans, input, bbox) = image_and_spans(text, false);
+            assert_eq!(restore(&plain, &spans, &input, &bbox), text);
+        }
+    }
+
+    #[test]
     fn mixed_script_spacing_requires_a_visible_gap() {
-        for text in ["合計 42点", "合計42点", "42 件"] {
+        for text in [
+            "合計 42点",
+            "合計42点",
+            "42 件",
+            "会議 42",
+            "人々 42",
+            "人々42",
+            "人々 ABC",
+            "ABC 々",
+            "ABC々",
+        ] {
             let (plain, spans, input, bbox) = image_and_spans(text, false);
             assert_eq!(restore(&plain, &spans, &input, &bbox), text);
         }
@@ -267,6 +293,9 @@ mod tests {
             "~/Documents/samp le",
             "v2.4. 1",
             "3. 14",
+            "https://exam ple.com.",
+            "example.c om.",
+            "3.1 415.",
         ] {
             let (plain, spans, input, bbox) = image_and_spans(text, false);
             assert_eq!(restore(&plain, &spans, &input, &bbox), plain);

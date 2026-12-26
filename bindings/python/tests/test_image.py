@@ -1043,13 +1043,13 @@ def test_pillow_modes_that_are_read_directly(
 def test_pillow_modes_that_are_converted_first() -> None:
     """1, P, PA and RGBX are converted with Pillow first.
 
-    P gets alpha only with transparency in info; other modes ignore transparency.
+    P can have transparent palette entries. Other modes ignore transparency in info.
     """
     rng = np.random.default_rng(2)
     rgba = PILImage.fromarray(rng.integers(0, 255, (2, 3, 4), dtype=np.uint8))
     for mode, target, layout in (
         ("1", "L", "gray"),
-        ("P", "RGB", "rgb"),
+        ("P", "RGBA", "rgba"),
         ("PA", "RGBA", "rgba"),
         ("RGBX", "RGB", "rgb"),
     ):
@@ -1060,6 +1060,8 @@ def test_pillow_modes_that_are_converted_first() -> None:
     palette = PILImage.new("P", (3, 2))
     palette.putpalette([0, 0, 0, 255, 0, 0] + [0] * (256 * 3 - 6))
     palette.putpixel((1, 0), 1)
+    img = mw.Image.from_pil(palette)
+    assert (img.layout, img.to_bytes()) == ("rgb", palette.convert("RGB").tobytes())
     palette.info["transparency"] = 0
     img = mw.Image.from_pil(palette)
     assert (img.layout, img.to_bytes()) == ("rgba", palette.convert("RGBA").tobytes())
@@ -1072,6 +1074,19 @@ def test_pillow_modes_that_are_converted_first() -> None:
         pil = PILImage.new(mode, (3, 2))
         pil.info["transparency"] = transparency
         assert mw.Image.from_pil(pil).layout == layout
+
+
+def test_pillow_quantized_rgba_palette_keeps_alpha() -> None:
+    """Quantization stores alpha in the palette without a transparency key."""
+    rgba = PILImage.new("RGBA", (2, 1))
+    rgba.putdata([(255, 0, 0, 0), (0, 255, 0, 255)])
+    palette = rgba.quantize(colors=2, method=PILImage.Quantize.FASTOCTREE)
+    assert palette.mode == "P"
+    assert palette.palette is not None and palette.palette.mode == "RGBA"
+    assert "transparency" not in palette.info
+    img = mw.Image.from_pil(palette)
+    assert img.layout == "rgba"
+    assert img.to_pil().tobytes() == palette.convert("RGBA").tobytes()
 
 
 @pytest.mark.parametrize("mode", ["CMYK", "YCbCr", "I", "LAB", "HSV"])

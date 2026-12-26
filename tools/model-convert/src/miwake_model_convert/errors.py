@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import errno
 import os
+from contextlib import suppress
 from pathlib import Path
+from uuid import uuid4
 
 
 class InputError(Exception):
@@ -97,7 +99,7 @@ def read_file(path: Path) -> bytes:
 
 
 def write_file(path: Path, data: bytes) -> None:
-    """ファイルを書く。ディレクトリが無ければ作る。
+    """ディレクトリが無ければ作り、書き終えてから出力先を置き換える。
 
     Args:
         path: ファイル。
@@ -114,7 +116,26 @@ def write_file(path: Path, data: bytes) -> None:
             f"cannot create the directory of {_name(path)}: {_reason(path.parent, e)}"
         ) from None
     try:
-        path.write_bytes(data)
+        target = path.resolve() if path.is_symlink() else path
+        temporary = target.parent / f".miwake-{uuid4().hex}.tmp"
+        # 排他作成に失敗したら、同名のファイルは消さない。
+        stream = temporary.open("xb")
+        try:
+            with stream:
+                if target.exists():
+                    if not target.is_file() or not os.access(target, os.W_OK):
+                        raise PermissionError(errno.EACCES, "cannot overwrite")
+                    temporary.chmod(target.stat().st_mode & 0o777)
+                stream.write(data)
+                # 容量不足が同期時に分かった場合も、以前のモデルを残す。
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(target)
+        except BaseException:
+            # 後始末の失敗で書き込みや置換のエラーを隠さない。
+            with suppress(OSError):
+                temporary.unlink()
+            raise
     except OSError as e:
         raise FileAccessError(
             f"cannot write {_name(path)}: {_reason(path, e)}"

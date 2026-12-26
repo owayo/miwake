@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -20,7 +21,12 @@ import tiny
 from miwake_model_convert import mwk, ortexec, schema
 from miwake_model_convert.cli import main
 from miwake_model_convert.convert import Result, convert
-from miwake_model_convert.errors import FileAccessError, InputError, OnnxRuntimeError
+from miwake_model_convert.errors import (
+    FileAccessError,
+    InputError,
+    OnnxRuntimeError,
+    write_file,
+)
 from miwake_model_convert.graph import Symbol
 from miwake_model_convert.onnx_import import ConversionError, import_onnx, load, probe
 from miwake_model_convert.verify import verify
@@ -1126,6 +1132,62 @@ def test_external_data_is_read_with_the_model(
         ConversionError, match=r"^cannot read the external data of external\.onnx: "
     ):
         convert(path, tiny_files[1], tiny.options(), log=_quiet)
+
+
+@pytest.mark.parametrize("failure", ["write", "sync", "replace"])
+def test_write_file_keeps_previous_model_on_failure(
+    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """書き込み、同期、置換のどこで失敗しても元のモデルだけが残る。"""
+    path = tmp_path / "model.mwk"
+    path.write_bytes(b"previous model")
+    original_open = Path.open
+
+    def interrupted_open(file: Path, mode: str) -> Any:
+        stream = original_open(file, mode)
+        write = stream.write
+
+        def interrupted_write(data: bytes) -> None:
+            write(data[:4])
+            raise OSError(errno.ENOSPC, "disk full")
+
+        stream.write = interrupted_write
+        return stream
+
+    def failed_sync(fd: int) -> None:
+        assert os.fstat(fd).st_size == len(b"new model")
+        raise OSError(errno.ENOSPC, "disk full")
+
+    def denied_replace(source: Path, target: Path) -> None:
+        assert source.parent == target.parent == tmp_path
+        assert source.read_bytes() == b"new model"
+        raise PermissionError(errno.EACCES, "cannot replace")
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(Path, "open", interrupted_open)
+        elif failure == "sync":
+            patch.setattr(os, "fsync", failed_sync)
+        else:
+            patch.setattr(Path, "replace", denied_replace)
+        with pytest.raises(FileAccessError, match=r"cannot write model\.mwk: "):
+            write_file(path, b"new model")
+    assert path.read_bytes() == b"previous model"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_write_file_replaces_model(
+    tiny_f16: tuple[Result, Path], tmp_path: Path
+) -> None:
+    """正常に書き終えたら、新しいモデルだけが残り、以前の権限を保つ。"""
+    path = tmp_path / "model.mwk"
+    path.write_bytes(b"previous model")
+    path.chmod(0o640)
+    mode = path.stat().st_mode
+    write_file(path, tiny_f16[0].data)
+    assert path.read_bytes() == tiny_f16[0].data
+    assert path.stat().st_mode == mode
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize("error", [RuntimeError, OSError])
