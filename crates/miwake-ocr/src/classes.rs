@@ -27,6 +27,8 @@ pub(crate) struct Classes {
     blank: usize,
     /// クラスごとの文字。
     chars: Vec<Option<char>>,
+    /// 半角・全角の「/」のクラス。「1」と取り違えた可能性のあるフレームで確率を調べる。
+    pub(crate) slashes: Vec<usize>,
     /// 文字をほかのクラスと共有するか。
     shared: Vec<bool>,
     /// 日本語の認識で選んでよいクラス (blank を含む)。
@@ -56,6 +58,11 @@ impl Classes {
                 }
             })
             .collect();
+        let slashes = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(id, c)| matches!(c, Some('/' | '／')).then_some(id))
+            .collect();
         let mut counts: HashMap<char, usize> = HashMap::new();
         for c in chars.iter().flatten() {
             *counts.entry(*c).or_default() += 1;
@@ -78,6 +85,7 @@ impl Classes {
         Classes {
             blank,
             chars,
+            slashes,
             shared,
             japanese,
             jis,

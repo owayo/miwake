@@ -914,7 +914,8 @@ impl Engine {
         workspace: &mut Workspace,
     ) -> Result<LineTrace> {
         let run = run_options(&options.execution);
-        let decode_options = DecodeOptions {
+        let decode_options = |input| DecodeOptions {
+            horizontal_input: (line.direction == Direction::Horizontal).then_some(input),
             mask,
             // 文字の指定で外れた字だけを見分ける。文字集合で外れた字 (旧字体など) は対象にしない
             listed_from: options.allowed_chars.is_some().then(|| ListedFrom {
@@ -934,7 +935,11 @@ impl Engine {
         for input in inputs {
             let output = self.model.run_with(input, &run, workspace)?;
             frames.push(decode::frame_count(&output));
-            decodes.push(decode::decode(&output, &self.classes, decode_options));
+            decodes.push(decode::decode(
+                &output,
+                &self.classes,
+                decode_options(input),
+            ));
             if record {
                 outputs.push(output);
             } else {

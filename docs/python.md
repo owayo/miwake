@@ -231,9 +231,9 @@ forms available. `"jis"` keeps the old forms.
 
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
 keeps the listed characters in the selected `charset` and the CTC blank. It skips automatic spacing, the small-kana correction
-and dictionary corrections. A character outside the list is read as a listed one that looks like it (`o` as `0`
-when only digits are listed), or left out when there is none (`1,000` as `1000`). With digits only, `12/30` is read
-as `1230` and the position of the separator is lost, so list `,` or `/` as well when you need it.
+and dictionary corrections. The decoder skips unlisted separators (`,`, `.`, `:`, `/` and their full-width forms).
+With digits only, `1,000` becomes `1000` and `2/2` becomes `22`. Include a separator in the list to keep it.
+The decoder may read other unlisted characters as similar listed ones, such as `o` as `0` when only digits are listed.
 Character widths are still normalized (narrow Latin letters, digits and punctuation, full-width katakana).
 An old form that `"ja"` leaves out is not selected even when `allowed_chars` lists it. To allow old forms,
 combine the list with `charset="full"`, as in `engine.recognize(image, charset="full", allowed_chars="挑戦戰")`.
