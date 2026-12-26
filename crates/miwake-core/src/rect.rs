@@ -81,9 +81,11 @@ impl Rect {
     }
 
     /// 重なりの面積と、和集合の面積。
-    pub fn overlap_areas(&self, other: &Rect) -> (u64, u64) {
+    /// 和集合の面積は `u64` の上限を超えることがある。
+    pub fn overlap_areas(&self, other: &Rect) -> (u64, u128) {
         let inter = self.intersection(other).map_or(0, |r| r.area());
-        (inter, self.area() + other.area() - inter)
+        let union = u128::from(self.area()) + u128::from(other.area()) - u128::from(inter);
+        (inter, union)
     }
 
     /// IoU (重なりの面積 / 和集合の面積)。
@@ -122,5 +124,29 @@ mod tests {
         assert!((a.iou(&b) - 1.0 / 3.0).abs() < 1e-15);
         assert_eq!(a.intersection(&Rect::new(10, 0, 5, 5)), None);
         assert_eq!(a.iou(&a), 1.0);
+    }
+
+    #[test]
+    fn overlap_areas_at_maximum_size() {
+        let side = u32::MAX;
+        let a = Rect::new(0, 0, side, side);
+        // 同じ位置なら面積の和だけが、幅の 1/4 以上ずらすと和集合の面積も u64 を超える。
+        for offset in [0, side / 4, side] {
+            let b = Rect::new(offset, 0, side, side);
+            let inter = u64::from(side - offset) * u64::from(side);
+            let union = (u128::from(side) + u128::from(offset)) * u128::from(side);
+            assert_eq!(a.overlap_areas(&b), (inter, union));
+
+            let expected = f64::from(side - offset) / (f64::from(side) + f64::from(offset));
+            assert!((a.iou(&b) - expected).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn empty_rectangles_have_zero_iou() {
+        let empty = Rect::default();
+        assert_eq!(empty.overlap_areas(&empty), (0, 0));
+        assert_eq!(empty.iou(&empty), 0.0);
+        assert_eq!(empty.iou(&Rect::new(0, 0, 10, 10)), 0.0);
     }
 }
