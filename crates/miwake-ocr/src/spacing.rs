@@ -24,7 +24,7 @@ fn can_separate(left: char, right: char) -> bool {
 }
 
 fn mixed_script_boundary(left: char, right: char) -> bool {
-    let japanese = |c| matches!(c, 'ぁ'..='ヿ' | '㐀'..='鿿');
+    let japanese = |c| matches!(c, '々' | 'ぁ'..='ヿ' | '㐀'..='鿿');
     (japanese(left) && is_word_character(right)) || (is_word_character(left) && japanese(right))
 }
 
@@ -254,7 +254,17 @@ mod tests {
 
     #[test]
     fn mixed_script_spacing_requires_a_visible_gap() {
-        for text in ["合計 42点", "合計42点", "42 件"] {
+        for text in [
+            "合計 42点",
+            "合計42点",
+            "42 件",
+            "会議 42",
+            "人々 42",
+            "人々42",
+            "人々 ABC",
+            "ABC 々",
+            "ABC々",
+        ] {
             let (plain, spans, input, bbox) = image_and_spans(text, false);
             assert_eq!(restore(&plain, &spans, &input, &bbox), text);
         }
