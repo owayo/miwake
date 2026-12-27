@@ -4,6 +4,7 @@ mod bars;
 mod bridges;
 mod buttons;
 mod columns;
+mod components;
 mod merged;
 mod order;
 mod polarity;
@@ -11,11 +12,11 @@ mod punctuation;
 mod tail;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use miwake_core::{Error, Image, Layout, Parallelism, Rect, Result, SampleType, parallel};
-use miwake_nn::{Model, RunOptions, Symbol, Tensor};
+use miwake_nn::{Model, RunOptions, Symbol, Tensor, Workspace};
 use miwake_ops::color::{depth, premultiply, to_layout};
-use miwake_ops::components::{Connectivity, connected_components};
 
 use crate::diagnostics::{
     BarJoin, DetectionInfo, EndBar, EndGlyph, EndMark, LayoutInfo, LineMethod, RubySplit,
@@ -29,6 +30,87 @@ pub(crate) struct Detector {
     model: Model,
     scale: f64,
     path: PathBuf,
+    cache: DetectionCache,
+}
+
+/// 配布の検出モデルは 960 × 544 の入力で約 59 MiB を使う。認識用の領域とは別に
+/// 検出器ごとに 1 つだけ残す。診断に渡した確率の地図はこの量に含まない。
+const DETECTOR_KEEP_BYTES: usize = 64 << 20;
+
+enum DetectionSlot {
+    Empty,
+    /// 前回と同じ入力寸法でだけ使う。初回の後は空の作業領域。
+    Ready([usize; 2], Workspace),
+    /// この寸法の領域は置けない。寸法が変わるまで毎回手放す。
+    TooLarge([usize; 2]),
+    Busy,
+}
+
+struct DetectionCache {
+    slot: Mutex<DetectionSlot>,
+    keep_bytes: usize,
+}
+
+impl DetectionCache {
+    fn new(keep_bytes: usize) -> Self {
+        Self {
+            slot: Mutex::new(DetectionSlot::Empty),
+            keep_bytes,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DetectionSlot> {
+        self.slot.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 単発の実行では従来どおりピークを抑える。続けて同じ形を読んだときだけ
+    /// 領域を持ち越す。推論と古い領域の解放は、どちらも錠を放してから行う。
+    fn with<T>(
+        &self,
+        shape: [usize; 2],
+        run: impl FnOnce(Option<&mut Workspace>) -> Result<T>,
+    ) -> Result<T> {
+        use DetectionSlot::*;
+        let mut slot = self.lock();
+        if matches!(*slot, Busy) || matches!(*slot, TooLarge(s) if s == shape) {
+            drop(slot);
+            return run(None);
+        }
+        let previous = std::mem::replace(&mut *slot, Busy);
+        drop(slot);
+        let (result, next) = match previous {
+            Ready(s, mut workspace) if s == shape => {
+                // 中断した作業領域も次回に使える。上限は出力を返した後の量で判定する。
+                let result = run(Some(&mut workspace));
+                let next = if workspace.retained_bytes() <= self.keep_bytes {
+                    Ready(s, workspace)
+                } else {
+                    TooLarge(s)
+                };
+                (result, next)
+            }
+            stale => {
+                drop(stale);
+                let result = run(None);
+                let next = if result.is_ok() {
+                    Ready(shape, Workspace::new())
+                } else {
+                    Empty
+                };
+                (result, next)
+            }
+        };
+        *self.lock() = next;
+        result
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> (usize, u64) {
+        match &*self.lock() {
+            DetectionSlot::Ready(_, ws) => (ws.retained_bytes(), ws.allocated_bytes()),
+            _ => (0, 0),
+        }
+    }
 }
 
 // 解像度の低い単文字と、認識高に近い切り出し済みの行には、ページ用の DB を掛けない。
@@ -51,6 +133,7 @@ impl Detector {
             model,
             scale,
             path: path.to_owned(),
+            cache: DetectionCache::new(DETECTOR_KEEP_BYTES),
         })
     }
 
@@ -87,19 +170,42 @@ impl Detector {
         let height = dimension(image.height(), scale, &spec.height);
         let bgr = bgr_on_white(image)?;
         let input = detector_input(&bgr, width, height, options.execution.parallelism)?;
-        let map = self.model.run(
-            &input,
-            &RunOptions {
-                execution: options.execution.clone(),
-                ..RunOptions::default()
-            },
-        )?;
-        if map.shape() != [1, 1, height, width] {
-            return Err(Error::unsupported(
-                "detector output must be a page-sized probability map",
-            ));
-        }
-        let found = regions(map.data(), width, height, image.width(), image.height())?;
+        let run = RunOptions {
+            execution: options.execution.clone(),
+            ..RunOptions::default()
+        };
+        let (found, info) = self.cache.with([height, width], |mut workspace| {
+            // run_with でも領域の合計がモデルの実行上限を超えれば、miwake-nn が
+            // run と同じ割り当てに切り替える。検出器の待機上限とは別に検査される。
+            let map = match workspace.as_deref_mut() {
+                Some(ws) => self.model.run_with(&input, &run, ws),
+                None => self.model.run(&input, &run),
+            }?;
+            drop(input);
+            if map.shape() != [1, 1, height, width] {
+                return Err(Error::unsupported(
+                    "detector output must be a page-sized probability map",
+                ));
+            }
+            let found = regions(map.data(), width, height, image.width(), image.height())?;
+            let info = if record {
+                let scored =
+                    |regions: &[Region]| regions.iter().map(|r| (r.rect, r.score)).collect();
+                Some(DetectionInfo {
+                    width,
+                    height,
+                    probabilities: map.into_parts().1,
+                    regions: scored(&found.strong),
+                    weak: scored(&found.weak),
+                })
+            } else {
+                if let Some(ws) = workspace {
+                    ws.recycle(map);
+                }
+                None
+            };
+            Ok((found, info))
+        })?;
         let bounds = buttons::complete(&bgr, &found);
         // 色のチャネルが無い画像では、色を見ない
         let colors = image.format().layout.rgb_indices().map(|_| &bgr);
@@ -111,14 +217,6 @@ impl Detector {
             binary,
             options.ruby_separation,
         );
-        let scored = |regions: &[Region]| regions.iter().map(|r| (r.rect, r.score)).collect();
-        let info = record.then(|| DetectionInfo {
-            width,
-            height,
-            probabilities: map.into_parts().1,
-            regions: scored(&found.strong),
-            weak: scored(&found.weak),
-        });
         Ok((lines, info))
     }
 }
@@ -132,15 +230,45 @@ fn dimension(size: u32, scale: f64, axis: &Symbol) -> usize {
 /// 画像を、8 bit の BGR にする。アルファがあれば、白い背景に合成する。
 fn bgr_on_white(image: &Image) -> Result<Image> {
     let bytes = depth(image, SampleType::U8)?;
-    if bytes.layout().has_alpha() {
-        let bgra = premultiply(&to_layout(&bytes, Layout::Bgra)?)?;
-        Image::from_fn_u8(bytes.width(), bytes.height(), Layout::Bgr, |x, y, c| {
-            let pixel = &bgra.row(y)[4 * x as usize..];
-            pixel[c].saturating_add(255 - pixel[3])
-        })
-    } else {
-        to_layout(&bytes, Layout::Bgr)
+    match bytes.layout() {
+        Layout::Rgba => color_on_white::<2, 0>(&bytes),
+        Layout::Bgra => color_on_white::<0, 2>(&bytes),
+        Layout::GrayA => {
+            let bgra = premultiply(&to_layout(&bytes, Layout::Bgra)?)?;
+            Image::from_fn_u8(bytes.width(), bytes.height(), Layout::Bgr, |x, y, c| {
+                let pixel = &bgra.row(y)[4 * x as usize..];
+                pixel[c].saturating_add(255 - pixel[3])
+            })
+        }
+        _ => to_layout(&bytes, Layout::Bgr),
     }
+}
+
+/// RGBA または BGRA の行から、白に合成した BGR を直接書く。B と R は入力のチャネル番号。
+fn color_on_white<const B: usize, const R: usize>(image: &Image) -> Result<Image> {
+    use miwake_core::{ImageBuf, PixelFormat};
+
+    let format = PixelFormat::new(SampleType::U8, Layout::Bgr);
+    let mut out = ImageBuf::new(image.width(), image.height(), format)?;
+    let premultiplied = image.format().premultiplied;
+    for y in 0..image.height() {
+        let src = image.row(y).as_chunks::<4>().0;
+        let dst = out.row_mut(y).as_chunks_mut::<3>().0;
+        for (p, pixel) in src.iter().zip(dst) {
+            let a = p[3];
+            let blend = |v: u8| {
+                // premultiply と同じく積を最近接に丸める。最大でも 255 × 255 + 127。
+                let color = if premultiplied {
+                    v
+                } else {
+                    ((u16::from(v) * u16::from(a) + 127) / 255) as u8
+                };
+                color.saturating_add(255 - a)
+            };
+            *pixel = [blend(p[B]), blend(p[1]), blend(p[R])];
+        }
+    }
+    Ok(out.into_image())
 }
 
 /// 検出モデルの入力の正規化の、チャネル (B、G、R の順) ごとの平均と標準偏差。
@@ -265,21 +393,26 @@ const REGION_LIMIT: usize = 3000;
 /// 成分は、同じ広げ方の矩形と一緒に、別に返す。採点を通った成分が上限 ([`REGION_LIMIT`]) に
 /// 達したら、そこで止める (それより後の成分は、どちらにも入らない)。
 fn regions(map: &[f32], width: usize, height: usize, page_w: u32, page_h: u32) -> Result<Regions> {
-    let mask = Image::from_fn_u8(width as u32, height as u32, Layout::Gray, |x, y, _| {
-        u8::from(map[y as usize * width + x as usize] > 0.20)
-    })?;
-    let labels = connected_components(&mask, Connectivity::Eight)?;
+    let bounds = components::bounds(map, width, height)?;
+    Ok(score_regions(map, width, height, page_w, page_h, bounds))
+}
+
+/// 短辺が 4 以上の外接矩形を、成分が見つかった順に採点する。
+fn score_regions(
+    map: &[f32],
+    width: usize,
+    height: usize,
+    page_w: u32,
+    page_h: u32,
+    bounds: impl Iterator<Item = Rect>,
+) -> Regions {
     let axis = |p: f64, input: usize, page: u32| {
         (p * f64::from(page) / input as f64)
             .round()
             .clamp(0.0, f64::from(page)) as u32
     };
     let mut found = Regions::default();
-    for component in labels.components() {
-        let r = component.bounds;
-        if r.width.min(r.height) < 4 {
-            continue;
-        }
+    for r in bounds {
         let total: f64 = (r.y as usize..r.bottom() as usize)
             .map(|y| {
                 map[y * width + r.x as usize..y * width + r.right() as usize]
@@ -324,7 +457,7 @@ fn regions(map: &[f32], width: usize, height: usize, page_w: u32, page_h: u32) -
             }
         }
     }
-    Ok(found)
+    found
 }
 
 /// 本文の枠 `rect` から、ルビのインク `ruby` がかかる端を切り落とす。`own` は本文のインクの範囲。
@@ -823,6 +956,95 @@ mod tests {
         assert_eq!(result.weak[0].rect, Rect::new(32, 56, 12, 17));
         assert_eq!(result.weak[0].core, Rect::new(34, 60, 8, 9));
         assert!((result.weak[0].score - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn detector_workspace_limits_idle_bytes_and_never_waits_for_inference() {
+        // 正方形でなく縦横を入れ替え、同じ要素数でも形が違えば使い回さないことを確かめる。
+        let cache = DetectionCache::new(16);
+        let shape = [96, 128];
+        let cold = |size| cache.with(size, |ws| Ok(ws.is_none())).unwrap();
+        let hold = |size, len| {
+            cache
+                .with(size, |ws| {
+                    let ws = ws.expect("a second page can retain buffers");
+                    ws.recycle(Tensor::new(vec![len], vec![0.0; len])?);
+                    // 貸し出し中の別の呼び出しは、作業領域を待たずに実行する。
+                    std::thread::scope(|s| {
+                        assert!(s.spawn(|| cold(size)).join().unwrap());
+                    });
+                    Ok(())
+                })
+                .unwrap();
+        };
+        assert!(cold(shape));
+        hold(shape, 4);
+        assert_eq!(cache.bytes().0, 16);
+        let turned = [128, 96];
+        assert!(cold(turned));
+        assert_eq!(cache.bytes().0, 0);
+        hold(turned, 5);
+        assert_eq!(cache.bytes().0, 0);
+        assert!(cold(turned));
+        assert!(cold(turned));
+        assert!(cold(shape));
+        hold(shape, 4);
+        assert_eq!(cache.bytes().0, 16);
+    }
+
+    #[test]
+    #[ignore = "requires the distributed DB model in MIWAKE_TEST_DETECTOR"]
+    fn detector_reuses_buffers_and_preserves_diagnostics_and_stops() {
+        use miwake_core::{Cancel, ErrorKind, Execution};
+        use std::time::Duration;
+
+        let Some(path) = std::env::var_os("MIWAKE_TEST_DETECTOR") else {
+            eprintln!("MIWAKE_TEST_DETECTOR is not set, skipping");
+            return;
+        };
+        let detector = Detector::open(Path::new(&path), 1.0).unwrap();
+        let gray = crate::testutil::plane(960, 544, |x, y| ((37 * x + 53 * y) % 256) as u8);
+        let image = gray.to_image().unwrap();
+        let binary = binary_of(&gray);
+        let read = |opts: &Options, record| detector.detect(&image, &gray, &binary, opts, record);
+        let opts = Options::default();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let check_stops = || {
+            let late = Execution::default().with_timeout(Duration::ZERO).unwrap();
+            for (cancel, kind) in [
+                (None, ErrorKind::TimeLimit),
+                (Some(cancel.clone()), ErrorKind::Cancelled),
+            ] {
+                let stopped = Options {
+                    execution: Execution {
+                        cancel,
+                        ..late.clone()
+                    },
+                    ..Options::default()
+                };
+                let error = read(&stopped, false).err().expect("interrupted");
+                assert_eq!(error.kind(), kind);
+            }
+        };
+        check_stops();
+        let (first, original) = read(&opts, true).unwrap();
+        assert_eq!(detector.cache.bytes(), (0, 0));
+        let (second, _) = read(&opts, false).unwrap();
+        let (held, allocated) = detector.cache.bytes();
+        assert!(held > 0 && held <= DETECTOR_KEEP_BYTES);
+        assert!(allocated > 0);
+        check_stops();
+        let (third, _) = read(&opts, false).unwrap();
+        assert_eq!(detector.cache.bytes(), (held, allocated));
+        assert_eq!(second.layout.lines, first.layout.lines);
+        assert_eq!(third.layout.lines, first.layout.lines);
+        // 診断が受け取った領域は、次のページで上書きしない。
+        let (_, recorded) = read(&opts, true).unwrap();
+        assert_eq!(recorded, original);
+        assert!(detector.cache.bytes().0 < held);
+        read(&opts, false).unwrap();
+        assert_eq!(recorded, original);
     }
 
     #[test]
@@ -2090,6 +2312,44 @@ mod tests {
             pitch: Some(20),
         };
         assert!(!bridgeable(&frames, &gathered, &[], &binary)[0]);
+    }
+
+    #[test]
+    fn bgr_on_white_matches_each_color_and_alpha_pair() {
+        for layout in [Layout::Rgba, Layout::Bgra] {
+            // どの行 (アルファ) でも各色は全 256 階調を通る。並びの取り違えも検出する。
+            let parent = Image::from_fn_u8(259, 258, layout, |x, y, c| {
+                [x as u8, (x + 71) as u8, (x + 142) as u8, y as u8][c]
+            })
+            .unwrap();
+            let view = parent.crop(Rect::new(1, 1, 256, 256)).unwrap();
+            for img in [view.copy(), view] {
+                for marked in [false, true] {
+                    // 乗算済みの印だけを付け、色がアルファを超える飽和加算も確かめる。
+                    let img = img.with_premultiplied(marked);
+                    let bgra = premultiply(&to_layout(&img, Layout::Bgra).unwrap()).unwrap();
+                    let expected = Image::from_fn_u8(256, 256, Layout::Bgr, |x, y, c| {
+                        let pixel = &bgra.row(y)[4 * x as usize..];
+                        pixel[c].saturating_add(255 - pixel[3])
+                    })
+                    .unwrap();
+                    let got = bgr_on_white(&img).unwrap();
+                    assert!(
+                        got.same_pixels(&expected),
+                        "{layout:?}, premultiplied={marked}"
+                    );
+                    let input = detector_input(&got, 160, 96, Parallelism::Serial).unwrap();
+                    let want = input_by_definition(&expected, 160, 96);
+                    assert!(
+                        input
+                            .data()
+                            .iter()
+                            .zip(want)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

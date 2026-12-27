@@ -483,7 +483,7 @@ def pack_tensors(tensors: list[Tensor]) -> tuple[list[dict[str, Any]], bytes]:
 
     """
     entries = []
-    chunks = []
+    chunks: list[bytes | memoryview] = []
     end = 0
     for t in tensors:
         dtype = next((k for k, v in DTYPES.items() if v == t.array.dtype), None)
@@ -495,18 +495,20 @@ def pack_tensors(tensors: list[Tensor]) -> tuple[list[dict[str, Any]], bytes]:
             raise FormatError(f"tensor {t.name!r} contains a non-finite value")
         start = align_up(end)
         chunks.append(b"\0" * (start - end))
-        blob = np.ascontiguousarray(t.array, dtype=DTYPES[dtype]).tobytes()
+        # 結合まで配列を参照し、個別の bytes には複製しない。join は C 連続なら
+        # 多次元のまま読めるので、空の次元で失敗する cast("B") は不要。
+        blob = memoryview(np.ascontiguousarray(t.array, dtype=DTYPES[dtype]))
         entries.append(
             {
                 "name": t.name,
                 "dtype": dtype,
                 "shape": [int(d) for d in t.array.shape],
                 "offset": start,
-                "length": len(blob),
+                "length": blob.nbytes,
             }
         )
         chunks.append(blob)
-        end = start + len(blob)
+        end = start + blob.nbytes
     return entries, b"".join(chunks)
 
 

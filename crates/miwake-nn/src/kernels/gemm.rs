@@ -473,7 +473,7 @@ const KC: usize = 256;
 /// 重みの区画の行数 (`MR` の倍数)。
 /// 行もタスクに分ける積では、これが 1 タスクの行数の上限になる。
 const MC: usize = 32;
-/// 1 タスクの帯の数の上限。
+/// 1 タスクの帯の数の上限。重みを共有するために 2 組をまとめる場合はこの 2 倍まで。
 const NC: usize = 16;
 /// 行がこれ以下の `Dense` は、端の帯だけ並べ直す (並べ直す手間が引き合わない)。
 const PACK_ROWS: usize = 16;
@@ -544,7 +544,15 @@ fn fast(
         let fit = (LOCAL_FLOATS / NR / g.k).max(1);
         (g.m, partition_columns(strips, NC.min(fit), parallelism))
     } else {
-        partition(g.m, strips, parallelism)
+        let want = match parallelism {
+            Parallelism::Serial => 1,
+            Parallelism::Auto => 2 * parallel::thread_count_hint(parallelism),
+        };
+        // 深い積を 1 スレッドで処理するときは行を細かく分けると遅くなる。
+        let single_half_panel = matches!((g.a, g.b), (Matrix::Half(_), Rhs::Dense(_)))
+            && (2 * KC..=panel_depth(isa, strips, 2)).contains(&g.k)
+            && (want > 2 || g.k == 2 * KC);
+        partition(g.m, strips, want, single_half_panel)
     };
     let shared_strips = if whole { 0 } else { strips - packed_from };
     let mut fallback = Vec::new();
@@ -658,20 +666,22 @@ pub(crate) fn half_panel_scratch(rows: u64, k: u64, columns: u64) -> u64 {
 
 /// タスクの大きさ (行の数、帯の数)。並列のときは、スレッドの数の 2 倍以上のタスクになるまで小さくする。
 /// 分け方は結果を変えない。
-fn partition(m: usize, strips: usize, parallelism: Parallelism) -> (usize, usize) {
+fn partition(m: usize, strips: usize, want: usize, single_half_panel: bool) -> (usize, usize) {
+    // 列の 2 組をまとめて同じ重みを一度だけ展開する。行を半分に分けてタスク数と
+    // 1 タスクの演算量を従来に近づける。2 組目が半分に満たない短い行は除く。
+    if single_half_panel && m / MC >= want && (NC + NC / 2..=2 * NC).contains(&strips) {
+        return (MC / 2, strips);
+    }
     let (mut mc, mut nc) = (MC, NC);
-    if parallelism == Parallelism::Auto {
-        let want = 2 * parallel::thread_count_hint(parallelism);
-        let tasks = |mc: usize, nc: usize| m.div_ceil(mc) * strips.div_ceil(nc);
-        while tasks(mc, nc) < want && nc > 4 {
-            nc /= 2;
-        }
-        while tasks(mc, nc) < want && mc > MR {
-            mc /= 2;
-        }
-        while tasks(mc, nc) < want && nc > 1 {
-            nc /= 2;
-        }
+    let tasks = |mc: usize, nc: usize| m.div_ceil(mc) * strips.div_ceil(nc);
+    while tasks(mc, nc) < want && nc > 4 {
+        nc /= 2;
+    }
+    while tasks(mc, nc) < want && mc > MR {
+        mc /= 2;
+    }
+    while tasks(mc, nc) < want && nc > 1 {
+        nc /= 2;
     }
     (mc, nc)
 }
@@ -1328,8 +1338,31 @@ mod tests {
     }
 
     #[test]
+    fn shared_half_panel_reuses_weights_only_when_rows_supply_enough_tasks() {
+        let strips = 480_usize.div_ceil(NR);
+        // 1024 × 512 × 480 の 1×1 畳み込み。列をまとめても 64 タスクを保つ。
+        assert_eq!(partition(1024, strips, 8, true), (MC / 2, strips));
+        // 行が少ない積は並列度を落とさず、列でも分ける。
+        assert_eq!(partition(192, strips, 8, true), (MC, NC));
+        assert_eq!(partition(1024, strips, 1, true), (MC / 2, strips));
+        assert_eq!(partition(1024, strips, 2, true), (MC / 2, strips));
+        // 重みを一度に展開できない積と、帯が多い積は今までどおり。
+        assert_eq!(partition(1024, strips, 8, false), (MC, NC));
+        let first = NC + NC / 2;
+        assert_eq!(partition(1024, first - 1, 8, true), (MC, NC));
+        assert_eq!(partition(1024, first, 8, true), (MC / 2, first));
+        assert_eq!(partition(1024, 2 * NC, 8, true), (MC / 2, 2 * NC));
+        assert_eq!(partition(1024, 2 * NC + 1, 8, true), (MC, NC));
+    }
+
+    #[test]
     fn compact_panels_match_f32_across_remainders() {
-        for (m, k, n) in [(19, 259, 17), (33, 1025, 63), (35, 1024, 72)] {
+        for (m, k, n) in [
+            (19, 259, 17),
+            (33, 1025, 63),
+            (35, 1024, 72),
+            (8 * MC + 1, 2 * KC, (NC + NC / 2) * NR - 1),
+        ] {
             let halves: Vec<_> = (0..m * k)
                 .map(|i| half::f16::from_bits([1, 0x8000, 0x3c00, 0xbe00, 0x0200][i % 5]))
                 .collect();

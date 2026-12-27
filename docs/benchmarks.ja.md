@@ -1,6 +1,6 @@
 # 性能比較
 
-[README](../README.md) · [English](benchmarks.md)
+[README](../README.md) · [English](benchmarks.md) · [v26.12.125 からの性能変更](performance-26.12.125.ja.md)
 
 ## 日本語 OCR の速度
 

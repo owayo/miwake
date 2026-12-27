@@ -73,12 +73,47 @@ impl Plane<'_> {
         }
     }
 
-    /// 横の内側 (窓のすべての列が入力の中にある出力) を、窓の位置 `(ky, kx)` ごとに 1 行まとめて
+    /// 2×2、ストライド 1、右と下に 1 画素の埋め草がある最大プーリング。
+    /// 内側は隣り合う 2 行から `point` と同じ順で比較し、結果だけを 1 回書く。
+    #[inline(always)]
+    fn max_2x2(&self, dst: &mut [f32]) {
+        let w = self.w;
+        debug_assert_eq!((self.oh, self.ow), (self.h, w));
+        for (oy, row) in dst.chunks_exact_mut(w).enumerate() {
+            if oy + 1 == self.h {
+                for (ox, out) in row.iter_mut().enumerate() {
+                    *out = self.point(oy, ox);
+                }
+                return;
+            }
+            let (top, bottom) = self.src[oy * w..(oy + 2) * w].split_at(w);
+            for (ox, out) in row[..w - 1].iter_mut().enumerate() {
+                let mut best = f32::NEG_INFINITY;
+                for v in [top[ox], top[ox + 1], bottom[ox], bottom[ox + 1]] {
+                    if v > best {
+                        best = v;
+                    }
+                }
+                *out = best;
+            }
+            row[w - 1] = self.point(oy, w - 1);
+        }
+    }
+
+    /// `max_2x2` 以外は、横の内側 (窓のすべての列が入力の中にある出力) を窓の位置 `(ky, kx)` ごとに
     /// 計算する。1 つの出力が窓を見る順は `point` と同じ `(ky, kx)` の順なので、最大値の同値の扱いも
     /// 平均の足す順も変わらない。端は `point`。
     #[inline(always)]
     fn fast(&self, dst: &mut [f32]) {
         let p = self.p;
+        if self.kind == PoolKind::Max
+            && p.kernel == [2, 2]
+            && p.stride == [1, 1]
+            && p.pad == [0, 0, 1, 1]
+        {
+            self.max_2x2(dst);
+            return;
+        }
         let [kh, kw] = p.kernel;
         let [sy, sx] = p.stride;
         let (top, left) = (p.pad[0], p.pad[1]);
@@ -300,6 +335,11 @@ mod tests {
         // (H, W, 窓 [縦, 横], ストライド, 埋め草 [上, 左, 下, 右])
         let cases = [
             (9, 41, [2, 2], [1, 1], [0, 0, 1, 1]),
+            (1, 1, [2, 2], [1, 1], [0, 0, 1, 1]),
+            (1, 19, [2, 2], [1, 1], [0, 0, 1, 1]),
+            (7, 1, [2, 2], [1, 1], [0, 0, 1, 1]),
+            (4, 17, [2, 2], [1, 1], [1, 1, 0, 0]),
+            (5, 17, [2, 2], [2, 2], [0, 0, 1, 1]),
             (9, 40, [2, 2], [2, 2], [0, 0, 0, 0]),
             (7, 33, [3, 3], [1, 1], [1, 1, 1, 1]),
             (7, 35, [3, 3], [2, 2], [1, 1, 1, 1]),
@@ -360,6 +400,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn max_2x2_skips_nan_and_keeps_the_first_equal_value() {
+        use crate::kernels::testutil::{fast_kernels, same_bits};
+
+        // 特殊値の全組み合わせを 2×2 の窓に並べる。全て NaN なら負の無限大、
+        // 最大値が 0 なら最初に出た 0 の符号が残る。右端と最終行も比較する。
+        let values = [f32::NAN, f32::NEG_INFINITY, -0.0, 0.0, f32::INFINITY];
+        let planes = values.len().pow(4);
+        let mut x = vec![0.0; planes * 4];
+        for (mut index, window) in x.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for v in window {
+                *v = values[index % values.len()];
+                index /= values.len();
+            }
+        }
+        let p = Pool2d {
+            kernel: [2, 2],
+            stride: [1, 1],
+            pad: [0, 0, 1, 1],
+        };
+        let shape = [1, planes, 2, 2];
+        let want = run(PoolKind::Max, &x, shape, &p, shape);
+        for kernel in fast_kernels() {
+            let mut got = vec![f32::NAN; x.len()];
+            pool2d(
+                PoolKind::Max,
+                &x,
+                shape,
+                &p,
+                &mut got,
+                shape,
+                &Execution::default(),
+                kernel,
+            )
+            .unwrap();
+            assert!(same_bits(&got, &want), "{kernel:?}");
         }
     }
 

@@ -79,20 +79,74 @@ impl Group {
     }
 }
 
+/// 枠の中心の x 座標 (2 倍) と元の添字。間の枠を探すときには横長の枠も見る。
+/// 少数の枠は並べ替えずに全件を調べる。全件走査と索引のどちらでも判定は同じ。
+struct Centers {
+    by_x: Vec<(u64, usize)>,
+    widest: u64,
+    scan_len: usize,
+}
+
+impl Centers {
+    fn new(bounds: &[Rect], indexed: bool) -> Self {
+        if !indexed {
+            return Self {
+                by_x: Vec::new(),
+                widest: 0,
+                scan_len: bounds.len(),
+            };
+        }
+        let mut by_x: Vec<_> = bounds
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (center(r).0, i))
+            .collect();
+        by_x.sort_unstable();
+        Self {
+            by_x,
+            widest: bounds.iter().map(|r| u64::from(r.width)).max().unwrap_or(0),
+            scan_len: 0,
+        }
+    }
+
+    /// 中心の x 座標の差 (2 倍) が `radius` 以内の枠。全件走査なら `by_x` が空。
+    fn near(&self, r: Rect, radius: u64) -> impl Iterator<Item = usize> + '_ {
+        let x = center(r).0;
+        let start = self
+            .by_x
+            .partition_point(|&(cx, _)| cx < x.saturating_sub(radius));
+        let end = self.by_x.partition_point(|&(cx, _)| cx <= x + radius);
+        (0..self.scan_len).chain(self.by_x[start..end].iter().map(|&(_, i)| i))
+    }
+
+    fn aligned(&self, r: Rect) -> impl Iterator<Item = usize> + '_ {
+        // follows は狭い方の幅の 1/4 まで。中心を 2 倍で数えるので r の幅の 1/2 で足りる。
+        self.near(r, u64::from(r.width) / 2)
+    }
+}
+
 /// 検出の枠 `bounds` のうち、縦に並んだ 1 字の枠を、列ごとにまとめる。`binary` はページの二値の画像
 /// (0 がインク)。
 ///
 /// 返すのは、まとめた後の枠ごとの、元の枠の添字と字送り。並びは、それぞれの最も小さい添字の順
 /// (検出の順)。
 pub(super) fn gather(bounds: &[Rect], binary: &Plane) -> Vec<Group> {
+    gather_with(bounds, binary, bounds.len() >= 64)
+}
+
+fn gather_with(bounds: &[Rect], binary: &Plane, indexed: bool) -> Vec<Group> {
     let n = bounds.len();
     let shapes: Vec<_> = bounds.iter().map(|&r| order::anchor(r)).collect();
+    if !shapes.contains(&None) {
+        return (0..n).map(Group::single).collect();
+    }
     let single = |i: usize| shapes[i].is_none();
     // 列を作れる枠 (1 字の枠と縦長の枠) の、上下に続く組と、その字送り
     let piece = |i: usize| shapes[i] != Some(Direction::Horizontal);
+    let centers = Centers::new(bounds, indexed);
     let mut pairs = Vec::new();
     for a in (0..n).filter(|&a| piece(a)) {
-        for b in (0..n).filter(|&b| b != a && piece(b)) {
+        for b in centers.aligned(bounds[a]).filter(|&b| b != a && piece(b)) {
             if let Some(pitch) = follows(bounds[a], bounds[b]) {
                 pairs.push((a, b, pitch));
             }
@@ -103,13 +157,23 @@ pub(super) fn gather(bounds: &[Rect], binary: &Plane) -> Vec<Group> {
     }
     // ルビの子と親の枠は除く。ルビの親子は、まとめる前の枠で仮に決める (まとめた後の枠で、改めて
     // 決める)。ルビの位置と大きさにあるのに、親になりうる枠が 2 つ以上あって親が決まらない枠も除く
-    let dirs = order::directions(bounds);
+    // 向きを借りる先が無いときは、directions の既定の向きで全枠が決まる。
+    let dirs = if indexed && shapes.iter().all(Option::is_none) {
+        vec![Direction::Horizontal; n]
+    } else {
+        order::directions(bounds)
+    };
     let ink: Vec<_> = bounds
         .iter()
         .zip(&dirs)
         .map(|(&r, &d)| ruby::own_ink(binary, r, d))
         .collect();
-    let owners = ruby::parents(&ink, |i| dirs[i]);
+    let check_ruby = !indexed || possible_ruby(&ink, &dirs);
+    let owners = if check_ruby {
+        ruby::parents(&ink, |i| dirs[i])
+    } else {
+        vec![None; n]
+    };
     let mut free: Vec<bool> = (0..n).map(piece).collect();
     for (child, owner) in owners.iter().enumerate() {
         if let Some(parent) = *owner {
@@ -118,10 +182,14 @@ pub(super) fn gather(bounds: &[Rect], binary: &Plane) -> Vec<Group> {
         }
     }
     let ruby_like = |i: usize| {
-        (0..n).any(|j| j != i && dirs[i] == dirs[j] && ruby::can_attach(ink[i], ink[j], dirs[i]))
+        // 横書きなら左右の範囲が重なる。縦書きなら親の右端から親の幅の半分まで離れてよい。
+        let radius = u64::from(bounds[i].width) + 2 * centers.widest;
+        centers
+            .near(bounds[i], radius)
+            .any(|j| j != i && dirs[i] == dirs[j] && ruby::can_attach(ink[i], ink[j], dirs[i]))
     };
     for i in 0..n {
-        if free[i] && ruby_like(i) {
+        if check_ruby && free[i] && !ink[i].is_empty() && ruby_like(i) {
             free[i] = false;
         }
     }
@@ -137,16 +205,20 @@ pub(super) fn gather(bounds: &[Rect], binary: &Plane) -> Vec<Group> {
             let inside = *inner[i].get_or_insert_with(|| inner_pitch(bounds[i], binary));
             inside.is_none_or(|inside| 3 * pitch <= 8 * inside)
         });
-        let others = (0..n).filter(|&j| j != a && j != b).map(|j| bounds[j]);
+        // 間の矩形は a の左右の範囲内。交差する枠との中心の差 (2 倍) は両方の幅の和未満。
+        let others = centers
+            .near(bounds[a], u64::from(bounds[a].width) + centers.widest)
+            .filter(|&j| j != a && j != b)
+            .map(|j| bounds[j]);
         near && !blocked(bounds[a], bounds[b], others, binary)
     });
-    // 枠ごとに、字送りの最も短い下の枠と上の枠。互いに最も近い組だけをつなぐ
+    // 字送りが同じなら索引で見つけた順によらず元の添字が小さい方。互いに最も近い組だけをつなぐ。
     let (mut down, mut up) = (vec![None; n], vec![None; n]);
     for &(a, b, pitch) in &pairs {
-        if down[a].is_none_or(|(_, p)| pitch < p) {
+        if down[a].is_none_or(|(j, p)| (pitch, b) < (p, j)) {
             down[a] = Some((b, pitch));
         }
-        if up[b].is_none_or(|(_, p)| pitch < p) {
+        if up[b].is_none_or(|(j, p)| (pitch, a) < (p, j)) {
             up[b] = Some((a, pitch));
         }
     }
@@ -248,6 +320,23 @@ pub(super) fn gather(bounds: &[Rect], binary: &Plane) -> Vec<Group> {
         }
     }
     groups
+}
+
+/// インクが無いか、最も太い行を親にしても最も細い行がルビの太さを超えるときは、
+/// 親子になる組が無い。上限を切り上げて候補を残し、最終判定は ruby::can_attach に任せる。
+fn possible_ruby(ink: &[Rect], dirs: &[Direction]) -> bool {
+    let (mut thin, mut thick) = (u32::MAX, 0);
+    for (&r, &dir) in ink.iter().zip(dirs) {
+        if !r.is_empty() {
+            let size = match dir {
+                Direction::Horizontal => r.height,
+                Direction::Vertical => r.width,
+            };
+            thin = thin.min(size);
+            thick = thick.max(size);
+        }
+    }
+    ruby::is_ruby_thickness_in_pixels(thin, thick)
 }
 
 /// 元の枠 `bounds` の、添字 `members` の枠の外接矩形。
@@ -847,6 +936,92 @@ mod tests {
     /// ページ `page` の矩形 `(x の範囲, y の範囲)` を、インク (0) で塗る。
     fn ink(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) {
         paint(page, xs, ys, 0);
+    }
+
+    #[test]
+    fn equal_pitch_prefers_detection_order_even_when_centers_are_reversed() {
+        let page = blank(128, 128);
+        // 下の 2 枠の先頭の升目の中心はどちらも y=52。右の枠は横ずれの上限ちょうど。
+        let top = Rect::new(52, 20, 24, 24);
+        let right = Rect::new(54, 36, 32, 50);
+        let left = Rect::new(51, 43, 18, 36);
+        assert_eq!(follows(top, right), Some(40));
+        assert_eq!(follows(top, left), Some(40));
+        for bounds in [[top, right, left], [top, left, right]] {
+            let direct = gather_with(&bounds, &page, false);
+            assert_eq!(direct[0].members, [0, 1]);
+            assert_eq!(gather_with(&bounds, &page, true), direct);
+        }
+    }
+
+    #[test]
+    fn indexed_groups_and_reading_order_match_exhaustive_search() {
+        let mut page = blank(720, 480);
+        // 縦の列、重なった縦長の枠、横書きの本文とルビ、枠のある罫線と無い罫線、表。
+        let mut bounds = stack(18, 20, 16, 22, 8);
+        bounds.extend(stack(60, 20, 16, 22, 8));
+        bounds.extend([
+            Rect::new(18, 188, 16, 42),
+            Rect::new(104, 52, 100, 24),
+            Rect::new(120, 40, 32, 10),
+            Rect::new(65, 102, 220, 3),
+        ]);
+        ink(&mut page, 108..200, 56..72);
+        ink(&mut page, 122..150, 42..50);
+        ink(&mut page, 8..42, 82..84);
+        for col in 0..12 {
+            bounds.extend(stack(300 + 24 * col, 20, 16, 24, 12));
+        }
+        let reading = |bounds: &[Rect], groups: &[Group]| {
+            let frames: Vec<_> = groups.iter().map(|g| frame(bounds, &g.members)).collect();
+            let dirs = order::directions(&frames);
+            let ink: Vec<_> = frames
+                .iter()
+                .zip(&dirs)
+                .map(|(&r, &d)| ruby::own_ink(&page, r, d))
+                .collect();
+            let owners = ruby::parents(&ink, |i| dirs[i]);
+            order::reading_order(&frames, &dirs, &owners)
+        };
+        for turn in 0..3 {
+            let direct = gather_with(&bounds, &page, false);
+            let indexed = super::gather(&bounds, &page);
+            assert_eq!(indexed, direct);
+            assert_eq!(reading(&bounds, &indexed), reading(&bounds, &direct));
+            if turn == 0 {
+                bounds.reverse();
+            }
+            bounds.rotate_left(29);
+        }
+    }
+
+    #[test]
+    fn centers_narrow_the_grid_to_the_other_frames_in_the_same_column() {
+        let bounds: Vec<_> = (0..3000)
+            .map(|i| Rect::new(20 + 24 * (i % 75), 20 + 24 * (i / 75), 16, 16))
+            .collect();
+        let index = Centers::new(&bounds, true);
+        let comparisons: usize = bounds
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| index.aligned(r).filter(|&j| i != j).count())
+            .sum();
+        assert_eq!(comparisons, 3000 * 39);
+        // 形で向きの決まる枠が無い。白紙でも、太さがそろった字でも、結果は全件走査と同じ。
+        let sample = &bounds[..225];
+        let mut page = blank(1920, 120);
+        assert_eq!(
+            super::gather(sample, &page),
+            gather_with(sample, &page, false)
+        );
+        for r in sample {
+            let (x, y) = (r.x as usize, r.y as usize);
+            ink(&mut page, x + 2..x + 14, y + 2..y + 14);
+        }
+        assert_eq!(
+            super::gather(sample, &page),
+            gather_with(sample, &page, false)
+        );
     }
 
     #[test]
