@@ -2615,6 +2615,139 @@ fn mutated_inputs_do_not_panic() {
 // ---- ファイル ----
 
 #[test]
+fn bmp_files_match_encode_and_validate_before_opening_the_destination() {
+    let dir = std::env::temp_dir().join(format!("miwake-bmp-write-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("image.bmp");
+    let opts = EncodeOptions::default();
+    // パレット、行末の詰め物、アルファ、末尾の ICC と、バッファをまたぐ画像。
+    for img in [
+        pattern(5, 7, Layout::Gray),
+        pattern(9, 4, Layout::GrayA),
+        pattern(513, 181, Layout::Rgb),
+        pattern(19, 3, Layout::Bgra).with_icc_profile(Some(Arc::from([1, 2, 3, 4]))),
+    ] {
+        write_file(&img, &path, None, &opts).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), enc(&img, FileFormat::Bmp));
+    }
+    let original = std::fs::read(&path).unwrap();
+    let invalid = pattern_u16(2, 2, Layout::Gray);
+    for dest in [&path, &dir.join("missing").join("image.bmp")] {
+        let err = write_file(&invalid, dest, None, &opts).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bmp_replaces_the_symlink_target_and_preserves_its_mode() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = std::env::temp_dir().join(format!("miwake-bmp-links-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("original.bmp");
+    let link = dir.join("link.bmp");
+    let other = dir.join("other.bmp");
+    fs::write(&path, b"original").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    symlink("original.bmp", &link).unwrap();
+    let img = pattern(7, 5, Layout::Bgr);
+    let opts = EncodeOptions::default();
+    write_file(&img, &link, None, &opts).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(&path).unwrap(), enc(&img, FileFormat::Bmp));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fs::read(&other).unwrap(), b"original");
+    fs::remove_file(path).unwrap();
+    let err = write_file(&img, &link, None, &opts).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io);
+    assert!(err.to_string().contains("link.bmp"));
+    assert!(link.is_symlink());
+    fs::remove_file(link).unwrap();
+    fs::remove_file(other).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+/// 拡張子を使わず、中身と切り詰め位置が同じなら全項目とエラーが一致する。
+#[test]
+fn file_probe_matches_slice_probe() {
+    let path = std::env::temp_dir().join(format!("miwake-probe-{}.bin", std::process::id()));
+    let comparable = |result: miwake_core::Result<miwake_codec::ImageInfo>| {
+        result
+            .map(|i| {
+                (
+                    i.width,
+                    i.height,
+                    i.format,
+                    i.sample,
+                    i.layout,
+                    i.orientation,
+                    i.has_icc,
+                )
+            })
+            .map_err(|e| (e.kind(), e.to_string()))
+    };
+    let mut cases = samples();
+    cases.extend([
+        (
+            "bmp-core",
+            bmp_file(&dib_header(12, 1, 1, 4, 0), &[1, 2, 3], &[0]),
+        ),
+        (
+            "bmp-bgrx",
+            bmp_file(
+                &dib_header(40, 2, -1, 32, 0),
+                &[],
+                &[0, 0, 0, 0, 1, 2, 3, 4],
+            ),
+        ),
+        (
+            "bmp-masks",
+            bmp_file(&dib_header(40, 1, 1, 32, 6), &[1; 16], &[0; 4]),
+        ),
+    ]);
+    for (name, bytes) in cases {
+        let mut cuts = vec![
+            0,
+            17,
+            18,
+            25,
+            53,
+            54,
+            57,
+            69,
+            70,
+            137,
+            138,
+            bytes.len() / 2,
+            bytes.len() - 1,
+            bytes.len(),
+        ];
+        cuts.sort_unstable();
+        cuts.dedup();
+        for n in cuts.into_iter().filter(|&n| n <= bytes.len()) {
+            let input = &bytes[..n];
+            std::fs::write(&path, input).unwrap();
+            assert_eq!(
+                comparable(probe_file(&path)),
+                comparable(probe(input)),
+                "{name} cut at {n}"
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn files_round_trip() {
     let dir = std::env::temp_dir().join(format!("miwake-codec-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

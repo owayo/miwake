@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use miwake::Result;
 use miwake::codec::ImageInfo;
-use miwake::{Error, Result};
 use serde::Serialize;
 
 use crate::input;
@@ -19,7 +19,7 @@ pub(crate) fn command() -> Command {
     Command::new("info")
         .about("Show the format, size and channel layout of image files")
         .long_about(
-            "Inspect image files without decoding the pixels (each file is read whole) and show \
+            "Inspect image files without decoding the pixels and show \
              the format, the size stored in the file (before the EXIF orientation is applied), \
              the channel layout and sample type that reading the file gives, the EXIF orientation \
              and whether the file has an ICC profile.",
@@ -116,9 +116,11 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
     })
 }
 
-/// ファイルを丸ごと読んで調べる (画素は復号しない)。エラーにファイルの名前は添えない
-/// (報告するときに添える)。
+/// エラーにファイルの名前は報告するときに添える。
 fn probe(path: &Path) -> Result<ImageInfo> {
-    let bytes = input::read_raw(path).map_err(Error::from)?;
-    miwake::probe(&bytes)
+    if input::is_std(path) {
+        miwake::probe(&input::read_raw(path)?)
+    } else {
+        miwake::codec::probe_open_file(std::fs::File::open(path)?)
+    }
 }

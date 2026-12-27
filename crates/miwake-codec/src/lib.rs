@@ -8,6 +8,8 @@
 //! 書き出しでは、画像の ICC プロファイルを埋め込む。
 
 use std::any::Any;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -178,9 +180,45 @@ pub fn probe(bytes: &[u8]) -> Result<ImageInfo> {
     })
 }
 
-/// ファイルの [`probe`]。ファイルは丸ごと読み込む (画素は復号しない)。
+/// ファイルの [`probe`]。通常ファイルの BMP はヘッダとファイル長から調べる。
+/// BI_RGB の 32 ビットでは、アルファの有無が分かるまで画素も少しずつ読む。
+/// ほかの形式とシークできない入力は丸ごと読み込む。
 pub fn probe_file(path: impl AsRef<Path>) -> Result<ImageInfo> {
-    probe(&read_bytes(path.as_ref())?)
+    let path = path.as_ref();
+    File::open(path)
+        .map_err(Error::from)
+        .and_then(probe_open_file)
+        .map_err(|e| match e {
+            Error::Io(e) => with_path(e, path).into(),
+            other => other,
+        })
+}
+
+/// 開いたファイルの [`probe_file`]。入出力エラーにパスを添えない。
+/// シークできる通常ファイルは先頭から、それ以外は現在の位置から読む。
+pub fn probe_open_file(mut file: File) -> Result<ImageInfo> {
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && file.rewind().is_ok()
+        && let Ok(len) = usize::try_from(meta.len())
+        && len >= bmp::SIGNATURE_LEN
+    {
+        return probe_regular(&mut file, len);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    probe(&bytes)
+}
+
+fn probe_regular(reader: &mut (impl Read + Seek), len: usize) -> Result<ImageInfo> {
+    let mut prefix = [0; bmp::SIGNATURE_LEN];
+    reader.read_exact(&mut prefix)?;
+    if bmp::matches_signature(&prefix) {
+        return guard_decode(FileFormat::Bmp, || bmp::probe_reader(reader, &prefix, len));
+    }
+    let mut bytes = prefix.to_vec();
+    reader.read_to_end(&mut bytes)?;
+    probe(&bytes)
 }
 
 /// 読み込む。形式は中身から判定する。
@@ -219,6 +257,7 @@ pub fn encode(img: &Image, format: FileFormat, opts: &EncodeOptions) -> Result<V
 /// 通常ファイルは同じディレクトリに一時ファイルを書き終えてから入れ替える。
 /// そのため、保存先のディレクトリにも書き込み権限が要る。シンボリックリンクでは
 /// リンク先を入れ替え、リンク先が存在しなければエラーを返す。他のハードリンクは元のまま。
+/// BMP は一時ファイルに行ごとに書き、画像全体の出力バッファを確保しない。
 pub fn write_file(
     img: &Image,
     path: impl AsRef<Path>,
@@ -235,9 +274,15 @@ pub fn write_file(
             ))
         })?,
     };
+    if format == FileFormat::Bmp {
+        return guard_encode(format, || {
+            let encoder = bmp::prepare(img)?;
+            output::write_buffered(path, encoder.file_size(), |out| encoder.write_to(out))
+                .map_err(|e| with_path(e, path).into())
+        });
+    }
     let bytes = encode(img, format, opts)?;
-    output::write(path, &bytes).map_err(|e| with_path(e, path))?;
-    Ok(())
+    output::write(path, &bytes).map_err(|e| with_path(e, path).into())
 }
 
 /// 形式を判定する。判定できなければ [`Error::UnsupportedFormat`]。

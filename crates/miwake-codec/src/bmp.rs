@@ -5,6 +5,7 @@
 //! 書き: Gray は 8 ビットのグレーのパレット、Rgb は 24 ビット、アルファつきは 32 ビットの
 //! BITMAPV4HEADER + BI_BITFIELDS。ICC プロファイルがあるときだけ BITMAPV5HEADER で埋め込む。
 
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use miwake_core::{Error, Image, ImageBuf, Layout, PixelFormat, Result, SampleType};
@@ -14,6 +15,8 @@ use crate::{DecodeOptions, EncodeOptions, FileFormat, ImageInfo, check_limits, c
 
 /// ファイルヘッダ (BITMAPFILEHEADER) の大きさ。DIB ヘッダはこの後ろから始まる。
 const FILE_HEADER: usize = 14;
+/// 形式の判定に必要な範囲 (DIB ヘッダの大きさまで)。
+pub(crate) const SIGNATURE_LEN: usize = FILE_HEADER + 4;
 
 const BI_RGB: u32 = 0;
 const BI_RLE8: u32 = 1;
@@ -101,7 +104,7 @@ fn truncated_header() -> Error {
 ///
 /// 署名、画素の位置、DIB ヘッダの大きさ、DIB ヘッダの順に読み、それぞれ欠けていれば
 /// その場で誤りにする (署名でなければ欠けより先に、未知の大きさは DIB ヘッダの欠けより先に)。
-fn parse_header(b: &[u8]) -> Result<Header> {
+fn parse_header(b: &[u8], file_len: usize) -> Result<Header> {
     if !b.starts_with(b"BM") {
         return Err(Error::decode("not a BMP file"));
     }
@@ -142,7 +145,7 @@ fn parse_header(b: &[u8]) -> Result<Header> {
         encoding,
         palette,
         data_offset,
-        icc: embedded_icc(dib, b.len()),
+        icc: embedded_icc(dib, file_len),
     })
 }
 
@@ -322,59 +325,110 @@ fn embedded_icc(dib: &[u8], file_len: usize) -> Option<(usize, usize)> {
     (len > 0 && end <= file_len).then_some((start, end))
 }
 
-/// 読み込んだときのチャネルの並び。`data` は画素のデータ (BI_RGB の 32 ビットはアルファを走査する)。
-fn pixel_layout(h: &Header, data: &[u8]) -> Layout {
+/// ヘッダから分かる並び。BI_RGB の 32 ビットだけ画素の走査が要る。
+fn header_layout(h: &Header) -> Option<Layout> {
     match h.encoding {
-        Encoding::Plain(Plain::Bgrx32) => {
-            if bgrx_has_alpha(h, data) {
-                Layout::Rgba
-            } else {
-                Layout::Rgb
-            }
-        }
-        Encoding::Plain(Plain::Bgra32 { alpha: true }) => Layout::Rgba,
-        Encoding::Plain(Plain::Masks(m)) if m[3] != 0 => Layout::Rgba,
-        _ => Layout::Rgb,
+        Encoding::Plain(Plain::Bgrx32) => None,
+        Encoding::Plain(Plain::Bgra32 { alpha: true }) => Some(Layout::Rgba),
+        Encoding::Plain(Plain::Masks(m)) if m[3] != 0 => Some(Layout::Rgba),
+        _ => Some(Layout::Rgb),
     }
 }
 
-/// BI_RGB の 32 ビットで、4 バイト目に 0 でない値があるかどうか。データにある行だけを見る。
-fn bgrx_has_alpha(h: &Header, data: &[u8]) -> bool {
-    let stride = row_stride(h.width, 32);
-    let row_len = h.width as u64 * 4;
-    let mut start = 0u64;
-    for _ in 0..h.height {
-        if start >= data.len() as u64 {
-            break;
+/// 32 ビットでは行末の詰め物がない。画素の後の ICC などと、端数のバイトは走査しない。
+fn bgrx_len(h: &Header, available: usize) -> usize {
+    let pixels = u64::from(h.width) * u64::from(h.height);
+    pixels.min((available / 4) as u64) as usize * 4
+}
+
+fn bgrx_has_alpha(data: &[u8]) -> bool {
+    data.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+}
+
+fn pixel_layout(h: &Header, data: &[u8]) -> Layout {
+    header_layout(h).unwrap_or_else(|| {
+        if bgrx_has_alpha(&data[..bgrx_len(h, data.len())]) {
+            Layout::Rgba
+        } else {
+            Layout::Rgb
         }
-        let end = (start + row_len).min(data.len() as u64);
-        let row = &data[start as usize..end as usize];
-        if row.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
-            return true;
-        }
-        start += stride;
-    }
-    false
+    })
 }
 
 /// ヘッダを読む。BI_RGB の 32 ビットは、並びを決めるために画素の 4 バイト目も走査する。
 pub(crate) fn probe(b: &[u8]) -> Result<ImageInfo> {
-    let h = parse_header(b)?;
+    let h = parse_header(b, b.len())?;
     let data = b.get(h.data_offset..).unwrap_or(&[]);
-    Ok(ImageInfo {
+    Ok(info(&h, pixel_layout(&h, data)))
+}
+
+fn info(h: &Header, layout: Layout) -> ImageInfo {
+    ImageInfo {
         width: h.width,
         height: h.height,
         format: FileFormat::Bmp,
         sample: SampleType::U8,
-        layout: pixel_layout(&h, data),
+        layout,
         orientation: 1,
         has_icc: h.icc.is_some(),
-    })
+    }
+}
+
+/// 形式を判定した直後から読む。ICC はヘッダの位置と長さを実際のファイル長と照合する。
+pub(crate) fn probe_reader(
+    reader: &mut (impl Read + Seek),
+    prefix: &[u8; SIGNATURE_LEN],
+    file_len: usize,
+) -> Result<ImageInfo> {
+    let size = u32_le(prefix, FILE_HEADER).ok_or_else(truncated_header)? as usize;
+    let end = FILE_HEADER + size;
+    if file_len < end {
+        return Err(truncated_header());
+    }
+    // 最大の V5 ヘッダとパレットの先頭 1 色。外付けのマスクは 40 バイトのヘッダだけ。
+    let mut bytes = [0; FILE_HEADER + 124 + 4];
+    bytes[..SIGNATURE_LEN].copy_from_slice(prefix);
+    reader.read_exact(&mut bytes[SIGNATURE_LEN..end])?;
+    let geo = geometry(&bytes[FILE_HEADER..end])?;
+    let extra = match (size, geo.bits, geo.compression) {
+        (40, 16 | 32, BI_BITFIELDS) => 12,
+        (40, 16 | 32, BI_ALPHABITFIELDS) => 16,
+        // 並びはパレットの色によらない。1 色でもあれば probe は受け付ける。
+        (12, 1 | 4 | 8, _) => 3,
+        (_, 1 | 4 | 8, _) => 4,
+        _ => 0,
+    };
+    let len = (end + extra).min(file_len);
+    reader.read_exact(&mut bytes[end..len])?;
+    let h = parse_header(&bytes[..len], file_len)?;
+    let layout = match header_layout(&h) {
+        Some(layout) => layout,
+        None => bgrx_layout(reader, &h, file_len)?,
+    };
+    Ok(info(&h, layout))
+}
+
+fn bgrx_layout(reader: &mut (impl Read + Seek), h: &Header, file_len: usize) -> Result<Layout> {
+    let mut left = bgrx_len(h, file_len.saturating_sub(h.data_offset));
+    if left == 0 {
+        return Ok(Layout::Rgb);
+    }
+    reader.seek(SeekFrom::Start(h.data_offset as u64))?;
+    let mut block = [0; 16 * 1024];
+    while left != 0 {
+        let n = left.min(block.len());
+        reader.read_exact(&mut block[..n])?;
+        if bgrx_has_alpha(&block[..n]) {
+            return Ok(Layout::Rgba);
+        }
+        left -= n;
+    }
+    Ok(Layout::Rgb)
 }
 
 /// 読み込む。
 pub(crate) fn decode(b: &[u8], opts: &DecodeOptions) -> Result<(Image, u8)> {
-    let h = parse_header(b)?;
+    let h = parse_header(b, b.len())?;
     check_limits(h.width, h.height, opts)?;
     let data = b
         .get(h.data_offset..)
@@ -635,6 +689,21 @@ fn decode_rle(h: &Header, data: &[u8], four: bool) -> Result<Image> {
 
 /// 書き出す。
 pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
+    let bmp = prepare(img)?;
+    let mut bytes = Vec::with_capacity(bmp.file_size());
+    bmp.write_to(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) struct Encoder<'a> {
+    img: &'a Image,
+    order: Vec<usize>,
+    stride: usize,
+    header: OutHeader,
+}
+
+/// 保存先を開く前に、画素の型と各ヘッダ欄に書く大きさを検査する。
+pub(super) fn prepare(img: &Image) -> Result<Encoder<'_>> {
     convert::require_u8(img, "BMP")?;
     // 幅と高さは符号つき 32 ビットの欄に書く
     convert::check_max_side(img, "BMP", i32::MAX as u32)?;
@@ -667,10 +736,11 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
         )));
     }
 
-    let mut out = Vec::with_capacity(file_size as usize);
-    write_header(
-        &mut out,
-        &OutHeader {
+    Ok(Encoder {
+        img,
+        order,
+        stride: stride as usize,
+        header: OutHeader {
             width,
             height,
             bits,
@@ -680,26 +750,41 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
             icc_len,
             file_size,
         },
-    );
-    debug_assert_eq!(out.len() as u64, data_offset);
+    })
+}
 
-    let alpha = convert::premultiplied_alpha(img);
-    let row_len = width as usize * order.len();
-    let mut row = vec![0u8; stride as usize];
-    for y in (0..height).rev() {
-        convert::map_row(
-            img.row(y),
-            img.channels(),
-            &order,
-            alpha,
-            &mut row[..row_len],
-        );
-        out.extend_from_slice(&row);
+impl Encoder<'_> {
+    pub(super) fn file_size(&self) -> usize {
+        self.header.file_size as usize
     }
-    if let Some(icc) = icc {
-        out.extend_from_slice(icc);
+
+    /// ヘッダとパレットを書いた領域を行の並べ替えにも使う。行末の詰め物は 0 のまま。
+    pub(super) fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let offset = self.header.data_offset as usize;
+        let mut row = Vec::with_capacity(self.stride.max(offset));
+        write_header(&mut row, &self.header);
+        debug_assert_eq!(row.len(), offset);
+        out.write_all(&row)?;
+        row.clear();
+        row.resize(self.stride, 0);
+        let img = self.img;
+        let alpha = convert::premultiplied_alpha(img);
+        let row_len = img.width() as usize * self.order.len();
+        for y in (0..img.height()).rev() {
+            convert::map_row(
+                img.row(y),
+                img.channels(),
+                &self.order,
+                alpha,
+                &mut row[..row_len],
+            );
+            out.write_all(&row)?;
+        }
+        if let Some(icc) = img.icc_profile() {
+            out.write_all(icc)?;
+        }
+        Ok(())
     }
-    Ok(out)
 }
 
 /// 書き出すヘッダの値。
@@ -772,9 +857,61 @@ fn write_header(out: &mut Vec<u8>, h: &OutHeader) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use miwake_core::ErrorKind;
 
     use super::*;
+
+    fn rgb_header(width: i32, height: i32, bits: u16) -> Vec<u8> {
+        let mut bytes = vec![0; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn regular_rgb_probe_reads_only_the_header() {
+        // 読める範囲はヘッダだけ。画素を読もうとすると EOF になる。
+        for (w, h) in [(4, 1), (1920, 1080), (7680, 4320)] {
+            let mut reader = Cursor::new(rgb_header(w, h, 24));
+            let len = 54 + (w * h * 3) as usize;
+            let info = crate::probe_regular(&mut reader, len).unwrap();
+            assert_eq!((info.width, info.height), (w as u32, h as u32));
+            assert_eq!(reader.position(), 54);
+        }
+    }
+
+    #[test]
+    fn regular_bgrx_probe_stops_at_alpha_or_pixel_end() {
+        let mut bytes = rgb_header(8192, -1, 32);
+        let end = bytes.len() + 8192 * 4;
+        bytes.resize(end, 0);
+        bytes.extend_from_slice(&[255; 4]);
+        for (alpha, expected) in [
+            (None, Layout::Rgb),
+            (Some(end - 1), Layout::Rgba),
+            (Some(57), Layout::Rgba),
+        ] {
+            if let Some(i) = alpha {
+                bytes[i] = 1;
+            }
+            let mut reader = Cursor::new(&bytes);
+            let info = crate::probe_regular(&mut reader, bytes.len()).unwrap();
+            assert_eq!(info.layout, expected);
+            assert_eq!(info.layout, probe(&bytes).unwrap().layout);
+            if alpha == Some(57) {
+                assert!(reader.position() < end as u64);
+            } else {
+                assert_eq!(reader.position(), end as u64);
+            }
+        }
+    }
 
     /// decode と probe が同じ診断で失敗することを確かめ、その種類と文を返す。
     fn first_error(b: &[u8]) -> (ErrorKind, String) {
