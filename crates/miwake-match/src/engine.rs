@@ -1735,7 +1735,34 @@ fn tile_int<S: Elem>(
     Ok(sink.finish(t, counts))
 }
 
+/// 平均を使わず、1 種類の和だけで決まる指標。基準実装と同じく、行、列、画像のチャネルの順に
+/// `f64` で足す。マスクの外やアルファの非有限値は、演算に入れる前に除く。
+fn float_sum_at(job: &Job, x: usize, y: usize, term: impl Fn(f64, f64) -> f64) -> f64 {
+    let prep = job.prep;
+    let start = x * prep.cpp;
+    let len = prep.row_len();
+    let mut sum = 0.0;
+    for (ty, tpl) in prep.tf.chunks_exact(len).enumerate() {
+        let row = job.img.row_f32((y + ty) as u32);
+        let pairs = row[start..start + len].iter().zip(tpl);
+        if let Some(mask) = &prep.bmask {
+            for ((&iv, &tv), &active) in pairs.zip(&mask[ty * len..]) {
+                if active != 0 {
+                    sum += term(iv as f64, tv as f64);
+                }
+            }
+        } else {
+            for (&iv, &tv) in pairs {
+                sum += term(iv as f64, tv as f64);
+            }
+        }
+    }
+    sum
+}
+
 fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<TileOut> {
+    use crate::score::WStatsF;
+
     let prep = job.prep;
     let Tile { xs, ys, tw, th, .. } = t;
     let mut sink = Sink::new(job, bar, t, part);
@@ -1744,7 +1771,21 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
         let y = ys + yy;
         for xx in 0..tw {
             let x = xs + xx;
-            let w = reference::float_stats_at(job.img, prep, x, y);
+            let w = match (job.route, job.metric) {
+                (Route::Direct, Metric::Ssd) => WStatsF {
+                    ssd: float_sum_at(job, x, y, |i, t| (i - t) * (i - t)),
+                    ..WStatsF::default()
+                },
+                (Route::Direct, Metric::Ccorr) => WStatsF {
+                    p: float_sum_at(job, x, y, |i, t| i * t),
+                    ..WStatsF::default()
+                },
+                (Route::Direct, Metric::Sad) => WStatsF {
+                    sad: float_sum_at(job, x, y, |i, t| (i - t).abs()),
+                    ..WStatsF::default()
+                },
+                _ => reference::float_stats_at(job.img, prep, x, y),
+            };
             let score = float_score(job.metric, &w, &prep.tsf, prep.tol_f);
             if matches!(job.metric, Metric::Pixel | Metric::PixelRms) {
                 sink.put_tied(x, y, score, mean_square_float(w.ssd, &prep.tsf));

@@ -727,6 +727,54 @@ fn f32_scores_outside_the_nominal_range_follow_the_definitions() {
     assert_eq!(found(-1.0), [(0, 1.0), (1, 0.0), (2, -1.0)]);
 }
 
+#[test]
+fn f32_single_sum_metrics_match_reference() {
+    let check = |img: &Image, t: &Image, mask: MaskMode, roi: Option<Rect>| {
+        for metric in [Metric::Ssd, Metric::Ccorr, Metric::Sad] {
+            let opts = MatchOptions {
+                metric,
+                roi,
+                mask: mask.clone(),
+                max_overlap: 1.0,
+                ..MatchOptions::default()
+            };
+            check_all_paths(img, t, &opts, &[]);
+            let (scores, _) = reference_scores(img, t, &opts);
+            let want: Vec<u8> = scores
+                .iter()
+                .flat_map(|&s| (s as f32).to_ne_bytes())
+                .collect();
+            let map = score_map(img, t, &opts).unwrap();
+            assert_eq!(map.to_packed_vec(), want, "{metric:?} {mask:?}");
+        }
+    };
+
+    // 先頭の積和は加算順で変わる。定数の窓では同点の順も比べる。
+    let img = gray_f32(&[1e20, 1.0, -1e20, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    check(&img, &gray_f32(&[1.0; 4]), MaskMode::Off, None);
+
+    // 非有限値を含む画素がマスクの内側と外側の両方に来る。
+    let img = gray_f32(&[f32::INFINITY, 1.0, f32::NAN, -0.5, 2.0, f32::NEG_INFINITY]);
+    let mask = MaskMode::Image(gray_f32(&[1.0, 0.0, 1.0]));
+    check(&img, &gray_f32(&[2.0, f32::NAN, 1.0]), mask, None);
+    check(&img, &gray_f32(&[2.0, 1.0]), MaskMode::Off, None);
+
+    // 行に隙間のある画像とテンプレートで、色の並べ替えとアルファの除外を確かめる。
+    let img = to_f32(&make_u8(&mut Rng(189), 13, 10, Layout::Rgba, Kind::Noise));
+    let t = Image::from_fn_u8(9, 6, Layout::Bgra, |x, y, c| {
+        if c == 3 {
+            ((x + y) % 2) as u8
+        } else {
+            (x + 7 * y + 41 * c as u32) as u8
+        }
+    })
+    .unwrap();
+    let t = to_f32(&t).crop(Rect::new(2, 1, 5, 3)).unwrap();
+    for mask in [MaskMode::Off, MaskMode::Alpha] {
+        check(&img, &t, mask, Some(Rect::new(2, 3, 9, 6)));
+    }
+}
+
 /// 整数の画像の `pixel` は `1 - 最大の要素の差 / 型の最大値` (`f64` で割り、1 から引く)。`score_map` は
 /// その値を `f32` に丸める。同じスコアの位置は y → x の順に並ぶ。
 ///
