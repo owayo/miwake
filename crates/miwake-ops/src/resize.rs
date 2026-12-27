@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
+use std::sync::OnceLock;
 
 use miwake_core::{ColorSpace, Error, Image, ImageBuf, Rect, Result, SampleType};
 
@@ -1164,6 +1165,51 @@ impl<T: IntSample, A: Acc> Kernel for IntKernel<T, A> {
     }
 }
 
+// 2 のべき乗なので、区間番号を求める乗算で丸め誤差が出ない。
+const SRGB_BINS: usize = 16_384;
+
+/// リニアの [0, 1) を等分し、区間全体が同じ u8 に丸まるところだけ値を持つ。
+/// 0 は式で計算する印。暗部の直線と累乗の切り替え点を含む 0〜10 は式に任せる。
+struct SrgbU8([u8; SRGB_BINS]);
+
+impl SrgbU8 {
+    fn new() -> Self {
+        // 各区間の両端で累乗を計算せず、各階調の下端をリニアに戻して表を埋める。
+        // 逆変換と順変換の pow や丸めのずれを見込み、境界の両側を 1e-9 ずつ除く
+        // (リニア値 1 での 1 ulp の 400 万倍以上、1 区間の 1/60000 未満)。
+        const MARGIN: f64 = 1e-9;
+        let mut table = [0; SRGB_BINS];
+        let mut end = SRGB_BINS;
+        for code in (11..=u8::MAX).rev() {
+            let edge = pixel::srgb_to_linear((code as f64 - 0.5) / 255.0);
+            let start = ((edge + MARGIN) * SRGB_BINS as f64) as usize + 1;
+            table[start..end].fill(code);
+            end = ((edge - MARGIN) * SRGB_BINS as f64) as usize;
+        }
+        Self(table)
+    }
+
+    fn for_output(samples: usize) -> Option<&'static Self> {
+        static TABLE: OnceLock<SrgbU8> = OnceLock::new();
+        // 初期化に 245 回の累乗が要る。小画像では初期化済みのときだけ使う。
+        if samples < 512 {
+            TABLE.get()
+        } else {
+            Some(TABLE.get_or_init(Self::new))
+        }
+    }
+
+    #[inline]
+    fn encode(&self, x: f64) -> u8 {
+        // 負値と NaN は 0 番の区間、1 以上は表の外なので、いずれも式で計算する。
+        let index = (x * SRGB_BINS as f64) as usize;
+        match self.0.get(index) {
+            Some(&v) if v != 0 => v,
+            _ => u8::from_unit(pixel::linear_to_srgb(x)),
+        }
+    }
+}
+
 /// 浮動小数点で再標本化する (`f32` の画像と、`linear` のとき)。
 fn resample_float<T: SampleMath>(src: &Image, axes: &Axes<'_>, linear: bool, buf: &mut ImageBuf) {
     // 乗算済みの画像は、リニアにするときだけアルファで割ってから扱う (sRGB の乗算済みの値は
@@ -1177,6 +1223,11 @@ fn resample_float<T: SampleMath>(src: &Image, axes: &Axes<'_>, linear: bool, buf
         channels: src.channels(),
         weighted,
         linear,
+        srgb_u8: if T::TYPE == SampleType::U8 && linear && weighted.is_none() {
+            SrgbU8::for_output(buf.width() as usize * buf.height() as usize * src.channels())
+        } else {
+            None
+        },
         _marker: PhantomData,
     };
     run(&k, src, axes.h, axes.v, buf);
@@ -1191,6 +1242,8 @@ struct FloatKernel<T> {
     weighted: Option<(usize, bool)>,
     /// 色を sRGB からリニアにして計算し、sRGB に戻す。
     linear: bool,
+    /// アルファなしの u8 をリニアから sRGB に戻して丸める表。
+    srgb_u8: Option<&'static SrgbU8>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -1284,6 +1337,13 @@ impl<T: SampleMath> Kernel for FloatKernel<T> {
     fn finish(&self, acc: &[f64], _passes: u32, out: &mut [T]) {
         let n = self.channels;
         let Some((ai, premultiplied)) = self.weighted else {
+            if let Some(table) = self.srgb_u8 {
+                let out: &mut [u8] = bytemuck::cast_slice_mut(out);
+                for (o, &a) in out.iter_mut().zip(acc) {
+                    *o = table.encode(a);
+                }
+                return;
+            }
             for (o, &a) in out.iter_mut().zip(acc) {
                 *o = T::from_unit(self.encode(a));
             }
@@ -1675,6 +1735,82 @@ mod tests {
     }
 
     #[test]
+    fn linear_u8_table_matches_rounding_boundaries() {
+        let table = SrgbU8::new();
+        let check = |x| {
+            assert_eq!(
+                table.encode(x),
+                u8::from_unit(pixel::linear_to_srgb(x)),
+                "{x:?}"
+            );
+        };
+        // 逆変換した境界と、順変換の丸めが実際に切り替わる位置は数 ulp ずれることがある。
+        for code in 0..u8::MAX {
+            let edge = pixel::srgb_to_linear((code as f64 + 0.5) / 255.0);
+            assert_eq!(table.0[(edge * SRGB_BINS as f64) as usize], 0);
+            for bits in edge.to_bits() - 32..=edge.to_bits() + 32 {
+                check(f64::from_bits(bits));
+            }
+        }
+        for i in 0..=SRGB_BINS {
+            let x = i as f64 / SRGB_BINS as f64;
+            check(x.next_down());
+            check(x);
+            check(x.next_up());
+        }
+        for x in [
+            -0.2_f64,
+            0.003_130_8,
+            1.2,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            check(x.next_down());
+            check(x);
+            check(x.next_up());
+        }
+    }
+
+    #[test]
+    fn linear_u8_resize_matches_direct_encoding() {
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Bgr] {
+            let src = noise_u8(47, 37, layout, 41);
+            let direct = FloatKernel::<u8> {
+                channels: src.channels(),
+                weighted: None,
+                linear: true,
+                srgb_u8: None,
+                _marker: PhantomData,
+            };
+            for filter in FILTERS {
+                for (w, h) in [(31, 23), (81, 57), (47, 29), (55, 37)] {
+                    let opts = ResizeOptions::size(w, h)
+                        .unwrap()
+                        .with_filter(filter)
+                        .with_linear(true);
+                    let out = resize(&src, &opts).unwrap();
+                    if filter == Filter::Nearest {
+                        assert_nearest(&out, &src, (w, h), "linear");
+                        continue;
+                    }
+                    let axis = |len, dst| {
+                        (len != dst).then(|| Weights::new(len, dst as u64, 0, dst, filter).unwrap())
+                    };
+                    let x = axis(src.width(), w);
+                    let y = axis(src.height(), h);
+                    let mut buf = ImageBuf::new(w, h, src.format()).unwrap();
+                    run(&direct, &src, x.as_ref(), y.as_ref(), &mut buf);
+                    assert!(
+                        out.same_pixels(&buf.into_image()),
+                        "{layout:?} {filter:?} {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn linear_light_averages() {
         let img = gray_u8(2, 1, &[0, 255]);
         assert_eq!(
@@ -1907,6 +2043,10 @@ mod tests {
         });
         testutil::assert_thread_invariant(|| {
             resize(&img, &ResizeOptions::width(640).unwrap().with_linear(true)).unwrap()
+        });
+        let rgb = noise_u8(600, 500, Layout::Rgb, 15);
+        testutil::assert_thread_invariant(|| {
+            resize(&rgb, &ResizeOptions::width(320).unwrap().with_linear(true)).unwrap()
         });
         let u = testutil::noise_u16(1000, 1000, Layout::Rgb, 14);
         testutil::assert_thread_invariant(|| resize_exact(&u, 499, 501, Filter::Lanczos3).unwrap());
