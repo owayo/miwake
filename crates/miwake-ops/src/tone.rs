@@ -355,7 +355,7 @@ pub fn auto_level(img: &Image, ch: Channels) -> Result<Image> {
 
 /// コントラストの引き伸ばし (ImageMagick の `-contrast-stretch`)。
 ///
-/// 対象のチャネルをまとめた 1 つのヒストグラムから、黒点 (下から数えた割合が `black` を
+/// 対象のチャネルの値をまとめて、黒点 (下から数えた割合が `black` を
 /// 超える最初の値) と白点 (上から数えた割合が `white` を超える最初の値) を決め、その間を
 /// 0〜1 に引き伸ばす (外は端に寄る)。すべての対象チャネルに同じ変換を当てる。
 /// 整数の画像は `round((v - 黒点) × max / (白点 - 黒点))` を整数の差から計算するので、
@@ -417,13 +417,44 @@ fn stretch_f32(img: &Image, mask: u8, black: f64, white: f64) -> Result<Option<I
     Ok(Some(map_channels(img, mask, &f)))
 }
 
-/// 対象のチャネルをまとめた度数から、黒点と白点 (値) を決める。
+/// 黒点と白点を決めるため、切り出した画像でも各行の対象チャネルだけをたどる。
+fn for_each_stretch_sample<T: SampleMath>(img: &Image, mask: u8, mut visit: impl FnMut(T)) {
+    let n = img.channels();
+    let every = mask == pixel::all_bits(img.layout());
+    for y in 0..img.height() {
+        let row: &[T] = pixel::cast(img.row(y));
+        if every {
+            for &v in row {
+                visit(v);
+            }
+        } else {
+            for p in row.chunks_exact(n) {
+                for (c, &v) in p.iter().enumerate() {
+                    if (mask >> c) & 1 == 1 {
+                        visit(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 整数の黒点と白点。両端を切らないときは、度数表を作らずに最小値と最大値を求める。
 fn stretch_points_int<T: IntSample>(
     img: &Image,
     mask: u8,
     black: f64,
     white: f64,
 ) -> Option<(u32, u32)> {
+    if black == 0.0 && white == 0.0 {
+        let (mut lo, mut hi) = (T::MAX, 0);
+        for_each_stretch_sample(img, mask, |v: T| {
+            let v = v.get();
+            lo = lo.min(v);
+            hi = hi.max(v);
+        });
+        return (lo <= hi).then_some((lo, hi));
+    }
     let per_channel = stats::value_counts::<T>(img);
     let mut counts = vec![0u64; T::MAX as usize + 1];
     for (c, h) in per_channel.iter().enumerate() {
@@ -454,18 +485,27 @@ fn stretch_points_int<T: IntSample>(
 
 /// 対象のチャネルの有限の値を並べた順位から、黒点と白点を決める。値が無ければ `None`。
 fn stretch_points_f32(img: &Image, mask: u8, black: f64, white: f64) -> Option<(f64, f64)> {
-    let n = img.channels();
-    let mut values: Vec<f32> = Vec::new();
-    for y in 0..img.height() {
-        let row: &[f32] = pixel::cast(img.row(y));
-        for p in row.chunks_exact(n) {
-            for (c, &v) in p.iter().enumerate() {
-                if (mask >> c) & 1 == 1 && v.is_finite() {
-                    values.push(v);
+    if black == 0.0 && white == 0.0 {
+        // 順位で選ぶ場合と同じく、-0.0 を +0.0 より小さい値として扱う。
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for_each_stretch_sample(img, mask, |v: f32| {
+            if v.is_finite() {
+                if v.total_cmp(&lo).is_lt() {
+                    lo = v;
+                }
+                if v.total_cmp(&hi).is_gt() {
+                    hi = v;
                 }
             }
-        }
+        });
+        return lo.is_finite().then_some((lo as f64, hi as f64));
     }
+    let mut values = Vec::new();
+    for_each_stretch_sample(img, mask, |v: f32| {
+        if v.is_finite() {
+            values.push(v);
+        }
+    });
     let len = values.len();
     if len == 0 {
         return None;
@@ -1115,6 +1155,66 @@ mod tests {
             } else {
                 assert!(ys.windows(2).all(|w| w[0] >= w[1]));
             }
+        }
+    }
+
+    #[test]
+    fn auto_level_matches_untrimmed_ranks_on_cropped_channels() {
+        let format = |sample| PixelFormat::new(sample, Layout::Bgra);
+        for sample in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let img = testutil::noise(7, 5, format(sample), 17);
+            for src in [
+                testutil::strided(&img),
+                testutil::strided(&color::premultiply(&img).unwrap()),
+            ] {
+                for ch in [Channels::Mask(0b0101), Channels::Alpha, Channels::All] {
+                    // 最大でも 140 サンプルなので、0.1% では両端とも 1 個も切り捨てない。
+                    let ranked = contrast_stretch(&src, 0.001, 0.001, ch).unwrap();
+                    let out = auto_level(&src, ch).unwrap();
+                    assert!(out.same_pixels(&ranked), "{sample:?} {ch:?}");
+                    assert_eq!(out.format(), src.format());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_level_uses_only_finite_values_in_total_order() {
+        // 選択しないチャネルには有限値を置く。対象が非有限値だけか ±0 だけなら何も変えない。
+        for zeros in [[0.0, -0.0], [-0.0, 0.0]] {
+            let img = testutil::from_fn::<f32>(3, 2, Layout::Rgb, |x, y, c| match c {
+                0 => [f32::NAN, f32::NEG_INFINITY, f32::INFINITY][x as usize],
+                1 => zeros[y as usize],
+                _ => x as f32,
+            });
+            let view = testutil::strided(&img);
+            assert_eq!(stretch_points_f32(&view, 1, 0.0, 0.0), None);
+            let (lo, hi) = stretch_points_f32(&view, 3, 0.0, 0.0).unwrap();
+            assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+            assert_eq!(hi.to_bits(), 0.0f64.to_bits());
+            for mask in [1, 3] {
+                assert!(
+                    auto_level(&view, Channels::Mask(mask))
+                        .unwrap()
+                        .same_pixels(&view)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stretch_still_trims_a_single_tail() {
+        let u = gray_u8(4, 1, &[10, 20, 30, 40]);
+        let f = testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| 10.0 * (x + 1) as f32);
+        for (black, white, lo, hi) in [(0.25, 0.0, 20, 40), (0.0, 0.25, 10, 30)] {
+            assert_eq!(
+                stretch_points_int::<u8>(&u, 1, black, white),
+                Some((lo, hi))
+            );
+            assert_eq!(
+                stretch_points_f32(&f, 1, black, white),
+                Some((lo as f64, hi as f64))
+            );
         }
     }
 
