@@ -448,10 +448,26 @@ impl Engine {
         options.validate()?;
         source.check(image)?;
         let execution = &options.execution;
+        // 行が無いときも、結果を返す前に中断と期限を確かめる。
+        let finish = |detection, lines| {
+            execution.check()?;
+            Ok(OcrResult {
+                width: image.width(),
+                height: image.height(),
+                detection,
+                lines,
+            })
+        };
+        if matches!(source, LineSource::Given([])) {
+            return finish(Detection::Given, Vec::new());
+        }
         execution.check()?;
         let page = analyze(image, options, source, false)?;
+        if page.lines.candidates.is_empty() {
+            return finish(page.method, Vec::new());
+        }
         execution.check()?;
-        let variants = variants(page.gray, options.mode);
+        let variants = page_variants(page.gray, options.mode, &page.lines.candidates);
         let mask = self.decode_mask(options);
         let kana_page = kana::Page {
             width: page.width,
@@ -507,14 +523,7 @@ impl Engine {
         if matches!(source, LineSource::Detect(_)) {
             lines.retain(|line| !is_blank(&line.text));
         }
-        // 中断と期限は、行を決め終えてから、結果を返す前に確かめる
-        execution.check()?;
-        Ok(OcrResult {
-            width: page.width,
-            height: page.height,
-            detection: page.method,
-            lines,
-        })
+        finish(page.method, lines)
     }
 
     /// 前処理とレイアウトの記録と、行ごとのモデルの入力を返す (診断と学習のため)。
@@ -574,7 +583,7 @@ impl Engine {
             None
         };
         let binary = page.binary.to_image()?;
-        let variants = variants(page.gray, options.mode);
+        let variants = page_variants(page.gray, options.mode, &page.lines.candidates);
         let lines = page
             .lines
             .candidates
@@ -1579,6 +1588,22 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
         detection,
         lines,
     })
+}
+
+/// ページ全体の画を太らせたり細らせたりするのは、延ばす前の行も含め、ページから
+/// 切り出す行があるときだけ。句点の再確認や余白の調整に使う元のグレーは残す。
+fn page_variants(gray: Plane, mode: Mode, lines: &[Candidate]) -> Vec<Plane> {
+    let uses_page = |line: &Candidate| {
+        line.normalized.is_none()
+            || line
+                .unextended
+                .as_ref()
+                .is_some_and(|shorter| shorter.normalized.is_none())
+    };
+    if mode == Mode::Accurate && !lines.iter().any(uses_page) {
+        return vec![gray];
+    }
+    variants(gray, mode)
 }
 
 /// 読み方ごとの行の入力の元。[`Mode::Accurate`] では元のグレー、画を太らせたもの、細らせたもの。
@@ -3097,12 +3122,84 @@ mod tests {
                 mode,
                 ..Options::default()
             };
+            let expected = OcrResult {
+                width: blank.width(),
+                height: blank.height(),
+                detection: Detection::Classic,
+                lines: Vec::new(),
+            };
             let result = engine.recognize(&blank, &options).unwrap();
-            assert!(result.lines.is_empty());
+            assert_eq!(result, expected);
             assert_eq!(result.full_text(), "");
+            let given = engine.recognize_lines(&blank, &[], &options).unwrap();
+            assert_eq!(
+                given,
+                OcrResult {
+                    detection: Detection::Given,
+                    ..expected
+                }
+            );
             let prep = engine.prepare(&blank, &options).unwrap();
             assert!(prep.lines.is_empty());
             assert!(prep.layout.panel_refinement.is_none());
+            let given = engine.prepare_lines(&blank, &[], &options).unwrap();
+            assert_eq!(given.layout.method, LineMethod::Given);
+            assert!(given.gray.same_pixels(&blank));
+            assert!(given.binary.same_pixels(&prep.binary));
+        }
+    }
+
+    #[test]
+    fn accurate_page_filters_are_only_needed_for_lines_without_their_own_plane() {
+        let engine = tiny_engine();
+        let gray = to_gray(&two_lines());
+        let mode = Mode::Accurate;
+        let full = variants(gray.clone(), mode);
+        let local = crate::testutil::plane(12, 32, |x, y| (x * 9 + y * 3) as u8);
+        let column = Candidate {
+            rect: Rect::new(20, 4, 12, 32),
+            direction: Direction::Vertical,
+            ruby: Vec::new(),
+            normalized: Some(local.clone()),
+            unextended: Some(layout::Shorter {
+                rect: Rect::new(20, 4, 12, 24),
+                normalized: Some(local),
+                target: Target::EndMark { cut: false },
+            }),
+        };
+        let mut shorter_uses_page = column.clone();
+        shorter_uses_page.unextended.as_mut().unwrap().normalized = None;
+        let row = Candidate {
+            rect: Rect::new(10, 40, 130, 12),
+            direction: Direction::Horizontal,
+            ruby: Vec::new(),
+            normalized: None,
+            unextended: None,
+        };
+        for (lines, count) in [
+            (vec![], 1),
+            (vec![column.clone()], 1),
+            (vec![shorter_uses_page], 3),
+            (vec![column, row], 3),
+        ] {
+            let page = page_variants(gray.clone(), mode, &lines);
+            assert_eq!(page.len(), count);
+            // 句点の再確認には、行の入力面によらず元のグレーが要る。
+            assert_eq!(page[0], gray);
+            for line in lines {
+                let prepare = |planes: &[Plane]| {
+                    engine
+                        .prepare_line(planes, line.clone(), mode, LineSource::Detect(None))
+                        .unwrap()
+                };
+                let got = prepare(&page);
+                let expected = prepare(&full);
+                assert_eq!(got.inputs, expected.inputs);
+                assert_eq!(
+                    got.unextended.map(|s| s.inputs),
+                    expected.unextended.map(|s| s.inputs)
+                );
+            }
         }
     }
 
@@ -3403,13 +3500,12 @@ mod tests {
             beam_threshold: f32::NAN,
             ..Options::default()
         };
-        assert_eq!(
-            engine
-                .recognize_lines(&image, &[inside], &invalid)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
+        let expired = Options {
+            execution: Execution::default()
+                .with_timeout(std::time::Duration::ZERO)
+                .unwrap(),
+            ..Options::default()
+        };
         let cancel = Cancel::new();
         cancel.cancel();
         let cancelled = Options {
@@ -3420,6 +3516,20 @@ mod tests {
             ..Options::default()
         };
         for regions in [&[inside][..], &[]] {
+            assert_eq!(
+                engine
+                    .recognize_lines(&image, regions, &invalid)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                engine
+                    .recognize_lines(&image, regions, &expired)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::TimeLimit
+            );
             assert_eq!(
                 engine
                     .recognize_lines(&image, regions, &cancelled)
