@@ -338,6 +338,69 @@ fn tone_runs_report_the_first_error_in_operation_order() {
 }
 
 #[test]
+fn consecutive_drawings_match_immediate_operations_on_shared_crops() {
+    for layout in Layout::ALL {
+        let color = &[0.8, 0.2, 0.1, 0.5][..layout.channels()];
+        let p = Pipeline::new()
+            .draw_rect_with(Rect::new(0, 0, 4, 3), color, 2)
+            .draw_circle_with((2, 1), 2, &[0.7], 2)
+            .draw_rect(Rect::new(3, 1, 7, 9), &[0.25])
+            .draw_circle((0, 0), 2, color)
+            .draw_rect(Rect::new(u32::MAX, u32::MAX, 2, 2), &[0.9])
+            .draw_circle((u64::MAX, u64::MAX), u32::MAX, &[1.0]);
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let img = sample(layout, depth).with_icc_profile(Some([1, 2, 3].into()));
+            let before = img.copy();
+            let view = img.crop(Rect::new(1, 1, 5, 3)).unwrap();
+            let shared = view.clone();
+            for end in 2..=p.len() {
+                check_same(&view, &p.ops()[..end]).unwrap();
+            }
+            if layout.has_alpha() {
+                check_same(&view.with_premultiplied(true), p.ops()).unwrap();
+            }
+            assert!(identical(&img, &before));
+            assert!(identical(
+                &shared,
+                &before.crop(Rect::new(1, 1, 5, 3)).unwrap()
+            ));
+        }
+    }
+}
+
+#[test]
+fn drawings_and_tone_tables_run_in_order() {
+    let img = sample(Layout::Rgba, SampleType::U8);
+    let p = Pipeline::new()
+        .gamma(2.2)
+        .invert()
+        .draw_circle((1, 2), 2, &[0.2])
+        .draw_rect(Rect::new(0, 0, 5, 4), &[0.8])
+        .invert()
+        .gamma(0.7)
+        .draw_rect(Rect::new(2, 1, 4, 3), &[0.6])
+        .draw_circle((5, 1), 3, &[0.1]);
+    check_same(&img, p.ops()).unwrap();
+}
+
+#[test]
+fn drawing_errors_keep_validation_order_and_absolute_indices() {
+    let img = sample(Layout::Rgb, SampleType::U8);
+    let rect = Rect::new(0, 0, 3, 3);
+    let p = Pipeline::new().invert().gamma(1.2).draw_rect(rect, &[0.5]);
+    for bad in [
+        p.clone().draw_circle_with((1, 1), 0, &[], 0),
+        p.clone().draw_rect_with(Rect::new(0, 0, 0, 3), &[], 0),
+        p.clone().draw_rect_with(rect, &[], 0),
+        p.clone().draw_circle((u64::MAX, u64::MAX), 1, &[f64::NAN]),
+        p.draw_circle((1, 1), 1, &[0.3])
+            .draw_rect(rect, &[0.0, 0.5]),
+    ] {
+        check_same(&img, bad.draw_circle((1, 1), 0, &[]).gamma(0.0).ops()).unwrap();
+    }
+}
+
+#[test]
 fn an_empty_pipeline_returns_the_input() {
     let img = sample(Layout::Rgba, SampleType::U8).with_premultiplied(true);
     let empty = Pipeline::new();

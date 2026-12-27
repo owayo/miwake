@@ -3,7 +3,8 @@
 //! 結果は、同じ操作を即時のメソッド ([`ImageExt`](crate::ImageExt)) で先頭から順に呼んだ
 //! ものと画素まで同じになる。乗算済みでない `u8` 画像で、同じチャネルを指定した階調操作が
 //! 続くときは、各段で整数に丸めた対応表を合成し、画像を 1 回だけ走査する。自動レベルなど
-//! 画像の統計を使う操作はまとめない。
+//! 画像の統計を使う操作はまとめない。矩形や円の描画が続くときは、最初の図形でだけ
+//! 入力の全行を写し、後の図形は同じバッファに順に描く。
 //!
 //! 載る操作は、画像 1 枚と保存できる引数から画像 1 枚を返すものだけ (`crop`、`resize`、
 //! `gray`、`levels` など)。画像ではない値を返すもの (`find`、`stats`、`histogram`)、
@@ -33,6 +34,7 @@ mod tone;
 mod wire;
 
 use miwake_core::{Error, Image, Result};
+use miwake_ops::draw::Drawing;
 
 pub use op::Op;
 
@@ -104,6 +106,27 @@ impl Pipeline {
             if let Some((out, count)) = tone::run(&img, &self.ops[i..], i)? {
                 img = out;
                 i += count;
+            } else if matches!(op, Op::DrawRect { .. } | Op::DrawCircle { .. }) {
+                let mut drawing = Drawing::new(&img);
+                for op in &self.ops[i..] {
+                    match op {
+                        Op::DrawRect {
+                            rect,
+                            color,
+                            thickness,
+                        } => drawing.rect(*rect, color, *thickness),
+                        Op::DrawCircle {
+                            center,
+                            radius,
+                            color,
+                            thickness,
+                        } => drawing.circle(*center, *radius, color, *thickness),
+                        _ => break,
+                    }
+                    .map_err(at_op(i, op))?;
+                    i += 1;
+                }
+                img = drawing.into_image();
             } else {
                 img = op.apply(&img).map_err(at_op(i, op))?;
                 i += 1;
