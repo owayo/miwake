@@ -246,6 +246,98 @@ fn every_operation_runs_like_its_method() {
 }
 
 #[test]
+fn pointwise_tones_match_every_u8_value() {
+    for layout in Layout::ALL {
+        let img = Image::from_fn_u8(261, 6, layout, |x, y, c| (x + 37 * y + 71 * c as u32) as u8)
+            .unwrap()
+            .with_icc_profile(Some([1, 2, 3].into()));
+        let view = img.crop(Rect::new(2, 1, 256, 4)).unwrap();
+        for ch in [
+            Channels::Color,
+            Channels::All,
+            Channels::Alpha,
+            Channels::Mask(0b10),
+            Channels::Named(NamedChannels::R | NamedChannels::A),
+            Channels::Named(NamedChannels::Y),
+        ] {
+            let p = Pipeline::new()
+                .gamma_with(2.2, ch)
+                .invert_with(ch)
+                .brightness_contrast_with(0.0, -0.6, ch)
+                .levels_with(
+                    &Levels {
+                        gamma: 0.7,
+                        ..Levels::default()
+                    },
+                    ch,
+                )
+                .curves_with(&[(0.0, 1.0), (0.42, 0.33), (1.0, 0.1)], ch)
+                .lut_with(&[1.0, 0.25, 0.9], ch)
+                .posterize_with(7, ch)
+                .threshold_with(0.5, ch);
+            // 末尾の 2 値化などで途中の丸めの差が隠れないように、各段の出力を比べる。
+            for end in 2..=p.len() {
+                check_same(&view, &p.ops()[..end]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn tone_runs_stop_at_image_dependent_steps() {
+    let img = sample(Layout::Rgba, SampleType::U8);
+    let p = Pipeline::new()
+        .gamma(2.2)
+        .invert()
+        .auto_level()
+        .invert()
+        .gamma(1.4)
+        .contrast_stretch(0.1, 0.2)
+        .invert_with(Channels::Alpha)
+        .posterize_with(6, Channels::Alpha)
+        .invert()
+        .gamma(1.7)
+        .normalize()
+        .premultiply()
+        .gamma(1.9)
+        .invert()
+        .unpremultiply()
+        .invert()
+        .gamma(0.7);
+    check_same(&img, p.ops()).unwrap();
+    let p = Pipeline::new().gamma(2.2).invert().threshold(0.5);
+    check_same(&img.premultiply().unwrap(), p.ops()).unwrap();
+    for sample in [SampleType::F32, SampleType::U16] {
+        check_same(&img.depth(sample).unwrap(), p.ops()).unwrap();
+    }
+}
+
+#[test]
+fn tone_runs_report_the_first_error_in_operation_order() {
+    let img = sample(Layout::Rgb, SampleType::U8);
+    let a = Channels::Alpha;
+    for p in [
+        Pipeline::new().invert_with(a).gamma_with(-1.0, a),
+        Pipeline::new().gamma_with(0.0, a).invert_with(a),
+        Pipeline::new()
+            .gray()
+            .invert()
+            .gamma(2.2)
+            .posterize(1)
+            .gamma(0.0),
+        Pipeline::new().invert().invert().lut(&[0.0]).curves(&[]),
+        Pipeline::new()
+            .invert()
+            .invert()
+            .gray()
+            .invert_with(a)
+            .invert_with(a),
+    ] {
+        check_same(&img, p.ops()).unwrap();
+    }
+}
+
+#[test]
 fn an_empty_pipeline_returns_the_input() {
     let img = sample(Layout::Rgba, SampleType::U8).with_premultiplied(true);
     let empty = Pipeline::new();

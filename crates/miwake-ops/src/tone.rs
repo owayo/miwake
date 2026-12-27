@@ -116,13 +116,17 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 /// `g > 1` で明るくなる。`f32` の負の値は符号を保って `-(-v)^(1/g)`、1 を超える値も
 /// そのまま式に通す。
 pub fn gamma(img: &Image, g: f64, ch: Channels) -> Result<Image> {
+    apply(img, ch, gamma_curve(g)?)
+}
+
+fn gamma_curve(g: f64) -> Result<impl Fn(f64) -> f64> {
     if !(g.is_finite() && g > 0.0) {
         return Err(Error::invalid(format!(
             "gamma must be a finite positive number (got {g})"
         )));
     }
     let exponent = 1.0 / g;
-    apply(img, ch, move |v: f64| {
+    Ok(move |v: f64| {
         if g == 1.0 {
             v
         } else if v < 0.0 {
@@ -159,6 +163,10 @@ pub fn brightness_contrast(
     contrast: f64,
     ch: Channels,
 ) -> Result<Image> {
+    apply(img, ch, brightness_contrast_curve(brightness, contrast)?)
+}
+
+fn brightness_contrast_curve(brightness: f64, contrast: f64) -> Result<impl Fn(f64) -> f64> {
     for (name, v) in [("brightness", brightness), ("contrast", contrast)] {
         if !(-1.0..=1.0).contains(&v) {
             return Err(Error::invalid(format!(
@@ -166,12 +174,15 @@ pub fn brightness_contrast(
             )));
         }
     }
-    if contrast == 0.0 {
-        return apply(img, ch, move |v: f64| v + brightness);
-    }
     let slope = brightness_contrast_slope(contrast);
     let pivot = 0.5 - brightness;
-    apply(img, ch, move |v: f64| slope * (v - pivot) + 0.5)
+    Ok(move |v: f64| {
+        if contrast == 0.0 {
+            v + brightness
+        } else {
+            slope * (v - pivot) + 0.5
+        }
+    })
 }
 
 /// [`brightness_contrast`] の傾き (ImageMagick の `BrightnessContrastImage` の `slope` と同じ)。
@@ -194,8 +205,12 @@ fn brightness_contrast_slope(contrast: f64) -> f64 {
 /// 区間は直線 (2 点なら全体が直線) で、点の上ではちょうど点の y になる。最初の点より左と
 /// 最後の点より右は、端の y で平らに延ばす (`f32` の範囲外の値も同じ)。
 pub fn curves(img: &Image, points: &[(f64, f64)], ch: Channels) -> Result<Image> {
+    apply(img, ch, cubic_curve(points)?)
+}
+
+fn cubic_curve(points: &[(f64, f64)]) -> Result<impl Fn(f64) -> f64> {
     let curve = MonotoneCubic::new(points)?;
-    apply(img, ch, move |v: f64| curve.eval(v))
+    Ok(move |v| curve.eval(v))
 }
 
 /// 単調 3 次補間 (Fritsch–Carlson)。
@@ -464,18 +479,26 @@ fn stretch_points_f32(img: &Image, mask: u8, black: f64, white: f64) -> Option<(
 
 /// 反転。`v' = 1 - v` (整数は `max - v`)。`f32` の範囲外の値もそのまま式に通す。
 pub fn invert(img: &Image, ch: Channels) -> Result<Image> {
-    apply(img, ch, |v: f64| 1.0 - v)
+    apply(img, ch, invert_value)
+}
+
+fn invert_value(v: f64) -> f64 {
+    1.0 - v
 }
 
 /// 2 値化。`v > value` なら最大値 (`f32` は 1)、それ以外は 0。`value` は正規化した値で、
 /// 有限でなければエラー。
 pub fn threshold(img: &Image, value: f64, ch: Channels) -> Result<Image> {
+    apply(img, ch, threshold_curve(value)?)
+}
+
+fn threshold_curve(value: f64) -> Result<impl Fn(f64) -> f64> {
     if !value.is_finite() {
         return Err(Error::invalid(format!(
             "threshold must be finite (got {value})"
         )));
     }
-    apply(img, ch, move |v: f64| if v > value { 1.0 } else { 0.0 })
+    Ok(move |v| if v > value { 1.0 } else { 0.0 })
 }
 
 /// ポスタリゼーション。各チャネルを `levels` 段に減らす。
@@ -483,6 +506,10 @@ pub fn threshold(img: &Image, value: f64, ch: Channels) -> Result<Image> {
 /// `q = round(v × (L - 1)) / (L - 1)` (ちょうど半分は切り上げ)。`levels` は 2 以上で
 /// なければエラー。`f32` の画像では、先に値を 0〜1 に収める。
 pub fn posterize(img: &Image, levels: u32, ch: Channels) -> Result<Image> {
+    apply(img, ch, posterize_curve(levels)?)
+}
+
+fn posterize_curve(levels: u32) -> Result<impl Fn(f64) -> f64> {
     if levels < 2 {
         return Err(Error::invalid(format!(
             "posterize needs at least 2 levels (got {levels})"
@@ -491,7 +518,7 @@ pub fn posterize(img: &Image, levels: u32, ch: Channels) -> Result<Image> {
     /// 2^52。これ以上の大きさの `f64` は、隣どうしの間隔が 1 以上になる。
     const TWO52: f64 = (1u64 << 52) as f64;
     let steps = (levels - 1) as f64;
-    apply(img, ch, move |v: f64| {
+    Ok(move |v: f64| {
         let x = v.clamp(0.0, 1.0) * steps + 0.5;
         // `floor(x)` を、`floor` を呼ばずに計算する (`f32` の画像ではサンプルごとの関数の呼び出しに
         // なる。`SampleMath::from_raw` の説明を参照)。NaN でなければ 0.5 <= x < 2^32。2^52 を足した
@@ -509,6 +536,10 @@ pub fn posterize(img: &Image, levels: u32, ch: Channels) -> Result<Image> {
 /// 線形補間し、標本の位置 (0 と 1 を含む) ではちょうど表の値になる。0 より小さい入力と
 /// 1 より大きい入力 (`f32` の範囲外の値) は端の値になる。有限でない値を含む表はエラー。
 pub fn lut(img: &Image, table: &[f64], ch: Channels) -> Result<Image> {
+    apply(img, ch, lut_curve(table)?)
+}
+
+fn lut_curve(table: &[f64]) -> Result<impl Fn(f64) -> f64> {
     if table.len() < 2 {
         return Err(Error::invalid(format!(
             "lookup table needs at least 2 entries (got {})",
@@ -520,9 +551,8 @@ pub fn lut(img: &Image, table: &[f64], ch: Channels) -> Result<Image> {
             "lookup table values must be finite (got {v})"
         )));
     }
-    let table = table.to_vec();
     let last = table.len() - 1;
-    apply(img, ch, move |v: f64| {
+    Ok(move |v: f64| {
         if v.is_nan() {
             return v;
         }
@@ -546,6 +576,36 @@ pub fn lut_u8(img: &Image, table: &[u8; 256], ch: Channels) -> Result<Image> {
             table[v as usize]
         })))
     })
+}
+
+/// Pipeline で対応表を合成できる、入力の統計に依存しない操作。
+#[doc(hidden)]
+#[non_exhaustive]
+pub enum PointOp<'a> {
+    Levels(&'a Levels),
+    Gamma(f64),
+    BrightnessContrast(f64, f64),
+    Curves(&'a [(f64, f64)]),
+    Invert,
+    Threshold(f64),
+    Posterize(u32),
+    Lut(&'a [f64]),
+}
+
+impl PointOp<'_> {
+    /// 即時の操作と同じ引数の検査と丸めを行う。
+    pub fn table_u8(self) -> Result<[u8; 256]> {
+        Ok(match self {
+            Self::Levels(p) => table_u8(levels_curve(p)?),
+            Self::Gamma(g) => table_u8(gamma_curve(g)?),
+            Self::BrightnessContrast(b, c) => table_u8(brightness_contrast_curve(b, c)?),
+            Self::Curves(points) => table_u8(cubic_curve(points)?),
+            Self::Invert => table_u8(invert_value),
+            Self::Threshold(value) => table_u8(threshold_curve(value)?),
+            Self::Posterize(levels) => table_u8(posterize_curve(levels)?),
+            Self::Lut(table) => table_u8(lut_curve(table)?),
+        })
+    }
 }
 
 /// 対象のチャネルに `f` (正規化した値 → 正規化した値) を当てる。
@@ -583,7 +643,7 @@ fn restore_premultiplied(original: &Image, out: Image) -> Result<Image> {
 fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image {
     match img.sample_type() {
         SampleType::U8 => {
-            let table = build_table::<u8>(f);
+            let table = table_u8(f);
             map_samples::<u8>(img, mask, |v| table[v as usize])
         }
         SampleType::U16 => {
@@ -592,6 +652,11 @@ fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image
         }
         SampleType::F32 => map_samples::<f32>(img, mask, |v| f(v as f64) as f32),
     }
+}
+
+/// 全 256 階調の出力を整数に丸めて対応表を作る。
+fn table_u8(f: impl Fn(f64) -> f64) -> [u8; 256] {
+    std::array::from_fn(|v| u8::from_unit(f((v as u8).unit())))
 }
 
 /// すべての値について `f` を計算した対応表を作る。

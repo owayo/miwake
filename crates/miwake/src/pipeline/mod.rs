@@ -1,9 +1,9 @@
 //! Pipeline: 画像を 1 枚受け取り 1 枚返す操作の列。
 //!
-//! 版 1 の実行は、操作を先頭から順に、即時のメソッド ([`ImageExt`](crate::ImageExt)) と同じ
-//! 関数で 1 つずつ当てる (操作をまとめて速くする最適化はしない)。結果は、同じ操作を即時の
-//! メソッドで順に呼んだものと画素まで同じになる。この実行は、将来の最適化した実行と比べる
-//! 基準として残す。
+//! 結果は、同じ操作を即時のメソッド ([`ImageExt`](crate::ImageExt)) で先頭から順に呼んだ
+//! ものと画素まで同じになる。乗算済みでない `u8` 画像で、同じチャネルを指定した階調操作が
+//! 続くときは、各段で整数に丸めた対応表を合成し、画像を 1 回だけ走査する。自動レベルなど
+//! 画像の統計を使う操作はまとめない。
 //!
 //! 載る操作は、画像 1 枚と保存できる引数から画像 1 枚を返すものだけ (`crop`、`resize`、
 //! `gray`、`levels` など)。画像ではない値を返すもの (`find`、`stats`、`histogram`)、
@@ -28,12 +28,17 @@
 
 #[path = "../generated/pipeline_op.rs"]
 mod op;
+mod tone;
 #[cfg(feature = "json")]
 mod wire;
 
-use miwake_core::{Image, Result};
+use miwake_core::{Error, Image, Result};
 
 pub use op::Op;
+
+fn at_op(i: usize, op: &Op) -> impl FnOnce(Error) -> Error {
+    move |e| e.with_context(format!("ops[{i}].{}", op.name()))
+}
 
 /// Pipeline の JSON (版 1) の JSON Schema (draft 2020-12)。
 ///
@@ -94,10 +99,15 @@ impl Pipeline {
     /// 添えて返す ([`Error::Context`](miwake_core::Error::Context))。
     pub fn run(&self, input: &Image) -> Result<Image> {
         let mut img = input.clone();
-        for (i, op) in self.ops.iter().enumerate() {
-            img = op
-                .apply(&img)
-                .map_err(|e| e.with_context(format!("ops[{i}].{}", op.name())))?;
+        let mut i = 0;
+        while let Some(op) = self.ops.get(i) {
+            if let Some((out, count)) = tone::run(&img, &self.ops[i..], i)? {
+                img = out;
+                i += count;
+            } else {
+                img = op.apply(&img).map_err(at_op(i, op))?;
+                i += 1;
+            }
         }
         Ok(img)
     }
