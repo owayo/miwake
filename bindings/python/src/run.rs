@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
-use miwake::{Cancel, Image};
+use miwake::{Cancel, Image, Rect};
 use miwake_core::{Parallelism, parallel};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -39,13 +39,17 @@ where
 pub(crate) fn best_match<'a, T: Send>(
     py: Python<'_>,
     image: &Image,
+    roi: Option<Rect>,
     templates: impl IntoIterator<Item = &'a Image>,
     f: impl FnOnce(Cancel) -> miwake::Result<T> + Send,
 ) -> PyResult<T> {
-    // 画像の面積は探索位置数の上限。全テンプレートの合計で比較する画素数を制限し、
+    // 探索領域の面積は探索位置数の上限。全テンプレートの合計で比較する画素数を制限し、
     // 1 画素のテンプレートでも走査する位置が多いときは定期的にシグナルを確かめる。
-    let area = |img: &Image| u64::from(img.width()) * u64::from(img.height());
-    let positions = area(image);
+    let bounds = image.bounds();
+    let positions = roi
+        .filter(|r| !r.is_empty() && bounds.contains(r))
+        .unwrap_or(bounds)
+        .area();
     // 小さい画像に大量のテンプレートを渡されたときは、準備だけでも長くかかる。
     let max_template_pixels = 1024.min((1u64 << 22) / positions.max(1));
     if positions <= 1 << 16
@@ -53,7 +57,7 @@ pub(crate) fn best_match<'a, T: Send>(
         && templates
             .into_iter()
             .try_fold(max_template_pixels, |budget, tpl| {
-                budget.checked_sub(area(tpl))
+                budget.checked_sub(tpl.pixel_count())
             })
             .is_some()
     {

@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char};
 use std::mem::MaybeUninit;
 use std::ops::Deref;
 
-use miwake::{Image, ImageBuf, Layout, PixelFormat, SampleType};
+use miwake::{Image, ImageBuf, Layout, PixelFormat, Rect, SampleType};
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -272,15 +272,6 @@ impl Source {
         channels_ok && pixels_ok && rows_ok && aligned
     }
 
-    /// 入力が不変 (`shared_ok`) で並びもそのまま使えるなら包み、ほかはコピーする。
-    fn share_or_copy(self, data: &Bound<'_, PyAny>, shared_ok: bool) -> PyResult<Image> {
-        if shared_ok && self.shareable() {
-            self.wrap(data.py())
-        } else {
-            self.copy(data)
-        }
-    }
-
     /// 包んだ画像 (コピーなし)。[`Source::shareable`] であること。
     fn wrap(self, py: Python<'_>) -> PyResult<Image> {
         let stride = self.row_stride() as usize;
@@ -291,25 +282,36 @@ impl Source {
             .map_err(|e| errors::to_py(py, e))
     }
 
-    /// 詰めて並べた新しい画像にコピーする。
-    fn copy(self, data: &Bound<'_, PyAny>) -> PyResult<Image> {
+    /// 詰めて並べた新しい画像にコピーする。ROI を切り出したときだけ、その矩形も返す。
+    fn copy(self, data: &Bound<'_, PyAny>, roi: Option<Rect>) -> PyResult<(Image, Option<Rect>)> {
         let py = data.py();
-        let mut out = ImageBuf::new(self.width, self.height, self.format)
+        let bounds = Rect::new(0, 0, self.width, self.height);
+        // 不正な ROI はアドレスの計算に使わず、従来どおり探索側で期限などの後に検査する。
+        let cropped = roi.filter(|r| !r.is_empty() && bounds.contains(r));
+        if cropped.is_some() {
+            // 小さな領域だけをコピーするときも、外部入力の上限は元画像に適用する。
+            miwake_core::limits::check_dimensions(self.width, self.height)
+                .map_err(|e| errors::to_py(py, e))?;
+        }
+        let rect = cropped.unwrap_or(bounds);
+        let mut out = ImageBuf::new(rect.width, rect.height, self.format)
             .map_err(|e| errors::to_py(py, e))?;
         let base = self.buf.buf_ptr().cast::<u8>();
         let size = self.sample_size();
         let channels = self.format.channels();
         let strides = self.strides;
-        let (width, height) = (self.width as usize, self.height as usize);
+        let (width, height) = (rect.width as usize, rect.height as usize);
         let packed_pixels = strides[2] == size as isize && strides[1] == (channels * size) as isize;
         with_critical_section(&copy_owner(data)?, || {
             for y in 0..height {
                 let row = out.row_mut(y as u32);
-                // SAFETY: 位置はバッファの形と間隔から求めたもので、[`Source`] の範囲 (1 次元は
+                // SAFETY: rect は元画像に収まる。符号付きの間隔で求める各位置は [`Source`] の範囲 (1 次元は
                 // `raw_source` が長さを確かめた範囲、2・3 次元はエクスポートした側が有効と約束する
                 // 範囲) に入る。Py_buffer を持っている間は動かない。
                 unsafe {
-                    let row_start = base.offset(y as isize * strides[0]);
+                    let row_start = base
+                        .offset((rect.y as isize + y as isize) * strides[0])
+                        .offset(rect.x as isize * strides[1]);
                     if packed_pixels {
                         std::ptr::copy_nonoverlapping(row_start, row.as_mut_ptr(), row.len());
                         continue;
@@ -326,7 +328,7 @@ impl Source {
             }
         });
         drop(self.buf);
-        Ok(out.into_image())
+        Ok((out.into_image(), cropped))
     }
 }
 
@@ -657,8 +659,8 @@ pub(crate) fn import(data: &Bound<'_, PyAny>, spec: &Spec, copy: CopyMode) -> Py
     let shared_ok = immutable(data);
     let source = inspect(data, "data", spec)?;
     match copy {
-        CopyMode::Always => source.copy(data),
-        CopyMode::IfNeeded => source.share_or_copy(data, shared_ok),
+        CopyMode::IfNeeded if shared_ok && source.shareable() => source.wrap(py),
+        CopyMode::Always | CopyMode::IfNeeded => source.copy(data, None).map(|(img, _)| img),
         CopyMode::Never if !shared_ok => Err(errors::invalid(
             py,
             format!(
@@ -711,6 +713,17 @@ pub(crate) fn borrow(
     name: &str,
     layout: Option<Layout>,
 ) -> PyResult<Image> {
+    borrow_region(data, name, layout, None).map(|(img, _)| img)
+}
+
+/// 共有できる入力は画像全体を借りる。コピーが必要なら、指定された ROI だけを取り込む。
+/// 返り値の 2 番目は取り込み時に切り出した矩形。None なら呼び出し側で ROI を適用する。
+pub(crate) fn borrow_region(
+    data: &Bound<'_, PyAny>,
+    name: &str,
+    layout: Option<Layout>,
+    roi: Option<Rect>,
+) -> PyResult<(Image, Option<Rect>)> {
     let py = data.py();
     if let Ok(img) = data.cast::<PyImage>() {
         let img = img.get().image();
@@ -724,7 +737,7 @@ pub(crate) fn borrow(
                     l.name()
                 ),
             )),
-            _ => Ok(img.clone()),
+            _ => Ok((img.clone(), None)),
         };
     }
     let spec = Spec {
@@ -732,6 +745,9 @@ pub(crate) fn borrow(
         ..Spec::default()
     };
     let source = inspect(data, name, &spec)?;
-    let shared_ok = immutable(data);
-    source.share_or_copy(data, shared_ok)
+    if immutable(data) && source.shareable() {
+        Ok((source.wrap(py)?, None))
+    } else {
+        source.copy(data, roi)
+    }
 }

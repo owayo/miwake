@@ -407,6 +407,64 @@ def test_matcher_accepts_arrays_with_explicit_layout(
         matcher.find(np.zeros((64, 96, 3), np.int32))
 
 
+def test_matcher_roi_keeps_full_coordinates_scores_and_order(
+    screen: mw.Image, icon_a: mw.Image, icon_b: mw.Image
+) -> None:
+    """An ROI on a buffer gives the same matches as on the full Image."""
+    matcher = mw.Matcher([mw.Template(icon_a, name="a"), icon_b], metric="pixel")
+    roi = mw.Rect(40, 20, 32, 30)
+    expected = matcher.find_all(screen, roi=roi)
+    assert [(m.x, m.y, m.template) for m in expected] == [
+        (40, 20, 1),
+        (60, 40, "a"),
+    ]
+    rgb = np.array(screen)
+    shared = memoryview(rgb.tobytes()).cast("B", rgb.shape)
+    readonly = memoryview(rgb).toreadonly()
+    for source in (screen, rgb, shared, readonly, rgb[::-1].copy()[::-1]):
+        assert matcher.find(source, roi=roi) == expected[0]
+        assert matcher.find_all(source, roi=roi) == expected
+        assert matcher.find_all(source, roi=roi, limit=1) == expected[:1]
+    shared.release()
+    rgb[:] = 0
+    assert matcher.find(readonly, roi=roi) is None
+    readonly.release()
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+def test_matcher_roi_uses_signed_strides_in_bytes(dtype: type) -> None:
+    """Transposed, subsampled BGR with negative pixel and channel strides."""
+    source = np.zeros((30, 10, 3), dtype=dtype).transpose(1, 0, 2)[:, ::-2, ::-1]
+    source[-2:, -3:] = [0, 0, 1]
+    template = mw.Image.from_buffer(np.full((2, 3, 3), [1, 0, 0], dtype=dtype))
+    matcher = mw.Matcher([template], metric="exact")
+    expected = mw.Match(12, 8, 3, 2, 1.0)
+    roi = (5, 3, 10, 7)
+    assert matcher.find(source, roi=roi, layout="bgr") == expected
+    assert matcher.find_all(source, roi=roi, layout="bgr") == [expected]
+
+
+def test_matcher_checks_the_buffer_before_the_roi() -> None:
+    """Invalid ROIs preserve the search's errors, including expired deadlines."""
+    gray = np.zeros((10, 12), dtype=np.uint8)
+    matcher = mw.Matcher([mw.Image.from_buffer(gray[:2, :3])], metric="pixel")
+    outside = (U32_MAX, 6, 3, 4)
+    for search in (matcher.find, matcher.find_all):
+        with pytest.raises(mw.InvalidArgumentError, match="layout"):
+            search(gray, roi=outside, layout="rgb")
+        with pytest.raises(mw.UnsupportedFormatError):
+            search(gray.astype(np.int32), roi=outside)
+        with pytest.raises(mw.InvalidArgumentError, match="outside the 12x10 image"):
+            search(gray[:, ::-1], roi=outside)
+        with pytest.raises(mw.InvalidArgumentError, match="empty"):
+            search(gray, roi=(1, 1, 0, 2))
+        with pytest.raises(mw.InvalidArgumentError, match="search area of 2x2"):
+            search(gray, roi=(2, 3, 2, 2))
+        for roi in (outside, (2, 3, 5, 4)):
+            with pytest.raises(mw.TimeLimitError):
+                search(gray, roi=roi, deadline=0)
+
+
 def test_borrowed_buffers_are_released_after_the_call(
     screen: mw.Image, icon_a: mw.Image
 ) -> None:
@@ -572,6 +630,10 @@ def test_ctrl_c_lets_the_buffers_of_a_search_go(
     data = bytearray(image.tobytes())
     array = np.frombuffer(data, np.uint8).reshape(image.shape)  # copied by the search
     ctrl_c(partial(matcher.find_all, array, threshold=None, deadline=60))
+    for search in (matcher.find, matcher.find_all):
+        ctrl_c(
+            partial(search, array, roi=(1, 2, 2000, 2000), threshold=None, deadline=60)
+        )
     del array
     data.extend(b"\0")  # no export is left
 
