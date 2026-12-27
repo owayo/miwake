@@ -5,7 +5,7 @@
 //! ここには、生成したコードが呼ぶ組み立てと探索、属性、pickle を手で書く。doc コメントは
 //! Python の docstring になるので英語で書き、型スタブの docstring と同じにする。
 
-use miwake::{MaskMode, MatchOptions, Matcher, Metric, Template};
+use miwake::{Image, MaskMode, Match, MatchOptions, Matcher, Metric, Template};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
@@ -171,13 +171,27 @@ impl PyMatcher {
         self.tolerance
     }
 
-    /// 探す画像を借りる。`layout` はバッファの並び (Python の値のまま)。
+    /// 探す画像と、結果の座標に足す原点。コピー時に切り出した ROI は探索側で再適用しない。
     fn borrow(
         image: &Bound<'_, PyAny>,
         layout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<miwake::Image> {
+        options: &mut MatchOptions,
+    ) -> PyResult<(Image, (u32, u32))> {
         let layout = layout.map(|v| enums::layout(v, "layout")).transpose()?;
-        buffer::borrow(image, "image", layout)
+        let (img, cropped) = buffer::borrow_region(image, "image", layout, options.roi)?;
+        if let Some(r) = cropped {
+            options.roi = None;
+            Ok((img, (r.x, r.y)))
+        } else {
+            Ok((img, (0, 0)))
+        }
+    }
+
+    fn named(&self, mut m: Match, origin: (u32, u32)) -> PyMatch {
+        // 切り出した矩形は元画像内に収まり、一致はその矩形に収まる。
+        m.x += origin.0;
+        m.y += origin.1;
+        PyMatch::named(m, &self.names)
     }
 
     /// 生成した `find` が呼ぶ。最良の 1 件。
@@ -188,16 +202,16 @@ impl PyMatcher {
         layout: Option<&Bound<'_, PyAny>>,
         mut options: MatchOptions,
     ) -> PyResult<Option<PyMatch>> {
-        let img = PyMatcher::borrow(image, layout)?;
+        let (img, origin) = PyMatcher::borrow(image, layout, &mut options)?;
         let matcher = &self.matcher;
         let templates = matcher.templates().iter().map(|t| &t.image);
-        let found = run::best_match(py, &img, templates, |cancel| {
+        let found = run::best_match(py, &img, options.roi, templates, |cancel| {
             options.cancel = Some(cancel);
             matcher.find(&img, &options)
         })?;
         // 借りたバッファは GIL を持って手放す
         drop(img);
-        Ok(found.map(|m| PyMatch::named(m, &self.names)))
+        Ok(found.map(|m| self.named(m, origin)))
     }
 
     /// 生成した `find_all` が呼ぶ。しきい値を満たす全件。
@@ -208,17 +222,14 @@ impl PyMatcher {
         layout: Option<&Bound<'_, PyAny>>,
         mut options: MatchOptions,
     ) -> PyResult<Vec<PyMatch>> {
-        let img = PyMatcher::borrow(image, layout)?;
+        let (img, origin) = PyMatcher::borrow(image, layout, &mut options)?;
         let matcher = &self.matcher;
         let found = run::cancellable(py, |cancel| {
             options.cancel = Some(cancel);
             matcher.find_all(&img, &options)
         })?;
         drop(img);
-        Ok(found
-            .into_iter()
-            .map(|m| PyMatch::named(m, &self.names))
-            .collect())
+        Ok(found.into_iter().map(|m| self.named(m, origin)).collect())
     }
 }
 

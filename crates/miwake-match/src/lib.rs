@@ -53,14 +53,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miwake_core::simd::SimdLevel;
-use miwake_core::{Cancel, Error, Image, Rect, Result, SampleType};
+use miwake_core::{Cancel, Error, Image, ImageBuf, Rect, Result, SampleType};
 
 use crate::bound::BlockPlan;
 use crate::cache::{PreparedCache, TemplateData};
 use crate::engine::{Job, Mode, Outcome, Route};
 use crate::kernels::Kernels;
 use crate::score::key_of;
-use crate::select::{Cand, nms};
+use crate::select::{Cand, Candidates, nms};
 use crate::stop::Stop;
 
 pub use crate::metric::{Metric, Threshold};
@@ -153,6 +153,14 @@ impl Default for MatchOptions {
             deadline: None,
             block: None,
         }
+    }
+}
+
+impl MatchOptions {
+    /// NMS で上位候補が落ちる場合は、その次の候補も必要になる。
+    /// 先頭の 1 件だけは、どんな重なりの設定でも必ず残る。
+    fn keep_limit(&self) -> Option<usize> {
+        self.limit.filter(|&k| k <= 1 || self.max_overlap >= 1.0)
     }
 }
 
@@ -386,7 +394,8 @@ impl Matcher {
     ) -> Result<(Vec<Match>, MatcherReport)> {
         let start = Instant::now();
         let stop = stop_of(opts, start);
-        let mut cands = Vec::new();
+        let keep = opts.keep_limit();
+        let mut cands = Candidates::new(keep);
         let mut report = MatcherReport::default();
         let dims: Vec<(u32, u32)> = self
             .templates
@@ -400,7 +409,7 @@ impl Matcher {
                 &t.image,
                 &t.mask,
                 opts,
-                Mode::All,
+                Mode::All { keep, record },
                 i as u32,
                 stop,
                 Some(&self.prepared[i]),
@@ -408,9 +417,9 @@ impl Matcher {
             if let Some(started) = started {
                 report.push(rep, started);
             }
-            cands.extend(out.cands);
+            cands.merge(out.cands, stop)?;
         }
-        let kept = nms(cands, &dims, opts.max_overlap, opts.limit, stop)?;
+        let kept = nms(cands.into_vec(), &dims, opts.max_overlap, opts.limit, stop)?;
         let matches = kept
             .iter()
             .map(|c| to_match(c, dims[c.tpl as usize].0, dims[c.tpl as usize].1))
@@ -448,7 +457,7 @@ pub fn find_with_report(
 /// しきい値を満たす全件を NMS にかけ、良い順に並べたもの。NMS も同じ順 ([クレートの説明](crate#一致の順))
 /// で確定していく。
 pub fn find_all(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Vec<Match>> {
-    Ok(find_all_with_report(image, template, opts)?.0)
+    Ok(all(image, template, opts, false)?.0)
 }
 
 /// [`find_all`] と、探索の報告。
@@ -457,9 +466,22 @@ pub fn find_all_with_report(
     template: &Image,
     opts: &MatchOptions,
 ) -> Result<(Vec<Match>, MatchReport)> {
+    all(image, template, opts, true)
+}
+
+fn all(
+    image: &Image,
+    template: &Image,
+    opts: &MatchOptions,
+    record: bool,
+) -> Result<(Vec<Match>, MatchReport)> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
-    let (out, mut report) = search(image, template, &opts.mask, opts, Mode::All, 0, stop, None)?;
+    let mode = Mode::All {
+        keep: opts.keep_limit(),
+        record,
+    };
+    let (out, mut report) = search(image, template, &opts.mask, opts, mode, 0, stop, None)?;
     let dims = [(template.width(), template.height())];
     let kept = nms(out.cands, &dims, opts.max_overlap, opts.limit, stop)?;
     let matches = kept
@@ -475,13 +497,17 @@ pub fn find_all_with_report(
 ///
 /// スコアは出力の画像に直接書く (画像全体の大きさの一時の領域は使わない)。
 pub fn score_map(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Image> {
+    score_map_buf(image, template, opts).map(ImageBuf::into_image)
+}
+
+/// [`score_map`] の出力を書き込み可能なまま受け取る。言語バインディングが出力を
+/// そのまま外部の配列に渡すために使う。
+#[doc(hidden)]
+pub fn score_map_buf(image: &Image, template: &Image, opts: &MatchOptions) -> Result<ImageBuf> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
     let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, stop, None)?;
-    let map = out
-        .map
-        .expect("the map mode returns a score map")
-        .into_image();
+    let map = out.map.expect("the map mode returns a score map");
     stop.check()?;
     Ok(map)
 }
@@ -581,6 +607,22 @@ fn search(
     } else {
         None
     };
+    // 報告が不要でも、各テンプレートの寸法・しきい値・ブロックの検証までは行う。
+    // 報告が要るときは、0 件・1 件でもしきい値を通る位置をすべて数える。
+    let mode = match mode {
+        Mode::All {
+            keep: Some(0),
+            record: false,
+        } => {
+            stop.check()?;
+            return Ok((Outcome::default(), MatchReport::default()));
+        }
+        Mode::All {
+            keep: Some(1),
+            record: false,
+        } => Mode::Best,
+        mode => mode,
+    };
     // 照合する要素が 9 個以下の整数の画像では、`pixel_rms` のスコアは `pixel` と同じビット列になる
     // (D を差の最大、Q を二乗和、n を要素の数とすると、D²n ≤ 9D² ≤ 9Q)。同点の順も同じなので、
     // 速い経路では `pixel` として探す。基準実装の経路は、定義の式のまま計算する
@@ -630,10 +672,10 @@ fn search(
         bounded: out.counts.bounded,
         pruned: out.counts.pruned,
         evaluated: out.counts.evaluated,
-        candidates: if mode == Mode::Map {
-            0
-        } else {
-            out.cands.len() as u64
+        candidates: match mode {
+            Mode::Map => 0,
+            Mode::Best => out.cands.len() as u64,
+            Mode::All { .. } => out.counts.candidates,
         },
         elapsed: Duration::ZERO,
     };

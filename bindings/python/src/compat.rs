@@ -4,9 +4,14 @@
 //! OpenCV が 4 番目のチャネルも値として照合する 2 チャネルと 4 チャネルの入力は、結果が
 //! 食い違わないよう UnsupportedFormatError にする。
 
+use std::ffi::c_int;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use miwake::{
     Image, ImageBuf, Layout, MaskMode, MatchOptions, Metric, PixelFormat, SampleType, Threshold,
 };
+use pyo3::exceptions::PyBufferError;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 
@@ -113,15 +118,13 @@ fn mask(v: &Bound<'_, PyAny>, templ: &Image) -> PyResult<MaskMode> {
 }
 
 /// `compat.match_template` の計算。スコアマップを f32 のグレーの画像で返す。
-#[pyfunction]
-#[pyo3(name = "_match_template", signature = (image, templ, method, mask = None))]
-pub(crate) fn match_template(
+fn scores(
     py: Python<'_>,
     image: &Bound<'_, PyAny>,
     templ: &Bound<'_, PyAny>,
     method: &Bound<'_, PyAny>,
     mask: Option<&Bound<'_, PyAny>>,
-) -> PyResult<PyImage> {
+) -> PyResult<ImageBuf> {
     let metric = self::method(method)?;
     let img = input(image, "image")?;
     let tpl = input(templ, "templ")?;
@@ -138,11 +141,77 @@ pub(crate) fn match_template(
     };
     let out = run::cancellable(py, |cancel| {
         options.cancel = Some(cancel);
-        miwake::matching::score_map(&img, &tpl, &options)
+        miwake::matching::score_map_buf(&img, &tpl, &options)
     });
     // 借りたバッファは GIL を持って手放す
     drop((options, img, tpl));
-    Ok(PyImage::new(out?))
+    out
+}
+
+/// 既存の result に転記するための読み取り専用の画像。
+#[pyfunction]
+#[pyo3(name = "_match_template", signature = (image, templ, method, mask = None))]
+pub(crate) fn match_template(
+    py: Python<'_>,
+    image: &Bound<'_, PyAny>,
+    templ: &Bound<'_, PyAny>,
+    method: &Bound<'_, PyAny>,
+    mask: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyImage> {
+    Ok(PyImage::new(
+        scores(py, image, templ, method, mask)?.into_image(),
+    ))
+}
+
+/// NumPy 配列が保持する専有バッファ。公開後は Rust から画素を読み書きせず、
+/// 複数のビューから要求されても同じアドレスを渡す。最後の参照が消えると画像を解放する。
+#[pyclass(module = "miwake._miwake", name = "_ScoreBuffer", frozen, weakref)]
+pub(crate) struct ScoreBuffer {
+    _owner: ImageBuf,
+    data: AtomicPtr<u8>,
+    len: isize,
+}
+
+#[pymethods]
+impl ScoreBuffer {
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(PyBufferError::new_err("view is null"));
+        }
+        let buf = slf.get();
+        let data = buf.data.load(Ordering::Relaxed).cast();
+        // SAFETY: view は呼び出し元が用意した Py_buffer。data は _owner が専有する
+        // len バイトの連続領域で、PyBuffer_FillInfo が slf の参照を保持する間は動かない。
+        if unsafe { ffi::PyBuffer_FillInfo(view, slf.as_ptr(), data, buf.len, 0, flags) } == -1 {
+            return Err(PyErr::fetch(slf.py()));
+        }
+        Ok(())
+    }
+}
+
+/// 新しい NumPy 配列に渡す書き込み可能なバイト列と形 (高さ、幅)。
+#[pyfunction]
+#[pyo3(name = "_match_template_buffer", signature = (image, templ, method, mask = None))]
+pub(crate) fn match_template_buffer(
+    py: Python<'_>,
+    image: &Bound<'_, PyAny>,
+    templ: &Bound<'_, PyAny>,
+    method: &Bound<'_, PyAny>,
+    mask: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(ScoreBuffer, (u32, u32))> {
+    let mut map = scores(py, image, templ, method, mask)?;
+    let shape = (map.height(), map.width());
+    let bytes = map.data_mut();
+    let buf = ScoreBuffer {
+        len: bytes.len() as isize,
+        data: AtomicPtr::new(bytes.as_mut_ptr()),
+        _owner: map,
+    };
+    Ok((buf, shape))
 }
 
 /// 最小値と最大値と、その位置 `(x, y)`。

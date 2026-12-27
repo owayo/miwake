@@ -582,6 +582,12 @@ def _match_template(
     method: int | str,
     mask: Buffer | None = None,
 ) -> Image: ...
+def _match_template_buffer(
+    image: Image | Buffer,
+    templ: Image | Buffer,
+    method: int | str,
+    mask: Image | Buffer | None = None,
+) -> tuple[Buffer, tuple[int, int]]: ...
 def _min_max_loc(
     src: Image | Buffer, mask: Buffer | None = None
 ) -> tuple[float, float, tuple[int, int], tuple[int, int]]: ...

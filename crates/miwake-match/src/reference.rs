@@ -104,7 +104,7 @@ pub(crate) fn mean_square_at(img: &Image, prep: &Prepared, x0: usize, y0: usize)
     mean_square(ssd, &prep.ts)
 }
 
-/// `f32` の画像の 1 位置の統計。直接計算の経路もこれを使う。
+/// `f32` の画像の 1 位置の全統計。直接計算では `ssd`・`ccorr`・`sad` 以外の指標で使う。
 pub(crate) fn float_stats_at(img: &Image, prep: &Prepared, x0: usize, y0: usize) -> WStatsF {
     let c = prep.c();
     let mut mean = [0f64; MAX_C];

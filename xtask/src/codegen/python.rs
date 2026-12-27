@@ -786,7 +786,8 @@ fn op_body(op: &OpSpec, receiver: Option<&str>) -> Result<String, String> {
             let runner = if op.name == "find" {
                 let image = receiver.ok_or("find needs an image receiver")?;
                 let template = ident(param_named(op, "template")?.name);
-                format!("run::best_match(py, {image}, [&{template}]")
+                let options = ident(a.name);
+                format!("run::best_match(py, {image}, {options}.roi, [&{template}]")
             } else {
                 "run::cancellable(py".to_string()
             };

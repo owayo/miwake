@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections.abc import Callable
 
 import miwake as mw
@@ -105,6 +107,86 @@ def test_min_max_loc_finds_the_best_position() -> None:
         compat.match_template(image, templ, compat.TM_SQDIFF)
     )
     assert (lx, ly, low) == (25, 12, 0.0)
+
+
+def test_new_scores_share_only_their_own_output_buffer() -> None:
+    """The array keeps the Rust allocation alive, including through a sliced view."""
+    image = mw.Image.from_buffer(np.arange(12, dtype=np.float32).reshape(3, 4))
+    templ = np.array([[2]], dtype=np.float32)
+    scores = compat.match_template(image, templ, compat.TM_CCORR)
+    other = compat.match_template(image, templ, compat.TM_CCORR)
+    assert scores.flags.c_contiguous and scores.flags.writeable
+    assert not scores.flags.owndata
+    assert np.shares_memory(scores, np.frombuffer(scores.base, dtype=np.float32))
+    owner = weakref.ref(scores.base)
+    scores[0, 1] = -1
+    assert other[0, 1] == 2
+    assert np.asarray(image)[0, 1] == 1
+    assert not np.asarray(image).flags.writeable
+    assert templ.item() == 2
+    view = scores[:, 1::2]
+    del scores, image, templ, other
+    gc.collect()
+    assert owner() is not None
+    assert np.array_equal(view, [[-1, 6], [10, 14], [18, 22]])
+    view[1, 1] = -5
+    assert view[1, 1] == -5
+    del view
+    gc.collect()
+    assert owner() is None
+
+
+def test_score_buffer_is_released_if_array_creation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure after matching releases the temporary owner."""
+    image = memoryview(bytes(range(12))).cast("B", (3, 4))
+    templ = memoryview(bytes([1])).cast("B", (1, 1))
+    owners = []
+
+    class FailingNumpy:
+        float32 = np.float32
+
+        @staticmethod
+        def ndarray(shape: tuple[int, int], dtype: object, buffer: object) -> None:
+            owners.append(weakref.ref(buffer))
+            raise MemoryError
+
+    monkeypatch.setattr(compat, "_numpy", lambda: FailingNumpy)
+    with pytest.raises(MemoryError):
+        compat.match_template(image, templ, compat.TM_CCORR)
+    image.release()
+    templ.release()
+    gc.collect()
+    assert len(owners) == 1 and owners[0]() is None
+
+
+def test_result_can_be_a_strided_view_of_the_input() -> None:
+    """A write to a non-contiguous result is deferred until input reads are done."""
+    image = np.arange(18, dtype=np.float32).reshape(3, 6)
+    templ = np.ones((1, 4), dtype=np.float32)
+    expected = reference(image, templ, compat.TM_CCORR)
+    untouched = image[:, ::2].copy()
+    out = image[:, ::-2]
+    got = compat.match_template(image, templ, compat.TM_CCORR, result=out)
+    assert got is out
+    assert np.array_equal(got, expected)
+    assert np.array_equal(image[:, ::2], untouched)
+
+
+@pytest.mark.parametrize("mismatch", ["shape", "dtype", "readonly"])
+def test_unusable_result_is_left_untouched(mismatch: str) -> None:
+    """An incompatible output requests a fresh writable array."""
+    image = np.arange(12, dtype=np.uint8).reshape(3, 4)
+    templ = np.ones((1, 1), dtype=np.uint8)
+    shape = (4, 3) if mismatch == "shape" else image.shape
+    out = np.full(shape, -1, np.float64 if mismatch == "dtype" else np.float32)
+    if mismatch == "readonly":
+        out.flags.writeable = False
+    got = compat.match_template(image, templ, compat.TM_CCORR, result=out)
+    assert got.dtype == np.float32 and got.flags.writeable
+    assert np.array_equal(got, image)
+    assert np.all(out == -1)
 
 
 def test_result_argument_and_masks() -> None:
