@@ -24,12 +24,37 @@ impl AlignedBytes {
     /// 0 で埋めた `len` バイトを確保する。
     pub fn zeroed(len: usize) -> AlignedBytes {
         if let Some(mut b) = pool_take(len) {
-            b.len = len;
             b.as_padded_mut().fill(0);
             return b;
         }
+        Self::new_zeroed(len)
+    }
+
+    fn new_zeroed(len: usize) -> AlignedBytes {
         let blocks = vec![Block([0; 64]); (len + PAD).div_ceil(64)];
         AlignedBytes { blocks, len }
+    }
+
+    /// 画像の全行を詰めてコピーする。プールにある初期化済みの領域は、画素を
+    /// 0 で埋めずに上書きする。新規に確保するときは従来どおり 0 で初期化する。
+    pub(crate) fn copy_rows(src: &[u8], stride: usize, row_bytes: usize, height: usize) -> Self {
+        let len = row_bytes
+            .checked_mul(height)
+            .expect("every image fits in an owned buffer");
+        let mut bytes = pool_take(len).unwrap_or_else(|| Self::new_zeroed(len));
+        bytes.overwrite_rows(src, stride, row_bytes);
+        bytes
+    }
+
+    fn overwrite_rows(&mut self, src: &[u8], stride: usize, row_bytes: usize) {
+        let len = self.len;
+        let (pixels, padding) = self.as_padded_mut().split_at_mut(len);
+        // 出力の全行を必ず埋める。最後の入力行の後ろに余白があるとは限らない。
+        for (y, dst) in pixels.chunks_mut(row_bytes).enumerate() {
+            let start = y * stride;
+            dst.copy_from_slice(&src[start..start + row_bytes]);
+        }
+        padding.fill(0);
     }
 
     /// 長さ (バイト)。余白は含まない。
@@ -165,7 +190,31 @@ mod tests {
             drop(b);
             // プールから戻ってきたものも 0 で埋まっている
             let again = AlignedBytes::zeroed(len);
-            assert!(again.as_slice().iter().all(|&v| v == 0));
+            assert!(again.as_padded().iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn copying_rows_replaces_old_pixels_and_clears_all_spare_blocks() {
+        let row_bytes = 257;
+        let stride = row_bytes + 5;
+        let len = row_bytes * 257;
+        let mut src = vec![0; len + 256 * 5];
+        for (y, row) in src.chunks_mut(stride).enumerate() {
+            row[..row_bytes].fill((y % 251) as u8);
+        }
+        // 大きな画像に使った領域を pool_take が短い len で返した状態を再現する。
+        // プールの設定や、ほかの試験による取り出しに依存しない。
+        for extra in [0, 1, 500] {
+            let mut bytes = AlignedBytes {
+                blocks: vec![Block([0xff; 64]); (len + PAD).div_ceil(64) + extra],
+                len,
+            };
+            bytes.overwrite_rows(&src, stride, row_bytes);
+            for (y, row) in bytes.as_slice().chunks(row_bytes).enumerate() {
+                assert!(row.iter().all(|&v| v == (y % 251) as u8));
+            }
+            assert!(bytes.as_padded()[len..].iter().all(|&v| v == 0));
         }
     }
 }

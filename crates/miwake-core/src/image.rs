@@ -293,11 +293,18 @@ impl Image {
     /// 小さな切り出しが大きな元画像を抱え続けないようにするときに使う。画素数の上限
     /// ([`limits::set_max_pixels`]) を後から下げても失敗しない。
     pub fn copy(&self) -> Image {
-        let mut buf = ImageBuf::new_like(self);
-        for y in 0..self.height {
-            buf.row_mut(y).copy_from_slice(self.row(y));
+        let (src, offset, stride) = self.raw();
+        let row = self.row_bytes();
+        let bytes = AlignedBytes::copy_rows(&src[offset..], stride, row, self.height as usize);
+        Image {
+            storage: Arc::new(Storage::Owned(bytes)),
+            offset: 0,
+            width: self.width,
+            height: self.height,
+            stride: row,
+            format: self.format,
+            icc: self.icc.clone(),
         }
-        buf.into_image().inherit_metadata(self)
     }
 
     /// ICC プロファイル (読み込んだファイルに埋め込まれていたもの)。
@@ -694,6 +701,52 @@ mod tests {
         assert_eq!(p.to_packed_vec(), c.to_packed_vec());
         assert!(img.crop(Rect::new(8, 0, 3, 1)).is_err());
         assert!(img.crop(Rect::new(0, 0, 0, 1)).is_err());
+    }
+
+    #[test]
+    fn copy_packs_foreign_crops_and_preserves_metadata() {
+        struct External(AlignedBytes);
+        impl ForeignBuffer for External {
+            fn bytes(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
+        for sample in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            for layout in Layout::ALL {
+                let mut fmt = PixelFormat::new(sample, layout).with_premultiplied(true);
+                fmt.color_space = ColorSpace::Linear;
+                let row = 7 * fmt.bytes_per_pixel();
+                let stride = row + 8;
+                let mut bytes = AlignedBytes::zeroed(4 + 3 * stride + row);
+                for (i, b) in bytes.as_mut_slice().iter_mut().enumerate() {
+                    *b = i as u8;
+                }
+                let src = Image::from_foreign(7, 4, fmt, 4, stride, Box::new(External(bytes)))
+                    .unwrap()
+                    .with_icc_profile(Some(Arc::from([1, 2, 3])));
+                let crop = src.crop(Rect::new(1, 1, 6, 3)).unwrap();
+                for input in [&src, &crop] {
+                    let copy = input.copy();
+                    assert_eq!(copy.format(), fmt);
+                    assert_eq!(copy.icc_profile(), src.icc_profile());
+                    assert_eq!(copy.stride(), input.row_bytes());
+                    assert_eq!(copy.raw().1, 0);
+                    assert_ne!(copy.raw().0.as_ptr(), input.raw().0.as_ptr());
+                    assert!(copy.same_pixels(input));
+                    assert_eq!(copy.raw().0, input.to_packed_vec());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copying_packed_pixels_keeps_new_like_zeroed() {
+        let src = rgb(257, 128);
+        let copy = src.copy();
+        assert!(copy.same_pixels(&src));
+        assert_ne!(copy.raw().0.as_ptr(), src.raw().0.as_ptr());
+        drop(copy);
+        assert!(ImageBuf::new_like(&src).data().iter().all(|&v| v == 0));
     }
 
     #[test]
