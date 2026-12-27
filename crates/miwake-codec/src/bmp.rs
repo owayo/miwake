@@ -689,6 +689,21 @@ fn decode_rle(h: &Header, data: &[u8], four: bool) -> Result<Image> {
 
 /// 書き出す。
 pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
+    let bmp = prepare(img)?;
+    let mut bytes = Vec::with_capacity(bmp.file_size());
+    bmp.write_to(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) struct Encoder<'a> {
+    img: &'a Image,
+    order: Vec<usize>,
+    stride: usize,
+    header: OutHeader,
+}
+
+/// 保存先を開く前に、画素の型と各ヘッダ欄に書く大きさを検査する。
+pub(super) fn prepare(img: &Image) -> Result<Encoder<'_>> {
     convert::require_u8(img, "BMP")?;
     // 幅と高さは符号つき 32 ビットの欄に書く
     convert::check_max_side(img, "BMP", i32::MAX as u32)?;
@@ -721,10 +736,11 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
         )));
     }
 
-    let mut out = Vec::with_capacity(file_size as usize);
-    write_header(
-        &mut out,
-        &OutHeader {
+    Ok(Encoder {
+        img,
+        order,
+        stride: stride as usize,
+        header: OutHeader {
             width,
             height,
             bits,
@@ -734,26 +750,41 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
             icc_len,
             file_size,
         },
-    );
-    debug_assert_eq!(out.len() as u64, data_offset);
+    })
+}
 
-    let alpha = convert::premultiplied_alpha(img);
-    let row_len = width as usize * order.len();
-    let mut row = vec![0u8; stride as usize];
-    for y in (0..height).rev() {
-        convert::map_row(
-            img.row(y),
-            img.channels(),
-            &order,
-            alpha,
-            &mut row[..row_len],
-        );
-        out.extend_from_slice(&row);
+impl Encoder<'_> {
+    pub(super) fn file_size(&self) -> usize {
+        self.header.file_size as usize
     }
-    if let Some(icc) = icc {
-        out.extend_from_slice(icc);
+
+    /// ヘッダとパレットを書いた領域を行の並べ替えにも使う。行末の詰め物は 0 のまま。
+    pub(super) fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let offset = self.header.data_offset as usize;
+        let mut row = Vec::with_capacity(self.stride.max(offset));
+        write_header(&mut row, &self.header);
+        debug_assert_eq!(row.len(), offset);
+        out.write_all(&row)?;
+        row.clear();
+        row.resize(self.stride, 0);
+        let img = self.img;
+        let alpha = convert::premultiplied_alpha(img);
+        let row_len = img.width() as usize * self.order.len();
+        for y in (0..img.height()).rev() {
+            convert::map_row(
+                img.row(y),
+                img.channels(),
+                &self.order,
+                alpha,
+                &mut row[..row_len],
+            );
+            out.write_all(&row)?;
+        }
+        if let Some(icc) = img.icc_profile() {
+            out.write_all(icc)?;
+        }
+        Ok(())
     }
-    Ok(out)
 }
 
 /// 書き出すヘッダの値。

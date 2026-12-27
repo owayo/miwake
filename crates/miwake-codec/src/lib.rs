@@ -257,6 +257,7 @@ pub fn encode(img: &Image, format: FileFormat, opts: &EncodeOptions) -> Result<V
 /// 通常ファイルは同じディレクトリに一時ファイルを書き終えてから入れ替える。
 /// そのため、保存先のディレクトリにも書き込み権限が要る。シンボリックリンクでは
 /// リンク先を入れ替え、リンク先が存在しなければエラーを返す。他のハードリンクは元のまま。
+/// BMP は一時ファイルに行ごとに書き、画像全体の出力バッファを確保しない。
 pub fn write_file(
     img: &Image,
     path: impl AsRef<Path>,
@@ -273,9 +274,15 @@ pub fn write_file(
             ))
         })?,
     };
+    if format == FileFormat::Bmp {
+        return guard_encode(format, || {
+            let encoder = bmp::prepare(img)?;
+            output::write_buffered(path, encoder.file_size(), |out| encoder.write_to(out))
+                .map_err(|e| with_path(e, path).into())
+        });
+    }
     let bytes = encode(img, format, opts)?;
-    output::write(path, &bytes).map_err(|e| with_path(e, path))?;
-    Ok(())
+    output::write(path, &bytes).map_err(|e| with_path(e, path).into())
 }
 
 /// 形式を判定する。判定できなければ [`Error::UnsupportedFormat`]。
