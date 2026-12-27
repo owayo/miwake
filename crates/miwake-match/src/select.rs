@@ -1,7 +1,7 @@
 //! 並べ替え、NMS、件数の打ち切り。すべての経路で共通の規則。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use miwake_core::{Rect, Result};
 
@@ -65,7 +65,7 @@ impl PartialEq for Tie {
 impl Eq for Tie {}
 
 /// 検出の候補。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Cand {
     /// 大きいほど良い向きにそろえた値 ([`crate::score::key_of`])。
     pub key: f64,
@@ -95,6 +95,102 @@ pub(crate) fn order(a: &Cand, b: &Cand) -> Ordering {
         .then(a.y.cmp(&b.y))
         .then(a.x.cmp(&b.x))
         .then(a.tpl.cmp(&b.tpl))
+}
+
+// BinaryHeap の先頭が、残した中で最下位の候補になる。±0 も並べ替えと同じ規則で比べる。
+impl Ord for Cand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        order(self, other)
+    }
+}
+
+impl PartialOrd for Cand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Cand {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Cand {}
+
+/// タイル内、タイル間、テンプレート間で同じ順を使う。どの段階でも、上位 K 件に
+/// 入らなかった候補には、それより良い候補が全体でも少なくとも K 件ある。
+pub(crate) enum Candidates {
+    All(Vec<Cand>),
+    Top {
+        limit: usize,
+        heap: BinaryHeap<Cand>,
+    },
+}
+
+impl Candidates {
+    pub fn new(limit: Option<usize>) -> Self {
+        match limit {
+            None => Self::All(Vec::new()),
+            // 件数の上限だけでは実際の候補数が分からないため、先に確保しない。
+            Some(limit) => Self::Top {
+                limit,
+                heap: BinaryHeap::new(),
+            },
+        }
+    }
+
+    /// 下位と分かる位置では、同点を決める二乗和の計算も省ける。
+    #[inline]
+    pub fn may_keep(&self, key: f64) -> bool {
+        match self {
+            Self::All(_) => true,
+            Self::Top { limit, heap } => {
+                heap.len() < *limit
+                    || heap
+                        .peek()
+                        .is_some_and(|last| !key.total_cmp(&last.key).is_lt())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, c: Cand) {
+        match self {
+            Self::All(v) => v.push(c),
+            Self::Top { limit, heap } if heap.len() < *limit => heap.push(c),
+            Self::Top { heap, .. } => {
+                if let Some(mut last) = heap.peek_mut()
+                    && better(&c, &last)
+                {
+                    *last = c;
+                }
+            }
+        }
+    }
+
+    pub fn merge(&mut self, cands: Vec<Cand>, stop: Stop<'_>) -> Result<()> {
+        match self {
+            Self::All(v) if v.is_empty() => *v = cands,
+            Self::All(v) => v.extend(cands),
+            Self::Top { .. } => {
+                for chunk in cands.chunks(CHECK_EVERY) {
+                    stop.check()?;
+                    for &c in chunk {
+                        self.push(c);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_vec(self) -> Vec<Cand> {
+        match self {
+            Self::All(v) => v,
+            Self::Top { heap, .. } => heap.into_vec(),
+        }
+    }
 }
 
 /// `a` が `b` より良いかどうか ([`order`] で前に来るかどうか)。
@@ -131,13 +227,13 @@ pub(crate) fn nms(
     stop: Stop<'_>,
 ) -> Result<Vec<Cand>> {
     stop.check()?;
-    cands.sort_unstable_by(order);
-    stop.check()?;
     let limit = limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok(Vec::new());
     }
-    if max_overlap >= 1.0 {
+    cands.sort_unstable_by(order);
+    stop.check()?;
+    if max_overlap >= 1.0 || limit == 1 {
         cands.truncate(limit);
         return Ok(cands);
     }

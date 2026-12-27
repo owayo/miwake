@@ -20,7 +20,7 @@ use crate::score::{
     AtomicKey, MAX_C, TStats, corr_score, float_score, key_of, mean_square, mean_square_float,
     pixel_rms_score, pixel_score, rms_side_score, sad_score,
 };
-use crate::select::{Cand, Tie, offer_best};
+use crate::select::{Cand, Candidates, Tie, offer_best};
 use crate::stop::Stop;
 use crate::window::{IntSample, RowSums};
 
@@ -37,10 +37,19 @@ const TOP_K: usize = 16;
 pub(crate) enum Mode {
     /// 最良の 1 件。
     Best,
-    /// しきい値を満たす全件。
-    All,
+    /// しきい値を満たす全件。NMS で次点が不要なら保持数を絞れる。
+    All { keep: Option<usize>, record: bool },
     /// 全位置のスコア。
     Map,
+}
+
+impl Mode {
+    fn candidates(self) -> Candidates {
+        match self {
+            Self::All { keep, .. } => Candidates::new(keep),
+            Self::Best | Self::Map => Candidates::new(None),
+        }
+    }
 }
 
 /// 実際に通る経路。
@@ -85,6 +94,8 @@ pub(crate) struct Counts {
     pub bounded: u64,
     pub pruned: u64,
     pub evaluated: u64,
+    /// `All` のしきい値を通った位置の数。上位に残さない候補も含む。
+    pub candidates: u64,
     pub simd: Option<SimdLevel>,
 }
 
@@ -94,12 +105,14 @@ impl Counts {
         self.bounded += o.bounded;
         self.pruned += o.pruned;
         self.evaluated += o.evaluated;
+        self.candidates += o.candidates;
         self.simd = self.simd.max(o.simd);
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Outcome {
-    /// `Best` では最良の 1 件 (無ければ空)、`All` では条件を満たす全件 (順不同)。
+    /// `Best` では最良の 1 件 (無ければ空)、`All` では選択に必要な候補 (順不同)。
     pub cands: Vec<Cand>,
     /// `Map` のスコア (`f32` のグレーの画像、幅 nx・高さ ny)。ほかの取り出し方では `None`。
     pub map: Option<ImageBuf>,
@@ -405,11 +418,7 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
     }
     let bar = AtomicKey::new(job.thr_key.unwrap_or(f64::NEG_INFINITY));
     let tiles = make_tiles(nx, ny, parallel::thread_count_hint(Parallelism::Auto));
-    let mut out = Outcome {
-        cands: Vec::new(),
-        map: None,
-        counts: Counts::default(),
-    };
+    let mut out = Outcome::default();
     if job.mode == Mode::Map {
         let mut buf = ImageBuf::new(
             nx as u32,
@@ -431,6 +440,7 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         return Ok(out);
     }
     let mut best: Option<Cand> = None;
+    let mut cands = job.mode.candidates();
     for t in run_tiles(job, &bar, &tiles, false, None)? {
         out.counts.add(&t.counts);
         if job.mode == Mode::Best {
@@ -438,12 +448,14 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
                 offer_best(&mut best, c);
             }
         } else {
-            out.cands.extend(t.cands);
+            cands.merge(t.cands, job.stop)?;
         }
     }
-    if job.mode == Mode::Best {
-        out.cands = best.into_iter().collect();
-    }
+    out.cands = if job.mode == Mode::Best {
+        best.into_iter().collect()
+    } else {
+        cands.into_vec()
+    };
     Ok(out)
 }
 
@@ -497,7 +509,8 @@ struct Sink<'a, 'm> {
     job: &'a Job<'a>,
     bar: &'a AtomicKey,
     best: Option<Cand>,
-    cands: Vec<Cand>,
+    cands: Candidates,
+    candidates: u64,
     part: MapPart<'m>,
     xs: usize,
     ys: usize,
@@ -517,7 +530,8 @@ impl<'a, 'm> Sink<'a, 'm> {
             job,
             bar,
             best: None,
-            cands: Vec::new(),
+            cands: job.mode.candidates(),
+            candidates: 0,
             part,
             xs: t.xs,
             ys: t.ys,
@@ -566,11 +580,17 @@ impl<'a, 'm> Sink<'a, 'm> {
                 let xx = x - self.xs;
                 self.map_row(y)[xx] = score as f32;
             }
-            Mode::Best | Mode::All => {
+            Mode::Best | Mode::All { .. } => {
                 if !self.wants(score) {
                     return;
                 }
                 let key = key_of(self.job.metric, score);
+                if let Mode::All { .. } = self.job.mode {
+                    self.candidates += 1;
+                    if !self.cands.may_keep(key) {
+                        return;
+                    }
+                }
                 let tie = match (self.job.metric, tie) {
                     (Metric::Pixel | Metric::PixelRms, Some(tie)) => tie,
                     (Metric::Pixel | Metric::PixelRms, None) => mean_square_at(self.job, x, y),
@@ -595,13 +615,14 @@ impl<'a, 'm> Sink<'a, 'm> {
         }
     }
 
-    fn finish(mut self, tile: Tile, counts: Counts) -> TileOut {
+    fn finish(mut self, tile: Tile, mut counts: Counts) -> TileOut {
         if let Some(b) = self.best.take() {
             self.cands.push(b);
         }
+        counts.candidates = self.candidates;
         TileOut {
             tile,
-            cands: self.cands,
+            cands: self.cands.into_vec(),
             counts,
             top: Vec::new(),
             rest: f64::NEG_INFINITY,

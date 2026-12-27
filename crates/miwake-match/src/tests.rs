@@ -2764,6 +2764,152 @@ fn a_deadline_beyond_the_clock_never_comes() {
     }
 }
 
+/// タイルとテンプレートをまたいで上位を選んでも、結果は全件の先頭と一致し、
+/// 報告は処理時間以外、件数を制限しないときと同じになる。
+#[test]
+fn find_all_limit_preserves_order_and_reports() {
+    let img =
+        Image::from_fn_u8(530, 8, Layout::Gray, |x, y, _| ((x * 7 + y * 3) % 17) as u8).unwrap();
+    let tpl = img.crop(Rect::new(11, 2, 3, 3)).unwrap();
+    let other = img.crop(Rect::new(13, 2, 2, 2)).unwrap();
+    let matcher = Matcher::new([tpl.clone(), other, tpl.clone()]).unwrap();
+    for (metric, threshold, path) in [
+        (Metric::Pixel, Threshold::Off, Path::Direct),
+        (Metric::Pixel, Threshold::Value(0.98), Path::Reference),
+        (Metric::Ssd, Threshold::Value(30.0), Path::Pruned),
+    ] {
+        let base = MatchOptions {
+            metric,
+            threshold,
+            path,
+            roi: Some(Rect::new(3, 1, 525, 6)),
+            max_overlap: 1.0,
+            ..MatchOptions::default()
+        };
+        let (single, mut expected) = find_all_with_report(&img, &tpl, &base).unwrap();
+        let (multi, mut reports) = matcher.find_all_with_report(&img, &base).unwrap();
+        assert!(single.len() > 10);
+        assert_eq!(expected.candidates, single.len() as u64);
+        assert_eq!(reports.candidates, multi.len() as u64);
+        expected.elapsed = Duration::ZERO;
+        reports.elapsed = Duration::ZERO;
+        for report in &mut reports.per_template {
+            report.elapsed = Duration::ZERO;
+        }
+        for limit in [0, 1, 10, usize::MAX] {
+            let opts = MatchOptions {
+                limit: Some(limit),
+                ..base.clone()
+            };
+            let (found, mut actual) = find_all_with_report(&img, &tpl, &opts).unwrap();
+            let (many, mut all) = matcher.find_all_with_report(&img, &opts).unwrap();
+            assert_eq!(hits(&found), hits(&single[..limit.min(single.len())]));
+            assert_eq!(hits(&many), hits(&multi[..limit.min(multi.len())]));
+            assert_eq!(hits(&find_all(&img, &tpl, &opts).unwrap()), hits(&found));
+            assert_eq!(hits(&matcher.find_all(&img, &opts).unwrap()), hits(&many));
+            actual.elapsed = Duration::ZERO;
+            all.elapsed = Duration::ZERO;
+            for report in &mut all.per_template {
+                report.elapsed = Duration::ZERO;
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(all, reports);
+        }
+    }
+}
+
+#[test]
+fn find_all_limit_keeps_replacements_after_suppression() {
+    let img = Image::from_fn_u8(10, 1, Layout::Gray, |_, _, _| 8).unwrap();
+    let tpl = img.crop(Rect::new(0, 0, 4, 1)).unwrap();
+    let other = img.crop(Rect::new(0, 0, 3, 1)).unwrap();
+    let matcher = Matcher::new([tpl.clone(), other]).unwrap();
+    for limit in [0, 1, 2] {
+        let opts = MatchOptions {
+            max_overlap: 0.0,
+            limit: Some(limit),
+            ..MatchOptions::default()
+        };
+        let (single, report) = find_all_with_report(&img, &tpl, &opts).unwrap();
+        let (multi, reports) = matcher.find_all_with_report(&img, &opts).unwrap();
+        assert_eq!(
+            single.iter().map(|m| m.x).collect::<Vec<_>>(),
+            &[0, 4][..limit]
+        );
+        assert_eq!(single, multi);
+        assert_eq!(report.candidates, 7);
+        assert_eq!(reports.candidates, 15);
+    }
+}
+
+#[test]
+fn find_all_limit_checks_every_template_and_stop() {
+    use miwake_core::ErrorKind;
+
+    let img = Image::from_fn_u8(16, 8, Layout::Gray, |x, y, _| (x + y) as u8).unwrap();
+    let tpl = img.crop(Rect::new(1, 1, 4, 3)).unwrap();
+    let matcher = Matcher::new([tpl.clone(), img.clone()]).unwrap();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    for limit in [0, 1, 3] {
+        let base = MatchOptions {
+            max_overlap: 1.0,
+            limit: Some(limit),
+            ..MatchOptions::default()
+        };
+        // ROI に収まらない 2 番目のテンプレートも検査する。
+        let opts = MatchOptions {
+            roi: Some(Rect::new(1, 1, 8, 6)),
+            ..base.clone()
+        };
+        assert!(matcher.find_all(&img, &opts).is_err());
+        assert!(matcher.find_all_with_report(&img, &opts).is_err());
+        for opts in [
+            MatchOptions {
+                threshold: Threshold::Value(f64::NAN),
+                ..base.clone()
+            },
+            MatchOptions {
+                metric: Metric::Ssd,
+                path: Path::Pruned,
+                threshold: Threshold::Off,
+                block: Some(0),
+                ..base.clone()
+            },
+            MatchOptions {
+                max_overlap: f64::NAN,
+                ..base.clone()
+            },
+        ] {
+            assert!(find_all(&img, &tpl, &opts).is_err());
+            assert!(matcher.find_all(&img, &opts).is_err());
+        }
+        for (cancel, kind) in [
+            (None, ErrorKind::TimeLimit),
+            (Some(cancel.clone()), ErrorKind::Cancelled),
+        ] {
+            let opts = MatchOptions {
+                cancel,
+                deadline: Some(Duration::ZERO),
+                ..base.clone()
+            };
+            assert_eq!(find_all(&img, &tpl, &opts).unwrap_err().kind(), kind);
+            assert_eq!(
+                find_all_with_report(&img, &tpl, &opts).unwrap_err().kind(),
+                kind
+            );
+            assert_eq!(matcher.find_all(&img, &opts).unwrap_err().kind(), kind);
+            assert_eq!(
+                matcher
+                    .find_all_with_report(&img, &opts)
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
+    }
+}
+
 /// 準備・探索・後処理の各段階が、それぞれ中断を確かめる。
 #[test]
 fn every_stage_checks_for_a_stop() {
@@ -2818,7 +2964,14 @@ fn every_stage_checks_for_a_stop() {
     let prep = prepared(&img, &t, &MaskMode::Alpha, Metric::Zncc, 0.0);
     let plan = BlockPlan::new(&prep, 4);
     for route in [Route::Reference, Route::Direct, Route::Pruned] {
-        for mode in [Mode::Best, Mode::All, Mode::Map] {
+        for mode in [
+            Mode::Best,
+            Mode::All {
+                keep: None,
+                record: true,
+            },
+            Mode::Map,
+        ] {
             if route == Route::Pruned && mode == Mode::Map {
                 continue;
             }
