@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miwake_core::simd::SimdLevel;
-use miwake_core::{Cancel, Error, Image, Rect, Result, SampleType};
+use miwake_core::{Cancel, Error, Image, ImageBuf, Rect, Result, SampleType};
 
 use crate::bound::BlockPlan;
 use crate::cache::{PreparedCache, TemplateData};
@@ -497,13 +497,17 @@ fn all(
 ///
 /// スコアは出力の画像に直接書く (画像全体の大きさの一時の領域は使わない)。
 pub fn score_map(image: &Image, template: &Image, opts: &MatchOptions) -> Result<Image> {
+    score_map_buf(image, template, opts).map(ImageBuf::into_image)
+}
+
+/// [`score_map`] の出力を書き込み可能なまま受け取る。言語バインディングが出力を
+/// そのまま外部の配列に渡すために使う。
+#[doc(hidden)]
+pub fn score_map_buf(image: &Image, template: &Image, opts: &MatchOptions) -> Result<ImageBuf> {
     let start = Instant::now();
     let stop = stop_of(opts, start);
     let (out, _) = search(image, template, &opts.mask, opts, Mode::Map, 0, stop, None)?;
-    let map = out
-        .map
-        .expect("the map mode returns a score map")
-        .into_image();
+    let map = out.map.expect("the map mode returns a score map");
     stop.check()?;
     Ok(map)
 }

@@ -11,8 +11,8 @@ Code written for OpenCV keeps working after replacing the import:
     _, score, _, (x, y) = cv2.min_max_loc(result)
 
 Inputs are NumPy arrays (or other buffers, or miwake.Image) of shape (H, W) or (H, W, 3)
-with uint8 or float32 elements. Mutable inputs are copied before matching. match_template needs NumPy for its
-result; the rest of miwake does not.
+with uint8 or float32 elements. Mutable inputs are copied before matching.
+match_template needs NumPy for its result; the rest of miwake does not.
 
 Differences from OpenCV: inputs with 2 or 4 channels raise UnsupportedFormatError
 (miwake does not match alpha as a color channel; drop it first), masks must hold
@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from miwake._miwake import _match_template, _min_max_loc
+from miwake._miwake import _match_template, _match_template_buffer, _min_max_loc
 
 if TYPE_CHECKING:
     import numpy as np
@@ -91,10 +91,14 @@ def match_template(
             with one channel, uint8 (nonzero counts) or float32 (0 or 1).
 
     Returns:
-        The scores, a float32 array of shape (H - h + 1, W - w + 1).
+        The scores, a writable float32 array of shape (H - h + 1, W - w + 1).
+        With result=None, the array holds the matching output buffer directly.
 
     """
     numpy = _numpy()
+    if result is None:
+        storage, shape = _match_template_buffer(image, templ, method, mask)
+        return numpy.ndarray(shape, dtype=numpy.float32, buffer=storage)
     scores = numpy.asarray(_match_template(image, templ, method, mask))
     if (
         isinstance(result, numpy.ndarray)
