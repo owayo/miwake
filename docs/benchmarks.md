@@ -1,6 +1,6 @@
 # Benchmarks
 
-[日本語](benchmarks.ja.md) · [README](../README.en.md)
+[日本語](benchmarks.ja.md) · [README](../README.en.md) · [Performance changes since v26.12.125 (Japanese)](performance-26.12.125.ja.md)
 
 ## Japanese OCR speed
 
