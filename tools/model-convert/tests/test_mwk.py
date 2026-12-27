@@ -137,6 +137,44 @@ def test_tensors_are_packed_in_order_at_64_byte_boundaries() -> None:
         assert back.array.tobytes() == t.array.tobytes()
 
 
+@pytest.mark.parametrize(("dtype", "name"), [("<f2", "f16"), ("<f4", "f32")])
+def test_pack_tensors_preserves_c_order_and_empty_shapes(dtype: str, name: str) -> None:
+    """非連続の配列も C 順で詰め、空の次元とスカラーの形を区別する。
+
+    Args:
+        dtype: NumPy の型。
+        name: 目録に書く型名。
+
+    """
+    matrix = np.arange(24, dtype=dtype).reshape(4, 6)
+    matrix.flags.writeable = False
+    arrays = [
+        matrix[::-1, ::2],
+        np.empty((2, 0, 3), dtype=dtype),
+        np.asarray(-0.0, dtype=dtype),
+        matrix.T,
+        np.empty(0, dtype=dtype),
+    ]
+    tensors = [Tensor(str(i), a) for i, a in enumerate(arrays)]
+    entries, payload = mwk.pack_tensors(tensors)
+    expected = bytearray()
+    for entry, t in zip(entries, tensors, strict=True):
+        expected.extend(bytes(-len(expected) % 64))
+        assert entry == {
+            "name": t.name,
+            "dtype": name,
+            "shape": list(t.array.shape),
+            "offset": len(expected),
+            "length": t.array.nbytes,
+        }
+        expected.extend(t.array.tobytes(order="C"))
+    assert isinstance(payload, bytes)
+    assert payload == expected
+    for t, back in zip(tensors, schema.read_tensors(entries, payload), strict=True):
+        assert back.array.shape == t.array.shape
+        assert back.array.tobytes() == t.array.tobytes()
+
+
 def test_non_canonical_tensors_are_rejected() -> None:
     """位置・長さ・埋め草・型・末尾・値が規則に合わなければ、項目を名指しして拒む。"""
     entries, payload = mwk.pack_tensors(_tensors())
@@ -173,8 +211,13 @@ def test_only_finite_float_tensors_can_be_packed() -> None:
     """整数や有限でない値のテンソルは書かない。"""
     with pytest.raises(mwk.FormatError, match="unsupported dtype"):
         mwk.pack_tensors([Tensor("i", np.arange(3, dtype=np.int32))])
-    with pytest.raises(mwk.FormatError, match="non-finite"):
-        mwk.pack_tensors([Tensor("n", np.asarray([1.0, np.inf], dtype="<f4"))])
+    for dtype in ("<f2", "<f4"):
+        for value in (np.inf, -np.inf, np.nan):
+            tensor = Tensor("n", np.asarray([1.0, value], dtype=dtype))
+            with pytest.raises(
+                mwk.FormatError, match="tensor 'n' contains a non-finite"
+            ):
+                mwk.pack_tensors([tensor])
 
 
 def test_v2_sections_and_integrity() -> None:
