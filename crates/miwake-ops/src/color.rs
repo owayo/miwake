@@ -266,8 +266,14 @@ fn times_alpha<T: IntSample>(c: T, a: T) -> T {
 }
 
 /// 整数の色 `c` をアルファ `a` で割る ([`pixel::unpremultiply_int`])。
-fn over_alpha<T: IntSample>(c: T, a: T) -> T {
+pub(crate) fn over_alpha<T: IntSample>(c: T, a: T) -> T {
     T::from_u32(pixel::unpremultiply_int(c.get(), a.get(), T::MAX))
+}
+
+/// 0 以下と NaN のアルファでは割らない。
+#[inline]
+pub(crate) fn over_alpha_f32(c: f32, a: f32) -> f32 {
+    if a > 0.0 { c / a } else { 0.0 }
 }
 
 /// 乗算済みの色をアルファで割って、非乗算 (straight) に戻す。
@@ -288,11 +294,7 @@ pub fn unpremultiply(img: &Image) -> Result<Image> {
     match img.sample_type() {
         SampleType::U8 => scale_by_alpha(img, &mut buf, alpha, over_alpha::<u8>),
         SampleType::U16 => scale_by_alpha(img, &mut buf, alpha, over_alpha::<u16>),
-        SampleType::F32 => {
-            // 0 以下と NaN のアルファでは割らない
-            let divide = |c: f32, a: f32| if a > 0.0 { c / a } else { 0.0 };
-            scale_by_alpha(img, &mut buf, alpha, divide)
-        }
+        SampleType::F32 => scale_by_alpha(img, &mut buf, alpha, over_alpha_f32),
     }
     Ok(buf.into_image().inherit_metadata(img))
 }
@@ -312,18 +314,14 @@ pub fn depth(img: &Image, sample: SampleType) -> Result<Image> {
         (SampleType::U8, SampleType::U16) => {
             convert_samples::<u8, u16>(img, &mut buf, |v| v as u16 * 257)
         }
-        (SampleType::U16, SampleType::U8) => {
-            convert_samples::<u16, u8>(img, &mut buf, |v| ((v as u32 + 128) / 257) as u8)
-        }
+        (SampleType::U16, SampleType::U8) => convert_samples(img, &mut buf, u16_to_u8),
         (SampleType::U8, SampleType::F32) => {
             convert_samples::<u8, f32>(img, &mut buf, |v| v as f32 / 255.0)
         }
         (SampleType::U16, SampleType::F32) => {
             convert_samples::<u16, f32>(img, &mut buf, |v| v as f32 / 65535.0)
         }
-        (SampleType::F32, SampleType::U8) => {
-            convert_samples::<f32, u8>(img, &mut buf, |v| u8::from_unit(v as f64))
-        }
+        (SampleType::F32, SampleType::U8) => convert_samples(img, &mut buf, f32_to_u8),
         (SampleType::F32, SampleType::U16) => {
             convert_samples::<f32, u16>(img, &mut buf, |v| u16::from_unit(v as f64))
         }
@@ -331,6 +329,16 @@ pub fn depth(img: &Image, sample: SampleType) -> Result<Image> {
         _ => return Ok(img.clone()),
     }
     Ok(buf.into_image().inherit_metadata(img))
+}
+
+#[inline]
+pub(crate) fn u16_to_u8(v: u16) -> u8 {
+    ((v as u32 + 128) / 257) as u8
+}
+
+#[inline]
+pub(crate) fn f32_to_u8(v: f32) -> u8 {
+    u8::from_unit(v as f64)
 }
 
 fn convert_samples<S: Sample, D: Sample>(
