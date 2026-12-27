@@ -618,9 +618,13 @@ fn info_section(out: &mut String, lang: Lang) {
         out,
         "{}\n",
         t(
-            "Inspects the files without decoding the pixels (each file is read whole) and writes \
-             one line per file:",
-            "ファイルを丸ごと読んで調べ (画素は復号しない)、ファイルごとに 1 行を書く:",
+            "Inspects each image without decoding the pixels and writes one line per file. \
+             For regular BMP files, it reads the header and checks the file length. \
+             For 32-bit `BI_RGB`, it also scans the pixels in blocks to detect alpha. \
+             Other formats and standard input are read in full.",
+            "画素を復号せずに画像を調べ、ファイルごとに 1 行を書く。通常ファイルの BMP はヘッダと\
+             ファイル長から調べる。32 ビットの `BI_RGB` では、アルファの有無が分かるまで画素も少しずつ読む。\
+             ほかの形式と標準入力は最後まで読み込む。",
         )
     )
     .unwrap();

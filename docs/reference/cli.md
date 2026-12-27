@@ -476,7 +476,7 @@ With `--json`, one object whose `matches` holds the matches (at most one without
 
 `miwake info FILE...`
 
-Inspects the files without decoding the pixels (each file is read whole) and writes one line per file:
+Inspects each image without decoding the pixels and writes one line per file. For regular BMP files, it reads the header and checks the file length. For 32-bit `BI_RGB`, it also scans the pixels in blocks to detect alpha. Other formats and standard input are read in full.
 
 ```text
 photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6 icc=true

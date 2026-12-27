@@ -2614,6 +2614,76 @@ fn mutated_inputs_do_not_panic() {
 
 // ---- ファイル ----
 
+/// 拡張子を使わず、中身と切り詰め位置が同じなら全項目とエラーが一致する。
+#[test]
+fn file_probe_matches_slice_probe() {
+    let path = std::env::temp_dir().join(format!("miwake-probe-{}.bin", std::process::id()));
+    let comparable = |result: miwake_core::Result<miwake_codec::ImageInfo>| {
+        result
+            .map(|i| {
+                (
+                    i.width,
+                    i.height,
+                    i.format,
+                    i.sample,
+                    i.layout,
+                    i.orientation,
+                    i.has_icc,
+                )
+            })
+            .map_err(|e| (e.kind(), e.to_string()))
+    };
+    let mut cases = samples();
+    cases.extend([
+        (
+            "bmp-core",
+            bmp_file(&dib_header(12, 1, 1, 4, 0), &[1, 2, 3], &[0]),
+        ),
+        (
+            "bmp-bgrx",
+            bmp_file(
+                &dib_header(40, 2, -1, 32, 0),
+                &[],
+                &[0, 0, 0, 0, 1, 2, 3, 4],
+            ),
+        ),
+        (
+            "bmp-masks",
+            bmp_file(&dib_header(40, 1, 1, 32, 6), &[1; 16], &[0; 4]),
+        ),
+    ]);
+    for (name, bytes) in cases {
+        let mut cuts = vec![
+            0,
+            17,
+            18,
+            25,
+            53,
+            54,
+            57,
+            69,
+            70,
+            137,
+            138,
+            bytes.len() / 2,
+            bytes.len() - 1,
+            bytes.len(),
+        ];
+        cuts.sort_unstable();
+        cuts.dedup();
+        for n in cuts.into_iter().filter(|&n| n <= bytes.len()) {
+            let input = &bytes[..n];
+            std::fs::write(&path, input).unwrap();
+            assert_eq!(
+                comparable(probe_file(&path)),
+                comparable(probe(input)),
+                "{name} cut at {n}"
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn files_round_trip() {
     let dir = std::env::temp_dir().join(format!("miwake-codec-test-{}", std::process::id()));

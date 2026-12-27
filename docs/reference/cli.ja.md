@@ -476,7 +476,7 @@ x=120 y=48 width=32 height=32 score=0.9931
 
 `miwake info FILE...`
 
-ファイルを丸ごと読んで調べ (画素は復号しない)、ファイルごとに 1 行を書く:
+画素を復号せずに画像を調べ、ファイルごとに 1 行を書く。通常ファイルの BMP はヘッダとファイル長から調べる。32 ビットの `BI_RGB` では、アルファの有無が分かるまで画素も少しずつ読む。ほかの形式と標準入力は最後まで読み込む。
 
 ```text
 photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6 icc=true
