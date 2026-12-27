@@ -15,32 +15,9 @@ use crate::pixel;
 /// 値はそのまま書くので、乗算済みの画像には乗算済みの値を渡す。空の矩形と、`thickness` が
 /// 0 のときはエラー。
 pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Result<Image> {
-    if rect.is_empty() {
-        return Err(Error::invalid(format!("rectangle {rect} is empty")));
-    }
-    let w = u64::from(img.width());
-    let t = thickness as u64;
-    let (x0, y0, x1, y1) = (rect.x as u64, rect.y as u64, rect.right(), rect.bottom());
-    // 縁の帯: 上下は [y0, y0+t) と [y1-t, y1)、左右は [x0, x0+t) と [x1-t, x1)
-    let top_end = (y0 + t).min(y1);
-    let bottom_start = y1.saturating_sub(t).max(y0);
-    let left_end = (x0 + t).min(x1);
-    let right_start = x1.saturating_sub(t).max(x0);
-    // 画像の中の列の範囲に切る
-    let clip = |a: u64, b: u64| (a.min(w) as usize, b.min(w) as usize);
-    let full = clip(x0, x1);
-    let left = clip(x0, left_end);
-    let right = clip(right_start, x1);
-
-    draw(img, color, thickness, |y| {
-        if y < y0 || y >= y1 {
-            [(0, 0); 2]
-        } else if y < top_end || y >= bottom_start {
-            [full, (0, 0)]
-        } else {
-            [left, right]
-        }
-    })
+    let mut drawing = Drawing::new(img);
+    drawing.rect(rect, color, thickness)?;
+    Ok(drawing.into_image())
 }
 
 /// 画素 `center` を中心に、半径 `radius` の円の内側に輪郭を描く。
@@ -48,60 +25,136 @@ pub fn draw_rect(img: &Image, rect: Rect, color: &[f64], thickness: u32) -> Resu
 /// 色の指定、置き換え、画像の端での切り詰めは [`draw_rect`] と同じ。
 pub fn draw_circle(
     img: &Image,
-    (cx, cy): (u64, u64),
+    center: (u64, u64),
     radius: u32,
     color: &[f64],
     thickness: u32,
 ) -> Result<Image> {
-    if radius == 0 {
-        return Err(Error::invalid("radius must be positive"));
-    }
-    let outer = u64::from(radius);
-    let inner = u64::from(radius.saturating_sub(thickness));
-    let width = u64::from(img.width());
-    draw(img, color, thickness, |y| {
-        let dy = y.abs_diff(cy);
-        if dy > outer {
-            return [(0, 0); 2];
-        }
-        // 円盤とこの行が重なる半開区間。dy <= r <= u32::MAX なので二乗は u64 に収まる。
-        let span = |r: u64| {
-            let dx = (r * r - dy * dy).isqrt();
-            let left = cx.saturating_sub(dx).min(width);
-            let right = cx.saturating_add(dx + 1).min(width);
-            (left as usize, right as usize)
-        };
-        let (left, right) = span(outer);
-        if inner == 0 || dy > inner {
-            [(left, right), (0, 0)]
-        } else {
-            let (a, b) = span(inner);
-            [(left, a), (b, right)]
-        }
-    })
+    let mut drawing = Drawing::new(img);
+    drawing.circle(center, radius, color, thickness)?;
+    Ok(drawing.into_image())
 }
 
-/// 入力の各行を写してから、輪郭と重なる高々 2 区間を同じ色で置き換える。
-fn draw(
-    img: &Image,
-    color: &[f64],
-    thickness: u32,
-    spans: impl Fn(u64) -> [(usize, usize); 2] + Sync + Send,
-) -> Result<Image> {
-    if thickness == 0 {
-        return Err(Error::invalid("thickness must be positive"));
+/// 複数の輪郭を同じ出力バッファに描く。元の画像と、それを共有するビューは変えない。
+pub struct Drawing<'a> {
+    img: &'a Image,
+    buf: Option<ImageBuf>,
+}
+
+impl<'a> Drawing<'a> {
+    /// 最初の図形の引数を検査し終えるまでバッファは確保しない。
+    pub fn new(img: &'a Image) -> Self {
+        Self { img, buf: None }
     }
-    let values = pixel::expand_color(color, img.layout(), "color")?;
-    let px = pixel::encode_pixel(&values, img.sample_type());
-    let bpp = img.bytes_per_pixel();
-    let mut buf = ImageBuf::new_like(img);
-    pixel::for_each_row(&mut buf, |row, out| {
-        out.copy_from_slice(img.row(row));
-        for span in spans(u64::from(row)) {
-            paint(out, span, &px, bpp);
+
+    /// ここまでの描画結果を返す。何も描いていなければ入力の画素を共有する。
+    pub fn into_image(self) -> Image {
+        match self.buf {
+            Some(buf) => buf.into_image().inherit_metadata(self.img),
+            None => self.img.clone(),
         }
-    });
-    Ok(buf.into_image().inherit_metadata(img))
+    }
+
+    /// [`draw_rect`] と同じ規則で矩形を描く。
+    pub fn rect(&mut self, rect: Rect, color: &[f64], thickness: u32) -> Result<()> {
+        if rect.is_empty() {
+            return Err(Error::invalid(format!("rectangle {rect} is empty")));
+        }
+        let w = u64::from(self.img.width());
+        let t = thickness as u64;
+        let (x0, y0, x1, y1) = (rect.x as u64, rect.y as u64, rect.right(), rect.bottom());
+        // 縁の帯: 上下は [y0, y0+t) と [y1-t, y1)、左右は [x0, x0+t) と [x1-t, x1)
+        let top_end = (y0 + t).min(y1);
+        let bottom_start = y1.saturating_sub(t).max(y0);
+        let left_end = (x0 + t).min(x1);
+        let right_start = x1.saturating_sub(t).max(x0);
+        // 画像の中の列の範囲に切る
+        let clip = |a: u64, b: u64| (a.min(w) as usize, b.min(w) as usize);
+        let full = clip(x0, x1);
+        let left = clip(x0, left_end);
+        let right = clip(right_start, x1);
+
+        self.draw(y0..y1, color, thickness, |y| {
+            if y < top_end || y >= bottom_start {
+                [full, (0, 0)]
+            } else {
+                [left, right]
+            }
+        })
+    }
+
+    /// [`draw_circle`] と同じ規則で円を描く。
+    pub fn circle(
+        &mut self,
+        (cx, cy): (u64, u64),
+        radius: u32,
+        color: &[f64],
+        thickness: u32,
+    ) -> Result<()> {
+        if radius == 0 {
+            return Err(Error::invalid("radius must be positive"));
+        }
+        let outer = u64::from(radius);
+        let inner = u64::from(radius.saturating_sub(thickness));
+        let width = u64::from(self.img.width());
+        let rows = cy.saturating_sub(outer)..cy.saturating_add(outer + 1);
+        self.draw(rows, color, thickness, |y| {
+            let dy = y.abs_diff(cy);
+            // 円盤とこの行が重なる半開区間。dy <= r <= u32::MAX なので二乗は u64 に収まる。
+            let span = |r: u64| {
+                let dx = (r * r - dy * dy).isqrt();
+                let left = cx.saturating_sub(dx).min(width);
+                let right = cx.saturating_add(dx + 1).min(width);
+                (left as usize, right as usize)
+            };
+            let (left, right) = span(outer);
+            if inner == 0 || dy > inner {
+                [(left, right), (0, 0)]
+            } else {
+                let (a, b) = span(inner);
+                [(left, a), (b, right)]
+            }
+        })
+    }
+
+    /// 最初の図形は全行を写しながら描く。以降は輪郭と重なる行だけを更新する。
+    fn draw(
+        &mut self,
+        rows: std::ops::Range<u64>,
+        color: &[f64],
+        thickness: u32,
+        spans: impl Fn(u64) -> [(usize, usize); 2] + Sync + Send,
+    ) -> Result<()> {
+        if thickness == 0 {
+            return Err(Error::invalid("thickness must be positive"));
+        }
+        let img = self.img;
+        let values = pixel::expand_color(color, img.layout(), "color")?;
+        let px = pixel::encode_pixel(&values, img.sample_type());
+        let bpp = img.bytes_per_pixel();
+        let height = u64::from(img.height());
+        let rows = rows.start.min(height) as u32..rows.end.min(height) as u32;
+        let paint_row = |row: u32, out: &mut [u8]| {
+            for span in spans(u64::from(row)) {
+                paint(out, span, &px, bpp);
+            }
+        };
+        if let Some(buf) = &mut self.buf {
+            for row in rows {
+                paint_row(row, buf.row_mut(row));
+            }
+        } else {
+            let mut buf = ImageBuf::new_like(img);
+            pixel::for_each_row(&mut buf, |row, out| {
+                out.copy_from_slice(img.row(row));
+                if rows.contains(&row) {
+                    paint_row(row, out);
+                }
+            });
+            self.buf = Some(buf);
+        }
+        Ok(())
+    }
 }
 
 /// 行 `out` の画素 `[a, b)` を `px` で塗る。
@@ -129,6 +182,29 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn consecutive_shapes_keep_the_first_output_buffer() {
+        let img = gray_u8(7, 6, &[0; 42]);
+        let mut drawing = Drawing::new(&img);
+        assert!(drawing.circle((1, 1), 2, &[], 1).is_err());
+        assert!(drawing.buf.is_none());
+
+        drawing.rect(Rect::new(0, 0, 7, 6), &[1.0], 1).unwrap();
+        let first = drawing.buf.as_ref().unwrap().row(0).as_ptr();
+        for i in 1..256 {
+            if i % 2 == 0 {
+                drawing.rect(Rect::new(2, 2, 3, 2), &[0.0], 1).unwrap();
+            } else {
+                drawing.circle((3, 3), 1, &[0.5], 1).unwrap();
+            }
+            assert_eq!(drawing.buf.as_ref().unwrap().row(0).as_ptr(), first);
+        }
+        let result = drawing.into_image();
+        assert_eq!(result.row(0), &[255; 7]);
+        assert_eq!(result.row(3), &[255, 0, 128, 128, 128, 0, 255]);
+        assert_eq!(img.row(3), &[0; 7]);
     }
 
     #[test]

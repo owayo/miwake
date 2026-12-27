@@ -1,8 +1,12 @@
 //! 矩形内の平均色、近い色名、条件を満たす画素数を求める。
 
-use miwake_core::{Error, ErrorKind, Image, Rect, Result, SampleType};
+use miwake_core::{
+    Error, ErrorKind, Image, Layout, Parallelism, Rect, Result, Sample, SampleType, parallel,
+};
+use rayon::prelude::*;
 
-use crate::color::{depth, unpremultiply};
+use crate::color::{depth, f32_to_u8, over_alpha, over_alpha_f32, u16_to_u8, unpremultiply};
+use crate::pixel;
 
 const PALETTE: [(&str, [u8; 3]); 19] = [
     ("white", [255, 255, 255]),
@@ -48,8 +52,8 @@ fn quantize(value: u8, levels: u32) -> u8 {
     ((index * 255 + steps / 2) / steps) as u8
 }
 
-/// 画像と重なる部分だけを非乗算の 8 bit に変換する。チャネルの並びは元のまま。
-fn sample_region(
+/// 画像と重なる部分のビューを返す。
+fn clipped_region(
     img: &Image,
     (x, y, width, height): (i32, i32, i32, i32),
 ) -> Result<Option<Image>> {
@@ -59,8 +63,7 @@ fn sample_region(
     ) else {
         return Ok(None);
     };
-    let region = img.crop(Rect::new(x, y, w, h))?;
-    depth(&unpremultiply(&region)?, SampleType::U8).map(Some)
+    img.crop(Rect::new(x, y, w, h)).map(Some)
 }
 
 fn sample(
@@ -72,9 +75,10 @@ fn sample(
     levels: u32,
 ) -> Result<Option<[u8; 3]>> {
     check_levels(levels)?;
-    let Some(rgb) = sample_region(img, (x, y, width, height))? else {
+    let Some(region) = clipped_region(img, (x, y, width, height))? else {
         return Ok(None);
     };
+    let rgb = depth(&unpremultiply(&region)?, SampleType::U8)?;
     let (w, h) = (rgb.width(), rgb.height());
     let [r, g, b] = rgb.layout().rgb_indices().unwrap_or([0; 3]);
     let mut sums = [0u128; 3];
@@ -118,19 +122,99 @@ pub fn count_color(
             "lower must not exceed upper in any RGB channel",
         ));
     }
-    let Some(rgb) = sample_region(img, rect)? else {
+    let Some(region) = clipped_region(img, rect)? else {
         return Ok(0);
     };
-    let indices = rgb.layout().rgb_indices().unwrap_or([0; 3]);
-    let mut count = 0u64;
-    for y in 0..rgb.height() {
-        for pixel in rgb.row(y).chunks_exact(rgb.channels()) {
-            if (0..3).all(|c| (lower[c]..=upper[c]).contains(&pixel[indices[c]])) {
-                count += 1;
-            }
+    // 元の深度で非乗算に戻してから 8 bit に丸める。必要な変換は領域ごとに選ぶ。
+    let alpha = region
+        .layout()
+        .alpha_index()
+        .filter(|_| region.format().premultiplied);
+    Ok(match (region.sample_type(), alpha) {
+        (SampleType::U8, None) => count_samples(&region, lower, upper, |p: &[u8], c| p[c]),
+        (SampleType::U16, None) => count_samples(&region, lower, upper, |p, c| u16_to_u8(p[c])),
+        (SampleType::F32, None) => count_samples(&region, lower, upper, |p, c| f32_to_u8(p[c])),
+        (SampleType::U8, Some(a)) => {
+            count_samples(&region, lower, upper, |p, c| over_alpha(p[c], p[a]))
         }
+        (SampleType::U16, Some(a)) => count_samples(&region, lower, upper, |p, c| {
+            u16_to_u8(over_alpha(p[c], p[a]))
+        }),
+        (SampleType::F32, Some(a)) => count_samples(&region, lower, upper, |p, c| {
+            f32_to_u8(over_alpha_f32(p[c], p[a]))
+        }),
+    })
+}
+
+fn count_samples<T: Sample>(
+    img: &Image,
+    mut lower: [u8; 3],
+    mut upper: [u8; 3],
+    sample: impl Fn(&[T], usize) -> u8 + Sync,
+) -> u64 {
+    // 色の範囲をメモリ上の順にそろえる。グレーは 3 成分の範囲の共通部分で 1 回だけ判定する。
+    if matches!(img.layout(), Layout::Bgr | Layout::Bgra) {
+        lower.reverse();
+        upper.reverse();
     }
-    Ok(count)
+    let gray = lower[0].max(lower[1]).max(lower[2])..=upper[0].min(upper[1]).min(upper[2]);
+    let matches_gray = |p: &[T]| gray.contains(&sample(p, 0));
+    // u8 をそのまま比べるときは 3 色とも分岐せずに判定する。
+    // 除算や深度の変換が必要なら、範囲外と分かった後のチャネルは読まない。
+    let direct = img.sample_type() == SampleType::U8 && !img.format().premultiplied;
+    let matches_color = |p: &[T]| {
+        let inside = |c: usize| sample(p, c).wrapping_sub(lower[c]) <= upper[c] - lower[c];
+        if direct {
+            inside(0) & inside(1) & inside(2)
+        } else {
+            inside(0) && inside(1) && inside(2)
+        }
+    };
+    let count_row = |y| {
+        let row: &[T] = pixel::cast(img.row(y));
+        let count = match img.channels() {
+            1 => row
+                .as_chunks::<1>()
+                .0
+                .iter()
+                .filter(|p| matches_gray(*p))
+                .count(),
+            2 => row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|p| matches_gray(*p))
+                .count(),
+            3 => row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|p| matches_color(*p))
+                .count(),
+            4 => row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| matches_color(*p))
+                .count(),
+            _ => unreachable!("an image has one to four channels"),
+        };
+        count as u64
+    };
+    let rows = 0..img.height();
+    if img.height() > 1
+        && pixel::is_large(img.pixel_count())
+        && parallel::thread_count_hint(Parallelism::Auto) > 1
+    {
+        parallel::install(|| {
+            rows.into_par_iter()
+                .with_min_len(pixel::default_band_rows(img.width()))
+                .map(&count_row)
+                .sum()
+        })
+    } else {
+        rows.map(count_row).sum()
+    }
 }
 
 fn nearest<S: AsRef<str>>(rgb: [u8; 3], palette: &[(S, [u8; 3])]) -> &str {
@@ -233,3 +317,68 @@ pub fn color_run_length(
 pub use color_at as get_pixel_color;
 #[doc(hidden)]
 pub use color_name_at as get_pixel_color_label;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    #[test]
+    fn count_matches_converted_region_in_every_format() {
+        for img in testutil::every_kind_of_image(19, 13, 42) {
+            // 左端と下端をはみ出す矩形。切り出した行の前後にも画素がある。
+            let img = testutil::strided(&img);
+            let view = img.crop(Rect::new(0, 2, 16, 11)).unwrap();
+            let rgb = depth(&unpremultiply(&view).unwrap(), SampleType::U8).unwrap();
+            let indices = rgb.layout().rgb_indices().unwrap_or([0; 3]);
+            for (lower, upper) in [
+                ([0; 3], [0; 3]),
+                ([255; 3], [255; 3]),
+                ([0; 3], [255; 3]),
+                ([32, 50, 64], [240, 235, 220]),
+                ([0, 128, 0], [127, 255, 255]),
+            ] {
+                let expected = (0..rgb.height())
+                    .flat_map(|y| rgb.row(y).chunks_exact(rgb.channels()))
+                    .filter(|p| (0..3).all(|c| (lower[c]..=upper[c]).contains(&p[indices[c]])))
+                    .count() as u64;
+                assert_eq!(
+                    count_color(&img, (-2, 2, 18, 15), lower, upper).unwrap(),
+                    expected,
+                    "{:?}, {lower:?}..={upper:?}",
+                    img.format()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_rounds_after_removing_alpha_at_the_original_depth() {
+        let img = testutil::from_fn::<u16>(3, 1, Layout::Bgra, |x, _, c| {
+            [[128, 129, 386, 65535], [0, 1, 2, 2], [9, 8, 7, 0]][x as usize][c]
+        })
+        .with_premultiplied(true);
+        for rgb in [[2, 1, 0], [255, 128, 0], [0; 3]] {
+            assert_eq!(count_color(&img, (0, 0, 3, 1), rgb, rgb).unwrap(), 1);
+        }
+        let img = testutil::from_fn::<f32>(4, 1, Layout::GrayA, |x, _, c| {
+            [[0.0005, 0.001], [1.0, -1.0], [0.3, f32::NAN], [1.0, 0.0]][x as usize][c]
+        })
+        .with_premultiplied(true);
+        assert_eq!(
+            count_color(&img, (0, 0, 4, 1), [128; 3], [128; 3]).unwrap(),
+            1
+        );
+        assert_eq!(count_color(&img, (0, 0, 4, 1), [0; 3], [0; 3]).unwrap(), 3);
+    }
+
+    #[test]
+    fn count_is_independent_of_threads() {
+        let img = testutil::noise_u16(605, 505, Layout::Rgba, 7).with_premultiplied(true);
+        let count = || count_color(&img, (1, 2, 600, 500), [10, 40, 30], [250, 230, 255]).unwrap();
+        assert_eq!(
+            testutil::with_threads(1, count),
+            testutil::with_threads(2, count)
+        );
+    }
+}

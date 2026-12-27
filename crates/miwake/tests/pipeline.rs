@@ -246,6 +246,161 @@ fn every_operation_runs_like_its_method() {
 }
 
 #[test]
+fn pointwise_tones_match_every_u8_value() {
+    for layout in Layout::ALL {
+        let img = Image::from_fn_u8(261, 6, layout, |x, y, c| (x + 37 * y + 71 * c as u32) as u8)
+            .unwrap()
+            .with_icc_profile(Some([1, 2, 3].into()));
+        let view = img.crop(Rect::new(2, 1, 256, 4)).unwrap();
+        for ch in [
+            Channels::Color,
+            Channels::All,
+            Channels::Alpha,
+            Channels::Mask(0b10),
+            Channels::Named(NamedChannels::R | NamedChannels::A),
+            Channels::Named(NamedChannels::Y),
+        ] {
+            let p = Pipeline::new()
+                .gamma_with(2.2, ch)
+                .invert_with(ch)
+                .brightness_contrast_with(0.0, -0.6, ch)
+                .levels_with(
+                    &Levels {
+                        gamma: 0.7,
+                        ..Levels::default()
+                    },
+                    ch,
+                )
+                .curves_with(&[(0.0, 1.0), (0.42, 0.33), (1.0, 0.1)], ch)
+                .lut_with(&[1.0, 0.25, 0.9], ch)
+                .posterize_with(7, ch)
+                .threshold_with(0.5, ch);
+            // 末尾の 2 値化などで途中の丸めの差が隠れないように、各段の出力を比べる。
+            for end in 2..=p.len() {
+                check_same(&view, &p.ops()[..end]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn tone_runs_stop_at_image_dependent_steps() {
+    let img = sample(Layout::Rgba, SampleType::U8);
+    let p = Pipeline::new()
+        .gamma(2.2)
+        .invert()
+        .auto_level()
+        .invert()
+        .gamma(1.4)
+        .contrast_stretch(0.1, 0.2)
+        .invert_with(Channels::Alpha)
+        .posterize_with(6, Channels::Alpha)
+        .invert()
+        .gamma(1.7)
+        .normalize()
+        .premultiply()
+        .gamma(1.9)
+        .invert()
+        .unpremultiply()
+        .invert()
+        .gamma(0.7);
+    check_same(&img, p.ops()).unwrap();
+    let p = Pipeline::new().gamma(2.2).invert().threshold(0.5);
+    check_same(&img.premultiply().unwrap(), p.ops()).unwrap();
+    for sample in [SampleType::F32, SampleType::U16] {
+        check_same(&img.depth(sample).unwrap(), p.ops()).unwrap();
+    }
+}
+
+#[test]
+fn tone_runs_report_the_first_error_in_operation_order() {
+    let img = sample(Layout::Rgb, SampleType::U8);
+    let a = Channels::Alpha;
+    for p in [
+        Pipeline::new().invert_with(a).gamma_with(-1.0, a),
+        Pipeline::new().gamma_with(0.0, a).invert_with(a),
+        Pipeline::new()
+            .gray()
+            .invert()
+            .gamma(2.2)
+            .posterize(1)
+            .gamma(0.0),
+        Pipeline::new().invert().invert().lut(&[0.0]).curves(&[]),
+        Pipeline::new()
+            .invert()
+            .invert()
+            .gray()
+            .invert_with(a)
+            .invert_with(a),
+    ] {
+        check_same(&img, p.ops()).unwrap();
+    }
+}
+
+#[test]
+fn consecutive_drawings_match_immediate_operations_on_shared_crops() {
+    for layout in Layout::ALL {
+        let color = &[0.8, 0.2, 0.1, 0.5][..layout.channels()];
+        let p = Pipeline::new()
+            .draw_rect_with(Rect::new(0, 0, 4, 3), color, 2)
+            .draw_circle_with((2, 1), 2, &[0.7], 2)
+            .draw_rect(Rect::new(3, 1, 7, 9), &[0.25])
+            .draw_circle((0, 0), 2, color)
+            .draw_rect(Rect::new(u32::MAX, u32::MAX, 2, 2), &[0.9])
+            .draw_circle((u64::MAX, u64::MAX), u32::MAX, &[1.0]);
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let img = sample(layout, depth).with_icc_profile(Some([1, 2, 3].into()));
+            let before = img.copy();
+            let view = img.crop(Rect::new(1, 1, 5, 3)).unwrap();
+            let shared = view.clone();
+            for end in 2..=p.len() {
+                check_same(&view, &p.ops()[..end]).unwrap();
+            }
+            if layout.has_alpha() {
+                check_same(&view.with_premultiplied(true), p.ops()).unwrap();
+            }
+            assert!(identical(&img, &before));
+            assert!(identical(
+                &shared,
+                &before.crop(Rect::new(1, 1, 5, 3)).unwrap()
+            ));
+        }
+    }
+}
+
+#[test]
+fn drawings_and_tone_tables_run_in_order() {
+    let img = sample(Layout::Rgba, SampleType::U8);
+    let p = Pipeline::new()
+        .gamma(2.2)
+        .invert()
+        .draw_circle((1, 2), 2, &[0.2])
+        .draw_rect(Rect::new(0, 0, 5, 4), &[0.8])
+        .invert()
+        .gamma(0.7)
+        .draw_rect(Rect::new(2, 1, 4, 3), &[0.6])
+        .draw_circle((5, 1), 3, &[0.1]);
+    check_same(&img, p.ops()).unwrap();
+}
+
+#[test]
+fn drawing_errors_keep_validation_order_and_absolute_indices() {
+    let img = sample(Layout::Rgb, SampleType::U8);
+    let rect = Rect::new(0, 0, 3, 3);
+    let p = Pipeline::new().invert().gamma(1.2).draw_rect(rect, &[0.5]);
+    for bad in [
+        p.clone().draw_circle_with((1, 1), 0, &[], 0),
+        p.clone().draw_rect_with(Rect::new(0, 0, 0, 3), &[], 0),
+        p.clone().draw_rect_with(rect, &[], 0),
+        p.clone().draw_circle((u64::MAX, u64::MAX), 1, &[f64::NAN]),
+        p.draw_circle((1, 1), 1, &[0.3])
+            .draw_rect(rect, &[0.0, 0.5]),
+    ] {
+        check_same(&img, bad.draw_circle((1, 1), 0, &[]).gamma(0.0).ops()).unwrap();
+    }
+}
+
+#[test]
 fn an_empty_pipeline_returns_the_input() {
     let img = sample(Layout::Rgba, SampleType::U8).with_premultiplied(true);
     let empty = Pipeline::new();
