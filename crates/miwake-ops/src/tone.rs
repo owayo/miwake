@@ -1,8 +1,9 @@
 //! 階調の操作。レベル補正、ガンマ、明るさとコントラスト、トーンカーブ、自動レベル、
 //! コントラストの引き伸ばし、反転、2 値化、ポスタリゼーション、対応表。
 //!
-//! 値は 0〜1 に正規化して扱う。整数の画像は、`f64` のスカラ計算で対応表 (`u8` は 256、
-//! `u16` は 65536 の項目) を作って当てるので、結果は OS・CPU・スレッド数によらずビット単位で
+//! 値は 0〜1 に正規化して扱う。整数の画像では `f64` で対応表 (`u8` は 256 項目、`u16` は
+//! 65,536 項目) を作る。ガンマ補正などで対象の `u16` サンプルが 65,536 個未満なら、表と同じ
+//! 式を各サンプルに直接当てる。どちらも結果は OS・CPU・スレッド数によらずビット単位で
 //! 同じになる。べき乗などは `libm` で計算し、整数に直すときは最近接 (ちょうど半分は
 //! 切り上げ) に丸めて 0〜最大値に収める。`f32` の画像は値ごとに同じ式を `f64` で計算し、
 //! 範囲外の値の扱いは関数ごとに書く。
@@ -639,7 +640,7 @@ fn restore_premultiplied(original: &Image, out: Image) -> Result<Image> {
     }
 }
 
-/// マスクのチャネルに `f` を当てる。整数は対応表を作って引く。
+/// マスクのチャネルに `f` を当てる。
 fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image {
     match img.sample_type() {
         SampleType::U8 => {
@@ -647,6 +648,11 @@ fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image
             map_samples::<u8>(img, mask, |v| table[v as usize])
         }
         SampleType::U16 => {
+            // 対象が全階調より少なければ、直接計算すると f の呼び出しが減り、128 KiB の表も要らない。
+            let samples = img.pixel_count() * u64::from(mask.count_ones());
+            if samples < 65_536 {
+                return map_samples::<u16>(img, mask, |v| u16::from_unit(f(v.unit())));
+            }
             let table = build_table::<u16>(f);
             map_samples::<u16>(img, mask, |v| table[v as usize])
         }
@@ -1387,6 +1393,52 @@ mod tests {
         // 何も変えない操作は乗算済みのまま変わらない
         let same = levels(&pm, &Levels::default(), Channels::All).unwrap();
         assert!(same.same_pixels(&pm));
+    }
+
+    #[test]
+    fn u16_curve_evaluation_count_depends_on_selected_samples() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let img = testutil::noise_u16(128, 129, Layout::Bgra, 3);
+        let pixels = 128 * 129;
+        for (ch, expected) in [
+            (Channels::Alpha, pixels),
+            (Channels::Color, pixels * 3),
+            (Channels::All, 65_536),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let out = apply(&img, ch, |v| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                v
+            })
+            .unwrap();
+            assert!(out.same_pixels(&img));
+            assert_eq!(calls.load(Ordering::Relaxed), expected, "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn u16_gamma_on_small_crops_matches_the_table_for_every_value() {
+        // 各チャネルに全 65,536 階調が 1 回ずつ現れる。画像全体では表を引き、
+        // 32×32 の切り抜きでは同じ入力を値ごとに計算する。
+        let img = testutil::from_fn::<u16>(256, 256, Layout::Bgra, |x, y, c| {
+            (y * 256 + x + c as u32 * 17_357) as u16
+        });
+        for g in [f64::from_bits(1), 0.45, 2.2, f64::MAX] {
+            for ch in [Channels::Color, Channels::Alpha, Channels::All] {
+                let full = gamma(&img, g, ch).unwrap();
+                for y in (0..256).step_by(32) {
+                    for x in (0..256).step_by(32) {
+                        let rect = miwake_core::Rect::new(x, y, 32, 32);
+                        let tile = gamma(&img.crop(rect).unwrap(), g, ch).unwrap();
+                        assert!(
+                            tile.same_pixels(&full.crop(rect).unwrap()),
+                            "gamma={g}, {ch:?}, {rect:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
