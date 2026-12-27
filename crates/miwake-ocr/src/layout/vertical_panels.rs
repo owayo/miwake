@@ -3,11 +3,14 @@
 
 use miwake_core::{Rect, Result};
 
-use super::{Lines, columns, detect_page_lines, ink_bounds, is_filled_surface, is_glyph_column};
+use super::orientation::is_glyph_column;
+use super::regions::columns;
+use super::shapes::is_filled_surface;
+use super::{Lines, detect_page_lines};
 use crate::Direction;
 use crate::binarize::{Ink, binarize_at, border_is_dark, otsu_threshold};
 use crate::diagnostics::Orientation;
-use crate::plane::Plane;
+use crate::plane::{Plane, ink_bounds};
 use crate::vertical_marks::panel_column_input;
 
 /// 高さ 24 以上の面の左辺には、8 行おきの走査線が少なくとも 3 本当たる。3 本を結ぶ 17 画素に
@@ -211,7 +214,8 @@ mod tests {
 
     #[test]
     fn an_outside_column_does_not_obscure_the_unique_parent_of_panel_ruby() {
-        use crate::layout::{LineShape, parents_among_text_lines};
+        use crate::layout::LineShape;
+        use crate::layout::ruby_rows::parents_among_text_lines;
 
         let page = Rect::new(65, 20, 32, 150);
         let parent = Rect::new(100, 36, 12, 100);

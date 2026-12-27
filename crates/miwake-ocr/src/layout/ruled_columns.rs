@@ -4,10 +4,13 @@
 use miwake_core::{Rect, Result};
 use miwake_ops::components::{Connectivity, connected_components};
 
-use super::{Lines, detect_lines, frame_interior, has_spaced_columns, ink_bounds, vertical_rule};
+use super::orientation::{has_spaced_columns, is_glyph_column, vertical_rule};
+use super::regions::column_runs;
+use super::shapes::frame_interior;
+use super::{Lines, detect_lines};
 use crate::binarize::{Ink, STROKE_SOLIDITY, binarize_page, ground_pixels, hull_area};
 use crate::diagnostics::{Orientation, RuledColumns};
-use crate::plane::Plane;
+use crate::plane::{Plane, ink_bounds};
 use crate::profile::{column_counts, runs};
 use crate::vertical_marks::panel_column_input;
 
@@ -177,7 +180,7 @@ pub(super) fn columns_in_frame(binary: &Plane) -> Option<Vec<Rect>> {
     {
         return None;
     }
-    let result: Vec<_> = super::column_runs(binary.width, binary.height, |x| counts[x] as usize)
+    let result: Vec<_> = column_runs(binary.width, binary.height, |x| counts[x] as usize)
         .iter()
         .filter_map(|c| c.intersection(&inside))
         .collect();
@@ -203,7 +206,7 @@ fn has_glyph_strokes(binary: &Plane, rect: Rect) -> bool {
             .nth(1)
             .is_some()
     };
-    super::is_glyph_column(&strip, Ink::Strokes, 0..strip.width, ink)
+    is_glyph_column(&strip, Ink::Strokes, 0..strip.width, ink)
         && runs(0..strip.height, 0, ink)
             .filter(|band| band.clone().any(separate_strokes))
             .nth(1)

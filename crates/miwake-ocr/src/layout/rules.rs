@@ -2,7 +2,13 @@
 
 use std::ops::Range;
 
-use super::{Direction, LineShape, Plane, Rect, can_attach, runs};
+use miwake_core::Rect;
+
+use super::LineShape;
+use crate::plane::Plane;
+use crate::profile::runs;
+use crate::result::Direction;
+use crate::ruby::can_attach;
 
 /// 同じページの字の行と太さを比べ、何文字分も途切れずに続く線だけを除く。
 pub(super) fn mark(
