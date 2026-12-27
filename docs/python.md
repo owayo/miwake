@@ -309,6 +309,9 @@ Mutable inputs are copied before image processing, matching and decoding.
 | `bytearray`, a writable `memoryview` | Copied | Copied |
 | `numpy.ndarray` (read-only ones too) | Copied | Copied |
 
+When you pass `roi` to `Matcher.find` or `Matcher.find_all`, inputs that need a copy
+are copied only within that rectangle. Coordinates still refer to the original image.
+
 - `copy=True` always copies. `copy=False` never copies: it raises `InvalidArgumentError` when
   the input could change later or its strides need a copy. A read-only NumPy array can still
   change through another view, so it is copied too.
@@ -339,6 +342,11 @@ from miwake import compat as cv2
 result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
 _, score, _, (x, y) = cv2.min_max_loc(result)
 ```
+
+When you omit `result`, `match_template` returns a writable `float32` array backed by the
+score buffer. The array has `OWNDATA=False`. Views keep the buffer alive, and each call
+uses storage independent of the inputs and other results. If you pass `result`, the
+function writes the scores to that array after the computation finishes.
 
 Inputs with 2 or 4 channels raise `UnsupportedFormatError`, because miwake does not match alpha
 as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (float32), not

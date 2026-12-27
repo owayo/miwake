@@ -274,6 +274,9 @@ out = mw.Pipeline.from_json(text).run(img)
 | `bytearray`、書き込める `memoryview` | コピー | コピー |
 | `numpy.ndarray` (読み取り専用のものも) | コピー | コピー |
 
+`Matcher.find` と `Matcher.find_all` に `roi` を指定すると、コピーが必要な入力では
+その範囲だけを取り込む。結果の座標は元の画像の左上を基準にする。
+
 - `copy=True` は常にコピーする。`copy=False` はコピーしない。後から書き換えられうる入力や、
   並びの詰め直しが要る入力では `InvalidArgumentError` になる。読み取り専用の NumPy の配列も、
   書き込める別のビューから書き換えられることがあるので、コピーする。
@@ -304,6 +307,10 @@ from miwake import compat as cv2
 result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
 _, score, _, (x, y) = cv2.min_max_loc(result)
 ```
+
+`result` を省略すると、`match_template` はスコアの格納領域を直接参照する書き込み可能な
+`float32` 配列を返す。配列の `OWNDATA` は偽で、ビューが残っている間も領域は有効である。
+入力や別の呼び出しの結果とは共有しない。`result` を指定すると、計算後にその配列に書き込む。
 
 2 チャネルと 4 チャネルの入力は `UnsupportedFormatError` になる。miwake はアルファを色のチャネル
 として照合しないので、先に落とす。マスクは 0 と 0 以外 (uint8) か、0 と 1 (float32) で、重みは
