@@ -7,7 +7,7 @@ requires-python = "==3.14.*"
 # 版は固定する。golden の値と BatchNormalization の畳み込みの丸めが版で変わらないように
 dependencies = [
     "numpy==2.5.5",
-    "onnx==1.23.2",
+    "onnx==1.24.0",
     "onnxruntime==1.32.0",
 ]
 

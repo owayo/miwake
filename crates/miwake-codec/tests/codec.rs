@@ -1131,7 +1131,7 @@ fn jpeg_truncation_is_an_error() {
     // EOI の後ろの余分なバイトは構わない
     let mut extra = bytes.clone();
     extra.extend_from_slice(b"trailing garbage");
-    assert!(decode(&extra, &DecodeOptions::default()).is_ok());
+    assert_eq!(pixels(&dec(&extra).image), pixels(&dec(&bytes).image));
 }
 
 #[test]
@@ -1189,7 +1189,7 @@ fn jpeg_scan_data_is_skipped_to_the_next_marker() {
     }
     // FF と 00 の間の詰め物の FF
     assert_eq!(pixels(&dec(&splice(&base, ff00, &[0xFF])).image), want);
-    // 00 の代わりの TEM と SOI は、符号化されたデータを終える (復号器が誤りにする)
+    // FF00 の 00 を TEM・SOI・EOI に替えると、画素を読み切る前に走査が途切れる
     let replaced = |marker: u8| {
         let mut v = base.clone();
         v[ff00 + 1] = marker;
@@ -1202,18 +1202,20 @@ fn jpeg_scan_data_is_skipped_to_the_next_marker() {
             "invalid JPEG: \"Unknown marker in bit stream\""
         )
     );
+    let premature = failure(
+        ErrorKind::Decode,
+        "invalid JPEG: \"Premature marker in JPEG scan\"",
+    );
+    assert_eq!(decode_err(&replaced(0xD8)), premature);
+    let early = replaced(0xD9);
+    assert_eq!(decode_err(&early), premature);
+    // 早すぎる EOI の直後でファイルも終わると、復号器はデータ不足を先に報告する
     assert_eq!(
-        decode_err(&replaced(0xD8)),
+        decode_err(&early[..ff00 + 2]),
         failure(
             ErrorKind::Decode,
-            "invalid JPEG: \"Marker SOI found where not expected\""
+            "invalid JPEG: Exhausted data in the image"
         )
-    );
-    // 00 の代わりの EOI で終わり、その後ろは読まない
-    let early = replaced(0xD9);
-    assert_eq!(
-        pixels(&dec(&early).image),
-        pixels(&dec(&early[..ff00 + 2]).image)
     );
     // 符号化されたデータと EOI の間の余分なバイト
     let eoi = base.len() - 2;
@@ -1367,10 +1369,10 @@ fn jpeg_frame_type_is_checked_before_the_decoder() {
         v[sof + 1] = 0xC3;
         assert_eq!(decode_err(&v), coding(3), "{precision}-bit SOF3");
     }
-    // 精度の手前で切れていれば、方式だけを見て、あとは復号器に任せる
+    // 精度の手前で切れていれば、方式だけを見て、残りの SOF 本体 (RGB では 15 バイト) は復号器に任せる
     let not_enough = failure(
         ErrorKind::Decode,
-        "invalid JPEG: I/O errors Not enough bytes, expected 1 but found 0\n",
+        "invalid JPEG: I/O errors Not enough bytes, expected 15 but found 0\n",
     );
     assert_eq!(decode_err(&base[..sof + 4]), not_enough);
     assert_eq!(probe_err(&base[..sof + 4]), not_enough);
@@ -1401,28 +1403,23 @@ fn jpeg_frame_type_is_checked_before_the_decoder() {
         )
     );
     assert_eq!(pixels(&dec(&before_sof(0xC8)).image), want);
-    assert_eq!(
-        decode_err(&before_sof(0xCC)),
-        failure(
-            ErrorKind::Decode,
-            "invalid JPEG: \"Parsing of the following header `DAC` is not supported,cannot continue\""
-        )
-    );
+    // DAC があっても SOF0 のハフマン符号の復号には影響しない
+    assert_eq!(pixels(&dec(&before_sof(0xCC)).image), want);
     // 長さが壊れた (2 未満、欠けた) セグメントの後ろは見ず、復号器に任せる
     for len in [0u16, 1] {
         let mut app = vec![0xFF, 0xE2];
         app.extend_from_slice(&len.to_be_bytes());
         let v = splice(&with_marker(0xC3), 2, &app);
-        let small = failure(
-            ErrorKind::Decode,
-            "invalid JPEG: \"Too small app2 segment\"",
-        );
+        let small = failure(ErrorKind::Decode, "invalid JPEG: \"Marker length < 2\"");
         assert_eq!(decode_err(&v), small, "length {len}");
         assert_eq!(probe_err(&v), small, "length {len}");
     }
     assert_eq!(
         decode_err(&[0xFF, 0xD8, 0xFF, 0xE1]),
-        failure(ErrorKind::Decode, "invalid JPEG: \"Too small app1 length\"")
+        failure(
+            ErrorKind::Decode,
+            "invalid JPEG: I/O errors Not enough bytes, expected 2 but found 0\n"
+        )
     );
     assert_eq!(
         decode_err(&[0xFF, 0xD8, 0xFF]),
@@ -1461,7 +1458,7 @@ fn jpeg_frame_type_is_checked_before_the_decoder() {
         decode_err(&late),
         failure(
             ErrorKind::Decode,
-            "invalid JPEG: \"Unknown marker in bit stream\""
+            "invalid JPEG: \"Marker SOF(3) found where not expected\""
         )
     );
     assert_eq!(probe(&late).unwrap().width, 32);

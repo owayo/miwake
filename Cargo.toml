@@ -74,8 +74,8 @@ thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 url = "2.5.9"
-zune-core = "0.5.4"
-zune-jpeg = "0.5.15"
+zune-core = "0.5.5"
+zune-jpeg = "0.5.17"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
