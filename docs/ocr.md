@@ -54,6 +54,8 @@ The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese
 
 When the positions of the lines are known (a subtitle area, the labels of a UI, the output of another detector), read them without detecting lines. `miwake recognize page.png --regions regions.json` reads each listed region as one line, and `miwake recognize line.png --line` reads the whole image as one line (`--line=vertical` for a vertical line). The output has one line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions, &options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers `engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
 
+If a small character sits below its neighbors in a supplied horizontal line, the engine may read the line again with the character aligned to its neighbors. It accepts the second reading only if it adds a single small kana inside the original text. The output box stays the same. Restricting the allowed characters disables this check.
+
 If wide margins make the text in a horizontal label too small, add `--trim-line-margins` to `--line` or `--regions`. This reduces the top and bottom margins slightly when both have a nearly uniform background. The output boxes stay the same. In Rust, use `engine.with_trimmed_line_margins()`.
 
 ## Line detection and model selection

@@ -65,6 +65,8 @@ pub(crate) struct Shorter {
 /// ([`crate::diagnostics::Extension`])。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
+    /// 横書きの指定行で、下に離れた塊の位置を両隣にそろえた入力。元画像の枠は変わらない。
+    LowGlyph,
     /// 縦書きの列の、行末の小さい字 (句読点)。`cut` は、延ばす前の矩形の端が、その字を切って
     /// いたか (字の一部が、延ばす前の矩形の中にある)。
     EndMark { cut: bool },
@@ -83,7 +85,7 @@ impl Target {
         match self {
             Target::EndMark { cut } => *cut,
             Target::Bars(bars) => bars.cut(),
-            Target::Glyph { .. } => false,
+            Target::Glyph { .. } | Target::LowGlyph => false,
         }
     }
 

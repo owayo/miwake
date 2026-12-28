@@ -56,6 +56,8 @@ python -m miwake models install
 
 行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、行を検出せずに読めます。`miwake recognize page.png --regions regions.json` は一覧の領域を 1 つずつ 1 行として読み、`miwake recognize line.png --line` は画像の全体を 1 行として読みます (縦書きは `--line=vertical`)。出力には、渡した順に、領域ごとの 1 行が入ります。Rust では `engine.recognize_lines(&image, &regions, &options)` と `engine.recognize_line(&image, direction, &options)`、Python では `engine.recognize_lines(image, regions)` と `engine.recognize_line(image)` を使います。
 
+横書きの指定行で、両隣より下に小さな字が離れているときは、字の位置をそろえて読み直すことがあります。元の読みの途中に小書き仮名が 1 字だけ増えた場合に採用します。指定した矩形は変わりません。読み取る文字を制限したときは、この処理を省きます。
+
 横書きのラベルで上下の余白が広く、字が小さくなりすぎるときは、`--line` または `--regions` に `--trim-line-margins` を加えてください。上下の背景がほぼ一様な行だけ余白を少し詰めて読みます。出力の矩形は変わりません。Rust では `engine.with_trimmed_line_margins()` で有効にできます。
 
 ## 行検出とモデルの選択

@@ -433,7 +433,10 @@ pub struct PreparedLine {
     pub inputs: Vec<Tensor>,
     /// 入力の中の、行の画像が占める幅 (右はモデルの埋め草)。
     pub content_width: usize,
-    /// 枠の外の字まで延ばした行の、延ばす前の行。延ばしていない行は `None`。縦書きの行は、行末の
+    /// 読み比べるために残した元の入力。比べない行は `None`。横書きの指定行で、下に離れた字の
+    /// 位置をそろえて読むときは、両方とも同じ矩形になる。
+    ///
+    /// 検出した行では、枠の外の字まで延ばす前の行。縦書きの行は、行末の
     /// 小さい字 (句読点) まで、横書きの行は、行の端の横棒 (「一」「ー」) か、枠の中の横棒の隣の
     /// 字 1 つまで延ばす。
     ///
@@ -452,7 +455,7 @@ pub struct PreparedLine {
     pub unextended: Option<Unextended>,
 }
 
-/// 枠の外の字まで延ばした行の、延ばす前の行と、そのモデルの入力。
+/// 枠の延長や字の位置の調整をする前の行と、そのモデルの入力。
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Unextended {
@@ -496,15 +499,17 @@ pub struct LineTrace {
     /// 単位で決まる ([`Engine::result_lines`](crate::Engine::result_lines))。横棒の枠の行と、その
     /// 棒まで延ばした行の組 ([`EndBar`]) の行も、同じ。
     pub line: TextLine,
-    /// 枠の外の字まで延ばした行 ([`PreparedLine::unextended`]) を、読みで確かめた記録。延ばして
-    /// いない行は `None`。ほかの値 (`outputs` から `line` まで) は、採った側の行のもの。
+    /// 元の入力 ([`PreparedLine::unextended`]) と読み比べた記録。比べない行は `None`。
+    /// ほかの値 (`outputs` から `line` まで) は、採った側の行のもの。
     pub extension: Option<Extension>,
     /// 単独枠と列の読みが食い違った輪を、同じ設定で独立に確かめる。
     pub(crate) ring_options: Option<Box<crate::Options>>,
 }
 
-/// 枠の外の字まで延ばした行 (行末の小さい字まで延ばした縦書きの行と、端の横棒か、枠の中の横棒の
-/// 隣の字まで延ばした横書きの行) を、読みで確かめた記録。
+/// 枠の延長や字の位置の調整を、元の入力と読み比べて確かめた記録。
+///
+/// 横書きの指定行では、下に離れた字を両隣の下端にそろえて読むことがある。辞書を当てる前と
+/// 後で、元の読みに同じ小書き仮名が 1 字だけ増えたときに限り、位置をそろえた入力を採る。
 ///
 /// 縦書きの行。画素からは、行末の句読点と、同じ大きさの印 (台詞送りの印、罫の端) を見分けられない。
 /// 延ばした枠と、延ばす前の枠の両方を読み、延ばした枠の読みが、延ばす前の枠の読みの行末に句読点
@@ -538,11 +543,11 @@ pub struct LineTrace {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Extension {
-    /// 延ばした枠の行の読み。
+    /// 枠を延ばした行、または字の位置をそろえた行の読み。
     pub extended: TextLine,
-    /// 延ばす前の枠の行の読み。
+    /// 元の行の読み。
     pub unextended: TextLine,
-    /// 延ばした枠を採ったか。
+    /// [`Extension::extended`] を採ったか。
     pub kept: bool,
     /// 辞書を当てる前の読み (どちらの枠も、空白を戻した後の文字列 ([`Spaces::after`]) の幅を
     /// そろえたもの) で、延ばした枠の読みが、延ばす前の枠の読みに句読点を 1 字足しただけのものか。

@@ -408,7 +408,9 @@ impl Engine {
     ///   余白を含むので、その矩形を渡せば、同じ範囲を読む。字が並ぶ行では、字のインクぎりぎりの
     ///   矩形は、小さい字を読み違えやすい)。
     /// - ルビは分けない ([`Options::ruby_separation`] は使わず、[`TextLine::ruby`] は空)。
-    /// - 小書きの仮名の補正はしない。領域の位置は呼ぶ側が決めたもので、字の大きさを表さない。
+    /// - 領域の位置から 1 字の仮名を小書きに直すことはない。横書きの行の中で、両隣より下に
+    ///   離れた字は、両隣にそろえた入力でも読むことがある。小書き仮名が 1 字だけ増えた場合に
+    ///   その読みを採る ([`Extension`])。[`Options::allowed_chars`] を指定したときは行わない。
     /// - 色面から取り出したラベルの行 ([`LineMethod::ColorPanels`](crate::diagnostics::LineMethod))
     ///   と、明暗をそろえた面のある縦書きのページの列は、検出時に作り直したグレーから読むので、
     ///   矩形を渡したときと入力が異なることがある。
@@ -488,7 +490,7 @@ impl Engine {
         let keep_traces = !end_marks.is_empty() || !end_bars.is_empty() || !end_glyphs.is_empty();
         let read = parallel::try_map_gated(execution.parallelism, gate, |candidate| {
             execution.check()?;
-            let line = self.prepare_line(&variants, candidate, options.mode, source)?;
+            let line = self.prepare_line(&variants, candidate, options, source)?;
             let trace = self.read_line(&line, kana_page, options, mask.as_deref(), false)?;
             Ok(if keep_traces {
                 Read::Trace(Box::new(trace))
@@ -590,7 +592,7 @@ impl Engine {
             .into_iter()
             .map(|candidate| {
                 execution.check()?;
-                self.prepare_line(&variants, candidate, options.mode, source)
+                self.prepare_line(&variants, candidate, options, source)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Preparation {
@@ -615,7 +617,7 @@ impl Engine {
     /// (診断のため)。
     ///
     /// 結果の行は、同じ画像と設定の [`Engine::recognize`] の行と同じ (領域を渡した記録では、
-    /// [`Engine::recognize_lines`] の行と同じで、小書きの仮名には直さない)。ただし、`recognize` は、
+    /// [`Engine::recognize_lines`] の行と同じ)。ただし、`recognize` は、
     /// 何も読めなかった行 (文字列が空) を結果に入れない。また、行末の句読点の行と列の組
     /// ([`Preparation::end_marks`]) の行と、横棒の枠の行と延ばした行の組
     /// ([`Preparation::end_bars`]) の行と、横棒の隣の字の枠の行と延ばした行の組
@@ -801,9 +803,10 @@ impl Engine {
         &self,
         page: &[Plane],
         candidate: Candidate,
-        mode: Mode,
+        options: &Options,
         source: LineSource<'_>,
     ) -> Result<PreparedLine> {
+        let mode = options.mode;
         let Candidate {
             rect,
             direction,
@@ -839,6 +842,24 @@ impl Engine {
             trim_row_margins(&page[0], rect)
         } else {
             rect
+        };
+        // 指定された横書きの行だけで試す。元の入力も残し、小書き仮名が増えたかを settle で確かめる。
+        let (normalized, unextended) = if !vertical
+            && matches!(source, LineSource::Given(_))
+            && area == rect
+            && options.allowed_chars.is_none()
+            && let Some(aligned) = crate::low_glyph::aligned(&page[0], area)
+        {
+            (
+                Some(aligned),
+                Some(layout::Shorter {
+                    rect,
+                    normalized: None,
+                    target: Target::LowGlyph,
+                }),
+            )
+        } else {
+            (normalized, unextended)
         };
         let (inputs, content_width) = inputs_of(normalized, area)?;
         let unextended = match unextended {
@@ -888,6 +909,14 @@ impl Engine {
             .unwrap_or(0);
         let mut lease = self.workspaces.lease(largest);
         let workspace = lease.workspace();
+        // 診断では、入力を用意した後に文字を制限して復号し直すこともある。
+        if options.allowed_chars.is_some()
+            && let Some(original) = &line.unextended
+            && original.target == Target::LowGlyph
+        {
+            let input = (original.rect, original.inputs.as_slice());
+            return self.read_inputs(line, input, kana_page, options, mask, record, workspace);
+        }
         let whole = (line.rect, line.inputs.as_slice());
         let extended =
             self.read_inputs(line, whole, kana_page, options, mask, record, workspace)?;
@@ -1060,7 +1089,7 @@ impl parallel::Gate for LineGate<'_> {
     }
 }
 
-/// 枠の外の字まで延ばした行の読み `extended` と、延ばす前の行の読み `unextended` から、返す側を選ぶ。
+/// 枠を延ばすか字の位置をそろえた行の読み `extended` と、元の行の読み `unextended` から返す側を選ぶ。
 ///
 /// 決まりは、延ばした先 `target` ごとに違う。縦書きの列の行末の小さい字は、延ばした先に増えた字が
 /// 句読点なら、延ばした側 ([`adds_an_end_mark`]。`cut` は、延ばす前の枠が行末の字を切っていたか)。
@@ -1079,6 +1108,10 @@ fn settle(extended: LineTrace, unextended: LineTrace, target: Target) -> LineTra
     let read = |trace: &LineTrace| crate::width::normalize(&trace.spaces.after);
     let (raw, raw_short) = (read(&extended), read(&unextended));
     let kept = match target {
+        Target::LowGlyph => {
+            let added = crate::low_glyph::addition(long, short);
+            added.is_some() && added == crate::low_glyph::addition(&raw, &raw_short)
+        }
         Target::Bars(bars) => adds_bars(long, short, bars),
         Target::EndMark { cut } => adds_an_end_mark(long, short, cut),
         Target::Glyph { trailing } => {
@@ -3209,7 +3242,15 @@ mod tests {
             for line in lines {
                 let prepare = |planes: &[Plane]| {
                     engine
-                        .prepare_line(planes, line.clone(), mode, LineSource::Detect(None))
+                        .prepare_line(
+                            planes,
+                            line.clone(),
+                            &Options {
+                                mode,
+                                ..Options::default()
+                            },
+                            LineSource::Detect(None),
+                        )
                         .unwrap()
                 };
                 let got = prepare(&page);
@@ -3572,6 +3613,49 @@ mod tests {
                 .kind(),
             ErrorKind::Cancelled
         );
+    }
+
+    #[test]
+    fn low_glyph_rereading_requires_an_unrestricted_line_and_agreement_before_the_dictionary() {
+        let engine = tiny_engine();
+        let image = Image::from_fn_u8(180, 72, Layout::Gray, |x, y, _| {
+            let body = (12..50).contains(&y) && ((10..60).contains(&x) || (84..135).contains(&x));
+            let low = (51..70).contains(&y) && (61..82).contains(&x);
+            if body || low { 20 } else { 240 }
+        })
+        .unwrap();
+        let rect = Rect::new(0, 0, 180, 72);
+        let regions = [LineRegion::new(rect)];
+        let options = Options::default();
+        let prep = engine.prepare_lines(&image, &regions, &options).unwrap();
+        let original = prep.lines[0].unextended.as_ref().unwrap();
+        assert_eq!(original.rect, rect);
+        assert_eq!(original.target, Target::LowGlyph);
+        let limited = Options {
+            allowed_chars: Some("Aあ".into()),
+            ..Options::default()
+        };
+        let restricted = engine.prepare_lines(&image, &regions, &limited).unwrap();
+        assert!(restricted.lines[0].unextended.is_none());
+        assert_eq!(restricted.lines[0].inputs, original.inputs);
+        let reread = engine.trace_line(&prep, 0, &limited).unwrap();
+        assert!(reread.extension.is_none());
+        let direct = engine.trace_line(&restricted, 0, &limited).unwrap();
+        assert_eq!(reread.outputs, direct.outputs);
+        assert_eq!(reread.line, direct.line);
+        let trace = engine.trace_line(&prep, 0, &options).unwrap();
+        let read = |text: &str, before: &str| {
+            let mut t = trace.clone();
+            t.line.text = text.into();
+            t.spaces.after = before.into();
+            t
+        };
+        for (raw, expected) in [("キャラ", "キャラ"), ("キラ", "キラ"), ("キュラ", "キラ")]
+        {
+            let result = settle(read("キャラ", raw), read("キラ", "キラ"), Target::LowGlyph);
+            assert_eq!(result.line.text, expected);
+            assert_eq!(result.line.bbox, rect);
+        }
     }
 
     #[test]

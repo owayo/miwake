@@ -70,7 +70,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut lines = Vec::with_capacity(page.lines.len());
         for (line_index, line) in page.lines.iter().enumerate() {
-            let [tensor] = line.inputs.as_slice() else {
+            // Keep the original training input when a supplied line also has a
+            // tentative reading with a small character moved inside the box.
+            let (inputs, content_width) = match &line.unextended {
+                Some(original) if given.is_some() && original.rect == line.rect => {
+                    (&original.inputs, original.content_width)
+                }
+                _ => (&line.inputs, line.content_width),
+            };
+            let [tensor] = inputs.as_slice() else {
                 return Err(
                     format!("expected one model input for line {line_index} of {image}").into(),
                 );
@@ -83,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "shape": tensor.shape(),
                 "bbox": [r.x, r.y, r.right(), r.bottom()],
                 "direction": line.direction.name(),
-                "content_width": line.content_width,
+                "content_width": content_width,
             }));
         }
         manifest.push(json!({"image": image, "lines": lines}));
