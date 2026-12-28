@@ -44,7 +44,20 @@ Find a button in a screenshot or read Japanese text inside a selected area. Imag
 | Image processing | Crop, adjust levels, quantize colors and resize in sequence. Save the pipeline as JSON to reuse it on other images. |
 | Japanese OCR | Read vertical or horizontal text. Get plain text or JSON with line positions, confidence scores and furigana boxes. |
 
-The [benchmarks](docs/benchmarks.md) compare OCR speed with PaddleOCR and template matching accuracy and speed with OpenCV.
+## Benchmarks
+
+We measured the Python APIs on a Ryzen 7 5700X. The table shows median times per screen, line or search from the second run.
+
+| Task | Inputs | [miwake 26.12.128](https://github.com/owayo/miwake/releases/tag/v26.12.128) | Comparison |
+|---|---:|---:|---|
+| Japanese OCR per screen | 23 screens | 0.68 s | PaddleOCR 3.8.0 (2.42 s) |
+| Recognition per cropped line | 605 lines | 16.2 ms | PaddleOCR 3.8.0 (59.5 ms) |
+| Full-screen search | 128 searches | 3.16 ms | OpenCV 4.14.0 (39.66 ms) / OpenCV 5.1.0 (26.67 ms) |
+| Small-template search | 6,410 searches | 4.3 µs | OpenCV 4.14.0 (287.6 µs) / OpenCV 5.1.0 (275.3 µs) |
+
+OCR and full-screen searches used four threads. Small-template searches used one thread with miwake’s `auto` and OpenCV’s squared difference.
+
+Across three runs, miwake’s median OCR time ranged from 0.68 to 0.77 seconds per screen. Its character error rate on cropped lines was **1.73%**. It returned the correct result for **91.4%** of full-screen searches and **99.67%** of small-template searches. [Accuracy breakdown and test conditions](docs/benchmarks.md)
 
 ## Requirements
 
