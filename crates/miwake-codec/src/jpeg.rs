@@ -325,6 +325,8 @@ pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
     };
     let mut out = Vec::new();
     let mut encoder = Encoder::new(&mut out, quality);
+    // 品質 90 未満では色差を縦横半分に間引く。既定は間引く位置の 1 画素だけを残すので、平均に替える
+    encoder.set_chroma_subsampling_method(jpeg_encoder::ChromaSubsamplingMethod::Average);
     if let Some(icc) = img.icc_profile() {
         encoder.add_icc_profile(icc).map_err(encode_error)?;
     }

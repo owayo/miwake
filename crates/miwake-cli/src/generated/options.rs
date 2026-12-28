@@ -743,7 +743,7 @@ pub(crate) static OUTPUT: &[Setting] = &[
         all_only: false,
         value_name: "QUALITY",
         help: "JPEG quality",
-        long_help: "JPEG quality. Ignored by the other formats.\n\nValue: integer. Default: 90. Range: 1 to 100.",
+        long_help: "JPEG quality. Below 90, color is stored at half the resolution in each\ndirection (4:2:0). Ignored by the other formats.\n\nValue: integer. Default: 90. Range: 1 to 100.",
     },
     Setting {
         param: Param {

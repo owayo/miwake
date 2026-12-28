@@ -414,7 +414,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 | オプション | 値 | 既定 | 説明 |
 |---|---|---|---|
 | `--format FORMAT` | `png`、`jpeg`、`webp`、`bmp` ([`file_format`](operations.ja.md#file_format)) | ファイルの拡張子から決める | ファイルの形式。 |
-| `--quality QUALITY` | 整数 | 90 | JPEG の品質。ほかの形式では使わない。範囲: 1 以上 100 以下。 |
+| `--quality QUALITY` | 整数 | 90 | JPEG の品質。90 未満では、色の情報を縦横とも半分の解像度で持つ (4:2:0)。ほかの形式では使わない。範囲: 1 以上 100 以下。 |
 | `--compression COMPRESSION` | 整数 | 符号化器の既定 (6 相当) | PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。範囲: 0 以上 9 以下。 |
 
 ### 出力
