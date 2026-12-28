@@ -1549,6 +1549,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             // 射影と連結成分の行の枠は、インクのある走査線だけの帯。行を決め終えてから、横書きの
             // 行の枠に、上下の余白を含める (学習した検出の枠は、余白を含む)
             layout::include_row_margins(&binary, ink, &mut lines);
+            layout::discard_crop_background(&gray, &mut lines);
             (lines, Detection::Classic, None)
         }
     };
@@ -3110,6 +3111,25 @@ mod tests {
             let page = engine.recognize(&image, &options).unwrap();
             assert_eq!(page.detection, Detection::Classic);
             assert!(page.lines.iter().all(|line| line.ruby.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_gradient_only_crop_has_no_detected_line_but_keeps_a_given_region() {
+        let engine = tiny_engine();
+        let options = Options::default();
+        for dark in [false, true] {
+            let image = Image::from_fn_u8(144, 24, Layout::Gray, |_, y, _| {
+                let value = 100 - 2 * y as u8;
+                if dark { value } else { 255 - value }
+            })
+            .unwrap();
+            let prep = engine.prepare(&image, &options).unwrap();
+            assert!(prep.lines.is_empty() && prep.layout.lines.is_empty());
+            let region = LineRegion::new(image.bounds());
+            let given = engine.prepare_lines(&image, &[region], &options).unwrap();
+            assert_eq!(given.layout.lines, [image.bounds()]);
+            assert_eq!(given.lines.len(), 1);
         }
     }
 

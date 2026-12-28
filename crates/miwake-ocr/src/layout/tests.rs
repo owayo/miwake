@@ -97,12 +97,21 @@ fn dropping_lines_renumbers_the_end_marks_and_removes_the_broken_ones() {
     lines.retain(|c| ![20, 60].contains(&c.rect.x));
     let xs: Vec<_> = lines.candidates.iter().map(|c| c.rect.x).collect();
     assert_eq!(xs, [0, 40, 80]);
+    assert!(
+        lines
+            .layout
+            .lines
+            .iter()
+            .copied()
+            .eq(lines.candidates.iter().map(|c| c.rect))
+    );
     assert_eq!(lines.end_marks, [pair(1, 2)]);
     assert_eq!(lines.end_bars, [bar(1, 2)]);
     assert_eq!(lines.end_glyphs, [glyph(2, 1)]);
     // 全部を落とすと、組も無い
     lines.retain(|_| false);
     assert!(lines.candidates.is_empty() && lines.end_marks.is_empty());
+    assert!(lines.layout.lines.is_empty());
     assert!(lines.end_bars.is_empty() && lines.end_glyphs.is_empty());
 }
 

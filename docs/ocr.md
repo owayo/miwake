@@ -69,6 +69,8 @@ The CLI (with or without `--model-dir`), Rust's `Engine::load_default()` and `En
 | No settings file | Projection and connected components, even with a detector file present |
 | `--no-detector` or Python's `OcrEngine(detector=False)` | Projection and connected components even for full pages |
 
+On wide crops up to 64 px high, projection and connected components filter out smooth background gradients and thin horizontal rules above or below the text. If very faint, blurry text disappears, use `--line` or `--regions` to read a known text area directly.
+
 If the settings name a missing or broken model, miwake returns an error without switching models.
 
 Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).

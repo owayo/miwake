@@ -22,6 +22,7 @@ use miwake_core::{Image, Rect, Result};
 pub(crate) use margins::include_row_margins;
 pub(crate) use orientation::orientation_of;
 use ruby_rows::BodyLines;
+pub(crate) use rules::discard_crop_background;
 use shapes::LineShape;
 
 use crate::binarize::Ink;
@@ -159,6 +160,9 @@ impl Lines {
     /// 番号を残した候補の番号に振り直し、片方でも候補が消えた組は外す。
     pub(crate) fn retain(&mut self, keep: impl Fn(&Candidate) -> bool) {
         let kept: Vec<bool> = self.candidates.iter().map(keep).collect();
+        if kept.iter().all(|&keep| keep) {
+            return;
+        }
         // 元の番号ごとの、残した候補の中の番号
         let mut next = 0;
         let position: Vec<Option<usize>> = kept
@@ -173,6 +177,10 @@ impl Lines {
         let mut flags = kept.iter();
         self.candidates
             .retain(|_| *flags.next().expect("one flag per candidate"));
+        let mut flags = kept.iter();
+        self.layout
+            .lines
+            .retain(|_| *flags.next().expect("one flag per line"));
         let moved = |i: usize| position.get(i).copied().flatten();
         self.end_marks = self
             .end_marks

@@ -1,14 +1,87 @@
-//! 本文の行と別に検出された罫線・下線・枠の辺を見分ける。
+//! 本文の行と別に検出された罫線・下線・枠の辺や、背景だけの切り出しを見分ける。
 
 use std::ops::Range;
 
 use miwake_core::Rect;
 
-use super::LineShape;
+use super::{LineShape, Lines};
 use crate::plane::Plane;
 use crate::profile::runs;
 use crate::result::Direction;
 use crate::ruby::can_attach;
+
+/// 切り出した横長の画像では、なだらかな明暗の変化だけでも二値化で行ができる。
+/// 行の余白を決めた後に元の濃淡を確かめる。呼び出し側が指定した行には適用しない。
+pub(crate) fn discard_crop_background(gray: &Plane, lines: &mut Lines) {
+    if gray.height > 64 || gray.width < 2 * gray.height || lines.candidates.is_empty() {
+        return;
+    }
+    if smooth_gradient(gray) {
+        lines.retain(|_| false);
+        return;
+    }
+    // 上下の端に残った罫線やその影。本文も一緒に写り、罫線が画像の大半を横切る
+    // ときだけ除く。単独の「一」「ー」や本文から離れた短い横画は残す。
+    if gray.width < 5 * gray.height || lines.candidates.len() < 2 {
+        return;
+    }
+    let height = gray.height as u32;
+    let width = gray.width as u32;
+    if !lines.candidates.iter().any(|c| {
+        c.direction == Direction::Horizontal
+            && c.rect.height >= height.div_ceil(2)
+            && c.rect.width >= width.div_ceil(2)
+    }) {
+        return;
+    }
+    lines.retain(|c| {
+        let b = c.rect;
+        c.direction != Direction::Horizontal
+            || b.height > height / 8
+            || b.width < width - width / 4
+            || (b.y > height / 8 && b.bottom() < u64::from(height - height / 8))
+            || !smooth_strip(gray, b)
+    });
+}
+
+/// 全体の濃淡差に比べて隣り合う画素の差が小さいか。淡い文字でも境界があれば残す。
+fn smooth_gradient(gray: &Plane) -> bool {
+    let (mut low, mut high, mut step) = (u8::MAX, u8::MIN, 0u8);
+    for y in 0..gray.height {
+        let row = gray.row(y);
+        let above = gray.row(y.saturating_sub(1));
+        for (x, &value) in row.iter().enumerate() {
+            low = low.min(value);
+            high = high.max(value);
+            step = step
+                .max(value.abs_diff(row[x.saturating_sub(1)]))
+                .max(value.abs_diff(above[x]));
+            if step > 3 {
+                return false;
+            }
+        }
+    }
+    high - low >= step * 8
+}
+
+/// 端へ向かって薄くなる罫線は、走査線ごとに明るさがほぼ一往復する。
+/// 急な境界や繰り返す濃淡がある帯（文字や点列）は残す。
+fn smooth_strip(gray: &Plane, rect: Rect) -> bool {
+    (rect.y as usize..rect.bottom() as usize).all(|y| {
+        let row = &gray.row(y)[rect.x as usize..rect.right() as usize];
+        let (mut low, mut high, mut variation) = (row[0], row[0], 0usize);
+        for pair in row.windows(2) {
+            let step = pair[0].abs_diff(pair[1]);
+            if step > 24 {
+                return false;
+            }
+            variation += usize::from(step);
+            low = low.min(pair[1]);
+            high = high.max(pair[1]);
+        }
+        variation <= 2 * usize::from(high - low) + row.len() / 2
+    })
+}
 
 /// 同じページの字の行と太さを比べ、何文字分も途切れずに続く線だけを除く。
 pub(super) fn mark(
@@ -143,6 +216,40 @@ fn is_bar(plane: &Plane, gray: &Plane, rect: Rect, direction: Direction) -> bool
 mod tests {
     use super::*;
     use crate::testutil::plane;
+
+    #[test]
+    fn faint_strokes_and_dots_are_not_smooth_shading() {
+        let faint = plane(160, 32, |x, _| if x % 10 < 3 { 30 } else { 33 });
+        assert!(!smooth_gradient(&faint));
+        assert!(!smooth_strip(&faint, Rect::new(0, 2, 160, 2)));
+        let edge = plane(160, 32, |x, _| if x == 50 { 80 } else { 120 });
+        assert!(!smooth_strip(&edge, Rect::new(0, 2, 160, 2)));
+    }
+
+    #[test]
+    fn a_faded_bar_requires_a_nearby_body_and_must_span_the_crop() {
+        use crate::LineRegion;
+        use crate::layout::given_lines;
+        let gray = plane(180, 32, |x, y| {
+            if y == 2 || y == 29 {
+                (x.min(179 - x).min(16) * 8) as u8
+            } else if (7..25).contains(&y) && x % 12 < 8 {
+                200
+            } else {
+                0
+            }
+        });
+        let bar = LineRegion::new(Rect::new(5, 2, 170, 1));
+        let body = LineRegion::new(Rect::new(0, 7, 180, 18));
+        let short = LineRegion::new(Rect::new(80, 29, 20, 1));
+        let mut alone = given_lines(&gray, &[bar]);
+        discard_crop_background(&gray, &mut alone);
+        assert_eq!(alone.layout.lines, [bar.rect]);
+        let mut page = given_lines(&gray, &[bar, body, short]);
+        discard_crop_background(&gray, &mut page);
+        assert_eq!(page.layout.lines, [body.rect, short.rect]);
+        assert_eq!(page.candidates.len(), 2);
+    }
 
     #[test]
     fn a_row_of_dots_does_not_give_the_text_size_for_a_separate_bar() {
