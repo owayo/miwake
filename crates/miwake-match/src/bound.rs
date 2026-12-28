@@ -25,8 +25,8 @@
 //! 2^24 未満なので厳密になる。
 //!
 //! 上界のキーは [`crate::score::corr_score`] と同じ演算を `f64` の配列に並べて求める。
-//! 枝刈りを使う範囲 (`u8`、窓の画素 m が [`MAX_PIXELS`] = 2^16 以下) では途中の整数がすべて 2^53 未満
-//! なので (窓の二乗和の合計 Q ≤ c·m·255² < 2^35 で、m·Q < 2^51)、`f64` の加減乗算は厳密で、平方根と
+//! 枝刈りを使う範囲 ([`BlockPlan::supported`]) では、途中の整数の絶対値がどれも c·m²·255² 以下
+//! (m は窓の画素、c は照合するチャネルの数) で 2^53 に届かないので、`f64` の加減乗算は厳密で、平方根と
 //! 割り算も同じ順で行う。だから結果のビット列は `corr_score` と一致し、「積和について単調」という
 //! 性質がそのまま使える (試験で確かめる)。窓の和は、二乗和が `u32` に収まれば `u32` (狭い経路)、
 //! 収まらなければ `u64` で数えたものを受け取る ([`crate::window::SumsRow`])。
@@ -39,8 +39,9 @@ use crate::prep::Prepared;
 use crate::score::{MAX_C, TStats};
 use crate::window::{RowSums, SumElem, SumsRow, dispatch_layout};
 
-/// 枝刈りを使えるテンプレートの画素数の上限 (`W` が `f32` で厳密である条件)。
-pub(crate) const MAX_PIXELS: usize = 65536;
+/// マスクのあるテンプレートで枝刈りを使える画素数の上限 (`W` が `f32` で厳密である条件)。マスクが無ければ
+/// ブロックが格子を埋め、`W` は `f64` で求めるので、この条件は要らない。
+const MAX_MASKED_PIXELS: usize = 65536;
 /// ブロックの一辺の上限 (箱和が `f32` で厳密である条件より十分小さい)。
 pub(crate) const MAX_BLOCK: usize = 64;
 /// tap のカーネルが一度に受け持つ位置の数。行の長さはこの倍数に切り上げて計算する。
@@ -158,9 +159,15 @@ pub(crate) struct BoundScratch {
 }
 
 impl BlockPlan {
-    /// この準備で枝刈りが使えるかどうか。
+    /// この準備で枝刈りが使えるかどうか。上界のキーの計算に出る整数が `f64` で厳密になる大きさまでで、
+    /// マスクが無ければグレーは 372,181 画素、カラーは 214,879 画素、マスクがあれば
+    /// [`MAX_MASKED_PIXELS`] 画素まで。
     pub(crate) fn supported(prep: &Prepared) -> bool {
-        prep.sample == SampleType::U8 && prep.w * prep.h <= MAX_PIXELS
+        let m = prep.m() as u128;
+        let largest = prep.c() as u128 * m * m * 255 * 255;
+        prep.sample == SampleType::U8
+            && largest < 1 << 53
+            && (!prep.masked || prep.w * prep.h <= MAX_MASKED_PIXELS)
     }
 
     /// 既定のブロックの一辺。ブロックの数が 16〜64 程度になる 2 のべき乗。

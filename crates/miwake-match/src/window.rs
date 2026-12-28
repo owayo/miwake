@@ -10,7 +10,8 @@
 //! 縦に滑らせるループを連続した要素の足し引きにする。横に滑らせるときは、チャネルごとの足し引きを
 //! 1 つのループに並べ、依存の鎖を並行に進める。収まらなければ `u64` で数える (広い経路)。
 //!
-//! マスクがあれば、テンプレートの行ごとの連続区間について、画像の行の累積和の差を足す。
+//! マスクがあれば、テンプレートの行ごとの連続区間について、画像の行の累積和の差を足す。累積和は、
+//! テンプレートの高さ分をリングに持ち、画像の行につき 1 回だけ求める ([`MaskedRows`])。
 
 use miwake_core::{Image, SampleType};
 
@@ -27,11 +28,15 @@ pub(crate) fn fits_u32(prep: &Prepared) -> bool {
     prep.sample == SampleType::U8 && prep.q_max() <= u32::MAX as u128
 }
 
-/// 窓の和の要素 (狭い経路の `u32` か、広い経路の `u64`)。枝刈りの上界 ([`crate::bound`]) で使う。
-pub(crate) trait SumElem: Copy + Send + Sync + 'static {
-    /// `f64` にした値。枝刈りで使う窓の和 (`u8` の画像、窓の画素が [`crate::bound::MAX_PIXELS`] 以下)
-    /// は 2^53 未満なので厳密 (`u16` の画像や大きい窓の広い経路の和は、この限りでない)。
+/// 窓の和の要素 (狭い経路の `u32` か、広い経路の `u64`)。
+pub(crate) trait SumElem: Copy + Default + Send + Sync + 'static {
+    /// `f64` にした値。枝刈りの上界 ([`crate::bound`]) で使う窓の和は 2^53 未満なので厳密
+    /// (`u16` の画像や大きい窓の広い経路の和は、この限りでない)。
     fn to_f64(self) -> f64;
+    /// `u64` で求めた累積和を、この幅に切り詰めた値。
+    fn truncate(v: u64) -> Self;
+    /// `self + (hi − lo)`。途中の値が桁あふれしても、最後の値がこの幅に収まれば剰余の計算で正しい。
+    fn add_difference(self, hi: Self, lo: Self) -> Self;
 }
 
 impl SumElem for u32 {
@@ -39,12 +44,32 @@ impl SumElem for u32 {
     fn to_f64(self) -> f64 {
         self as f64
     }
+
+    #[inline(always)]
+    fn truncate(v: u64) -> u32 {
+        v as u32
+    }
+
+    #[inline(always)]
+    fn add_difference(self, hi: u32, lo: u32) -> u32 {
+        self.wrapping_add(hi.wrapping_sub(lo))
+    }
 }
 
 impl SumElem for u64 {
     #[inline(always)]
     fn to_f64(self) -> f64 {
         self as f64
+    }
+
+    #[inline(always)]
+    fn truncate(v: u64) -> u64 {
+        v
+    }
+
+    #[inline(always)]
+    fn add_difference(self, hi: u64, lo: u64) -> u64 {
+        self.wrapping_add(hi.wrapping_sub(lo))
     }
 }
 
@@ -258,6 +283,107 @@ impl WideCols {
     }
 }
 
+/// 累積和のリングの要素の数の上限 (`u64` で 8 MiB)。超える大きさのテンプレートでは、画像の 1 行分だけを
+/// 持ち、出力の行ごとに求め直す。
+const MASKED_RING: usize = 1 << 20;
+
+/// マスクがあるときの、画像の行の累積和。出力の行が 1 つ進んでも、窓に入る画像の行は 1 つ入れ替わる
+/// だけなので、テンプレートの高さ分をリングに持って使い回す。
+#[derive(Default)]
+struct MaskedRows<T> {
+    /// 1 行分は、照合するチャネルごとの和と、二乗和の合計の `c + 1` 本。1 本は `pitch` 要素で、先頭は 0。
+    pre: Vec<T>,
+    /// リングの段が持つ画像の行 (まだ無ければ `usize::MAX`)。
+    held: Vec<usize>,
+    pitch: usize,
+}
+
+impl<T: SumElem> MaskedRows<T> {
+    fn start(&mut self, prep: &Prepared, tw: usize) {
+        self.pitch = tw + prep.w;
+        let len = (prep.c() + 1) * self.pitch;
+        let rows = if prep.h * len <= MASKED_RING {
+            prep.h
+        } else {
+            1
+        };
+        // どの段も使う前に全部の要素を書くので、前のタイルの値は消さない
+        self.pre.resize(rows * len, T::default());
+        self.held.clear();
+        self.held.resize(rows, usize::MAX);
+    }
+
+    /// 画像の行 `r` の累積和を用意し、それを持つリングの段を返す。
+    fn fill<S: IntSample>(&mut self, img: &Image, prep: &Prepared, xs: usize, r: usize) -> usize {
+        let slot = r % self.held.len();
+        if self.held[slot] == r {
+            return slot;
+        }
+        self.held[slot] = r;
+        let (cpp, c, pitch) = (prep.cpp, prep.c(), self.pitch);
+        let row = &S::row(img, r)[xs * cpp..(xs + pitch - 1) * cpp];
+        let len = (c + 1) * pitch;
+        let (sums, squares) = self.pre[slot * len..(slot + 1) * len].split_at_mut(c * pitch);
+        for (out, &j) in sums.chunks_exact_mut(pitch).zip(prep.act.iter()) {
+            let mut acc = 0u64;
+            out[0] = T::default();
+            for (o, px) in out[1..].iter_mut().zip(row.chunks_exact(cpp)) {
+                acc += px[j].get();
+                *o = T::truncate(acc);
+            }
+        }
+        let mut acc = 0u64;
+        squares[0] = T::default();
+        for (o, px) in squares[1..].iter_mut().zip(row.chunks_exact(cpp)) {
+            acc += prep
+                .act
+                .iter()
+                .map(|&j| px[j].get() * px[j].get())
+                .sum::<u64>();
+            *o = T::truncate(acc);
+        }
+        slot
+    }
+
+    /// 出力の行 `y` の窓の和を `s` (`[k * tw + x]`) と `q` (`[x]`) に書く。
+    #[inline(always)]
+    fn row<S: IntSample>(
+        &mut self,
+        img: &Image,
+        prep: &Prepared,
+        xs: usize,
+        y: usize,
+        s: &mut [T],
+        q: &mut [T],
+    ) {
+        let (c, tw, pitch) = (prep.c(), q.len(), self.pitch);
+        s.fill(T::default());
+        q.fill(T::default());
+        for (ty, runs) in prep.runs.iter().enumerate() {
+            if runs.is_empty() {
+                continue;
+            }
+            let slot = self.fill::<S>(img, prep, xs, y + ty);
+            let len = (c + 1) * pitch;
+            let (sums, squares) = self.pre[slot * len..(slot + 1) * len].split_at(c * pitch);
+            for &run in runs {
+                for (out, pre) in s.chunks_exact_mut(tw).zip(sums.chunks_exact(pitch)) {
+                    add_run(out, pre, run);
+                }
+                add_run(q, squares, run);
+            }
+        }
+    }
+}
+
+/// 窓の行の連続区間 `[a, b)` の和 (累積和の差) を、位置ごとに `out` に足す。
+#[inline(always)]
+fn add_run<T: SumElem>(out: &mut [T], pre: &[T], (a, b): (usize, usize)) {
+    for ((o, &hi), &lo) in out.iter_mut().zip(&pre[b..]).zip(&pre[a..]) {
+        *o = o.add_difference(hi, lo);
+    }
+}
+
 /// タイルの窓の和を、出力の行を 1 つずつ進めながら求める。
 #[derive(Default)]
 pub(crate) struct RowSums {
@@ -277,11 +403,9 @@ pub(crate) struct RowSums {
     q64: Vec<u64>,
     ncols: NarrowCols,
     wcols: WideCols,
-    /// マスクありのときの、画像の行の累積和 (チャネルごと) と二乗和の累積和。
-    pre_s: Vec<u64>,
-    pre_q: Vec<u64>,
-    acc_s: Vec<u64>,
-    acc_q: Vec<u64>,
+    /// マスクがあるときの、画像の行の累積和 (狭い経路と広い経路)。
+    nrows: MaskedRows<u32>,
+    wrows: MaskedRows<u64>,
 }
 
 /// 画素の並び (`cpp`) と照合するチャネルの数 (`c`) を定数にして呼び分ける。照合するチャネルは、グレーの
@@ -331,13 +455,11 @@ impl RowSums {
             self.q64.clear();
             self.q64.resize(tw, 0);
         }
-        if prep.masked {
-            return;
-        }
-        if self.narrow {
-            self.ncols.init(img, prep, xs, tw, ys);
-        } else {
-            self.wcols.init::<S>(img, prep, xs, tw, ys);
+        match (prep.masked, self.narrow) {
+            (true, true) => self.nrows.start(prep, tw),
+            (true, false) => self.wrows.start(prep, tw),
+            (false, true) => self.ncols.init(img, prep, xs, tw, ys),
+            (false, false) => self.wcols.init::<S>(img, prep, xs, tw, ys),
         }
     }
 
@@ -352,10 +474,15 @@ impl RowSums {
         debug_assert_eq!(y, self.next, "rows must be visited in order");
         self.next = y + 1;
         if prep.masked {
-            self.masked_row::<S>(img, prep, y);
-            return;
-        }
-        if self.narrow {
+            let xs = self.xs;
+            if self.narrow {
+                let (rows, s, q) = (&mut self.nrows, &mut self.s32, &mut self.q32);
+                kernels.vectorize(|| rows.row::<S>(img, prep, xs, y, s, q));
+            } else {
+                let (rows, s, q) = (&mut self.wrows, &mut self.s64, &mut self.q64);
+                kernels.vectorize(|| rows.row::<S>(img, prep, xs, y, s, q));
+            }
+        } else if self.narrow {
             while self.top < y {
                 kernels.vectorize(|| self.ncols.slide(img, prep, self.xs, self.top));
                 self.top += 1;
@@ -400,65 +527,6 @@ impl RowSums {
                 s: &self.s64,
                 q: &self.q64,
             }
-        }
-    }
-
-    fn masked_row<S: IntSample>(&mut self, img: &Image, prep: &Prepared, y: usize) {
-        let (w, cpp) = (prep.w, prep.cpp);
-        let c = prep.c();
-        let tw = self.tw;
-        let cw = tw + w - 1;
-        self.acc_s.clear();
-        self.acc_s.resize(c * tw, 0);
-        self.acc_q.clear();
-        self.acc_q.resize(tw, 0);
-        // 累積和の行 (先頭は 0)
-        self.pre_s.clear();
-        self.pre_s.resize(c * (cw + 1), 0);
-        self.pre_q.clear();
-        self.pre_q.resize(cw + 1, 0);
-        for (ty, runs) in prep.runs.iter().enumerate() {
-            if runs.is_empty() {
-                continue;
-            }
-            let row = S::row(img, y + ty);
-            for i in 0..cw {
-                let px = &row[(self.xs + i) * cpp..(self.xs + i + 1) * cpp];
-                let mut sq = 0u64;
-                for (k, &slot) in prep.act.iter().enumerate() {
-                    let v = px[slot].get();
-                    let base = k * (cw + 1);
-                    self.pre_s[base + i + 1] = self.pre_s[base + i] + v;
-                    sq += v * v;
-                }
-                self.pre_q[i + 1] = self.pre_q[i] + sq;
-            }
-            for &(a, b) in runs {
-                for k in 0..c {
-                    let ps = &self.pre_s[k * (cw + 1)..(k + 1) * (cw + 1)];
-                    let out = &mut self.acc_s[k * tw..(k + 1) * tw];
-                    for x in 0..tw {
-                        out[x] += ps[x + b] - ps[x + a];
-                    }
-                }
-                for x in 0..tw {
-                    self.acc_q[x] += self.pre_q[x + b] - self.pre_q[x + a];
-                }
-            }
-        }
-        if self.narrow {
-            // fits_u32 の条件 (有効な画素の数 × 照合するチャネルの数 × 255² が u32 に収まる) で、
-            // 和も二乗和の合計も u32 に収まるので、変換で値は変わらない
-            debug_assert!(self.acc_q.iter().all(|&v| v <= u32::MAX as u64));
-            for (d, &v) in self.s32.iter_mut().zip(&self.acc_s) {
-                *d = v as u32;
-            }
-            for (d, &v) in self.q32.iter_mut().zip(&self.acc_q) {
-                *d = v as u32;
-            }
-        } else {
-            self.s64.copy_from_slice(&self.acc_s);
-            self.q64.copy_from_slice(&self.acc_q);
         }
     }
 }
