@@ -1288,6 +1288,27 @@ class FakePillow:
         return self.converted
 
 
+@pytest.mark.parametrize("im", [None, 123])
+def test_from_pil_rejects_objects_without_mode(im: object) -> None:
+    """The type error names the argument and the type received."""
+    message = f"im must be a PIL.Image.Image, not {type(im).__name__}"
+    with pytest.raises(TypeError, match=exactly(message)):
+        mw.Image.from_pil(im)
+
+
+@pytest.mark.parametrize("error", [AttributeError, RuntimeError])
+def test_from_pil_propagates_mode_errors(error: type[Exception]) -> None:
+    """A mode property can raise its own exception."""
+
+    class BrokenImage:
+        @property
+        def mode(self) -> str:
+            raise error("cannot read mode")
+
+    with pytest.raises(error, match=exactly("cannot read mode")):
+        mw.Image.from_pil(BrokenImage())
+
+
 def test_from_pil_reads_the_attributes_in_order() -> None:
     """from_pil reads the attributes of a Pillow image in a fixed order.
 

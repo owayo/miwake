@@ -9,7 +9,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
 use miwake::{ColorSpace, Image, ImageBuf, Layout, PixelFormat, SampleType};
-use pyo3::exceptions::{PyBufferError, PyImportError};
+use pyo3::exceptions::{PyAttributeError, PyBufferError, PyImportError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -281,7 +281,14 @@ impl PyImage {
     #[pyo3(text_signature = "(im)")]
     fn from_pil(im: &Bound<'_, PyAny>) -> PyResult<PyImage> {
         let py = im.py();
-        let mode: String = im.getattr("mode")?.extract()?;
+        let mode: String = match im.getattr("mode") {
+            Ok(mode) => mode.extract()?,
+            // Python のプロパティ内で起きた AttributeError にはトレースバックがある。
+            Err(e) if e.is_instance_of::<PyAttributeError>(py) && e.traceback(py).is_none() => {
+                return Err(convert::type_error("im", "a PIL.Image.Image", im));
+            }
+            Err(e) => return Err(e),
+        };
         let info = im.getattr("info")?;
         let has_transparency =
             info.contains("transparency")? || (mode == "P" && pil_palette_has_alpha(im)?);
