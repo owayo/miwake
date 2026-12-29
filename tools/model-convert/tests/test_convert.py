@@ -594,6 +594,106 @@ def test_slice_axes_and_steps_must_not_change_with_the_input(
         convert(model, tiny_files[1], tiny.options(), log=_quiet)
 
 
+def _cut(directory: Path, end: Any) -> Path:
+    """`seq` (`[1, T, 12]`。T は幅の半分) を軸 1 の `[0, 端)` で切る ONNX を書く。
+
+    Args:
+        directory: 書く場所。
+        end: `_Extra` を受けて、端の入力の名前を返す関数。
+
+    Returns:
+        ONNX のファイル。Slice のノードの名前は `probe`。
+
+    """
+
+    def make(extra: _Extra) -> str:
+        bounds = [extra.ints(0), end(extra), extra.ints(1)]
+        extra.nodes.append(
+            helper.make_node("Slice", [extra.seq, *bounds], ["cut"], name="probe")
+        )
+        return "cut"
+
+    return _through(directory, "cut.onnx", make)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        pytest.param(lambda extra: extra.ints(4000), id="past-the-longest-input"),
+        pytest.param(lambda extra: extra.dim(1), id="from-the-shape"),
+    ],
+)
+def test_slice_ends_that_hold_at_every_width_are_read(
+    tiny_files: tuple[Path, Path],
+    tiny_f16: tuple[Result, Path],
+    tmp_path: Path,
+    end: Any,
+) -> None:
+    """端が、受けるすべての幅で幅の一次式になる Slice は変換できる。
+
+    Args:
+        tiny_files: ONNX と文字表。
+        tiny_f16: 元のモデルの変換の結果。
+        tmp_path: 一時ディレクトリ。
+        end: Slice の端の入力を作る関数。
+
+    """
+    result = convert(_cut(tmp_path, end), tiny_files[1], tiny.options(), log=_quiet)
+    meta = mwk.unpack(result.data).meta
+    [probe] = [n for n in meta["nodes"] if n["name"] == "probe"]
+    half_width = {"sym": 0, "mul": 1, "add": 0, "div": 2}
+    assert probe["params"] == {"axis": 1, "start": 0, "end": half_width, "step": 1}
+    assert meta["golden"] == mwk.unpack(tiny_f16[0].data).meta["golden"]
+
+
+@pytest.mark.parametrize("widths", [None, "8,104,320"], ids=["default", "narrow"])
+@pytest.mark.parametrize(
+    ("end", "message"),
+    [
+        # T が 400 を超えるのは幅 808 から。変換のときに測る幅では、いつも T と同じ
+        pytest.param(
+            lambda extra: extra.ints(400),
+            "probe: the slice bounds are not linear at (808,)",
+            id="a-constant-shorter-than-the-longest-input",
+        ),
+        pytest.param(
+            lambda extra: extra.node(
+                "Mul", [extra.dim(1), extra.one_from_the_data()]
+            ),
+            "probe: the slice bounds depend on the data",
+            id="the-shape-times-the-data",
+        ),
+    ],
+)
+def test_slice_ends_that_change_the_length_are_rejected(
+    tiny_files: tuple[Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    end: Any,
+    message: str,
+    widths: str | None,
+) -> None:
+    """測った幅の外で長さが変わる Slice は、違うモデルを書かずに `error:` で止まる。
+
+    Args:
+        tiny_files: ONNX と文字表。
+        tmp_path: 一時ディレクトリ。
+        capsys: 標準出力と標準エラーの記録。
+        end: Slice の端の入力を作る関数。
+        message: エラーの文。
+        widths: `--golden-widths` の値。None なら付けない。
+
+    """
+    out = tmp_path / "out.mwk"
+    args = ["convert", str(_cut(tmp_path, end)), "--charset", str(tiny_files[1])]
+    args += ["-o", str(out), "--license", "MIT"]
+    if widths is not None:
+        args += ["--golden-widths", widths]
+    assert main(args) == 2
+    assert capsys.readouterr().err.strip().splitlines()[-1] == f"error: {message}"
+    assert not out.exists()
+
+
 def test_verify_detects_a_changed_record(
     tiny_f16: tuple[Result, Path], tmp_path: Path
 ) -> None:

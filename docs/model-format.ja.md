@@ -409,7 +409,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 1. ONNX のモデルを読む。ファイルは protobuf のバイナリで、拡張子は問わない (テキスト形式の ONNX は読まない)。外部データは、モデルと同じディレクトリから読む。ONNX Runtime がモデルを受け付けることも、ここで確かめる。入力は C と H が決まった NCHW の 1 つ、出力も 1 つで、演算は既定のドメインだけ。`Constant` ノードは定数にする。
 2. 測る幅で ONNX Runtime を動かし、すべての中間値を記録する。
 3. 入力がすべて定数のノードを、どの幅でも結果が同じなら定数に畳む。
-4. `Shape` から始まる形の計算 (`Shape`、`Gather`、`Concat`、`Unsqueeze`、`Squeeze`、`Slice`、`Cast`、`Add`、`Sub`、`Mul`、`Div`) を、測った値に合う次元 `floor((W * mul + add) / div)` に畳む。
+4. `Shape` から始まる形の計算 (`Shape`、`Gather`、`Concat`、`Unsqueeze`、`Squeeze`、`Slice`、`Cast`、`Add`、`Sub`、`Mul`、`Div`) を、測った値に合う次元 `floor((W * mul + add) / div)` に畳む。畳むのは、入力がすべて形から決まる値か定数のノードだけ。
 5. `Conv` の後の `BatchNormalization` を `float32` で重みに畳む (`factor = scale / sqrt(var + eps)`、`W' = W * factor`、`b' = (b - mean) * factor + beta`)。`Conv` の後の `Relu` は活性化に取り込む。
 6. 最後の軸についての `ReduceMean`、`Sub`、`Pow` (2)、`ReduceMean`、`Add` (epsilon)、`Sqrt`、`Div`、`Mul` (係数)、`Add` (バイアス) で書いた LayerNorm を `layer_norm` にまとめる。
 7. 残った演算を置き換え (下の表)、すべての値の形を次元に当てはめる。
@@ -428,7 +428,7 @@ mise exec -- uv run miwake-model-convert inspect miwake-ocr-ja.mwk
 | `Softmax` | `softmax` | opset 13 より前は最後の軸だけ |
 | `Reshape`、`Squeeze`、`Unsqueeze` | `reshape` | 目標の形がデータによらないこと |
 | `Transpose`、`Concat` | `transpose`、`concat` | |
-| `Slice` | `slice` | opset 10 以降、軸 1 つ、正の step、端は定数か形から決まる値。軸と step は、定数か、形から決まってどの幅でも同じ値 |
+| `Slice` | `slice` | opset 10 以降、軸 1 つ、正の step、端は定数か形から決まる値で、切り詰めた後も、受けるどの大きさでも 1 つの次元の式で表せるもの (`min(400, W)` のように途中で折れ曲がる端は受けない)。軸と step は、定数か、形から決まってどの幅でも同じ値 |
 | `Add`、`Mul`、`Sigmoid` | `add`、`mul`、`sigmoid` | |
 | `BatchNormalization`、`Relu` | 畳み込みに取り込む | `Conv` の直後だけ |
 | `Identity` | 入力を引き継ぐ | 連なる場合とグラフの出力にも対応 |

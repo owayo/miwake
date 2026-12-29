@@ -121,6 +121,35 @@ def test_transposed_weights_must_fit_storage(tmp_path):
         convert_detection(source, dtype="f16", license="MIT")
 
 
+@pytest.mark.parametrize(("end", "accepted"), [(200, False), (4000, True)])
+def test_a_slice_shorter_than_the_widest_page_is_rejected(
+    tmp_path, capsys, end, accepted
+):
+    model = db_model()
+    for name, value in (("zero", 0), ("end", end), ("axis", 3)):
+        model.graph.initializer.append(
+            numpy_helper.from_array(np.array([value], np.int64), name)
+        )
+    cut = helper.make_node(
+        "Slice", ["positive", "zero", "end", "axis"], ["cut"], name="cut"
+    )
+    model.graph.node.insert(4, cut)
+    model.graph.node[5].input[0] = "cut"
+    source, output = tmp_path / "db.onnx", tmp_path / "db.mwk"
+    onnx.save(model, source)
+    code = main(
+        ["convert-detection", str(source), "-o", str(output), "--license", "MIT"]
+    )
+    assert output.exists() == accepted
+    if accepted:
+        assert code == 0
+    else:
+        assert code == 2
+        assert "error: cut: the slice bounds are not linear at (" in (
+            capsys.readouterr().err
+        )
+
+
 def test_bilinear_resize_is_not_converted_to_nearest(tmp_path):
     source = tmp_path / "linear.onnx"
     onnx.save(db_model("linear"), source)
