@@ -3436,6 +3436,37 @@ fn a_cancel_during_the_search_never_gives_a_partial_result() {
 }
 
 #[test]
+fn pixel_best_reports_simd_only_when_evaluating_a_window() {
+    let img = Image::from_fn_u8(64, 64, Layout::Gray, |_, _, _| 0).unwrap();
+    let tpl = img.crop(Rect::new(8, 8, 8, 8)).unwrap();
+    // 先頭の行と両端が一致し、窓の差を計算する途中で打ち切る。
+    let mismatch =
+        Image::from_fn_u8(8, 8, Layout::Gray, |x, y, _| u8::from((x, y) == (4, 4))).unwrap();
+    for metric in [Metric::Pixel, Metric::PixelRms] {
+        let options = MatchOptions {
+            metric,
+            threshold: Threshold::Value(1.5),
+            ..Default::default()
+        };
+        let best = find_with_report(&img, &tpl, &options).unwrap().1;
+        let all = find_all_with_report(&img, &tpl, &options).unwrap().1;
+        for report in [best, all] {
+            assert_eq!((report.evaluated, report.simd), (0, None), "{metric:?}");
+        }
+
+        let exact = MatchOptions {
+            threshold: Threshold::Value(1.0),
+            ..options
+        };
+        for (image, evaluated) in [(&mismatch, 0), (&tpl, 1)] {
+            let report = find_with_report(image, &tpl, &exact).unwrap().1;
+            assert_eq!(report.evaluated, evaluated, "{metric:?}");
+            assert_eq!(report.simd, Some(SimdLevel::Scalar), "{metric:?}");
+        }
+    }
+}
+
+#[test]
 fn pruning_skips_positions() {
     // 滑らかな画像と、はっきりした一致: 上界で大半の位置を捨てられる
     let mut rng = Rng(10);

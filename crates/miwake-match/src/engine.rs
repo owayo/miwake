@@ -1278,7 +1278,6 @@ fn best_pixels_u8<const ALPHA: bool>(
     let prep = job.prep;
     let mut counts = Counts {
         positions: (tw * th) as u64,
-        simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
     // 候補になる差の上限と、差がその上限と同じ窓が勝つのに要る二乗和 (これより小さいこと)
@@ -1315,6 +1314,7 @@ fn best_pixels_u8<const ALPHA: bool>(
             }
             let limit = best_limit.min(255) as u8;
             let window = win_u8(job, start, y);
+            counts.simd = Some(SimdLevel::Scalar);
             if let Some((diff, squares)) = kernels::max_squares_win::<ALPHA>(&window, limit, enough)
             {
                 counts.evaluated += 1;
@@ -1351,7 +1351,6 @@ fn best_pixel_rms_u8<const ALPHA: bool>(
     let prep = job.prep;
     let mut counts = Counts {
         positions: (tw * th) as u64,
-        simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
     let mut limits = RmsLimits::NONE;
@@ -1396,6 +1395,7 @@ fn best_pixel_rms_u8<const ALPHA: bool>(
             }
             let window = win_u8(job, start, y);
             let limit = limits.diff.min(255) as u8;
+            counts.simd = Some(SimdLevel::Scalar);
             let Some((diff, squares)) =
                 kernels::max_squares_win_both::<ALPHA>(&window, limit, limits.squares)
             else {
