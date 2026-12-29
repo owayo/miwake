@@ -24,7 +24,7 @@ Either command downloads the recognition model, line detector and settings from 
 |---|---|
 | Windows | `%LOCALAPPDATA%\miwake\models` |
 | macOS | `~/Library/Application Support/miwake/models` |
-| Linux | `$XDG_DATA_HOME/miwake/models` or `~/.local/share/miwake/models` if unset |
+| Linux | `$XDG_DATA_HOME/miwake/models` if `XDG_DATA_HOME` is an absolute path, otherwise `~/.local/share/miwake/models` |
 
 To use another directory, set `MIWAKE_MODEL_DIR` for both installation and OCR. Use `--model-dir DIR` to override it for a single command.
 
@@ -38,7 +38,7 @@ To use another directory, set `MIWAKE_MODEL_DIR` for both installation and OCR. 
 
 Older releases use `SHA256SUMS` and omit the version from the model and settings filenames. The installers support both layouts.
 
-The standalone [Windows](../install_ocr_model.bat) and [macOS](../install_ocr_model.sh) scripts use the latest release by default. To choose a specific release for the scripts or `models install`, set `MIWAKE_OCR_RELEASE_URL` to `https://github.com/owayo/miwake/releases/download/<tag>`.
+The [Windows script](../install_ocr_model.bat) and the [shell script for macOS and Linux](../install_ocr_model.sh) use the latest release by default. To choose a specific release for the scripts or `models install`, set `MIWAKE_OCR_RELEASE_URL` to `https://github.com/owayo/miwake/releases/download/<tag>`.
 
 ## Reading text
 

@@ -36,10 +36,14 @@ function Invoke-Installer([string]$Release, [string]$ModelDir) {
     # Without a release URL the installers download the latest release.
     if ($Release -notlike 'file:///*') { throw "Not a fixed release: <$Release>" }
     $env:MIWAKE_OCR_RELEASE_URL = $Release
-    $env:MIWAKE_MODEL_DIR = $ModelDir
+    if ($PSBoundParameters.ContainsKey('ModelDir')) {
+        $env:MIWAKE_MODEL_DIR = $ModelDir
+    } else {
+        Remove-Item Env:MIWAKE_MODEL_DIR -ErrorAction Ignore
+    }
     try {
-        Push-Location $root
-        if ($Installer -eq 'bat') { & (Join-Path $root 'install_ocr_model.bat') 2>&1 | Out-Host } else { & $Shell ./install_ocr_model.sh 2>&1 | Out-Host }
+        Push-Location $work
+        if ($Installer -eq 'bat') { & (Join-Path $root 'install_ocr_model.bat') 2>&1 | Out-Host } else { & $Shell (Join-Path $root 'install_ocr_model.sh') 2>&1 | Out-Host }
         $LASTEXITCODE
     } finally {
         Pop-Location
@@ -108,6 +112,33 @@ try {
     $other = $withSet.Clone()
     $other['OCR-DEFAULT-SET.txt'] = "format = 1`nrecognition = miwake-ocr-ja.mwk`ndetector = miwake-det-db-medium.mwk`n"
     $otherSet = New-Release 'another set' $other
+
+    if ($Installer -eq 'sh') {
+        $savedHome = $env:HOME
+        $savedDataHome = $env:XDG_DATA_HOME
+        try {
+            foreach ($setting in 'unset', 'relative', 'absolute') {
+                $env:HOME = Join-Path $work "home $setting"
+                switch ($setting) {
+                    'unset' { Remove-Item Env:XDG_DATA_HOME -ErrorAction Ignore }
+                    'relative' { $env:XDG_DATA_HOME = 'relative data' }
+                    'absolute' {
+                        # Git for Windows の sh でも / で始まるパスを渡す。
+                        $env:XDG_DATA_HOME = & $Shell -c 'printf "%s" "$HOME/xdg data"'
+                    }
+                }
+                $data = if ($IsMacOS) { 'Library/Application Support' } elseif ($setting -eq 'absolute') { 'xdg data' } else { '.local/share' }
+                $defaultModels = Join-Path $env:HOME "$data/miwake/models"
+                Assert-Equal (Invoke-Installer $first) 0 "install with XDG_DATA_HOME $setting"
+                Assert-Content $defaultModels 'miwake-ocr-ja.mwk' 'recognition, first release'
+                Assert-Content $defaultModels 'miwake-det-db-small.mwk' 'detector, first release'
+                Assert-Content $defaultModels 'miwake-ocr-default.txt' $releasedSet
+            }
+        } finally {
+            $env:HOME = $savedHome
+            $env:XDG_DATA_HOME = $savedDataHome
+        }
+    }
 
     # A release with a set installs the selected recognition model, the detector and the set.
     $models = Join-Path $work 'model directory'

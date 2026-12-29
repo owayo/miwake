@@ -24,7 +24,7 @@ python -m miwake models install
 |---|---|
 | Windows | `%LOCALAPPDATA%\miwake\models` |
 | macOS | `~/Library/Application Support/miwake/models` |
-| Linux | `$XDG_DATA_HOME/miwake/models`（未設定なら `~/.local/share/miwake/models`） |
+| Linux | `XDG_DATA_HOME` が絶対パスなら `$XDG_DATA_HOME/miwake/models`、それ以外は `~/.local/share/miwake/models` |
 
 配置先を変える場合は、インストール時と OCR 実行時の両方で `MIWAKE_MODEL_DIR` を設定します。コマンドごとに `--model-dir DIR` で指定することもできます。
 
@@ -36,7 +36,7 @@ python -m miwake models install
 | `miwake-det-db-small-<バージョン>.mwk` | `miwake-det-db-small.mwk` | 画像内で文字が並ぶ行の位置を特定する行検出モデル |
 | `OCR-DEFAULT-SET-<バージョン>.txt` | `miwake-ocr-default.txt` | 既定で使う認識モデルと行検出モデル、行検出時の画像の倍率を指定する設定ファイル |
 
-[Windows 用スクリプト](../install_ocr_model.bat) と [macOS 用スクリプト](../install_ocr_model.sh) は、既定で最新リリースを取得します。スクリプトや `models install` で特定の版を指定する場合は、`MIWAKE_OCR_RELEASE_URL` に `https://github.com/owayo/miwake/releases/download/<タグ>` を設定してください。
+[Windows 用スクリプト](../install_ocr_model.bat) と [macOS・Linux 用スクリプト](../install_ocr_model.sh) は、既定で最新リリースを取得します。スクリプトや `models install` で特定の版を指定する場合は、`MIWAKE_OCR_RELEASE_URL` に `https://github.com/owayo/miwake/releases/download/<タグ>` を設定してください。
 
 版の付かないファイルを配布しているリリースでは `SHA256SUMS` を使います。モデルの保存名は配布名と同じです。設定ファイル `OCR-DEFAULT-SET.txt` は `miwake-ocr-default.txt` に変更してください。
 

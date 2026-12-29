@@ -2,7 +2,8 @@
 # Install the OCR models of a miwake release and its default set (recognition model, line detector
 # and detector scale) into the model directory.
 #
-#   MIWAKE_MODEL_DIR        model directory (default: ~/Library/Application Support/miwake/models)
+#   MIWAKE_MODEL_DIR        model directory (default: the directory used by miwake recognize)
+#   XDG_DATA_HOME           Linux data directory (default: ~/.local/share, must be absolute)
 #   MIWAKE_OCR_RELEASE_URL  where the release files are (default: the latest release)
 #
 # Everything is downloaded and checked against SHA256SUMS before a file of the directory is
@@ -17,7 +18,16 @@ if [ -z "$base" ]; then
     base="https://github.com/owayo/miwake/releases/download/${latest##*/}"
 fi
 base=${base%/}
-dir=${MIWAKE_MODEL_DIR-"$HOME/Library/Application Support/miwake/models"}
+if [ "${MIWAKE_MODEL_DIR+set}" = set ]; then
+    dir=${MIWAKE_MODEL_DIR:?must not be empty}
+elif [ "$(uname -s)" = Darwin ]; then
+    dir="$HOME/Library/Application Support/miwake/models"
+else
+    case "${XDG_DATA_HOME-}" in
+        /*) dir="$XDG_DATA_HOME/miwake/models" ;;
+        *)  dir="$HOME/.local/share/miwake/models" ;;
+    esac
+fi
 recognition=miwake-ocr-ja.mwk
 detector=miwake-det-db-small.mwk
 set_asset=OCR-DEFAULT-SET.txt

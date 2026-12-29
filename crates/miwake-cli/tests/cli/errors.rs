@@ -85,6 +85,29 @@ fn errors_name_the_place_in_a_pipeline_file() {
     );
 }
 
+#[test]
+fn json_inputs_report_utf16_and_keep_json_errors() {
+    let (dir, _) = with_input("errors_json_encoding");
+    for args in [
+        &["convert", "in.png", "out.png", "--pipeline", "input.json"][..],
+        &["recognize", "in.png", "--regions", "input.json"],
+    ] {
+        for utf16 in [b"\xff\xfe[\0]\0", b"\xfe\xff\0[\0]"] {
+            dir.file("input.json", utf16);
+            let run = dir.run(args);
+            let text = run.failure();
+            assert!(text.starts_with("error[invalid_argument]: "), "{text}");
+            assert!(text.contains("input.json"), "{text}");
+            assert!(text.contains("UTF-16") && text.contains("UTF-8"), "{text}");
+        }
+        dir.file("input.json", "{");
+        let broken = dir.run(args);
+        assert!(broken.failure().contains("line 1 column 1"), "{broken:?}");
+        dir.file("input.json", "\u{feff}{");
+        assert_eq!(dir.run(args).failure(), broken.failure());
+    }
+}
+
 /// コマンドラインの誤りは種類 usage で、使い方を添える。
 #[test]
 fn command_line_errors_are_usage() {

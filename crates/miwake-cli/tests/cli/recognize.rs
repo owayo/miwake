@@ -268,6 +268,8 @@ fn regions_are_read_without_detecting_lines() {
     assert_eq!(lines.len(), 6);
     dir.file("lines.json", classic.to_string());
     let given = read(&dir, &["page.png", "--regions", "lines.json"]);
+    dir.file("bom.json", format!("\u{feff}{classic}"));
+    assert_eq!(read(&dir, &["page.png", "--regions", "bom.json"]), given);
     assert_eq!(given["pages"][0]["detection"], json!({"method": "given"}));
     assert_eq!(given["pages"][0]["lines"], classic["pages"][0]["lines"]);
     assert_eq!(

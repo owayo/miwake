@@ -20,7 +20,7 @@ use value::from_value;
 
 /// 領域の一覧の JSON を読む。
 pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<LineRegion>> {
-    let value: Value = serde_json::from_slice(bytes)
+    let value: Value = serde_json::from_slice(crate::input::json_bytes(bytes)?)
         .map_err(|e| Error::invalid(format!("the regions are not JSON: {e}")))?;
     from_value(&value)
 }

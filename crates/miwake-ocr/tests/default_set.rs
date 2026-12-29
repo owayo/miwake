@@ -175,8 +175,9 @@ fn the_scale_and_the_explicit_choices_replace_those_of_the_set() {
         "{message}"
     );
     for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        let (kind, _) = open_error(dir.path(), &EngineOptions::new().detector_scale(scale));
+        let (kind, message) = open_error(dir.path(), &EngineOptions::new().detector_scale(scale));
         assert_eq!(kind, ErrorKind::InvalidArgument, "{scale}");
+        assert_eq!(message, "detector scale must be positive and finite");
     }
 }
 
@@ -323,4 +324,13 @@ fn one_model_opens_without_the_set_of_its_directory() {
     let scaled = EngineOptions::new().detector_scale(1.0);
     let error = Engine::open_with(&recognition, &scaled).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+
+    // 倍率の範囲は、認識モデルのファイルを開く前に確かめる
+    let invalid = installed.detector_scale(0.0);
+    let error = Engine::open_with(dir.path().join("missing.mwk"), &invalid).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(
+        error.to_string(),
+        "detector scale must be positive and finite"
+    );
 }

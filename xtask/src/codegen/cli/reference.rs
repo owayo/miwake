@@ -331,12 +331,12 @@ impl Cli {
                  pipeline JSON version 1 with the same defaults, and the result is pixel-for-pixel \
                  the same as calling the methods of `miwake::ImageExt` in the same order. \
                  `--pipeline FILE` applies the operations of a pipeline JSON file at its place in \
-                 that order; it can be given more than once and mixed with operation options.",
+                 that order. It can be given more than once and mixed with operation options. Use UTF-8 with or without a BOM.",
                 "`INPUT` を読み、操作のオプションをコマンドラインに出てきた順に当てて、`OUTPUT` に\
                  書き出す。操作のオプション 1 つは Pipeline の JSON (版 1) の操作 1 つで、既定値も\
                  同じ。結果は、`miwake::ImageExt` のメソッドを同じ順に呼んだものと画素まで同じになる。\
                  `--pipeline FILE` は、Pipeline の JSON ファイルの操作を、その位置で当てる。何度でも\
-                 指定でき、操作のオプションと混ぜてよい。",
+                 指定でき、操作のオプションと混ぜてよい。ファイルは UTF-8 で、先頭に BOM があってもよい。",
             )
         )
         .unwrap();
@@ -858,8 +858,8 @@ fn recognize_section(out: &mut String, lang: Lang) {
     )
     .unwrap();
     writeln!(out, "{}\n", t(
-        "The list is an array of regions, or the JSON output of `recognize` for one image (its `pages[0].lines`). A region has `bbox` (`x`, `y`, `width` and `height` in pixels of the image, after the EXIF orientation is applied) and `direction` (`horizontal` or `vertical`, `horizontal` when omitted). Other keys are ignored. An empty rectangle, a rectangle that leaves the image and a malformed list are errors that name the region (`regions[2]`).",
-        "一覧は、領域の配列か、1 枚の画像を読んだ `recognize` の JSON の出力 (その `pages[0].lines`)。領域は `bbox` (`x`・`y`・`width`・`height`。EXIF の向きを反映した後の画像の画素) と `direction` (`horizontal` か `vertical`。省くと `horizontal`) を持つ。ほかのキーは読まない。空の矩形、画像の外に出る矩形、形の違う一覧は、何番目の領域かを添えたエラーになる (`regions[2]`)。"
+        "Save the list as UTF-8 with or without a BOM. The list is an array of regions, or the JSON output of `recognize` for one image (its `pages[0].lines`). A region has `bbox` (`x`, `y`, `width` and `height` in pixels of the image, after the EXIF orientation is applied) and `direction` (`horizontal` or `vertical`, `horizontal` when omitted). Other keys are ignored. An empty rectangle, a rectangle that leaves the image and a malformed list are errors that name the region (`regions[2]`).",
+        "一覧は UTF-8 で保存する。先頭に BOM があってもよい。内容は、領域の配列か、1 枚の画像を読んだ `recognize` の JSON の出力 (その `pages[0].lines`)。領域は `bbox` (`x`・`y`・`width`・`height`。EXIF の向きを反映した後の画像の画素) と `direction` (`horizontal` か `vertical`。省くと `horizontal`) を持つ。ほかのキーは読まない。空の矩形、画像の外に出る矩形、形の違う一覧は、何番目の領域かを添えたエラーになる (`regions[2]`)。"
     )).unwrap();
     writeln!(out, "{}\n", t(
         "By default, a region is cropped as given and read like a detected line: `--mode`, `--charset` and `--threads` apply. Furigana is not separated, and a single kana is not turned into its small form by its position. Passing the rectangle and direction of a line that `recognize` detected reads the same input, except for labels that were taken out of a colored panel. A horizontal region gets no margins: when it holds two or more glyphs, leave about one eighth of the line height blank above and below them, since small text in a rectangle that ends at the ink is misread more often. A vertical region is prepared like a detected vertical line: punctuation and corner brackets in their vertical forms are turned into the forms the model reads, and margins in the background color are added on both sides of the column (pixels outside the rectangle are not copied), so the rectangle may be tight around the ink. To have a vertical region on a panel whose background is the reverse of the page's in brightness (a dark panel on a light page, or a light panel on a dark page) prepared this way, make the rectangle more than twice as tall as it is wide, and leave two pixels or more of the panel's background around the glyphs inside it. This is a guide, not a guarantee: a column of one or two glyphs, and a column whose glyphs touch each other or a frame, may be left as it is. `--regions` and `--line` cannot be combined with each other or with `--detector`, `--no-detector`, `--detector-scale` and `--ruby`, and no detector model is loaded.",

@@ -98,15 +98,18 @@ impl EngineOptions {
         self
     }
 
-    /// 検出モデルを使わないのに倍率を指定していれば誤り。
+    /// 引数の誤りに組の設定のパスを付けないよう、モデルを開く前に倍率を確かめる。
     fn check_scale(&self, with_detector: bool) -> Result<()> {
-        if with_detector || self.detector_scale.is_none() {
-            Ok(())
-        } else {
-            Err(Error::invalid(
+        let Some(scale) = self.detector_scale else {
+            return Ok(());
+        };
+        crate::detector::check_scale(scale)?;
+        if !with_detector {
+            return Err(Error::invalid(
                 "detector_scale needs a detector (classic line detection is selected)",
-            ))
+            ));
         }
+        Ok(())
     }
 }
 
@@ -150,10 +153,22 @@ impl Engine {
     /// 検出モデルは [`Engine::open_with`] か [`Engine::with_detector`] で付ける。モデルのディレクトリの
     /// 既定の組を使うなら [`Engine::open_dir`]。
     pub fn open(path: impl AsRef<Path>) -> Result<Engine> {
-        let path = path.as_ref();
-        let mut engine = Model::open(path)
-            .and_then(Engine::new)
-            .map_err(|e| e.with_context(path.display().to_string()))?;
+        Self::open_recognition(path.as_ref(), false)
+    }
+
+    fn open_recognition(path: &Path, default_model: bool) -> Result<Engine> {
+        let mut engine = Model::open(path).and_then(Engine::new).map_err(|e| {
+            let missing = matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+            let e = e.with_context(path.display().to_string());
+            if default_model && missing {
+                e.with_context(format!(
+                    "default OCR model not found. Run `miwake models install` or `python -m miwake models install`, \
+                     or set MIWAKE_MODEL_DIR to the directory containing {DEFAULT_MODEL_FILE}"
+                ))
+            } else {
+                e
+            }
+        })?;
         engine.model_path = Some(path.to_owned());
         Ok(engine)
     }
@@ -197,7 +212,14 @@ impl Engine {
     /// 認識モデルは [`Engine::open_dir`] と同じ (組があれば組のもの)。検出モデルは `options` で選ぶ。
     /// 組の検出を使わない選び方 ([`DetectorChoice::Classic`] など) では、組の検出モデルは読み込まない。
     pub fn open_dir_with(directory: impl AsRef<Path>, options: &EngineOptions) -> Result<Engine> {
-        let directory = directory.as_ref();
+        Self::open_directory(directory.as_ref(), options, false)
+    }
+
+    fn open_directory(
+        directory: &Path,
+        options: &EngineOptions,
+        default_dir: bool,
+    ) -> Result<Engine> {
         let set = DefaultSet::read(directory)?;
         // 組が選んだモデルの誤りには、設定の場所も添える
         let named_by_set =
@@ -220,7 +242,7 @@ impl Engine {
         options.check_scale(detector.is_some())?;
         let engine = match &set {
             Some(set) => Engine::open(directory.join(&set.recognition)).map_err(named_by_set)?,
-            None => Engine::open(directory.join(DEFAULT_MODEL_FILE))?,
+            None => Engine::open_recognition(&directory.join(DEFAULT_MODEL_FILE), default_dir)?,
         };
         match detector {
             Some((file, factor, true)) => engine.with_detector(file, factor).map_err(named_by_set),
@@ -238,11 +260,7 @@ impl Engine {
     /// 既定のディレクトリから、`options` の選び方で開く ([`Engine::open_dir_with`] と同じ決まり)。
     pub fn load_default_with(options: &EngineOptions) -> Result<Engine> {
         let directory = crate::model_path::default_model_dir()?;
-        Engine::open_dir_with(directory, options).map_err(|e| {
-            e.with_context(format!(
-                "default OCR model (set MIWAKE_MODEL_DIR to the directory containing {DEFAULT_MODEL_FILE})"
-            ))
-        })
+        Self::open_directory(&directory, options, true)
     }
 
     /// 読み込んだモデルから作る。
@@ -1778,6 +1796,58 @@ mod tests {
     use crate::diagnostics::{BinarizeMethod, Decoder, LineMethod, Orientation};
     use crate::testutil::{fnv, tiny_engine, tiny_with};
     use crate::{Charset, Direction, Mode};
+
+    #[test]
+    fn only_a_missing_default_recognition_model_suggests_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = |options: &EngineOptions| {
+            Engine::open_directory(dir.path(), options, true).unwrap_err()
+        };
+        let options = EngineOptions::new();
+        let error = default(&options);
+        assert_eq!(error.kind(), ErrorKind::Io);
+        let message = error.to_string();
+        for hint in [
+            DEFAULT_MODEL_FILE,
+            "MIWAKE_MODEL_DIR",
+            "`miwake models install`",
+            "`python -m miwake models install`",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
+
+        // 明示したディレクトリや、既定の場所にあっても壊れたファイルには案内を付けない。
+        let explicit = Engine::open_dir(dir.path()).unwrap_err();
+        assert!(!explicit.to_string().contains("MIWAKE_MODEL_DIR"));
+        let model = dir.path().join(DEFAULT_MODEL_FILE);
+        std::fs::write(&model, b"broken").unwrap();
+        let broken = default(&options);
+        assert!(!broken.to_string().contains("models install"));
+
+        // 組が選んだ検出モデルと引数で選んだ検出モデルは、どちらも無いが、組のパスは前者だけ。
+        std::fs::write(
+            &model,
+            include_bytes!("../../miwake-nn/tests/data/tiny.mwk"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(DEFAULT_SET_FILE),
+            include_bytes!("../../../.github/model-inputs/OCR-DEFAULT-SET.txt"),
+        )
+        .unwrap();
+        let missing = default(&options);
+        assert_eq!(missing.kind(), ErrorKind::Io);
+        assert!(missing.to_string().contains(DEFAULT_SET_FILE));
+        assert!(!missing.to_string().contains("MIWAKE_MODEL_DIR"));
+        let path = dir.path().join("nowhere.mwk");
+        let explicit = default(&options.detector(DetectorChoice::File(path.clone())));
+        assert_eq!(explicit.kind(), ErrorKind::Io);
+        assert!(
+            explicit
+                .to_string()
+                .starts_with(&format!("{}: ", path.display()))
+        );
+    }
 
     fn decode(text: &str, confidence: f32) -> DecodeTrace {
         DecodeTrace {

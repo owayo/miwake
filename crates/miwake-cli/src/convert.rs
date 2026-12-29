@@ -219,11 +219,12 @@ fn steps(m: &ArgMatches) -> Result<Vec<Step>> {
                 let at = format!("--pipeline {}", path.display());
                 let bytes =
                     input::read_raw(path).map_err(|e| Error::from(e).with_context(at.as_str()))?;
-                let text = String::from_utf8(bytes).map_err(|_| {
+                let bytes = input::json_bytes(&bytes).map_err(|e| e.with_context(at.as_str()))?;
+                let text = std::str::from_utf8(bytes).map_err(|_| {
                     Error::invalid("a pipeline file must be UTF-8 text").with_context(at.as_str())
                 })?;
                 let pipeline =
-                    Pipeline::from_json(&text).map_err(|e| e.with_context(at.as_str()))?;
+                    Pipeline::from_json(text).map_err(|e| e.with_context(at.as_str()))?;
                 for (i, op) in pipeline.into_ops().into_iter().enumerate() {
                     steps.push(Step {
                         at: format!("{at}: ops[{i}].{}", op.name()),
