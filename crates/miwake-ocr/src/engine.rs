@@ -240,15 +240,34 @@ impl Engine {
             (DetectorChoice::File(file), _) => Some((file.clone(), scale(1.0), false)),
         };
         options.check_scale(detector.is_some())?;
-        let engine = match &set {
-            Some(set) => Engine::open(directory.join(&set.recognition)).map_err(named_by_set)?,
-            None => Engine::open_recognition(&directory.join(DEFAULT_MODEL_FILE), default_dir)?,
+        let open_recognition = || match &set {
+            Some(set) => Engine::open(directory.join(&set.recognition)).map_err(named_by_set),
+            None => Engine::open_recognition(&directory.join(DEFAULT_MODEL_FILE), default_dir),
         };
-        match detector {
-            Some((file, factor, true)) => engine.with_detector(file, factor).map_err(named_by_set),
-            Some((file, factor, false)) => engine.with_detector(file, factor),
-            None => Ok(engine),
-        }
+        let Some((file, factor, from_set)) = detector else {
+            return open_recognition();
+        };
+        let open_detector = || {
+            let result = crate::detector::Detector::open(&file, factor);
+            if from_set {
+                result.map_err(named_by_set)
+            } else {
+                result
+            }
+        };
+        std::thread::scope(|scope| {
+            // 両方に誤りがあれば、読み終わった順によらず認識モデルの誤りを返す。
+            // スレッドを作れない環境では、これまでどおり順に開く。
+            let worker = std::thread::Builder::new().spawn_scoped(scope, open_detector);
+            let mut engine = open_recognition()?;
+            engine.detector = Some(match worker {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?,
+                Err(_) => open_detector()?,
+            });
+            Ok(engine)
+        })
     }
 
     /// `MIWAKE_MODEL_DIR`、または OS のユーザーデータディレクトリから、既定の組を読む
