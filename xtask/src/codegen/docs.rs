@@ -114,10 +114,10 @@ fn conventions(out: &mut String, lang: Lang) {
              `crates/miwake/src/generated/pipeline_v1.schema.json`。",
         ),
         t(
-            "**Parameters** are the language-neutral arguments: JSON keys, and the keyword \
-             arguments of the Python and Ruby bindings. In Rust, some of them are bundled into one \
-             argument (noted under the operation).",
-            "**引数** (param) は言語によらない引数で、JSON のキーと、Python と Ruby の拡張の\
+            "**Parameters** are language-neutral. They appear as JSON keys and as keyword \
+             arguments in Python. In Rust, some of them are bundled into one argument \
+             (noted under the operation).",
+            "**引数** (param) は言語によらない引数で、JSON のキーと Python の\
              キーワード引数になる。Rust では、いくつかをまとめて 1 つの引数にするものがある \
              (操作ごとに書く)。",
         ),

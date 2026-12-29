@@ -1,6 +1,6 @@
 /// miwake のすべての操作が返すエラー。
 ///
-/// 種類は [`ErrorKind`] で取り出せる。Python と Ruby の拡張は、種類ごとに例外のクラスを分ける。
+/// 種類は [`ErrorKind`] で取り出せる。Python 拡張は、種類ごとに例外のクラスを分ける。
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {

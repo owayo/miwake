@@ -1,6 +1,6 @@
 //! 操作の定義の型 (OpSpec)。
 //!
-//! 1 つの操作は、言語によらない平らな引数 ([`Param`]: JSON のキー、Python と Ruby のキーワード
+//! 1 つの操作は、言語によらない平らな引数 ([`Param`]: JSON のキー、Python のキーワード
 //! 引数、CLI のオプション) と、Rust の引数 ([`Arg`]: facade のメソッドの引数と Pipeline の操作の
 //! フィールド) の 2 層で表す。Rust の引数 1 つは 1 つ以上の param から作る (`Levels` は black、
 //! white、gamma、out_black、out_white から作る)。
@@ -60,7 +60,7 @@ impl Category {
 /// 操作。
 #[derive(Debug)]
 pub struct OpSpec {
-    /// 公開名 (snake_case)。Rust のメソッド、Pipeline の `op`、Python と Ruby のメソッドの名前。
+    /// 公開名 (snake_case)。Rust のメソッド、Pipeline の `op`、Python のメソッドの名前。
     pub name: &'static str,
     pub category: Category,
     /// 説明。最初の文は 1 行の要約にする。
@@ -265,7 +265,7 @@ pub struct EnumSpec {
 /// 列挙の値。
 #[derive(Debug)]
 pub struct Variant {
-    /// 公開名 (JSON の文字列、Ruby のシンボル)。
+    /// 公開名 (JSON の文字列)。
     pub name: &'static str,
     /// Rust の値の名前。
     pub rust: &'static str,
