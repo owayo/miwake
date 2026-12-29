@@ -22,6 +22,9 @@ runs:
         IMAGE_AARCH64: quay.io/pypa/manylinux_2_28_aarch64:2026.12.11-1@sha256:daedec8eee37001857cff8e048a301ccb6b70ac8e3c7200b6c431a8748028e96
       run: |
         set -euo pipefail
+        notices=bindings/python/python/miwake/THIRD-PARTY-NOTICES.txt
+        python .github/scripts/licenses.py miwake-python "$TARGET" "$notices"
+        trap 'rm -f "$notices"' EXIT
         args=(build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v)
         log="$RUNNER_TEMP/wheel-build.log"
         case "$TARGET" in
