@@ -98,7 +98,7 @@ impl Pipeline {
     /// `input` に操作を順に当てる。操作が無ければ `input` を (複製して) そのまま返す。
     ///
     /// 失敗したら、元のエラーの種類のまま、文に操作の位置と名前 (`ops[2].resize: ...`) を
-    /// 添えて返す ([`Error::Context`](miwake_core::Error::Context))。
+    /// 添えて返す ([`Error::Context`])。
     pub fn run(&self, input: &Image) -> Result<Image> {
         let mut img = input.clone();
         let mut i = 0;
