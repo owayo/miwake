@@ -4,11 +4,12 @@
 //! 上界のキーが暫定の最良 (またはしきい値) を下回る位置と、同点でも順位が後ろの位置を省く。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use miwake_core::simd::SimdLevel;
 use miwake_core::{
     Image, ImageBuf, Layout, Parallelism, PixelFormat, Result, SampleType, parallel,
 };
-use rayon::prelude::*;
 
 use crate::bound::{BlockPlan, BoundScratch};
 use crate::edge_map::{TemplateEdges, TileEdges};
@@ -262,40 +263,36 @@ fn run_tiles(
     collect: bool,
     maps: Option<Vec<MapPart<'_>>>,
 ) -> Result<Vec<TileOut>> {
-    // 仕事を分けられないときは呼び出し元で処理する。小さな画像ではプールとの往復が探索と同程度かかる。
-    if tiles.len() <= 1 || parallel::thread_count_hint(Parallelism::Auto) == 1 {
+    // このスレッドが順に処理し、プールの手の空いたスレッドが加わる。プールがほかの計算でふさがっていても、
+    // 順番を待たずに進むので、期限と中断に応じられる。仕事を分けられないときは、このスレッドだけで済む。
+    let helpers = parallel::thread_count_hint(Parallelism::Auto)
+        .min(tiles.len())
+        .saturating_sub(1);
+    let parts = maps
+        .into_iter()
+        .flatten()
+        .chain(std::iter::repeat_with(|| MapPart::Off));
+    let queue = Mutex::new(tiles.iter().zip(parts).enumerate());
+    let results = Mutex::new(Vec::with_capacity(tiles.len()));
+    parallel::assist(helpers, || {
         let mut scr = Scratch::default();
-        let mut parts = maps.into_iter().flatten();
-        return tiles
-            .iter()
-            .map(|&t| {
-                process(
-                    job,
-                    bar,
-                    &mut scr,
-                    t,
-                    collect,
-                    parts.next().unwrap_or(MapPart::Off),
-                )
-            })
-            .collect();
-    }
-    let results: Vec<Result<TileOut>> = parallel::install(|| match maps {
-        Some(maps) => tiles
-            .par_iter()
-            .zip(maps)
-            .map_init(Scratch::default, |scr, (&t, part)| {
-                process(job, bar, scr, t, collect, part)
-            })
-            .collect(),
-        None => tiles
-            .par_iter()
-            .map_init(Scratch::default, |scr, &t| {
-                process(job, bar, scr, t, collect, MapPart::Off)
-            })
-            .collect(),
+        loop {
+            let next = lock(&queue).next();
+            let Some((i, (&tile, part))) = next else {
+                break;
+            };
+            let out = process(job, bar, &mut scr, tile, collect, part);
+            lock(&results).push((i, out));
+        }
     });
-    results.into_iter().collect()
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_unstable_by_key(|&(i, _)| i);
+    results.into_iter().map(|(_, out)| out).collect()
+}
+
+/// 錠を取る。タイルの処理は錠の外で呼ぶので、錠を持ったままパニックすることは無い。
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `Best` の枝刈り。

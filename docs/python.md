@@ -95,7 +95,9 @@ passed by position or keyword; the others are keyword-only.
   `deadline` is a number of seconds or a `datetime.timedelta`.
 
 Operations release the GIL while they run, so several threads can process images at once.
-Template matching on the main thread can be interrupted with Ctrl-C (`KeyboardInterrupt`).
+Template matching and text recognition on the main thread can be interrupted with Ctrl-C (`KeyboardInterrupt`).
+Template matching starts at once even while other threads run long computations, and its `deadline`
+counts from the call. It takes longer while few threads are free.
 
 ### Sampling screen colors
 

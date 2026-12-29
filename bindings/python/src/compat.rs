@@ -139,8 +139,8 @@ fn scores(
         mask,
         ..MatchOptions::default()
     };
-    let out = run::cancellable(py, |cancel| {
-        options.cancel = Some(cancel);
+    let out = run::cancellable(py, run::Call::start(), |call| {
+        call.limit(&mut options);
         miwake::matching::score_map_buf(&img, &tpl, &options)
     });
     // 借りたバッファは GIL を持って手放す

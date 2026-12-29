@@ -218,8 +218,9 @@ impl Model {
             Path::Reference => Kernel::Reference,
         };
         let execution = &options.execution;
-        // 実行全体を 1 度だけプールに渡す (ノードごとに渡し直さないように)。直列ならこのスレッドで
-        parallel::install_with(kernel.parallelism(execution), || {
+        // 実行全体を 1 度だけプールに渡す (ノードごとに渡し直さないように)。直列ならこのスレッドで。
+        // プールの順番を待つ間も、中断と期限を確かめる
+        parallel::install_checked(kernel.parallelism(execution), execution, || {
             exec::run(
                 &self.graph,
                 input,
@@ -229,7 +230,7 @@ impl Model {
                 workspace,
                 budget,
             )
-        })
+        })?
     }
 }
 

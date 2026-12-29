@@ -7,6 +7,8 @@ import pickle
 import re
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -716,6 +718,34 @@ def test_ctrl_c_interrupts_recognition(
     image = block_page(400, 4000)
     ctrl_c(lambda: engine.recognize(image, mode="accurate"))
     assert engine.recognize(block_page(1, 100)).lines
+
+
+def test_ctrl_c_interrupts_recognition_that_waits_for_the_pool(
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """KeyboardInterrupt also works while other threads keep the pool busy."""
+    engine = mw.OcrEngine(MODEL)
+    noise = np.random.default_rng(7).integers(0, 255, (3000, 3000), dtype=np.uint8)
+    image = mw.Image.from_buffer(noise)
+    template = image.crop(5, 5, 200, 200)
+    busy = 3.0
+
+    def other() -> None:
+        with pytest.raises(mw.TimeLimitError):
+            image.score_map(template, metric="ssd", deadline=busy)
+
+    others = [threading.Thread(target=other) for _ in range(2)]
+    start = time.monotonic()
+    for t in others:
+        t.start()
+    time.sleep(0.3)
+    try:
+        page = block_page(400, 4000)
+        ctrl_c(lambda: engine.recognize(page, mode="accurate"))
+        assert time.monotonic() - start < busy
+    finally:
+        for t in others:
+            t.join()
 
 
 def test_ctrl_c_leaves_recognition_in_other_threads_alone(
