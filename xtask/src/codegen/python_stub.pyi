@@ -7,7 +7,16 @@ import builtins
 from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from os import PathLike
-from typing import Any, ClassVar, Literal, TypeAlias, final
+from typing import (
+    Any,
+    ClassVar,
+    Literal,
+    SupportsFloat,
+    SupportsIndex,
+    TypeAlias,
+    TypeVar,
+    final,
+)
 
 import PIL.Image
 from typing_extensions import Buffer
@@ -16,9 +25,14 @@ __version__: str
 
 #@ENUMS@
 _ColorSpace: TypeAlias = Literal["srgb", "linear", "unknown"]
-_Channels: TypeAlias = str | int
-_RectLike: TypeAlias = Rect | tuple[int, int, int, int]
-_Seconds: TypeAlias = float | timedelta
+_Number: TypeAlias = SupportsFloat | SupportsIndex
+_Channels: TypeAlias = str | SupportsIndex
+_RectLike: TypeAlias = (
+    Rect | tuple[SupportsIndex, SupportsIndex, SupportsIndex, SupportsIndex]
+)
+_Rgb8: TypeAlias = tuple[SupportsIndex, SupportsIndex, SupportsIndex]
+_PaletteValue = TypeVar("_PaletteValue", bound=_Rgb8)
+_Seconds: TypeAlias = _Number | timedelta
 _Mask: TypeAlias = Literal["alpha", "off"] | Image
 _StrPath: TypeAlias = str | PathLike[str]
 
@@ -36,9 +50,9 @@ class Image:
         data: Buffer,
         *,
         layout: _Layout | None = None,
-        width: int | None = None,
-        height: int | None = None,
-        stride: int | None = None,
+        width: SupportsIndex | None = None,
+        height: SupportsIndex | None = None,
+        stride: SupportsIndex | None = None,
         sample_type: _SampleType | None = None,
         copy: bool | None = None,
     ) -> Image:
@@ -115,7 +129,7 @@ class Image:
         """
     def with_icc_profile(self, icc_profile: Buffer | None) -> Image:
         """The same pixels with another ICC profile (bytes), or without one (None)."""
-    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __buffer__(self, flags: SupportsIndex, /) -> memoryview: ...
     def __release_buffer__(self, buffer: memoryview, /) -> None: ...
     def __copy__(self) -> Image: ...
     def __deepcopy__(self, memo: Any, /) -> Image: ...
@@ -127,7 +141,13 @@ class Rect:
     downwards. It unpacks as `x, y, width, height = rect`.
     """
 
-    def __init__(self, x: int, y: int, width: int, height: int) -> None: ...
+    def __init__(
+        self,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+    ) -> None: ...
     @property
     def x(self) -> int:
         """Left edge."""
@@ -171,13 +191,13 @@ class Match:
 
     def __init__(
         self,
-        x: int,
-        y: int,
-        width: int,
-        height: int,
-        score: float,
-        template: str | int | None = None,
-        index: int | None = None,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+        score: _Number,
+        template: str | SupportsIndex | None = None,
+        index: SupportsIndex | None = None,
     ) -> None: ...
     @property
     def x(self) -> int:
@@ -215,7 +235,9 @@ class Match:
 class Histogram:
     """Counts per channel, returned by Image.histogram."""
 
-    def __init__(self, bins: int, counts: Sequence[Sequence[int]]) -> None: ...
+    def __init__(
+        self, bins: SupportsIndex, counts: Sequence[Sequence[SupportsIndex]]
+    ) -> None: ...
     @property
     def bins(self) -> int:
         """Number of bins."""
@@ -248,7 +270,7 @@ class OcrEngine:
         model: str | PathLike[str] | None = None,
         *,
         detector: bool | str | PathLike[str] | None = None,
-        detector_scale: float | None = None,
+        detector_scale: _Number | None = None,
     ) -> None: ...
     @property
     def model_path(self) -> str | None:
@@ -270,8 +292,8 @@ class OcrEngine:
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
         ruby_separation: bool = False,
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> OcrResult:
         """Read text lines from an image in reading order.
@@ -290,8 +312,8 @@ class OcrEngine:
         *,
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> OcrResult:
         """Read the given regions as one line each, without detecting lines.
@@ -313,8 +335,8 @@ class OcrEngine:
         direction: Literal["horizontal", "vertical"] = "horizontal",
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> TextLine:
         """Read the whole image as one line, without detecting lines.
@@ -334,7 +356,7 @@ class LineRegion:
 
     def __init__(
         self,
-        rect: Rect | tuple[int, int, int, int],
+        rect: _RectLike,
         *,
         direction: Literal["horizontal", "vertical"] = "horizontal",
     ) -> None: ...
@@ -413,7 +435,7 @@ class ChannelStats:
     """
 
     def __init__(
-        self, min: float, max: float, mean: float, stddev: float, median: float
+        self, min: _Number, max: _Number, mean: _Number, stddev: _Number, median: _Number
     ) -> None: ...
     @property
     def min(self) -> float:
@@ -567,8 +589,8 @@ class InternalError(Error, RuntimeError):
 #@FUNCTIONS@
 def _install_models(model_dir: _StrPath | None) -> str: ...
 def _image_from_state(
-    width: int,
-    height: int,
+    width: SupportsIndex,
+    height: SupportsIndex,
     layout: _Layout,
     sample_type: _SampleType,
     color_space: _ColorSpace,
@@ -579,13 +601,13 @@ def _image_from_state(
 def _match_template(
     image: Image | Buffer,
     templ: Image | Buffer,
-    method: int | str,
+    method: SupportsIndex | str,
     mask: Buffer | None = None,
 ) -> Image: ...
 def _match_template_buffer(
     image: Image | Buffer,
     templ: Image | Buffer,
-    method: int | str,
+    method: SupportsIndex | str,
     mask: Image | Buffer | None = None,
 ) -> tuple[Buffer, tuple[int, int]]: ...
 def _min_max_loc(

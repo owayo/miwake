@@ -245,11 +245,11 @@ fn enum_alias(e: &EnumSpec) -> String {
 fn stub_base(ty: Ty) -> String {
     match ty {
         Ty::Bool => "bool".into(),
-        Ty::U8 | Ty::U32 | Ty::U64 | Ty::I32 | Ty::Usize => "int".into(),
-        Ty::F64 => "float".into(),
-        Ty::F64List => "Sequence[float]".into(),
-        Ty::Points => "Sequence[tuple[float, float]]".into(),
-        Ty::PixelPoint => "tuple[int, int]".into(),
+        Ty::U8 | Ty::U32 | Ty::U64 | Ty::I32 | Ty::Usize => "SupportsIndex".into(),
+        Ty::F64 => "_Number".into(),
+        Ty::F64List => "Sequence[_Number]".into(),
+        Ty::Points => "Sequence[tuple[_Number, _Number]]".into(),
+        Ty::PixelPoint => "tuple[SupportsIndex, SupportsIndex]".into(),
         Ty::Rect => "_RectLike".into(),
         Ty::Channels => "_Channels".into(),
         Ty::Enum(e) if ALIASED.contains(&e.name) => format!("{} | str", enum_alias(e)),
@@ -260,10 +260,10 @@ fn stub_base(ty: Ty) -> String {
         Ty::Mask => "_Mask".into(),
         Ty::Path => "_StrPath".into(),
         Ty::Bytes => "Buffer".into(),
-        Ty::Palette => "dict[str, tuple[int, int, int]]".into(),
+        Ty::Palette => "dict[str, _PaletteValue]".into(),
         Ty::ColorName => "str".into(),
         Ty::SampleRect => "_RectLike".into(),
-        Ty::Rgb8 => "tuple[int, int, int]".into(),
+        Ty::Rgb8 => "_Rgb8".into(),
     }
 }
 

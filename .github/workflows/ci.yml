@@ -25,7 +25,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     env:
-      MISE_DISABLE_TOOLS: maturin
+      MISE_DISABLE_TOOLS: maturin,pypi:mypy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +73,11 @@ jobs:
           uv sync --locked
           uv pip install --no-index --no-deps "$WHEEL"
           uv run --no-sync pytest
+      - name: Check the installed numeric argument types
+        working-directory: bindings/python
+        run: |
+          mise install --locked pypi:mypy
+          mise exec -- mypy --strict --python-executable .venv/bin/python typechecks/numeric_inputs.py
 
   build:
     name: Build (${{ matrix.target }})

@@ -7,7 +7,16 @@ import builtins
 from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from os import PathLike
-from typing import Any, ClassVar, Literal, TypeAlias, final
+from typing import (
+    Any,
+    ClassVar,
+    Literal,
+    SupportsFloat,
+    SupportsIndex,
+    TypeAlias,
+    TypeVar,
+    final,
+)
 
 import PIL.Image
 from typing_extensions import Buffer
@@ -43,9 +52,14 @@ _Metric: TypeAlias = Literal[
 ]
 _FileFormat: TypeAlias = Literal["png", "jpeg", "webp", "bmp"]
 _ColorSpace: TypeAlias = Literal["srgb", "linear", "unknown"]
-_Channels: TypeAlias = str | int
-_RectLike: TypeAlias = Rect | tuple[int, int, int, int]
-_Seconds: TypeAlias = float | timedelta
+_Number: TypeAlias = SupportsFloat | SupportsIndex
+_Channels: TypeAlias = str | SupportsIndex
+_RectLike: TypeAlias = (
+    Rect | tuple[SupportsIndex, SupportsIndex, SupportsIndex, SupportsIndex]
+)
+_Rgb8: TypeAlias = tuple[SupportsIndex, SupportsIndex, SupportsIndex]
+_PaletteValue = TypeVar("_PaletteValue", bound=_Rgb8)
+_Seconds: TypeAlias = _Number | timedelta
 _Mask: TypeAlias = Literal["alpha", "off"] | Image
 _StrPath: TypeAlias = str | PathLike[str]
 
@@ -63,9 +77,9 @@ class Image:
         data: Buffer,
         *,
         layout: _Layout | None = None,
-        width: int | None = None,
-        height: int | None = None,
-        stride: int | None = None,
+        width: SupportsIndex | None = None,
+        height: SupportsIndex | None = None,
+        stride: SupportsIndex | None = None,
         sample_type: _SampleType | None = None,
         copy: bool | None = None,
     ) -> Image:
@@ -142,7 +156,7 @@ class Image:
         """
     def with_icc_profile(self, icc_profile: Buffer | None) -> Image:
         """The same pixels with another ICC profile (bytes), or without one (None)."""
-    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __buffer__(self, flags: SupportsIndex, /) -> memoryview: ...
     def __release_buffer__(self, buffer: memoryview, /) -> None: ...
     def __copy__(self) -> Image: ...
     def __deepcopy__(self, memo: Any, /) -> Image: ...
@@ -151,8 +165,8 @@ class Image:
         path: _StrPath,
         *,
         format: _FileFormat | None = None,
-        quality: int | None = None,
-        compression: int | None = None,
+        quality: SupportsIndex | None = None,
+        compression: SupportsIndex | None = None,
     ) -> None:
         """Write the image to a file, embedding its ICC profile.
 
@@ -171,8 +185,8 @@ class Image:
         self,
         format: _FileFormat,
         *,
-        quality: int | None = None,
-        compression: int | None = None,
+        quality: SupportsIndex | None = None,
+        compression: SupportsIndex | None = None,
     ) -> bytes:
         """Encode the image into the bytes of a file of the given format, embedding its
         ICC profile.
@@ -189,7 +203,13 @@ class Image:
         Returns:
             Contents of the file.
         """
-    def crop(self, x: int, y: int, width: int, height: int) -> Image:
+    def crop(
+        self,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+    ) -> Image:
         """Crop a rectangle.
 
         The result is a view that shares the source buffer; no pixels are copied. An
@@ -214,12 +234,12 @@ class Image:
     def pad(
         self,
         *,
-        left: int = 0,
-        top: int = 0,
-        right: int = 0,
-        bottom: int = 0,
+        left: SupportsIndex = 0,
+        top: SupportsIndex = 0,
+        right: SupportsIndex = 0,
+        bottom: SupportsIndex = 0,
         mode: _PadMode = "constant",
-        fill: Sequence[float] = [0.0],
+        fill: Sequence[_Number] = [0.0],
     ) -> Image:
         """Add borders.
 
@@ -244,8 +264,8 @@ class Image:
     def trim(
         self,
         *,
-        fuzz: float = 0.0,
-        background: Sequence[float] | None = None,
+        fuzz: _Number = 0.0,
+        background: Sequence[_Number] | None = None,
     ) -> tuple[Image, Rect]:
         """Cut away a uniform border.
 
@@ -275,7 +295,7 @@ class Image:
         Returns:
             The new image.
         """
-    def rotate90(self, *, turns: int = 1) -> Image:
+    def rotate90(self, *, turns: SupportsIndex = 1) -> Image:
         """Rotate by a multiple of 90 degrees.
 
         Positive turns are clockwise, negative ones counterclockwise; only the
@@ -290,8 +310,8 @@ class Image:
     def resize(
         self,
         *,
-        width: int | None = None,
-        height: int | None = None,
+        width: SupportsIndex | None = None,
+        height: SupportsIndex | None = None,
         fit: _Fit = "stretch",
         filter: _Filter = "lanczos3",
         linear: bool = False,
@@ -372,7 +392,7 @@ class Image:
         Returns:
             The new image.
         """
-    def channel(self, i: int) -> Image:
+    def channel(self, i: SupportsIndex) -> Image:
         """Extract one channel as a gray image.
 
         The index is in memory order (0 is blue for BGR).
@@ -391,12 +411,12 @@ class Image:
         """
     def color_at(
         self,
-        x: int,
-        y: int,
+        x: SupportsIndex,
+        y: SupportsIndex,
         *,
-        width: int = 1,
-        height: int = 1,
-        levels: int = 256,
+        width: SupportsIndex = 1,
+        height: SupportsIndex = 1,
+        levels: SupportsIndex = 256,
     ) -> str:
         """Sample the mean RGB color of a point or rectangle.
 
@@ -417,13 +437,13 @@ class Image:
         """
     def color_name_at(
         self,
-        x: int,
-        y: int,
+        x: SupportsIndex,
+        y: SupportsIndex,
         *,
-        width: int = 1,
-        height: int = 1,
-        levels: int = 256,
-        palette: dict[str, tuple[int, int, int]] | None = None,
+        width: SupportsIndex = 1,
+        height: SupportsIndex = 1,
+        levels: SupportsIndex = 256,
+        palette: dict[str, _PaletteValue] | None = None,
         quiet: bool = False,
     ) -> str:
         """Name the mean RGB color sampled by color_at.
@@ -445,12 +465,7 @@ class Image:
         Returns:
             Color name, or an empty string for an empty region.
         """
-    def count_color(
-        self,
-        rect: _RectLike,
-        lower: tuple[int, int, int],
-        upper: tuple[int, int, int],
-    ) -> int:
+    def count_color(self, rect: _RectLike, lower: _Rgb8, upper: _Rgb8) -> int:
         """Count pixels whose R, G and B values all lie within the inclusive bounds.
 
         Use straight 8-bit RGB as in color_at and ignore alpha. Each lower bound must
@@ -467,14 +482,14 @@ class Image:
         """
     def color_run_length(
         self,
-        x: int,
-        y: int,
-        length: int,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        length: SupportsIndex,
         color: str,
         *,
         invert: bool = False,
-        levels: int = 256,
-        palette: dict[str, tuple[int, int, int]] | None = None,
+        levels: SupportsIndex = 256,
+        palette: dict[str, _PaletteValue] | None = None,
     ) -> int:
         """Count consecutive pixels of a given color from left to right.
 
@@ -498,11 +513,11 @@ class Image:
     def levels(
         self,
         *,
-        black: float = 0.0,
-        white: float = 1.0,
-        gamma: float = 1.0,
-        out_black: float = 0.0,
-        out_white: float = 1.0,
+        black: _Number = 0.0,
+        white: _Number = 1.0,
+        gamma: _Number = 1.0,
+        out_black: _Number = 0.0,
+        out_white: _Number = 1.0,
         channels: _Channels = "color",
     ) -> Image:
         """Levels (ImageMagick's -level with an output range).
@@ -529,7 +544,7 @@ class Image:
         Returns:
             The new image.
         """
-    def gamma(self, g: float, *, channels: _Channels = "color") -> Image:
+    def gamma(self, g: _Number, *, channels: _Channels = "color") -> Image:
         """Gamma correction, v' = v^(1/g).
 
         Values above 1 brighten the image.
@@ -547,8 +562,8 @@ class Image:
     def brightness_contrast(
         self,
         *,
-        brightness: float = 0.0,
-        contrast: float = 0.0,
+        brightness: _Number = 0.0,
+        contrast: _Number = 0.0,
         channels: _Channels = "color",
     ) -> Image:
         """Brightness and contrast with the formula of ImageMagick 7.1.2-36's
@@ -574,7 +589,7 @@ class Image:
         """
     def curves(
         self,
-        points: Sequence[tuple[float, float]],
+        points: Sequence[tuple[_Number, _Number]],
         *,
         channels: _Channels = "color",
     ) -> Image:
@@ -612,8 +627,8 @@ class Image:
     def contrast_stretch(
         self,
         *,
-        black: float = 0.0,
-        white: float = 0.0,
+        black: _Number = 0.0,
+        white: _Number = 0.0,
         channels: _Channels = "color",
     ) -> Image:
         """Stretch contrast like ImageMagick's -contrast-stretch: the given fractions of
@@ -662,7 +677,7 @@ class Image:
         Returns:
             The new image.
         """
-    def threshold(self, value: float, *, channels: _Channels = "color") -> Image:
+    def threshold(self, value: _Number, *, channels: _Channels = "color") -> Image:
         """Binarize: values above `value` become the maximum (1 for f32), the others 0.
 
         Args:
@@ -675,7 +690,12 @@ class Image:
         Returns:
             The new image.
         """
-    def posterize(self, levels: int, *, channels: _Channels = "color") -> Image:
+    def posterize(
+        self,
+        levels: SupportsIndex,
+        *,
+        channels: _Channels = "color",
+    ) -> Image:
         """Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
 
         Args:
@@ -688,7 +708,7 @@ class Image:
         Returns:
             The new image.
         """
-    def lut(self, table: Sequence[float], *, channels: _Channels = "color") -> Image:
+    def lut(self, table: Sequence[_Number], *, channels: _Channels = "color") -> Image:
         """Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear
         interpolation in between).
 
@@ -708,9 +728,9 @@ class Image:
     def draw_rect(
         self,
         rect: _RectLike,
-        color: Sequence[float],
+        color: Sequence[_Number],
         *,
-        thickness: int = 1,
+        thickness: SupportsIndex = 1,
     ) -> Image:
         """Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle
         (a thickness of half the width or height or more fills it).
@@ -730,11 +750,11 @@ class Image:
         """
     def draw_circle(
         self,
-        center: tuple[int, int],
-        radius: int,
-        color: Sequence[float],
+        center: tuple[SupportsIndex, SupportsIndex],
+        radius: SupportsIndex,
+        color: Sequence[_Number],
         *,
-        thickness: int = 1,
+        thickness: SupportsIndex = 1,
     ) -> Image:
         """Draw a circle with its outline inside the radius.
 
@@ -754,7 +774,7 @@ class Image:
         Returns:
             The new image.
         """
-    def histogram(self, *, bins: int = 256) -> Histogram:
+    def histogram(self, *, bins: SupportsIndex = 256) -> Histogram:
         """Count a histogram per channel.
 
         0 to 1 (normalized) is split into `bins` equal bins; with u8 and 256 bins, the
@@ -780,8 +800,8 @@ class Image:
         template: Image,
         *,
         metric: _Metric | str = "auto",
-        threshold: float | None = ...,
-        tolerance: float = 0.0,
+        threshold: _Number | None = ...,
+        tolerance: _Number = 0.0,
         roi: _RectLike | None = None,
         mask: _Mask = "alpha",
         deadline: _Seconds | None = None,
@@ -825,12 +845,12 @@ class Image:
         template: Image,
         *,
         metric: _Metric | str = "auto",
-        threshold: float | None = ...,
-        tolerance: float = 0.0,
+        threshold: _Number | None = ...,
+        tolerance: _Number = 0.0,
         roi: _RectLike | None = None,
         mask: _Mask = "alpha",
-        max_overlap: float = 0.3,
-        limit: int | None = None,
+        max_overlap: _Number = 0.3,
+        limit: SupportsIndex | None = None,
         deadline: _Seconds | None = None,
     ) -> list[Match]:
         """Find every match that reaches the threshold, remove overlaps with non-maximum
@@ -873,7 +893,7 @@ class Image:
         template: Image,
         *,
         metric: _Metric | str = "auto",
-        tolerance: float = 0.0,
+        tolerance: _Number = 0.0,
         roi: _RectLike | None = None,
         mask: _Mask = "alpha",
         deadline: _Seconds | None = None,
@@ -914,7 +934,13 @@ class Rect:
     downwards. It unpacks as `x, y, width, height = rect`.
     """
 
-    def __init__(self, x: int, y: int, width: int, height: int) -> None: ...
+    def __init__(
+        self,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+    ) -> None: ...
     @property
     def x(self) -> int:
         """Left edge."""
@@ -958,13 +984,13 @@ class Match:
 
     def __init__(
         self,
-        x: int,
-        y: int,
-        width: int,
-        height: int,
-        score: float,
-        template: str | int | None = None,
-        index: int | None = None,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+        score: _Number,
+        template: str | SupportsIndex | None = None,
+        index: SupportsIndex | None = None,
     ) -> None: ...
     @property
     def x(self) -> int:
@@ -1002,7 +1028,9 @@ class Match:
 class Histogram:
     """Counts per channel, returned by Image.histogram."""
 
-    def __init__(self, bins: int, counts: Sequence[Sequence[int]]) -> None: ...
+    def __init__(
+        self, bins: SupportsIndex, counts: Sequence[Sequence[SupportsIndex]]
+    ) -> None: ...
     @property
     def bins(self) -> int:
         """Number of bins."""
@@ -1035,7 +1063,7 @@ class OcrEngine:
         model: str | PathLike[str] | None = None,
         *,
         detector: bool | str | PathLike[str] | None = None,
-        detector_scale: float | None = None,
+        detector_scale: _Number | None = None,
     ) -> None: ...
     @property
     def model_path(self) -> str | None:
@@ -1057,8 +1085,8 @@ class OcrEngine:
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
         ruby_separation: bool = False,
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> OcrResult:
         """Read text lines from an image in reading order.
@@ -1077,8 +1105,8 @@ class OcrEngine:
         *,
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> OcrResult:
         """Read the given regions as one line each, without detecting lines.
@@ -1100,8 +1128,8 @@ class OcrEngine:
         direction: Literal["horizontal", "vertical"] = "horizontal",
         mode: Literal["auto", "accurate"] = "auto",
         charset: Literal["ja", "full", "jis"] = "ja",
-        beam_width: int = 5,
-        beam_threshold: float = 0.5,
+        beam_width: SupportsIndex = 5,
+        beam_threshold: _Number = 0.5,
         allowed_chars: str | None = None,
     ) -> TextLine:
         """Read the whole image as one line, without detecting lines.
@@ -1121,7 +1149,7 @@ class LineRegion:
 
     def __init__(
         self,
-        rect: Rect | tuple[int, int, int, int],
+        rect: _RectLike,
         *,
         direction: Literal["horizontal", "vertical"] = "horizontal",
     ) -> None: ...
@@ -1200,7 +1228,7 @@ class ChannelStats:
     """
 
     def __init__(
-        self, min: float, max: float, mean: float, stddev: float, median: float
+        self, min: _Number, max: _Number, mean: _Number, stddev: _Number, median: _Number
     ) -> None: ...
     @property
     def min(self) -> float:
@@ -1258,7 +1286,7 @@ class Matcher:
         templates: Sequence[Template | Image],
         *,
         metric: _Metric | str = "auto",
-        tolerance: float = 0.0,
+        tolerance: _Number = 0.0,
     ) -> None: ...
     @property
     def templates(self) -> list[Template]:
@@ -1274,7 +1302,7 @@ class Matcher:
         self,
         image: Image | Buffer,
         *,
-        threshold: float | None = ...,
+        threshold: _Number | None = ...,
         roi: _RectLike | None = None,
         deadline: _Seconds | None = None,
         layout: _Layout | None = None,
@@ -1316,10 +1344,10 @@ class Matcher:
         self,
         image: Image | Buffer,
         *,
-        threshold: float | None = ...,
+        threshold: _Number | None = ...,
         roi: _RectLike | None = None,
-        max_overlap: float = 0.3,
-        limit: int | None = None,
+        max_overlap: _Number = 0.3,
+        limit: SupportsIndex | None = None,
         deadline: _Seconds | None = None,
         layout: _Layout | None = None,
     ) -> list[Match]:
@@ -1385,7 +1413,13 @@ class Pipeline:
         """Names of the operations, in order."""
     def __len__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
-    def crop(self, x: int, y: int, width: int, height: int) -> Pipeline:
+    def crop(
+        self,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+    ) -> Pipeline:
         """Crop a rectangle.
 
         The result is a view that shares the source buffer; no pixels are copied. An
@@ -1403,12 +1437,12 @@ class Pipeline:
     def pad(
         self,
         *,
-        left: int = 0,
-        top: int = 0,
-        right: int = 0,
-        bottom: int = 0,
+        left: SupportsIndex = 0,
+        top: SupportsIndex = 0,
+        right: SupportsIndex = 0,
+        bottom: SupportsIndex = 0,
         mode: _PadMode = "constant",
-        fill: Sequence[float] = [0.0],
+        fill: Sequence[_Number] = [0.0],
     ) -> Pipeline:
         """Add borders.
 
@@ -1442,7 +1476,7 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def rotate90(self, *, turns: int = 1) -> Pipeline:
+    def rotate90(self, *, turns: SupportsIndex = 1) -> Pipeline:
         """Rotate by a multiple of 90 degrees.
 
         Positive turns are clockwise, negative ones counterclockwise; only the
@@ -1457,8 +1491,8 @@ class Pipeline:
     def resize(
         self,
         *,
-        width: int | None = None,
-        height: int | None = None,
+        width: SupportsIndex | None = None,
+        height: SupportsIndex | None = None,
         fit: _Fit = "stretch",
         filter: _Filter = "lanczos3",
         linear: bool = False,
@@ -1539,7 +1573,7 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def channel(self, i: int) -> Pipeline:
+    def channel(self, i: SupportsIndex) -> Pipeline:
         """Extract one channel as a gray image.
 
         The index is in memory order (0 is blue for BGR).
@@ -1553,11 +1587,11 @@ class Pipeline:
     def levels(
         self,
         *,
-        black: float = 0.0,
-        white: float = 1.0,
-        gamma: float = 1.0,
-        out_black: float = 0.0,
-        out_white: float = 1.0,
+        black: _Number = 0.0,
+        white: _Number = 1.0,
+        gamma: _Number = 1.0,
+        out_black: _Number = 0.0,
+        out_white: _Number = 1.0,
         channels: _Channels = "color",
     ) -> Pipeline:
         """Levels (ImageMagick's -level with an output range).
@@ -1584,7 +1618,7 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def gamma(self, g: float, *, channels: _Channels = "color") -> Pipeline:
+    def gamma(self, g: _Number, *, channels: _Channels = "color") -> Pipeline:
         """Gamma correction, v' = v^(1/g).
 
         Values above 1 brighten the image.
@@ -1602,8 +1636,8 @@ class Pipeline:
     def brightness_contrast(
         self,
         *,
-        brightness: float = 0.0,
-        contrast: float = 0.0,
+        brightness: _Number = 0.0,
+        contrast: _Number = 0.0,
         channels: _Channels = "color",
     ) -> Pipeline:
         """Brightness and contrast with the formula of ImageMagick 7.1.2-36's
@@ -1629,7 +1663,7 @@ class Pipeline:
         """
     def curves(
         self,
-        points: Sequence[tuple[float, float]],
+        points: Sequence[tuple[_Number, _Number]],
         *,
         channels: _Channels = "color",
     ) -> Pipeline:
@@ -1667,8 +1701,8 @@ class Pipeline:
     def contrast_stretch(
         self,
         *,
-        black: float = 0.0,
-        white: float = 0.0,
+        black: _Number = 0.0,
+        white: _Number = 0.0,
         channels: _Channels = "color",
     ) -> Pipeline:
         """Stretch contrast like ImageMagick's -contrast-stretch: the given fractions of
@@ -1717,7 +1751,7 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def threshold(self, value: float, *, channels: _Channels = "color") -> Pipeline:
+    def threshold(self, value: _Number, *, channels: _Channels = "color") -> Pipeline:
         """Binarize: values above `value` become the maximum (1 for f32), the others 0.
 
         Args:
@@ -1730,7 +1764,12 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def posterize(self, levels: int, *, channels: _Channels = "color") -> Pipeline:
+    def posterize(
+        self,
+        levels: SupportsIndex,
+        *,
+        channels: _Channels = "color",
+    ) -> Pipeline:
         """Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
 
         Args:
@@ -1743,7 +1782,12 @@ class Pipeline:
         Returns:
             A new Pipeline with the operation appended.
         """
-    def lut(self, table: Sequence[float], *, channels: _Channels = "color") -> Pipeline:
+    def lut(
+        self,
+        table: Sequence[_Number],
+        *,
+        channels: _Channels = "color",
+    ) -> Pipeline:
         """Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear
         interpolation in between).
 
@@ -1763,9 +1807,9 @@ class Pipeline:
     def draw_rect(
         self,
         rect: _RectLike,
-        color: Sequence[float],
+        color: Sequence[_Number],
         *,
-        thickness: int = 1,
+        thickness: SupportsIndex = 1,
     ) -> Pipeline:
         """Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle
         (a thickness of half the width or height or more fills it).
@@ -1785,11 +1829,11 @@ class Pipeline:
         """
     def draw_circle(
         self,
-        center: tuple[int, int],
-        radius: int,
-        color: Sequence[float],
+        center: tuple[SupportsIndex, SupportsIndex],
+        radius: SupportsIndex,
+        color: Sequence[_Number],
         *,
-        thickness: int = 1,
+        thickness: SupportsIndex = 1,
     ) -> Pipeline:
         """Draw a circle with its outline inside the radius.
 
@@ -1872,7 +1916,7 @@ def open(
     *,
     gray: bool = False,
     orient: bool = True,
-    limit_pixels: int | None = None,
+    limit_pixels: SupportsIndex | None = None,
 ) -> Image:
     """Read an image file.
 
@@ -1896,7 +1940,7 @@ def decode(
     *,
     gray: bool = False,
     orient: bool = True,
-    limit_pixels: int | None = None,
+    limit_pixels: SupportsIndex | None = None,
 ) -> Image:
     """Read an image from the bytes of a file.
 
@@ -1946,8 +1990,8 @@ def merge(planes: Sequence[Image], layout: _Layout) -> Image:
 
 def _install_models(model_dir: _StrPath | None) -> str: ...
 def _image_from_state(
-    width: int,
-    height: int,
+    width: SupportsIndex,
+    height: SupportsIndex,
     layout: _Layout,
     sample_type: _SampleType,
     color_space: _ColorSpace,
@@ -1958,13 +2002,13 @@ def _image_from_state(
 def _match_template(
     image: Image | Buffer,
     templ: Image | Buffer,
-    method: int | str,
+    method: SupportsIndex | str,
     mask: Buffer | None = None,
 ) -> Image: ...
 def _match_template_buffer(
     image: Image | Buffer,
     templ: Image | Buffer,
-    method: int | str,
+    method: SupportsIndex | str,
     mask: Image | Buffer | None = None,
 ) -> tuple[Buffer, tuple[int, int]]: ...
 def _min_max_loc(
