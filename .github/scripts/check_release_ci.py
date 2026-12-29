@@ -19,22 +19,48 @@ REQUIRED = {
 }
 MACOS = {"Quality (macos-latest)", "Build (aarch64-apple-darwin)"}
 UNFINISHED = {"queued", "in_progress", "waiting", "pending", "requested"}
+NO_RUNNER = (
+    "The job was not acquired by Runner of type hosted even after multiple attempts"
+)
 
 
-def list_actions(path, field):
+def list_actions(path, field=None):
     try:
-        pages = subprocess.check_output(["gh", "api", "--paginate", "--slurp", path])
-        return [item for page in json.loads(pages) for item in page[field]]
+        data = subprocess.check_output(["gh", "api", "--paginate", "--slurp", path])
+        pages = json.loads(data)
+        if field:
+            pages = [page[field] for page in pages]
+        return [item for page in pages for item in page]
     except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
-        sys.exit(f"::error::Could not read {field} from GitHub: {error}")
+        sys.exit(
+            f"::error::Could not read {field or 'annotations'} from GitHub: {error}"
+        )
 
 
-def check_jobs(jobs, conclusion):
+def runner_unavailable(repo, job):
+    """Confirm that GitHub cancelled the job before assigning a hosted runner."""
+    if (
+        job["conclusion"] != "cancelled"
+        or job["runner_id"]
+        or job["runner_name"]
+        or job["steps"] != []
+        or job["labels"] != ["macos-latest"]
+    ):
+        return False
+    annotations = list_actions(f"repos/{repo}/check-runs/{job['id']}/annotations")
+    failures = [a for a in annotations if a["annotation_level"] == "failure"]
+    return bool(failures) and all(
+        a["path"] == ".github" and a["message"].strip().rstrip(".") == NO_RUNNER
+        for a in failures
+    )
+
+
+def check_jobs(jobs, conclusion, repo):
     missing = (REQUIRED | MACOS) - {job["name"] for job in jobs}
     if missing:
         sys.exit(f"::error::Missing CI jobs: {', '.join(sorted(missing))}")
 
-    warned = False
+    warned = []
     for job in jobs:
         name, status, result = job["name"], job["status"], job["conclusion"]
         if status == "completed" and result == "success":
@@ -44,11 +70,19 @@ def check_jobs(jobs, conclusion):
             or (status == "completed" and result == "cancelled")
         ):
             print(f"::warning::{name} is {result or status}")
-            warned = True
+            warned.append(job)
             continue
         sys.exit(f"::error::{name} did not succeed ({result or status})")
 
     if conclusion == "cancelled" and warned:
+        return
+    # GitHub can mark the run as failed even when only unassigned jobs were cancelled.
+    if (
+        conclusion == "failure"
+        and warned
+        and all(runner_unavailable(repo, job) for job in warned)
+    ):
+        print("::warning::GitHub could not assign macOS runners. Other CI jobs passed.")
         return
     if conclusion not in (None, "success"):
         sys.exit(f"::error::CI concluded with {conclusion}")
@@ -79,7 +113,7 @@ def main():
     run = max(candidates, key=lambda item: item["run_number"])
     print(f"Checking CI run {run['id']} for {sha}", flush=True)
     jobs = list_actions(f"{actions}/runs/{run['id']}/jobs?filter=latest", "jobs")
-    check_jobs(jobs, run["conclusion"])
+    check_jobs(jobs, run["conclusion"], repo)
 
 
 if __name__ == "__main__":

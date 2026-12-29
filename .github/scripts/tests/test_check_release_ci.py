@@ -33,6 +33,11 @@ REQUIRED = (
     "Build (x86_64-pc-windows-msvc)",
 )
 MACOS = ("Quality (macos-latest)", "Build (aarch64-apple-darwin)")
+NO_RUNNER = {
+    "annotation_level": "failure",
+    "path": ".github",
+    "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+}
 
 
 def jobs():
@@ -40,6 +45,21 @@ def jobs():
         {"name": name, "status": "completed", "conclusion": "success"}
         for name in REQUIRED + MACOS
     ]
+
+
+def unassigned_jobs():
+    """Reproduce the cancelled macOS jobs from CI run 325."""
+    results = jobs()
+    for number, job in enumerate(results[-2:], 70):
+        job.update(
+            id=number,
+            conclusion="cancelled",
+            runner_id=0,
+            runner_name="",
+            steps=[],
+            labels=["macos-latest"],
+        )
+    return results
 
 
 class ReleaseCiTest(unittest.TestCase):
@@ -56,10 +76,11 @@ class ReleaseCiTest(unittest.TestCase):
             runpy.run_path(str(SCRIPT), run_name="__main__")
         return output.getvalue(), [call.args[0] for call in gh.call_args_list]
 
-    def check(self, runs, results):
+    def check(self, runs, results, *annotations):
         return self.run_check(
             json.dumps([{"workflow_runs": runs}]),
             json.dumps([{"jobs": results}]),
+            *(json.dumps([items]) for items in annotations),
         )
 
     def test_latest_push_or_manual_run_for_this_commit_and_branch(self):
@@ -148,3 +169,40 @@ class ReleaseCiTest(unittest.TestCase):
         latest = dict(RUN, id=43, run_number=8, conclusion="failure")
         with self.assertRaisesRegex(SystemExit, "failure"):
             self.check([RUN, latest], jobs())
+
+    def test_failed_run_with_only_unassigned_macos_jobs(self):
+        results = unassigned_jobs()
+        runs = [dict(RUN, conclusion="failure")]
+        notice = dict(NO_RUNNER, annotation_level="notice", message="Queue delay")
+        output, calls = self.check(runs, results, [notice, NO_RUNNER], [NO_RUNNER])
+        self.assertIn("could not assign macOS runners", output)
+        self.assertEqual(
+            [call[-1] for call in calls[2:]],
+            [f"repos/{REPO}/check-runs/{i}/annotations" for i in (70, 71)],
+        )
+        for annotations in (
+            [],
+            [notice],
+            [NO_RUNNER, dict(NO_RUNNER, message="Other failure")],
+            [dict(NO_RUNNER, path="source.rs")],
+        ):
+            with (
+                self.subTest(annotations=annotations),
+                self.assertRaisesRegex(SystemExit, "failure"),
+            ):
+                self.check(runs, results, [NO_RUNNER], annotations)
+
+    def test_failed_run_cannot_ignore_an_assigned_or_started_macos_job(self):
+        for change in (
+            {"runner_id": 7},
+            {"runner_name": "mac"},
+            {"steps": [{"name": "Set up job"}]},
+            {"labels": ["self-hosted"]},
+        ):
+            results = unassigned_jobs()
+            results[-2].update(change)
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(SystemExit, "failure"),
+            ):
+                self.check([dict(RUN, conclusion="failure")], results)

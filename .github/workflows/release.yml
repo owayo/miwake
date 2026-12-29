@@ -28,6 +28,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      checks: read
     env:
       MISE_DISABLE_TOOLS: make,uv,maturin
     outputs:
@@ -267,7 +268,7 @@ jobs:
       - name: Build all publishable crates from their packaged sources
         run: cargo publish --locked --workspace --dry-run ${{ inputs.dry_run && '--allow-dirty' || '' }}
       - name: Check links in the packaged READMEs
-        run: python .github/scripts/check_readmes.py target/package
+        run: python .github/scripts/check_readmes.py ${{ inputs.dry_run && '--allow-dirty' || '' }}
 
   release:
     needs: [prepare-release, build, model, check-crates]

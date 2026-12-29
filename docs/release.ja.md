@@ -8,6 +8,8 @@
 
 本番では版を決める前に、開始時の `main` と同じコミットに対する最新の CI（push または手動実行）を確認します。Linux と Windows の全ジョブ（wheel を含む）の成功が必要です。macOS だけが未完了または取り消しなら警告して進みますが、失敗やジョブの欠落は公開を止めます。文書だけの変更などで実行がなければ、[CI](https://github.com/owayo/miwake/actions/workflows/ci.yml) を `main` で手動実行し、結果を確認してから Release を開始してください。`dry_run` ではこの確認を省きます。
 
+GitHub が macOS のジョブを取り消し、CI 全体を `failure` とすることがあります。この場合は、他の全ジョブが成功し、取り消された各ジョブの記録と注釈からランナーを確保できずに開始しなかったと確認できたときだけ、警告して進みます。
+
 | 入力 | 動作 |
 |---|---|
 | `dry_run` | ビルド、モデルと配布物の検証、チェックサムの作成、モデルのインストール試験まで実行します。コミット、タグ、公開は行いません。 |
@@ -20,6 +22,8 @@
 本番はビルドに先立ち、版の更新コミットと注釈付きタグを `git push --atomic` でまとめて送ります。たとえばコミットは `chore(release): v26.12.120` の 1 行、タグ名・注釈・GitHub Release のタイトルはいずれも `v26.12.120` です。以後のジョブはこのタグを取得します。試行時だけ実行開始時のコミットに予定の版を適用します。[設計判断の記録](adr/0001-release-assets.md)
 
 ## 配布物の検証
+
+CI と Release は `python .github/scripts/check_readmes.py` を実行します。このスクリプトは `cargo package` で公開対象のクレートを作り、各アーカイブに収めた README に相対リンクがないか確認します。手元で未コミットの変更を検査するときは `--allow-dirty` を付けます。
 
 CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。Linux の wheel は glibc 2.28 の [manylinux のコンテナ](../.github/actions/build-wheel/action.yml)の中でビルドし、ファイル名のタグを検査します。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。Linux の wheel は、glibc 2.28 のコンテナでも読み込みます。CI も同じ手順で Linux の wheel を作り、Python 拡張の試験を実行します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
 

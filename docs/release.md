@@ -8,6 +8,8 @@ After CI passes on `main`, select **Run workflow** on the [Release workflow](htt
 
 Before selecting a version, Release checks the latest push or manual CI run for the exact commit on `main` selected at startup. All Linux and Windows jobs, including the wheel builds, must succeed. Unfinished or cancelled macOS jobs produce warnings. Missing or failed jobs block publication. If a documentation change skipped CI, run [CI](https://github.com/owayo/miwake/actions/workflows/ci.yml) manually on `main` and check the results before starting Release. Trial builds (`dry_run`) skip this check.
 
+GitHub can report `failure` for the entire CI run when it cancels macOS jobs. In this case, Release proceeds only if every other job succeeded and the job records and annotations confirm that GitHub could not assign a runner to each cancelled job.
+
 | Input | Effect |
 |---|---|
 | `dry_run` | Build and check the packages and models, generate checksums and test model installation. Skip the commit, tag and publication. |
@@ -20,6 +22,8 @@ The run start time in Japan determines the year and month. The monthly counter s
 Before building, the workflow pushes the release commit and annotated tag together with `git push --atomic`. The commit contains just one line, for example `chore(release): v26.12.120`. The tag name, annotation and release title are all `v26.12.120`. Subsequent jobs check out this tag. Only trial builds apply the planned version to the starting commit.
 
 ## Verifying the assets
+
+CI and Release run `python .github/scripts/check_readmes.py` to create fresh archives with `cargo package` and check the packaged README of each publishable crate for relative links. Add `--allow-dirty` to check uncommitted changes locally.
 
 Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The Linux wheels are built inside a [manylinux container](../.github/actions/build-wheel/action.yml) with glibc 2.28, checked for the matching tag in their file names, and also loaded in that container. CI builds the Linux wheels the same way and runs the tests of the Python extension with them. The workflow also checks that every publishable Rust crate builds from its packaged sources.
 
