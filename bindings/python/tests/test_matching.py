@@ -111,6 +111,18 @@ def test_threshold_is_omitted_none_or_a_value(
     assert screen.find(icon_a, metric="exact") is not None
 
 
+def test_find_all_without_a_threshold_keeps_worse_scores() -> None:
+    """With SSD, zero keeps only exact matches and None includes higher scores."""
+    image = mw.Image.from_buffer(np.array([[20, 10, 12]], dtype=np.uint8))
+    template = image.crop(1, 0, 1, 1)
+    exact = image.find_all(template, metric="ssd", threshold=0)
+    assert [m.x for m in exact] == [1]
+    hits = image.find_all(template, metric="ssd", threshold=None)
+    assert [m.x for m in hits] == [1, 2, 0]
+    assert image.find(template, metric="ssd", threshold=None) == hits[0]
+    assert image.find_all(template, metric="ssd", threshold=None, limit=2) == hits[:2]
+
+
 def test_roi_accepts_rects_and_tuples(screen: mw.Image, icon_a: mw.Image) -> None:
     """The roi is a Rect or a tuple; results are in the coordinates of the image."""
     for roi in (mw.Rect(50, 30, 40, 30), (50, 30, 40, 30), [50, 30, 40, 30]):

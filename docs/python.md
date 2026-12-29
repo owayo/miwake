@@ -88,8 +88,10 @@ passed by position or keyword; the others are keyword-only.
 - An omitted keyword takes the default of the reference.
 - `None` means what the reference says for null. Where null is not allowed, `None` is a
   `TypeError`.
-- Omitting `threshold` selects the metric's default (0.8 for zncc). A number sets the
-  minimum score. With `threshold=None`, `find` returns the best position. `find_all`
+- Omitting `threshold` selects the metric's default (0.8 for zncc) when it has one.
+  A number sets the maximum score for `ssd`, `ssd_normed` and `sad`, and the minimum
+  score for the other metrics. For example, `metric="ssd", threshold=0` accepts only
+  exact matches. With `threshold=None`, `find` returns the best position. `find_all`
   considers every position regardless of score, then removes overlaps and applies `limit`.
 - For a mask image in `find` or `find_all`, the gray value or any color channel must be
   positive for the pixel to count. The mask's alpha is ignored. With `mask="alpha"`,
