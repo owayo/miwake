@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(path, |file, _| file.write_all(bytes), File::sync_all)
@@ -103,8 +104,11 @@ impl Drop for TempPath {
 
 /// 同じディレクトリで排他作成する。別の書き出しや中断した保存の一時ファイルは触らない。
 fn create_temp(path: &Path, options: &fs::OpenOptions) -> io::Result<(TempPath, File)> {
+    // 同時に保存するときも別々の番号を使い、同じ PID の古いファイルは飛ばす。
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    for n in 0..100 {
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!(".miwake-{pid}-{n}.tmp");
         if path
             .file_name()
@@ -127,7 +131,6 @@ fn create_temp(path: &Path, options: &fs::OpenOptions) -> io::Result<(TempPath, 
             Err(e) => return Err(e),
         }
     }
-    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(test)]
@@ -150,13 +153,34 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
-        // 既存の一時ファイルに衝突しても上書きせず、別の名前を選ぶ。
+        // 画像の置換時も、別の保存の一時ファイルを残す。
         let other = dir.join(format!(".miwake-{}-0.tmp", std::process::id()));
         fs::write(&other, b"other").unwrap();
         write(&path, b"complete").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert_eq!(fs::read(&other).unwrap(), b"other");
         fs::remove_file(other).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn save_preserves_a_hundred_stale_temp_files() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("miwake-stale-{pid}"));
+        fs::create_dir(&dir).unwrap();
+        let stale = |n| dir.join(format!(".miwake-{pid}-{n}.tmp"));
+        for n in 0..100 {
+            fs::write(stale(n), b"other").unwrap();
+        }
+
+        let path = dir.join("new.png");
+        write(&path, b"complete").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        for n in 0..100 {
+            assert_eq!(fs::read(stale(n)).unwrap(), b"other");
+            fs::remove_file(stale(n)).unwrap();
+        }
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
