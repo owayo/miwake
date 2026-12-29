@@ -21,6 +21,8 @@
 
 ## 配布物の検証
 
+CI と Release は `python .github/scripts/check_readmes.py` を実行します。このスクリプトは `cargo package` で公開対象のクレートを作り、各アーカイブに収めた README に相対リンクがないか確認します。手元で未コミットの変更を検査するときは `--allow-dirty` を付けます。
+
 CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。Linux の wheel は glibc 2.28 の [manylinux のコンテナ](../.github/actions/build-wheel/action.yml)の中でビルドし、ファイル名のタグを検査します。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。Linux の wheel は、glibc 2.28 のコンテナでも読み込みます。CI も同じ手順で Linux の wheel を作り、Python 拡張の試験を実行します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
 
 各クレートと wheel には、ルートと同じ `LICENSE` と `LICENSE-APACHE-2.0` を同梱します。CLI のアーカイブと wheel には、対象ごとの実行時依存から著作権表示とライセンス本文を集めた `THIRD-PARTY-NOTICES.txt` も入れます。依存を変更したときは、追加されたライセンスと本文を確認し、`python .github/scripts/licenses.py --update` で [照合用の SHA-256](../.github/scripts/license-digests.json) を更新してください。未確認のライセンス式、本文の欠落、照合値の不一致があれば処理が止まります。

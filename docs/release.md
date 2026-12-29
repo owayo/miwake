@@ -21,6 +21,8 @@ Before building, the workflow pushes the release commit and annotated tag togeth
 
 ## Verifying the assets
 
+CI and Release run `python .github/scripts/check_readmes.py` to create fresh archives with `cargo package` and check the packaged README of each publishable crate for relative links. Add `--allow-dirty` to check uncommitted changes locally.
+
 Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The Linux wheels are built inside a [manylinux container](../.github/actions/build-wheel/action.yml) with glibc 2.28, checked for the matching tag in their file names, and also loaded in that container. CI builds the Linux wheels the same way and runs the tests of the Python extension with them. The workflow also checks that every publishable Rust crate builds from its packaged sources.
 
 Each crate and wheel includes the same `LICENSE` and `LICENSE-APACHE-2.0` as the repository root. CLI archives and wheels also include `THIRD-PARTY-NOTICES.txt` with the copyright notices and license texts of their runtime dependencies for that target. When dependencies change, review the new licenses and texts, then run `python .github/scripts/licenses.py --update` to refresh the [expected SHA-256 digests](../.github/scripts/license-digests.json). Unreviewed license expressions, missing texts and digest mismatches stop the build.
