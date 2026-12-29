@@ -19,7 +19,7 @@ Before building, the workflow pushes the release commit and annotated tag togeth
 
 ## Verifying the assets
 
-Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The workflow also checks that every publishable Rust crate builds from its packaged sources.
+Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The Linux wheels are built inside a [manylinux container](../.github/actions/build-wheel/action.yml) with glibc 2.28, checked for the matching tag in their file names, and also loaded in that container. CI builds the Linux wheels the same way and runs the tests of the Python extension with them. The workflow also checks that every publishable Rust crate builds from its packaged sources.
 
 For recognition, the workflow applies a patch with the fine-tuned weights from a pinned commit to the official PP-OCRv6 medium ONNX graph. It extracts the character table from the matching upstream configuration. The [recognition recipe](../.github/model-inputs/pp-ocrv6-medium.json) pins the SHA-256 digests of the upstream files, patch, fine-tuned ONNX graph, converted weights and final MWK.
 

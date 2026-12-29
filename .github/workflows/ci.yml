@@ -36,6 +36,40 @@ jobs:
       - run: make setup
       - run: make ci
 
+  python:
+    name: Python wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      MISE_DISABLE_TOOLS: make,ruby
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          tools: rust python uv maturin
+      - run: cargo clippy --locked -p miwake-python --all-targets -- -D warnings
+      - uses: ./.github/actions/build-wheel
+        id: wheel
+        with:
+          target: ${{ matrix.target }}
+      - name: Test the wheel
+        working-directory: bindings/python
+        env:
+          WHEEL: ${{ github.workspace }}/${{ steps.wheel.outputs.path }}
+        run: |
+          uv sync --locked
+          uv pip install --no-index --no-deps "$WHEEL"
+          uv run --no-sync pytest
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}

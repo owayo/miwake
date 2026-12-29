@@ -10,6 +10,8 @@ make setup
 make ci
 ```
 
+CI also runs Clippy on the Python extension and its tests, with a wheel built the way it is released. To run them locally, see [Development in the Python guide](python.md#development).
+
 Run `make` to list every target. The default installation directory is `/usr/local/bin` on Linux and macOS and `%USERPROFILE%\.local\bin` on Windows.
 
 | Command | Description |

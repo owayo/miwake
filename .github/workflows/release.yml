@@ -139,29 +139,8 @@ jobs:
         run: |
           mkdir dist
           cargo build --locked --release -p miwake-cli --target "$TARGET" -v 2>&1 | tee "$RUNNER_TEMP/cli-build.log"
-      - name: Build the Python wheel
-        if: "!endsWith(matrix.target, '-linux-musl')"
-        run: |
-          maturin build --release --locked --compatibility pypi --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v 2>&1 | tee "$RUNNER_TEMP/wheel-build.log"
-      - name: Check the loop alignment flag of both builds
-        run: |
-          # .cargo/config.toml の rustflags は、RUSTFLAGS などの環境変数があると丸ごと使われないのに、ビルドは通る。
-          # 機械語を作る最後の crate の rustc の呼び出しを verbose のログから拾い、x86_64 では -align-loops=64 が
-          # 付いたこと、測っていないほかのターゲットでは付いていないことを確かめる。呼び出しが見つからないときも失敗にする
-          check() {
-            calls=$(grep -F -- "--crate-name $2 " "$RUNNER_TEMP/$1" | grep -F -- "--crate-type $3 " | grep -F -- "--target $TARGET " || true)
-            if [[ "$TARGET" == x86_64-* ]]; then
-              wrong=$(grep -vcF -- '-C llvm-args=-align-loops=64' <<< "$calls" || true)
-            else
-              wrong=$(grep -cF -- '-align-loops' <<< "$calls" || true)
-            fi
-            if [[ -z "$calls" || "$wrong" != 0 ]]; then
-              echo "::error::$1: the rustc call for the $3 crate $2 is missing or has the wrong loop alignment flag"
-              exit 1
-            fi
-          }
-          check cli-build.log miwake bin
-          if [[ "$TARGET" != *-musl ]]; then check wheel-build.log _miwake cdylib; fi
+      - name: Check the loop alignment flag of the CLI
+        run: bash .github/scripts/check_loop_alignment.sh "$RUNNER_TEMP/cli-build.log" miwake bin "$TARGET"
       - name: Test and package the CLI
         id: package
         run: |
@@ -175,18 +154,16 @@ jobs:
             tar czf "dist/$TARBALL" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0
             echo "archive=dist/$TARBALL" >> "$GITHUB_OUTPUT"
           fi
-      - name: Install and test the wheel
+      - uses: ./.github/actions/build-wheel
         if: "!endsWith(matrix.target, '-linux-musl')"
         id: wheel
-        run: |
-          wheels=(dist/miwake-"${VERSION}"-cp311-abi3-*.whl)
-          [[ ${#wheels[@]} == 1 && -s "${wheels[0]}" ]]
-          python -m venv "$RUNNER_TEMP/check-wheel"
-          py="$RUNNER_TEMP/check-wheel/bin/python"
-          if [[ "$RUNNER_OS" == Windows ]]; then py="$RUNNER_TEMP/check-wheel/Scripts/python"; fi
-          "$py" -m pip install --no-index "${wheels[0]}"
-          "$py" -c 'import miwake, os; assert miwake.__version__ == os.environ["VERSION"]; miwake.OcrEngine("crates/miwake-nn/tests/data/tiny.mwk")'
-          echo "path=${wheels[0]}" >> "$GITHUB_OUTPUT"
+        with:
+          target: ${{ matrix.target }}
+      - name: Check the version of the wheel
+        if: "!endsWith(matrix.target, '-linux-musl')"
+        env:
+          WHEEL: ${{ steps.wheel.outputs.path }}
+        run: '[[ "$WHEEL" == dist/miwake-"$VERSION"-cp311-abi3-*.whl ]]'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.package.outputs.archive }}

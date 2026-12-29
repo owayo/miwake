@@ -35,8 +35,8 @@ class ReleaseAssetsTest(unittest.TestCase):
         with zipfile.ZipFile(self.windows, "w") as archive:
             archive.writestr("miwake.exe", b"cli")
         for platform in (
-            "manylinux_2_38_x86_64",
-            "manylinux_2_38_aarch64",
+            "manylinux_2_28_x86_64",
+            "manylinux_2_28_aarch64",
             "macosx_11_0_arm64",
             "win_amd64",
         ):
@@ -69,6 +69,12 @@ class ReleaseAssetsTest(unittest.TestCase):
             wheel.with_name(wheel.name.replace("win_amd64", "manylinux_2_39_x86_64"))
         )
         with self.assertRaisesRegex(ValueError, "expected one wheel"):
+            assets.check_assets(self.dist, VERSION, DIGEST)
+
+    def test_a_wheel_for_a_newer_glibc_is_refused(self):
+        wheel = next(self.dist.glob("*manylinux_2_28_aarch64.whl"))
+        wheel.rename(wheel.with_name(wheel.name.replace("_2_28_", "_2_38_")))
+        with self.assertRaisesRegex(ValueError, "expected one wheel for manylinux_2_28"):
             assets.check_assets(self.dist, VERSION, DIGEST)
 
     def test_wrong_model_and_settings(self):

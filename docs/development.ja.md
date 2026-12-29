@@ -10,6 +10,8 @@ make setup
 make ci
 ```
 
+CI は、`make ci` に加えて、Python 拡張の Clippy と、配布と同じ方法で作った wheel の試験を実行します。手元で試す手順は [Python ガイドの「開発」](python.ja.md#開発) にあります。
+
 `make` でコマンドの一覧を表示します。`make install` の既定のインストール先は Linux と macOS では `/usr/local/bin`、Windows では `%USERPROFILE%\.local\bin` です。
 
 | コマンド | 説明 |
