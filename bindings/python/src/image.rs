@@ -178,8 +178,9 @@ fn pil_input(mode: &str, has_transparency: bool) -> PilInput {
         "I;16B" => PilInput::Direct(PilMode::u16_gray(true)),
         "I;16N" => PilInput::Direct(PilMode::u16_gray(cfg!(target_endian = "big"))),
         // 情報を落とさずに広げられる mode は、先に変換する
+        "1" | "L" if has_transparency => PilInput::Convert("LA", PilMode::u8(Layout::GrayA)),
         "1" => PilInput::Convert("L", PilMode::u8(Layout::Gray)),
-        "P" if has_transparency => PilInput::Convert("RGBA", PilMode::u8(Layout::Rgba)),
+        "P" | "RGB" if has_transparency => PilInput::Convert("RGBA", PilMode::u8(Layout::Rgba)),
         "P" | "RGBX" => PilInput::Convert("RGB", PilMode::u8(Layout::Rgb)),
         "PA" => PilInput::Convert("RGBA", PilMode::u8(Layout::Rgba)),
         _ => match PIL_MODES.iter().find(|(m, ..)| *m == mode) {
@@ -274,9 +275,10 @@ impl PyImage {
     /// Make an image from a Pillow image without changing the pixels.
     ///
     /// Modes L, LA, RGB and RGBA are read as u8 (La and RGBa as premultiplied alpha), I;16 as
-    /// gray u16 and F as gray f32. Modes 1, P, PA and RGBX are first expanded to L, RGB or
-    /// RGBA. Other modes (CMYK, YCbCr, I, ...) raise UnsupportedFormatError; convert them
-    /// first. The ICC profile is kept.
+    /// gray u16 and F as gray f32. A transparent color in modes 1, L, P or RGB expands
+    /// to an alpha channel. Modes 1, P, PA and RGBX are expanded to L, LA, RGB or RGBA.
+    /// Other modes (CMYK, YCbCr, I, ...) raise UnsupportedFormatError. Convert them first.
+    /// The ICC profile is kept.
     #[staticmethod]
     #[pyo3(text_signature = "(im)")]
     fn from_pil(im: &Bound<'_, PyAny>) -> PyResult<PyImage> {

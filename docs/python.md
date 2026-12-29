@@ -341,6 +341,9 @@ are copied only within that rectangle. Coordinates still refer to the original i
 `LA`, `RGB`, `RGBA` (and `La`, `RGBa` as premultiplied alpha), `I;16` and `F` map directly;
 `1`, `P`, `PA` and `RGBX` are expanded first; other modes raise `UnsupportedFormatError`. BGR
 images are reordered to RGB for Pillow. The ICC profile is kept.
+If the Pillow image has a transparent color (for example, from a PNG with a `tRNS` chunk),
+`from_pil` expands `1` and `L` to gray with alpha and `RGB` and `P` to RGBA.
+An existing alpha channel takes precedence.
 
 ## OpenCV compatibility
 
