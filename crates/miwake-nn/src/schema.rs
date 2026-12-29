@@ -812,10 +812,7 @@ fn parse_detection(field: Owned<'_>, graph: &Graph) -> Result<DetectionSpec> {
         ("resize", "bilinear_half_pixel_round32"),
         ("output", "probability_map"),
     ] {
-        let item = spec.req(key)?;
-        if item.str()? != expected {
-            return Err(invalid(&item.path, format!("expected {expected:?}")));
-        }
+        spec.req(key)?.choice(key, &[(expected, ())])?;
     }
     spec.finish()?;
     let [height, width] = graph.symbols.as_slice() else {

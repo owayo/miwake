@@ -146,6 +146,8 @@ def convert(
         raise ConversionError("the license (an SPDX identifier) is required")
     if not options.golden_widths:
         raise ConversionError("at least one golden width is required")
+    if not options.probe_widths:
+        raise ConversionError("at least one probe width is required")
     width = Symbol("W", options.min_width, options.max_width, options.width_multiple)
     try:
         check_symbols([width])
@@ -157,7 +159,7 @@ def convert(
             "the minimum and maximum widths must be multiples of the width multiple"
         )
 
-    model, model_sha256 = read_onnx(onnx_path)
+    model, model_sha256, external_data = read_onnx(onnx_path)
     # 変換器が定数を読む前に、ONNX Runtime がモデルを受け付けることを確かめる (壊れた
     # テンソルや属性は、ここで ONNX Runtime の文で報告する)。golden の確認にも使う
     original = ortexec.session(model, onnx_path.name)
@@ -248,6 +250,7 @@ def convert(
                 "path": options.model_path or onnx_path.name,
                 "sha256": model_sha256,
             },
+            **({"external_data": external_data} if external_data else {}),
             "charset": {
                 "path": options.charset_path or charset_path.name,
                 "sha256": charset.sha256,

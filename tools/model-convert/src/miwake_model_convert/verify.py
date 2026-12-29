@@ -15,6 +15,18 @@ from miwake_model_convert.golden import Tolerance
 from miwake_model_convert.onnx_import import read_onnx
 
 
+def _matches_external_data(recorded: object, files: list[dict[str, str]]) -> bool:
+    if not isinstance(recorded, list) or len(recorded) != len(files):
+        return False
+    # provenance の中では、外部ファイルの各項目でも未知のキーを無視する。
+    return all(
+        isinstance(item, dict)
+        and item.get("path") == source["path"]
+        and item.get("sha256") == source["sha256"]
+        for item, source in zip(recorded, files, strict=True)
+    )
+
+
 def verify(
     path: Path,
     onnx_path: Path | None = None,
@@ -27,7 +39,8 @@ def verify(
       `schema.read_model`)
     - golden: 記録した種と幅の入力で、ファイルのグラフと重みを ONNX Runtime で実行し、
       記録と照らす (Rust の `Model::verify_golden` と同じ規則)
-    - `onnx_path` があれば、元の ONNX とハッシュが一致し、argmax が変わらないこと
+    - `onnx_path` があれば、元の ONNX と記録のある外部ファイルのハッシュが一致し、
+      argmax が変わらないこと
     - `charset_path` があれば、文字表とハッシュが一致し、クラスの表が同じになること
 
     一致しないことは戻り値で返す。ファイルが規則に合わなければ `FormatError` か
@@ -58,14 +71,26 @@ def verify(
     # 元の ONNX のセッションと、誤りの文でそれを指す名前
     original = None
     if onnx_path is not None:
-        source, digest = read_onnx(onnx_path)
-        if digest != provenance["model"]["sha256"]:
+        source, digest, external_data = read_onnx(onnx_path)
+        matches = digest == provenance["model"]["sha256"]
+        if "external_data" in provenance:
+            matches &= _matches_external_data(provenance["external_data"], external_data)
+        elif matches and external_data:
+            log("  warning: external data was not verified (no hashes in provenance)")
+        if not matches:
             log(f"  NG: {onnx_path.name} is not the model this file was converted from")
             ok = False
-        original = (
-            ortexec.session(source, onnx_path.name),
-            onnx_path.name,
-        )
+        original_sess = ortexec.session(source, onnx_path.name)
+        inputs = len(original_sess.get_inputs())
+        outputs = len(original_sess.get_outputs())
+        if inputs != 1 or outputs != 1:
+            log(
+                f"  NG: {onnx_path.name} must have one input and one output "
+                f"(inputs: {inputs}, outputs: {outputs})"
+            )
+            ok = False
+        else:
+            original = (original_sess, onnx_path.name)
     if charset_path is not None:
         charset = read_charset(charset_path)
         classes = meta.get("recognition", {}).get("classes")
@@ -114,6 +139,13 @@ def verify(
         if original is not None:
             original_sess, original_name = original
             y0 = ortexec.run(original_sess, x, f"{original_name} at width {width}")
+            if y0.shape != y.shape:
+                log(
+                    f"  original width {width}: NG (output shape {y0.shape}, "
+                    f"expected {y.shape})"
+                )
+                ok = False
+                continue
             changed = golden.argmax_changes(y0, y).size
             diff = float(np.max(np.abs(y0 - y)))
             status = "ok" if changed == 0 else "NG"

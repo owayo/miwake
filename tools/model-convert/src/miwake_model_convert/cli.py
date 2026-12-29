@@ -10,6 +10,8 @@ import json
 import os
 import stat
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 from miwake_model_convert import mwk, schema
@@ -112,6 +114,34 @@ def _inspect(path: Path, as_json: bool) -> None:
     print(f"provenance {json.dumps(meta['provenance'], ensure_ascii=False)}")
 
 
+@contextmanager
+def _ignore_closed_pipe() -> Generator[None]:
+    """標準出力の読み手が閉じたら、以後の表示だけを捨てる。
+
+    Raises:
+        OSError: 閉じたパイプ以外への書き込みに失敗した。
+
+    """
+    try:
+        yield
+    except OSError as e:
+        # Windows の CRT は、閉じたパイプへの書き込みに EINVAL を返す。
+        if not isinstance(e, BrokenPipeError) and not (
+            os.name == "nt"
+            and e.errno == errno.EINVAL
+            and stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+        ):
+            raise
+        # 終了時に残ったバッファを同じパイプへ書き直すのを防ぐ。
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
+def _log(message: str) -> None:
+    with _ignore_closed_pipe():
+        print(message)
+
+
 def main(argv: list[str] | None = None) -> int:
     """コマンドラインの入口。
 
@@ -151,11 +181,11 @@ def main(argv: list[str] | None = None) -> int:
                 charset_path=args.upstream_charset_path,
                 license=args.license,
             )
-            result = convert(args.model, args.charset, options)
+            result = convert(args.model, args.charset, options, log=_log)
             for note in result.notes:
-                print(f"note: {note}")
+                _log(f"note: {note}")
             write_file(args.output, result.data)
-            print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
+            _log(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0
         if args.command == "convert-detection":
             from miwake_model_convert.detection import convert_detection
@@ -166,17 +196,19 @@ def main(argv: list[str] | None = None) -> int:
                 license=args.license,
                 repository=args.upstream_repo,
                 revision=args.upstream_revision,
+                log=_log,
             )
             write_file(args.output, result.data)
-            print(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
+            _log(f"wrote {args.output.name}: {len(result.data) / 1048576:.1f} MiB")
             return 0
         if args.command == "verify":
             from miwake_model_convert.verify import verify
 
-            ok = verify(args.file, args.onnx, args.charset)
-            print("verified" if ok else "verification failed")
+            ok = verify(args.file, args.onnx, args.charset, log=_log)
+            _log("verified" if ok else "verification failed")
             return 0 if ok else 1
-        _inspect(args.file, args.json)
+        with _ignore_closed_pipe():
+            _inspect(args.file, args.json)
         return 0
     except InputError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -184,22 +216,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def entrypoint() -> int:
-    """パイプの読み手が閉じたら表示を終える。プロセスとして呼ぶときの入口。"""
+    """プロセスとして呼ぶときの入口。
+
+    Returns:
+        表示の中断にかかわらず、コマンドの終了コード。
+
+    """
     try:
-        try:
-            return main()
-        finally:
-            # 短い出力や --help でも、終了処理に入る前に書き込みエラーを受け取る。
+        return main()
+    finally:
+        # 短い出力や --help でも、終了コードを変えずに書き込みエラーを処理する。
+        with _ignore_closed_pipe():
             sys.stdout.flush()
-    except OSError as e:
-        # Windows の CRT は、閉じたパイプへの書き込みに EINVAL を返す。
-        if not isinstance(e, BrokenPipeError) and not (
-            os.name == "nt"
-            and e.errno == errno.EINVAL
-            and stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
-        ):
-            raise
-        # 終了時に残ったバッファを同じパイプへ書き直すのを防ぐ。
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
-        return 0
