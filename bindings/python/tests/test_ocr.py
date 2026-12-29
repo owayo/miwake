@@ -23,7 +23,7 @@ DETECTOR = ROOT / "crates/miwake-nn/tests/data/tiny-det.mwk"
 RELEASED_SET = ROOT / ".github/model-inputs/OCR-DEFAULT-SET.txt"
 #: A white page with nothing to read.
 BLANK = mw.Image.from_buffer(bytes([255]) * 128, width=16, height=8, layout="gray")
-#: The largest beam_width (usize on 64-bit platforms).
+#: The largest integer representable as a usize on 64-bit platforms.
 USIZE_MAX = 2**64 - 1
 
 
@@ -425,6 +425,13 @@ def test_recognize_takes_numbers_of_any_kind(engine: mw.OcrEngine) -> None:
     )
     assert result.full_text == expected
     assert engine.recognize(BLANK, beam_width=0, beam_threshold=1).full_text == expected
+    assert engine.recognize(BLANK, beam_width=100).full_text == expected
+    with pytest.raises(mw.InvalidArgumentError, match="beam_width"):
+        engine.recognize(BLANK, beam_width=101)
+    with pytest.raises(mw.InvalidArgumentError, match="beam_width"):
+        engine.recognize_lines(BLANK, [], beam_width=101)
+    with pytest.raises(mw.InvalidArgumentError, match="beam_width"):
+        engine.recognize_line(BLANK, beam_width=100_000)
 
 
 def seen(result: mw.OcrResult) -> list[tuple[object, ...]]:

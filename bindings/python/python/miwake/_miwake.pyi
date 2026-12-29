@@ -1058,10 +1058,10 @@ class Histogram:
 class OcrEngine:
     """A reusable OCR engine.
 
-    With no model path, load the default set of the model directory: the recognition model, the
-    line detector and its scale that the model installer selected. A directory without a set
-    reads its recognition model with classic line detection (projection and connected
-    components). With a model path, load that recognition model alone.
+    Pass a recognition model file as model or a directory as model_dir. With neither, use
+    MIWAKE_MODEL_DIR or the user data directory. A directory selects its default set of
+    recognition model, line detector and scale. Without a set, it selects miwake-ocr-ja.mwk
+    with classic line detection (projection and connected components).
 
     detector chooses the line detector: None follows the set (classic detection with a model
     path), False is classic detection, True is the detector model installed in the model
@@ -1071,14 +1071,27 @@ class OcrEngine:
 
     Images whose short side is 64 px or less, or whose long side is 96 px or less, are always
     read with classic detection.
+
+    Use the default mode="auto" to read each line once. The deprecated mode="accurate" votes
+    across three readings. This can increase both running time and recognition errors.
+
+    beam_width (0 to 100, default 5) and beam_threshold (0 to 1, default 0.5) are deprecated.
+    Beam search runs only below this confidence threshold. A width of 0 or 1, charset="jis"
+    or allowed_chars disables it. Increasing either value costs time and rarely changes the
+    text with the current models.
+
+    Set trim_line_margins=True to reduce wide, uniform top and bottom margins of horizontal
+    lines passed to recognize_line or recognize_lines. The reported boxes stay unchanged.
     """
 
     def __init__(
         self,
         model: str | PathLike[str] | None = None,
         *,
+        model_dir: str | PathLike[str] | None = None,
         detector: bool | str | PathLike[str] | None = None,
         detector_scale: _Number | None = None,
+        trim_line_margins: bool = False,
     ) -> None: ...
     @property
     def model_path(self) -> str | None:
@@ -1090,7 +1103,7 @@ class OcrEngine:
 
     @property
     def detector_scale(self) -> float | None:
-        """Scale of the input of the line detector, or None without a detector model."""
+        """Requested input scale of the line detector, or None without a detector model."""
 
     def recognize(
         self,
@@ -1200,7 +1213,11 @@ class OcrResult:
 
     @property
     def detector_scale(self) -> float | None:
-        """Scale of the input of the detector model for this image, or None with classic detection."""
+        """Requested detector scale for this image, or None for classic or given lines."""
+
+    @property
+    def effective_detector_scale(self) -> float | None:
+        """Scale after fitting the image or ROI to the detector limits, before rounding each dimension. None for classic or given lines."""
 
     @property
     def lines(self) -> list[TextLine]:
@@ -1211,6 +1228,18 @@ class OcrResult:
     @property
     def full_text(self) -> str:
         """Line texts joined by a newline."""
+
+    def __eq__(self, other: object) -> bool: ...
+    @staticmethod
+    def _from_state(
+        width: int,
+        height: int,
+        detection: Literal["classic", "learned", "given"],
+        detector_scale: float | None,
+        effective_detector_scale: float | None,
+        lines: list[TextLine],
+    ) -> OcrResult:
+        """Restore a pickled recognition result."""
 
 @final
 class TextLine:
@@ -1235,6 +1264,17 @@ class TextLine:
     @property
     def ruby(self) -> list[Rect]:
         """Bounding rectangles of ruby annotations."""
+
+    def __eq__(self, other: object) -> bool: ...
+    @staticmethod
+    def _from_state(
+        text: str,
+        bbox: Rect,
+        direction: Literal["horizontal", "vertical"],
+        confidence: float,
+        ruby: list[Rect],
+    ) -> TextLine:
+        """Restore a pickled text line."""
 
 @final
 class ChannelStats:
