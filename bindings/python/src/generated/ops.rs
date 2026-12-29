@@ -1555,7 +1555,8 @@ impl crate::image::PyImage {
     ///         at most for lower-is-better ones). Omitted: the default of the metric:
     ///         0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
     ///         exact; auto uses the selected metric; the other metrics need a value.
-    ///         None: no threshold: the best position is a match whatever its score.
+    ///         None: every position is a candidate regardless of score. Only overlap
+    ///         suppression and `limit` restrict the results.
     ///     tolerance: Allowed difference per sample for `exact`, as a fraction of the
     ///         maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when
     ///         difference / maximum ≤ tolerance (tolerance × maximum is not rounded).
@@ -2493,7 +2494,8 @@ impl crate::matching::PyMatcher {
     ///         at most for lower-is-better ones). Omitted: the default of the metric:
     ///         0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
     ///         exact; auto uses the selected metric; the other metrics need a value.
-    ///         None: no threshold: the best position is a match whatever its score.
+    ///         None: every position is a candidate regardless of score. Only overlap
+    ///         suppression and `limit` restrict the results.
     ///     roi: Area to search. Results are in the coordinates of the whole image. A
     ///         Rect or an (x, y, width, height) tuple. Omitted or None: the whole
     ///         image.

@@ -635,7 +635,7 @@ pub(crate) static FIND: &[Setting] = &[
         all_only: false,
         value_name: "THRESHOLD",
         help: "Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones)",
-        long_help: "Score a match must reach (at least for higher-is-better metrics, at most for\nlower-is-better ones).\n\nValue: number or none. Default: the default of the metric: 0.8 for zncc, ncc\nand sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the\nselected metric; the other metrics need a value; none: no threshold: the\nbest position is a match whatever its score.",
+        long_help: "Score a match must reach (at least for higher-is-better metrics, at most for\nlower-is-better ones).\n\nValue: number or none. Default: the default of the metric: 0.8 for zncc, ncc\nand sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the\nselected metric; the other metrics need a value; none: no threshold: the\nbest position is a match whatever its score. With --all and --threshold\nnone, every position is a candidate regardless of score. Only overlap\nsuppression and --limit restrict the results.",
     },
     Setting {
         param: Param {

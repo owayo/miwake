@@ -63,6 +63,18 @@ const THRESHOLD_P: Param = Param {
     )
 };
 
+const THRESHOLD_ALL_P: Param = Param {
+    presence: Presence::TriState(&TriState {
+        null: doc(
+            "every position is a candidate regardless of score. Only overlap suppression and \
+             `limit` restrict the results",
+            "スコアによらずすべての位置を候補にし、重なりの除去と `limit` だけで絞る",
+        ),
+        ..THRESHOLD_STATES
+    }),
+    ..THRESHOLD_P
+};
+
 const TOLERANCE_P: Param = Param {
     unit: Some(Unit::Normalized),
     range: at_least(0.0),
@@ -229,7 +241,7 @@ pub(crate) const FIND_ALL: OpSpec = OpSpec {
              limit, deadline, ..miwake_match::MatchOptions::default() }",
             &[
                 METRIC_P,
-                THRESHOLD_P,
+                THRESHOLD_ALL_P,
                 TOLERANCE_P,
                 ROI_P,
                 MASK_P,

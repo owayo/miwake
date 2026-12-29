@@ -21,7 +21,7 @@ mod reference;
 use std::collections::HashSet;
 
 use super::{Lang, append_unit_and_range, bound_number, op_named};
-use crate::spec::{Arg, CliForm, Lit, OpSpec, Param, Presence, RustTy, Ty};
+use crate::spec::{Arg, CliForm, Doc, Lit, OpSpec, Param, Presence, RustTy, TriState, Ty};
 
 /// convert の操作のオプションの形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,46 @@ struct Setting {
     long: String,
     /// `--all` (find_all) のときだけ使える。
     all_only: bool,
+    /// 共通の設定で `--all` を付けたときの `none` の説明。
+    all_null: Option<Doc>,
+}
+
+impl Setting {
+    /// `none` の説明だけは find と find_all で変わる。Rust の値を含め、ほかは同じか確かめる。
+    fn merge_find(&mut self, find: &'static Param) -> Result<(), String> {
+        let mismatch = || format!("find and find_all declare `{}` differently", find.name);
+        let mut shared = Param { ..*self.param };
+        if let (Presence::TriState(one), Presence::TriState(all)) = (find.presence, shared.presence)
+        {
+            let states = TriState {
+                null: one.null,
+                ..*all
+            };
+            if format!("{states:?}") != format!("{one:?}") {
+                return Err(mismatch());
+            }
+            shared.presence = find.presence;
+            self.all_null = Some(all.null);
+        }
+        if format!("{shared:?}") != format!("{find:?}") {
+            return Err(mismatch());
+        }
+        self.param = find;
+        Ok(())
+    }
+
+    fn default_label(&self, lang: Lang) -> String {
+        let mut label = default_label(self.param, lang);
+        if let Some(null) = self.all_null {
+            let option = format!("`--{} none`", self.long);
+            label.push_str(&match lang {
+                Lang::En => format!(". With `--all` and {option}, "),
+                Lang::Ja => format!("。`--all` と {option} を併用すると、"),
+            });
+            label.push_str(&lang.pick(null).replace("`limit`", "`--limit`"));
+        }
+        label
+    }
 }
 
 /// コマンドのオプション。宣言から作り、表とリファレンスを書く。
@@ -115,14 +155,11 @@ impl Cli {
         let in_find = settings(find)?;
         let mut find_settings = settings(find_all)?;
         for s in &in_find {
-            match find_settings.iter().find(|a| a.param.name == s.param.name) {
-                Some(a) if format!("{:?}", a.param) == format!("{:?}", s.param) => {}
-                Some(_) => {
-                    return Err(format!(
-                        "find and find_all declare `{}` differently",
-                        s.param.name
-                    ));
-                }
+            match find_settings
+                .iter_mut()
+                .find(|a| a.param.name == s.param.name)
+            {
+                Some(a) => a.merge_find(s.param)?,
                 None => {
                     return Err(format!(
                         "`{}` of find is not a parameter of find_all",
@@ -419,6 +456,7 @@ fn settings(op: &'static OpSpec) -> Result<Vec<Setting>, String> {
                 param: p,
                 long: p.name.replace('_', "-"),
                 all_only: false,
+                all_null: None,
             });
         }
     }
@@ -642,6 +680,26 @@ mod tests {
         );
         assert_eq!(first_sentence("Flip upside down."), "Flip upside down.");
         assert_eq!(first_sentence("No period"), "No period");
+    }
+
+    #[test]
+    fn threshold_none_explains_both_find_modes() {
+        let cli = Cli::new(&crate::ops::all(), &crate::ops::cli_forms()).unwrap();
+        for (lang, best, all) in [
+            (Lang::En, "the best position", "every position"),
+            (Lang::Ja, "最良の位置", "すべての位置"),
+        ] {
+            let reference = cli.reference(lang);
+            let row = reference
+                .lines()
+                .find(|line| line.starts_with("| `--threshold THRESHOLD`"))
+                .unwrap();
+            let (single, multiple) = row.split_once("`--all`").unwrap();
+            assert!(single.contains(best));
+            assert!(multiple.contains("`--threshold none`"));
+            assert!(multiple.contains(all));
+            assert!(multiple.contains("`--limit`"));
+        }
     }
 
     #[test]

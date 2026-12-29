@@ -766,7 +766,7 @@ Rust では `metric`、`threshold`、`tolerance`、`roi`、`mask`、`max_overlap
 |---|---|---|---|
 | `template` | 画像 | 必須 | 探すテンプレート。画像 (roi があればその範囲) より大きくてはいけない。 |
 | `metric` | [`metric`](#metric) | `"auto"` | 指標。 |
-| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
+| `threshold` | 数 | 省略: 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。null: スコアによらずすべての位置を候補にし、重なりの除去と `limit` だけで絞る | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。Rust では `Threshold` で、省略は `Threshold::Default`、null は `Threshold::Off`、値は `Threshold::Value(v)`。 |
 | `tolerance` | 数 | `0.0` | exact で許す、要素ごとの差 (最大値に対する比。最大値は u8 が 255、u16 が 65535、f32 が 1)。差 / 最大値 ≤ tolerance なら一致 (tolerance × 最大値 を丸めない)。単位: 正規化した値 (0〜1)。範囲: 0 以上。 |
 | `roi` | [`rect`](#rect) | 省略か null: 画像全体 | 探す範囲。結果の座標は画像全体が基準。 |
 | `mask` | マスク | `"alpha"` | "alpha" ではテンプレートのアルファが正の画素 (アルファがなければ全画素)、"off" では全画素を使う。マスク画像はテンプレートと同じ大きさにし、グレーかいずれかの色チャネルが正の画素を使う。マスク画像のアルファは無視する。f32 の負の値と NaN は条件を満たさない。 |
