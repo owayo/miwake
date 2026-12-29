@@ -54,6 +54,7 @@ def reference(image: np.ndarray, templ: np.ndarray, method: int) -> np.ndarray:
                 v = ((win - tpl) ** 2).sum()
             elif method == compat.TM_SQDIFF_NORMED:
                 v = ((win - tpl) ** 2).sum() / np.sqrt((win**2).sum() * (tpl**2).sum())
+                v = min(v, 1.0)
             elif method == compat.TM_CCORR:
                 v = (win * tpl).sum()
             elif method == compat.TM_CCORR_NORMED:
@@ -92,6 +93,28 @@ def test_match_template_matches_the_formulas(method: int, channels: int) -> None
     expected = reference(image, templ, method)
     scale = max(1.0, float(np.abs(expected).max()))
     assert np.allclose(result, expected, rtol=1e-4, atol=1e-5 * scale)
+
+
+def test_sqdiff_normed_caps_only_unmasked_compat_scores() -> None:
+    """OpenCV 5.1.0 returns 1.0 without a mask and 198.005 with an all-ones mask."""
+    image = np.ones((4, 4), np.uint8)
+    templ = np.full((2, 2), 200, np.uint8)
+    method = compat.TM_SQDIFF_NORMED
+    result = compat.match_template(image, templ, method)
+    assert np.all(result == 1.0)
+
+    masked = compat.match_template(image, templ, method, mask=np.ones_like(templ))
+    native = mw.Image.from_buffer(image).score_map(
+        mw.Image.from_buffer(templ), metric="ssd_normed"
+    )
+    assert np.allclose(masked, 198.005)
+    assert np.allclose(np.asarray(native), 198.005)
+
+    image[2:] = 100
+    got = compat.match_template(image, templ, "ssd_normed", result=result)
+    assert got is result
+    assert np.allclose(got, reference(image, templ, method))
+    assert np.all(got[-1] == 0.5)
 
 
 def test_min_max_loc_finds_the_best_position() -> None:
@@ -263,3 +286,63 @@ def test_ctrl_c_leaves_match_template_in_other_threads_alone(
         lambda: compat.match_template(image, templ, compat.TM_SQDIFF)
     )
     assert np.array_equal(scores, expected)
+
+
+def test_opencv_names_are_exported() -> None:
+    """Both spellings of each function are public."""
+    names = {"matchTemplate", "minMaxLoc", "match_template", "min_max_loc"}
+    assert names <= set(compat.__all__)
+
+
+def test_opencv_match_template_arguments() -> None:
+    """The OpenCV alias accepts result and mask by position or keyword."""
+    image = np.array([[1, 2, 4, 7]], np.uint8)
+    templ = np.array([[2, 1]], np.uint8)
+    mask = np.array([[1, 0]], np.uint8)
+    out = np.empty((1, 3), np.float32)
+    scores = compat.matchTemplate(image, templ, compat.TM_SQDIFF, out, mask)
+    assert scores is out
+    assert np.array_equal(scores, [[1, 0, 4]])
+
+    out.fill(-1)
+    scores = compat.matchTemplate(
+        image=image, templ=templ, method=compat.TM_SQDIFF, result=out, mask=mask
+    )
+    assert scores is out
+    assert np.array_equal(scores, [[1, 0, 4]])
+
+
+def test_opencv_min_max_loc_arguments() -> None:
+    """The OpenCV alias accepts src and mask by position or keyword."""
+    src = np.array([[0, 2], [5, 7]], np.float32)
+    mask = np.array([[0, 1], [1, 0]], np.uint8)
+    expected = (2.0, 5.0, (1, 0), (0, 1))
+    assert compat.minMaxLoc(src, mask) == expected
+    assert compat.minMaxLoc(src=src, mask=mask) == expected
+
+
+@pytest.mark.parametrize("layout", ["bgr", "rgb", "gray"])
+def test_array_uses_the_image_layout(layout: str) -> None:
+    """A mixed pair matches the array pair, whichever input is the Image."""
+    shape = (40, 60) if layout == "gray" else (40, 60, 3)
+    frame = np.random.default_rng(0).integers(0, 256, shape, dtype=np.uint8)
+    icon = frame[12:20, 25:37].copy()
+    expected = compat.match_template(frame, icon, compat.TM_SQDIFF)
+    assert expected[12, 25] == expected.min() == 0
+
+    image = mw.Image.from_buffer(frame, layout=layout)
+    templ = mw.Image.from_buffer(icon, layout=layout)
+    scores = compat.match_template(image, icon, compat.TM_SQDIFF)
+    assert np.array_equal(scores, expected)
+    out = np.empty_like(expected)
+    compat.match_template(frame, templ, compat.TM_SQDIFF, result=out)
+    assert np.array_equal(out, expected)
+
+
+def test_two_images_keep_their_channel_orders() -> None:
+    """Explicit BGR and RGB layouts still match by color."""
+    frame = np.array([[[9, 5, 1], [1, 5, 9]]], dtype=np.uint8)
+    image = mw.Image.from_buffer(frame, layout="bgr")
+    templ = mw.Image.from_buffer(frame[:, 1:], layout="rgb")
+    scores = compat.match_template(image, templ, compat.TM_SQDIFF)
+    assert np.array_equal(scores, [[0, 128]])

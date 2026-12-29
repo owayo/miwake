@@ -358,19 +358,29 @@ results (it needs NumPy):
 ```python
 from miwake import compat as cv2
 
-result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
-_, score, _, (x, y) = cv2.min_max_loc(result)
+result = cv2.matchTemplate(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.minMaxLoc(result)
 ```
 
-When you omit `result`, `match_template` returns a writable `float32` array backed by the
+The same functions are available as `match_template` and `min_max_loc`.
+
+When you omit `result`, `matchTemplate` returns a writable `float32` array backed by the
 score buffer. The array has `OWNDATA=False`. Views keep the buffer alive, and each call
 uses storage independent of the inputs and other results. If you pass `result`, the
 function writes the scores to that array after the computation finishes.
+
+When you mix an `Image` and a three-channel array, the array follows the order of the
+`Image`. For example, use `layout="bgr"` for a template paired with an OpenCV BGR frame.
+Two arrays must use the same order. Two `Image` inputs retain their own layouts.
 
 Inputs with 2 or 4 channels raise `UnsupportedFormatError`, because miwake does not match alpha
 as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (float32), not
 weights. `TM_CCOEFF_NORMED` with a template of a single value raises `InvalidArgumentError`,
 because its score is undefined (unmasked OpenCV matching returns one at every position).
+
+Without a mask, `TM_SQDIFF_NORMED` caps the score at 1.0. With a mask, even one that
+includes every pixel, scores may exceed 1.0. The native `Image.score_map` method with
+`metric="ssd_normed"` has no such cap.
 
 ## Exceptions
 

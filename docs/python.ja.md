@@ -321,18 +321,28 @@ PNG の `tRNS` などで透明色が指定されていれば、`from_pil` は `1
 ```python
 from miwake import compat as cv2
 
-result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
-_, score, _, (x, y) = cv2.min_max_loc(result)
+result = cv2.matchTemplate(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.minMaxLoc(result)
 ```
 
-`result` を省略すると、`match_template` はスコアの格納領域を直接参照する書き込み可能な
+`match_template` と `min_max_loc` の名前でも同じ関数を呼べる。
+
+`result` を省略すると、`matchTemplate` はスコアの格納領域を直接参照する書き込み可能な
 `float32` 配列を返す。配列の `OWNDATA` は偽で、ビューが残っている間も領域は有効である。
 入力や別の呼び出しの結果とは共有しない。`result` を指定すると、計算後にその配列に書き込む。
+
+`Image` と 3 チャネルの配列を組み合わせると、配列を `Image` と同じ並びで読む。
+例えば OpenCV の BGR フレームと使うテンプレートは `layout="bgr"` で取り込む。
+配列どうしは並びをそろえて渡す。`Image` どうしは各画像の並びを使って色を比べる。
 
 2 チャネルと 4 チャネルの入力は `UnsupportedFormatError` になる。miwake はアルファを色のチャネル
 として照合しないので、先に落とす。マスクは 0 と 0 以外 (uint8) か、0 と 1 (float32) で、重みは
 受けない。値が 1 種類だけのテンプレートを `TM_CCOEFF_NORMED` で探すと、スコアが定まらないので
 `InvalidArgumentError` になる (マスクを省略した OpenCV は全位置で 1 を返す)。
+
+`TM_SQDIFF_NORMED` はマスクを省くとスコアの上限が 1.0 になる。マスクを渡した場合は
+全画素を選んでも 1.0 を超えることがある。通常の `Image.score_map` で
+`metric="ssd_normed"` を使うときは、マスクの有無にかかわらずこの上限はない。
 
 ## 例外
 

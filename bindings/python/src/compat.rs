@@ -126,8 +126,20 @@ fn scores(
     mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ImageBuf> {
     let metric = self::method(method)?;
-    let img = input(image, "image")?;
-    let tpl = input(templ, "templ")?;
+    let mut img = input(image, "image")?;
+    let mut tpl = input(templ, "templ")?;
+    // 3 チャネルの配列は、相手の Image と同じ並びで読む。Image 同士はそれぞれの並びを保つ。
+    if img.channels() == 3 && tpl.channels() == 3 && img.layout() != tpl.layout() {
+        if !image.is_instance_of::<PyImage>() {
+            img = img
+                .relabel(tpl.layout())
+                .map_err(|e| errors::to_py(py, e))?;
+        } else if !templ.is_instance_of::<PyImage>() {
+            tpl = tpl
+                .relabel(img.layout())
+                .map_err(|e| errors::to_py(py, e))?;
+        }
+    }
     let mask = match mask {
         Some(m) => self::mask(m, &tpl)?,
         None => MaskMode::Off,
@@ -141,7 +153,18 @@ fn scores(
     };
     let out = run::cancellable(py, run::Call::start(), |call| {
         call.limit(&mut options);
-        miwake::matching::score_map_buf(&img, &tpl, &options)
+        let mut map = miwake::matching::score_map_buf(&img, &tpl, &options)?;
+        // OpenCV はマスクなしの TM_SQDIFF_NORMED だけ上限を 1 にする。
+        if metric == Metric::SsdNormed && matches!(options.mask, MaskMode::Off) {
+            for y in 0..map.height() {
+                for score in map.row_f32_mut(y) {
+                    if *score > 1.0 {
+                        *score = 1.0;
+                    }
+                }
+            }
+        }
+        Ok(map)
     });
     // 借りたバッファは GIL を持って手放す
     drop((options, img, tpl));
