@@ -52,6 +52,35 @@ def _closed_pipe(
         )
 
 
+@pytest.mark.parametrize("color", [False, True])
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_device_warning_keeps_other_diagnostics(color: bool, ending: bytes) -> None:
+    """機器の有無にかかわらず、パイプのエラーや例外などの余分な出力は見落とさない。"""
+    warning = (
+        b"2026-01-01 00:00:00.123456789 [W:onnxruntime:Default, "
+        b"device_discovery.cc:95 GetPciBusId] Skipping pci_bus_id for PCI path "
+        b'at "/sys/devices/example" because filename "example" did not match '
+        b"expected pattern of [0-9a-f]+:[0-9a-f]+:[0-9a-f]+[.][0-9a-f]+"
+    )
+    if color:
+        warning = b"\x1b[0;93m" + warning + b"\x1b[m"
+    warning += ending
+    error = b"error: cannot write out.mwk: example\n"
+    assert _cli_stderr(warning) == b""
+    assert _cli_stderr(warning + error + warning) == error
+    for other in (
+        b"Traceback (most recent call last):\n",
+        b"BrokenPipeError: [Errno 32] Broken pipe\n",
+        warning.replace(b"[W:", b"[E:"),
+        warning.replace(b"GetPciBusId", b"OtherWarning"),
+        b"error: unexpected message\n",
+        b"unexpected prefix " + warning,
+        warning.removesuffix(ending) + b" unexpected suffix" + ending,
+        b"\n",
+    ):
+        assert _cli_stderr(warning + other + error) == other + error
+
+
 @pytest.mark.parametrize("unbuffered", [False, True])
 def test_verify_reports_mismatch(
     tiny_f16: tuple[Result, Path], tmp_path: Path, unbuffered: bool
