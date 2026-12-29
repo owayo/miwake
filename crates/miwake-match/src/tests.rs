@@ -141,6 +141,74 @@ fn prepared(
     Prepared::new(image, template, mask, metric, tolerance, Stop::default()).unwrap()
 }
 
+/// アルファの値が異なる同点を作り、照合する色だけを並べた場合と、全位置のスコアと
+/// 同点の選び方が変わらないことを確かめる。切り抜きの左右に余白を残す。
+#[test]
+fn pixel_ignores_source_alpha_on_short_windows() {
+    for layout in [Layout::Bgr, Layout::Rgb, Layout::Gray] {
+        let data = |x: u32, y: u32, c: usize| ((x % 23 * 79 + y * 67 + c as u32 * 37) % 251) as u8;
+        let plain = Image::from_fn_u8(306, 21, layout, data).unwrap();
+        let alpha = Image::from_fn_u8(306, 21, layout.with_alpha(), |x, y, c| {
+            if c == layout.channels() {
+                (x ^ y) as u8
+            } else {
+                data(x, y, c)
+            }
+        })
+        .unwrap();
+        for (w, h) in [(1, 1), (2, 2), (1, 7), (3, 5), (4, 4), (7, 6), (16, 16)] {
+            let template = plain.crop(Rect::new(12, 3, w, h)).unwrap();
+            for metric in [Metric::Pixel, Metric::PixelRms] {
+                let options = MatchOptions {
+                    metric,
+                    roi: Some(Rect::new(2, 1, 300, 19)),
+                    threshold: Threshold::Value(1.0),
+                    ..Default::default()
+                };
+                let best = find(&plain, &template, &options).unwrap().unwrap();
+                assert_eq!(find(&alpha, &template, &options).unwrap(), Some(best));
+                assert_eq!(
+                    find_all(&alpha, &template, &options).unwrap(),
+                    find_all(&plain, &template, &options).unwrap()
+                );
+                assert_eq!(
+                    score_map(&alpha, &template, &options)
+                        .unwrap()
+                        .to_packed_vec(),
+                    score_map(&plain, &template, &options)
+                        .unwrap()
+                        .to_packed_vec()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_exact_search_with_alpha_uses_first_matching_color() {
+    let img = Image::from_fn_u8(96, 96, Layout::Bgra, |x, y, c| {
+        if c == 3 {
+            (x + y) as u8
+        } else if c == 1 {
+            y as u8
+        } else {
+            (x % 32) as u8
+        }
+    })
+    .unwrap();
+    let tpl = img.crop(Rect::new(51, 63, 8, 8)).unwrap();
+    for metric in [Metric::Pixel, Metric::PixelRms] {
+        let opts = MatchOptions {
+            metric,
+            ..Default::default()
+        };
+        let (best, report) = find_with_report(&img, &tpl, &opts).unwrap();
+        let best = best.unwrap();
+        assert_eq!((best.x, best.y, best.score), (19, 63, 1.0));
+        assert_eq!(report.evaluated, 1);
+    }
+}
+
 #[test]
 fn score_map_with_color_runs_matches_direct_in_every_pixel() {
     for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Bgra] {
