@@ -126,8 +126,20 @@ fn scores(
     mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ImageBuf> {
     let metric = self::method(method)?;
-    let img = input(image, "image")?;
-    let tpl = input(templ, "templ")?;
+    let mut img = input(image, "image")?;
+    let mut tpl = input(templ, "templ")?;
+    // 3 チャネルの配列は、相手の Image と同じ並びで読む。Image 同士はそれぞれの並びを保つ。
+    if img.channels() == 3 && tpl.channels() == 3 && img.layout() != tpl.layout() {
+        if !image.is_instance_of::<PyImage>() {
+            img = img
+                .relabel(tpl.layout())
+                .map_err(|e| errors::to_py(py, e))?;
+        } else if !templ.is_instance_of::<PyImage>() {
+            tpl = tpl
+                .relabel(img.layout())
+                .map_err(|e| errors::to_py(py, e))?;
+        }
+    }
     let mask = match mask {
         Some(m) => self::mask(m, &tpl)?,
         None => MaskMode::Off,

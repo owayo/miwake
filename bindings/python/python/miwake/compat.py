@@ -82,6 +82,10 @@ def match_template(
 ) -> np.ndarray:
     """Score every position of templ in image, as cv2.matchTemplate.
 
+    With one three-channel Image and one array, the array follows the Image's
+    channel order. Two arrays must use the same order. Two Images keep their own
+    layouts and are compared by color.
+
     Args:
         image: Image to search, shape (H, W) or (H, W, 3), uint8 or float32.
         templ: Template, with the same number of channels and element type, no larger

@@ -369,6 +369,10 @@ score buffer. The array has `OWNDATA=False`. Views keep the buffer alive, and ea
 uses storage independent of the inputs and other results. If you pass `result`, the
 function writes the scores to that array after the computation finishes.
 
+When you mix an `Image` and a three-channel array, the array follows the order of the
+`Image`. For example, use `layout="bgr"` for a template paired with an OpenCV BGR frame.
+Two arrays must use the same order. Two `Image` inputs retain their own layouts.
+
 Inputs with 2 or 4 channels raise `UnsupportedFormatError`, because miwake does not match alpha
 as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (float32), not
 weights. `TM_CCOEFF_NORMED` with a template of a single value raises `InvalidArgumentError`,

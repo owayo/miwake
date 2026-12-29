@@ -296,3 +296,30 @@ def test_opencv_min_max_loc_arguments() -> None:
     expected = (2.0, 5.0, (1, 0), (0, 1))
     assert compat.minMaxLoc(src, mask) == expected
     assert compat.minMaxLoc(src=src, mask=mask) == expected
+
+
+@pytest.mark.parametrize("layout", ["bgr", "rgb", "gray"])
+def test_array_uses_the_image_layout(layout: str) -> None:
+    """A mixed pair matches the array pair, whichever input is the Image."""
+    shape = (40, 60) if layout == "gray" else (40, 60, 3)
+    frame = np.random.default_rng(0).integers(0, 256, shape, dtype=np.uint8)
+    icon = frame[12:20, 25:37].copy()
+    expected = compat.match_template(frame, icon, compat.TM_SQDIFF)
+    assert expected[12, 25] == expected.min() == 0
+
+    image = mw.Image.from_buffer(frame, layout=layout)
+    templ = mw.Image.from_buffer(icon, layout=layout)
+    scores = compat.match_template(image, icon, compat.TM_SQDIFF)
+    assert np.array_equal(scores, expected)
+    out = np.empty_like(expected)
+    compat.match_template(frame, templ, compat.TM_SQDIFF, result=out)
+    assert np.array_equal(out, expected)
+
+
+def test_two_images_keep_their_channel_orders() -> None:
+    """Explicit BGR and RGB layouts still match by color."""
+    frame = np.array([[[9, 5, 1], [1, 5, 9]]], dtype=np.uint8)
+    image = mw.Image.from_buffer(frame, layout="bgr")
+    templ = mw.Image.from_buffer(frame[:, 1:], layout="rgb")
+    scores = compat.match_template(image, templ, compat.TM_SQDIFF)
+    assert np.array_equal(scores, [[0, 128]])
