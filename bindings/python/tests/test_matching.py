@@ -5,6 +5,7 @@ from __future__ import annotations
 import _thread
 import pickle
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -615,6 +616,65 @@ def test_ctrl_c_interrupts_every_search(
     """KeyboardInterrupt stops the searches of Image and Matcher on the main thread."""
     image, template = long_search
     ctrl_c(lambda: search(image, template))
+
+
+def test_searches_do_not_wait_for_other_searches(
+    long_search: tuple[np.ndarray, np.ndarray],
+    ctrl_c: Callable[[Callable[[], object]], None],
+) -> None:
+    """While other searches keep the pool busy, a search starts at once.
+
+    The deadline counts from the call and Ctrl-C works, on the main thread and on others.
+    """
+    image, template = (mw.Image.from_buffer(a) for a in long_search)
+    screen = image.crop(100, 200, 160, 120)
+    icon = screen.crop(40, 30, 16, 16)
+    expected = screen.find(icon)
+    assert expected is not None
+    busy = 4.0
+
+    def other() -> None:
+        with pytest.raises(mw.TimeLimitError):
+            image.score_map(template, metric="ssd", deadline=busy)
+
+    others = [threading.Thread(target=other) for _ in range(2)]
+    start = time.monotonic()
+    for t in others:
+        t.start()
+    time.sleep(0.3)
+    try:
+        assert screen.find(icon, deadline=2) == expected
+        assert mw.Matcher([icon]).find(screen, deadline=2) is not None
+        found: list[mw.Match | None] = []
+        worker = threading.Thread(target=lambda: found.append(screen.find(icon, deadline=2)))
+        worker.start()
+        worker.join()
+        assert found == [expected]
+        with pytest.raises(mw.TimeLimitError):
+            image.score_map(template, metric="ssd", deadline=0.1)
+        ctrl_c(lambda: image.score_map(template, metric="ssd", deadline=60))
+        assert time.monotonic() - start < busy  # none of them waited for the others
+    finally:
+        for t in others:
+            t.join()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs __buffer__")
+def test_the_deadline_of_a_matcher_counts_the_copy_of_the_image() -> None:
+    """The time to take the image in counts for the deadline."""
+    one = mw.Image.from_buffer(b"\x07", layout="gray", width=1, height=1)
+    matcher = mw.Matcher([one], metric="pixel")
+
+    class Slow:
+        def __buffer__(self, flags: int) -> memoryview:
+            time.sleep(0.2)
+            return memoryview(b"\x07").cast("B", (1, 1))
+
+    for search in (matcher.find, matcher.find_all):
+        with pytest.raises(mw.TimeLimitError):
+            search(Slow(), deadline=0.1)
+        assert search(Slow(), deadline=30)
+        assert search(Slow())
 
 
 def test_ctrl_c_lets_the_buffers_of_a_search_go(

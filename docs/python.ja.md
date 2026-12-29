@@ -95,7 +95,9 @@ miwake の `auto` は最大色差が 12 以下、OpenCV の `TM_CCOEFF_NORMED` �
 矩形 (`roi`、`rect`) には `mw.Rect` か `(x, y, width, height)` のタプルを、`deadline` には秒数か `datetime.timedelta` を渡す。
 
 操作は実行の間 GIL を離すので、複数のスレッドで同時に画像を処理できる。メインスレッドの
-テンプレートマッチングは Ctrl-C (`KeyboardInterrupt`) で中断できる。
+テンプレートマッチングと文字認識は Ctrl-C (`KeyboardInterrupt`) で中断できる。
+ほかのスレッドが長い計算をしている間も、テンプレートマッチングは順番を待たずに始まり、`deadline` は
+呼び出した時点から数える。使えるスレッドが少ない間は、そのぶん時間がかかる。
 
 ### 画面の色を判定する
 

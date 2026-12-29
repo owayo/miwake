@@ -446,9 +446,23 @@ impl Engine {
     }
 
     /// 行を決めて読む。[`Engine::recognize`] と [`Engine::recognize_lines`] の本体。
+    ///
+    /// 全体を 1 度だけプールに渡す。順番を待つ間も中断と期限を確かめる ([`parallel::install_checked`])。
     fn read(&self, image: &Image, source: LineSource<'_>, options: &Options) -> Result<OcrResult> {
         options.validate()?;
         source.check(image)?;
+        let execution = &options.execution;
+        parallel::install_checked(execution.parallelism, execution, || {
+            self.read_page(image, source, options)
+        })?
+    }
+
+    fn read_page(
+        &self,
+        image: &Image,
+        source: LineSource<'_>,
+        options: &Options,
+    ) -> Result<OcrResult> {
         let execution = &options.execution;
         // 行が無いときも、結果を返す前に中断と期限を確かめる。
         let finish = |detection, lines| {

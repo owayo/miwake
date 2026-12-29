@@ -14,17 +14,30 @@
 //! 仕事の切り方 (切れ端の長さ、番号や項目の数) は呼び出し側が決め、`Parallelism` では変わらない。
 //! 各部分の結果が切り方だけで決まるようにすれば、成功したときの結果はどちらでも同じになる。
 //! 中断と期限は補助関数では確かめないので、`f` の中で [`crate::Execution::check`] を呼ぶ。
+//!
+//! プールは 1 つなので、外からの呼び出しが重なると、後の呼び出しは手が空くまで待つ。長く待つと困る処理の
+//! ために、待つ間も中断と期限を確かめる [`install_checked`] と、呼んだスレッドが待たずに自分で始める
+//! [`assist`] がある。
 
+use std::any::Any;
+use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::{Error, Parallelism, Result};
+use crate::{Error, Execution, Parallelism, Result};
+
+/// プールの順番を待つ間に、中断と期限を確かめる間隔 ([`install_checked`])。
+const WAIT: Duration = Duration::from_millis(10);
 
 struct State {
     pool: Option<Arc<ThreadPool>>,
+    /// `pool` を外から使っている呼び出しの数 ([`Visit`])。
+    visits: Arc<AtomicUsize>,
     pid: u32,
     threads: usize,
 }
@@ -40,6 +53,7 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
         Mutex::new(State {
             pool: None,
+            visits: Arc::default(),
             pid: 0,
             threads: 0,
         })
@@ -92,6 +106,11 @@ pub fn set_threads(n: usize) -> Result<()> {
 
 /// プールを返す。スレッドの数が変わったときと、fork の後は作り直す。
 pub fn pool() -> Arc<ThreadPool> {
+    current().0
+}
+
+/// プールと、それを外から使っている呼び出しの数。
+fn current() -> (Arc<ThreadPool>, Arc<AtomicUsize>) {
     let want = threads();
     let pid = std::process::id();
     let mut st = match state().lock() {
@@ -102,7 +121,7 @@ pub fn pool() -> Arc<ThreadPool> {
         && st.pid == pid
         && st.threads == want
     {
-        return Arc::clone(p);
+        return (Arc::clone(p), Arc::clone(&st.visits));
     }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(want)
@@ -125,9 +144,55 @@ pub fn pool() -> Arc<ThreadPool> {
         std::mem::forget(old);
     }
     st.pool = Some(Arc::clone(&pool));
+    st.visits = Arc::default();
     st.pid = pid;
     st.threads = want;
-    pool
+    (pool, Arc::clone(&st.visits))
+}
+
+/// 外からの呼び出しが、プールの順番を待つか、プールで処理している間の印。
+struct Visit(Arc<AtomicUsize>);
+
+impl Visit {
+    fn enter(visits: Arc<AtomicUsize>) -> Visit {
+        visits.fetch_add(1, Ordering::Relaxed);
+        Visit(visits)
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// ほかの呼び出しが使っていないプール ([`idle_pool`])。持っている間は、使用中に数える。
+pub struct IdlePool {
+    pool: Arc<ThreadPool>,
+    _visit: Visit,
+}
+
+impl Deref for IdlePool {
+    type Target = ThreadPool;
+
+    fn deref(&self) -> &ThreadPool {
+        &self.pool
+    }
+}
+
+/// 外からのどの呼び出しも使っていなければ、プールを返す。
+///
+/// 使用中のプールに積んだ仕事は、いまの計算の手が空くまで始まらない。待たずに始めたい呼び出しが、
+/// プールと別のスレッドのどちらで始めるかを決めるのに使う。
+pub fn idle_pool() -> Option<IdlePool> {
+    let (pool, visits) = current();
+    visits
+        .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+        .ok()?;
+    Some(IdlePool {
+        pool,
+        _visit: Visit(visits),
+    })
 }
 
 /// `op` をプールの中で実行する。すでに Rayon のプール (miwake のものでも、呼び出し側のものでも) の
@@ -141,7 +206,9 @@ pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         return op();
     }
-    pool().install(op)
+    let (pool, visits) = current();
+    let _visit = Visit::enter(visits);
+    pool.install(op)
 }
 
 /// `op` を `parallelism` に従って実行する。
@@ -152,6 +219,211 @@ pub fn install_with<R: Send>(parallelism: Parallelism, op: impl FnOnce() -> R + 
     match parallelism {
         Parallelism::Auto => install(op),
         Parallelism::Serial => op(),
+    }
+}
+
+/// [`install_with`] と同じ。ただし、プールの順番を待つ間も `execution` の中断と期限を確かめ、`op` が
+/// 始まる前に止まれば、`op` を呼ばずにそのエラーを返す。
+///
+/// 始まった後の中断と期限は、`op` の中で確かめる。並列は `parallelism` に従い、`execution` の値は見ない。
+pub fn install_checked<R: Send>(
+    parallelism: Parallelism,
+    execution: &Execution,
+    op: impl FnOnce() -> R + Send,
+) -> Result<R> {
+    let endless = execution.cancel.is_none() && execution.deadline.is_none();
+    if parallelism == Parallelism::Serial || endless || rayon::current_thread_index().is_some() {
+        return Ok(install_with(parallelism, op));
+    }
+    #[cfg(test)]
+    tests::count_install();
+    let op = Mutex::new(Some(op));
+    let result = Mutex::new(None);
+    let work = || {
+        // 錠を持ったまま呼ばないように、取り出してから呼ぶ
+        let op = lock(&op).take();
+        if let Some(op) = op {
+            let value = op();
+            *lock(&result) = Some(value);
+        }
+    };
+    let (pool, visits) = current();
+    let _visit = Visit::enter(visits);
+    // SAFETY: `work` は、`crew` を捨てて受け付けを閉めた後まで生きている (先に宣言した)。
+    let crew = unsafe { OpenCrew::new(&work, 1, Some(&pool)) };
+    crew.wait(|| execution.check())?;
+    crew.finish();
+    let result = lock(&result).take();
+    result.ok_or_else(|| Error::internal("the pool dropped a job"))
+}
+
+/// `work` をこのスレッドで呼び、プールの手の空いたスレッド (`helpers` 個まで) からも同時に呼ぶ。
+///
+/// `work` は、共有の列から仕事を 1 つずつ取って処理し、無くなったら戻る形にする。このスレッドは順番を
+/// 待たずに始めるので、プールがほかの計算でふさがっていても仕事が進み、中断と期限にもすぐ応じられる。
+/// 手が空いたスレッドは、来た時点から加わる。このスレッドの `work` が戻ったら、まだ来ていない手伝いは
+/// 断り、来た手伝いが終わるのを待って戻る。
+///
+/// 手伝いが何人来るか、どの仕事をどのスレッドが取るかは決まっていない。Rayon のプールのスレッドの上から
+/// 呼んだときは、そのプールのスレッドが手伝う。
+///
+/// `work` の中でパニックしたら、来た手伝いが終わるのを待ってから、呼び出し側へ伝える。
+pub fn assist(helpers: usize, work: impl Fn() + Sync) {
+    if helpers == 0 {
+        return work();
+    }
+    let outside = rayon::current_thread_index().is_none().then(|| {
+        let (pool, visits) = current();
+        (pool, Visit::enter(visits))
+    });
+    let pool = outside.as_ref().map(|(pool, _)| &**pool);
+    // SAFETY: `work` は、`crew` を捨てて受け付けを閉めた後まで生きている (引数)。
+    let crew = unsafe { OpenCrew::new(&work, helpers, pool) };
+    work();
+    crew.finish();
+}
+
+/// プールのスレッドに、呼び出し側のスタックにある関数を手伝ってもらう受け付け。
+///
+/// 頼んだ手伝いは、プールの順番が来てから始まる。呼び出し側の用が先に済めば、受け付けを閉めて戻る。
+/// 閉めた後に順番が来た手伝いは、関数を呼ばずに終わる。
+struct Crew {
+    state: Mutex<CrewState>,
+    /// 手伝いが 1 人終わるたびに知らせる。
+    changed: Condvar,
+    /// 呼び出し側の関数。使えるのは、受け付けが開いている間と、始めた手伝いが終わるまで。
+    work: *const (dyn Fn() + Sync),
+}
+
+struct CrewState {
+    open: bool,
+    /// これから頼む手伝いの数。
+    left: usize,
+    /// `work` を呼んでいる手伝いの数。
+    running: usize,
+    /// `work` を呼び終えた手伝いの数。
+    finished: usize,
+    /// 最初に見たパニック。
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+// SAFETY: `work` は `Sync` な関数を指し、共有の参照としてだけ使う。残りは錠と条件変数。
+unsafe impl Send for Crew {}
+// SAFETY: 同じ理由。
+unsafe impl Sync for Crew {}
+
+impl Crew {
+    /// 手伝いを 1 人頼む。プールの外からは `pool` に、プールのスレッドの上ではそのプールに積む。
+    fn call(self: &Arc<Crew>, pool: Option<&ThreadPool>) {
+        let crew = Arc::clone(self);
+        let job = move || crew.help();
+        match pool {
+            Some(pool) => pool.spawn(job),
+            None => rayon::spawn(job),
+        }
+    }
+
+    /// 順番が来た手伝い。まだ頼んでいない分があれば、2 人ずつ呼んでから始める。
+    fn help(self: &Arc<Crew>) {
+        let more = {
+            let mut state = lock(&self.state);
+            if !state.open {
+                return;
+            }
+            state.running += 1;
+            let more = state.left.min(2);
+            state.left -= more;
+            more
+        };
+        for _ in 0..more {
+            self.call(None);
+        }
+        let done = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: 受け付けが開いている間に `running` に数えたので、呼び出し側は、これが終わるまで
+            // [`Crew::close`] で待つ。それまで `work` は生きている。
+            unsafe { (*self.work)() }
+        }));
+        let mut state = lock(&self.state);
+        state.running -= 1;
+        state.finished += 1;
+        if let Err(panic) = done {
+            state.panic.get_or_insert(panic);
+        }
+        self.changed.notify_all();
+    }
+
+    /// 受け付けを閉め、始めた手伝いが終わるのを待つ。手伝いがパニックしていれば、その中身を返す。
+    fn close(&self) -> Option<Box<dyn Any + Send>> {
+        let mut state = lock(&self.state);
+        state.open = false;
+        while state.running > 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.panic.take()
+    }
+}
+
+/// 開いている受け付け。捨てるとき (パニックで抜けるときも) に閉める。
+struct OpenCrew(Arc<Crew>);
+
+impl OpenCrew {
+    /// 受け付けを開け、`helpers` 人 (1 以上) までのうち、最初の 1 人を頼む。
+    ///
+    /// # Safety
+    ///
+    /// 返した値を捨て終わるまで、`work` が生きていること。
+    unsafe fn new(work: &(dyn Fn() + Sync), helpers: usize, pool: Option<&ThreadPool>) -> OpenCrew {
+        // SAFETY: 参照の生存期間だけを消す。生きている間だけ使うことは、呼び出し側が守る。
+        let work =
+            unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work) };
+        let crew = Arc::new(Crew {
+            state: Mutex::new(CrewState {
+                open: true,
+                left: helpers - 1,
+                running: 0,
+                finished: 0,
+                panic: None,
+            }),
+            changed: Condvar::new(),
+            work,
+        });
+        crew.call(pool);
+        OpenCrew(crew)
+    }
+
+    /// 手伝いが 1 人終わるのを待つ。始まる前に `stop` が失敗したら、受け付けを閉めてその失敗を返す。
+    fn wait(&self, stop: impl Fn() -> Result<()>) -> Result<()> {
+        let mut state = lock(&self.0.state);
+        while state.finished == 0 {
+            if state.running == 0
+                && let Err(error) = stop()
+            {
+                state.open = false;
+                return Err(error);
+            }
+            (state, _) = self
+                .0
+                .changed
+                .wait_timeout(state, WAIT)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(())
+    }
+
+    /// 受け付けを閉め、始めた手伝いが終わるのを待つ。手伝いのパニックは、ここで続ける。
+    fn finish(self) {
+        if let Some(panic) = self.0.close() {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for OpenCrew {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -377,9 +649,9 @@ struct Gated<G, A> {
     error: Option<Error>,
 }
 
-/// 状態の錠を取る。`f` は錠の外で呼ぶので、錠を持ったままパニックするのは門だけ。そのときも状態を
-/// そのまま使う (パニックは、処理中の項目が終わった後に呼び出し側へ伝わる)。
-fn lock_gated<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+/// 状態の錠を取る。渡された関数は錠の外で呼ぶので、錠を持ったままパニックするのは門 ([`Gate`]) だけ。
+/// そのときも状態をそのまま使う (パニックは、処理中の項目が終わった後に呼び出し側へ伝わる)。
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -395,7 +667,7 @@ fn admit<'scope, G, A, F>(
 {
     loop {
         let (index, item, ticket) = {
-            let mut state = lock_gated(shared);
+            let mut state = lock(shared);
             if state.error.is_some() {
                 return;
             }
@@ -426,7 +698,7 @@ fn run_gated<'scope, G, A, F>(
     scope.spawn(move |scope| {
         let result = f(item);
         {
-            let mut state = lock_gated(shared);
+            let mut state = lock(shared);
             state.gate.finish(ticket);
             match result {
                 Ok(value) => state.results[index] = Some(value),
@@ -476,12 +748,13 @@ pub fn try_fold_reduce<A: Send>(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::{Barrier, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::thread::{self, ThreadId};
+    use std::time::Instant;
 
     use super::*;
-    use crate::ErrorKind;
+    use crate::{Cancel, ErrorKind};
 
     thread_local! {
         /// このスレッドから [`install`] に入った回数 (試験用)。
@@ -508,6 +781,175 @@ mod tests {
             assert_eq!(parse_threads(bad), None, "{bad:?}");
         }
         assert!(set_threads(MAX_THREADS + 1).is_err());
+    }
+
+    /// プールのスレッドを全部ふさいだ状態。捨てると空ける。
+    struct FullPool {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    /// プールのスレッドを全部ふさぐ。試験が失敗しても止まり続けないように、20 秒で空ける。
+    fn fill_pool() -> FullPool {
+        // 2 つの試験が同時にふさごうとすると、互いに残りのスレッドを待ち続けるので、順に行う
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = lock(&TURN);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (send, recv) = mpsc::channel();
+        let pool = pool();
+        for _ in 0..pool.current_num_threads() {
+            let (release, send) = (Arc::clone(&release), send.clone());
+            pool.spawn(move || {
+                send.send(()).unwrap();
+                let limit = Duration::from_secs(20);
+                let released = lock(&release.0);
+                drop(release.1.wait_timeout_while(released, limit, |r| !*r));
+            });
+        }
+        for _ in 0..pool.current_num_threads() {
+            recv.recv().unwrap();
+        }
+        FullPool {
+            release,
+            _turn: turn,
+        }
+    }
+
+    impl Drop for FullPool {
+        fn drop(&mut self) {
+            *lock(&self.release.0) = true;
+            self.release.1.notify_all();
+        }
+    }
+
+    /// `done` が真になるまで待つ。10 秒で失敗にする。
+    fn wait_until(done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_caller_that_works_itself_does_not_wait_for_a_full_pool() {
+        let full = fill_pool();
+        let start = Instant::now();
+        let caller = thread::current().id();
+        let (next, sum) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        assist(8, || {
+            assert_eq!(thread::current().id(), caller);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= 100 {
+                    break;
+                }
+                sum.fetch_add(i, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(sum.into_inner(), 4950);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(full);
+    }
+
+    #[test]
+    fn idle_threads_join_a_caller_that_works_itself() {
+        let caller = thread::current().id();
+        let (entered, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        assist(3, || {
+            entered.fetch_add(1, Ordering::SeqCst);
+            if thread::current().id() == caller {
+                // 手伝いが来るまで終わらない
+                wait_until(|| entered.load(Ordering::SeqCst) > 1);
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+            left.fetch_add(1, Ordering::SeqCst);
+        });
+        // 来た手伝いは、戻る前に全員終わっている
+        assert_eq!(entered.into_inner(), left.into_inner());
+        // 手伝いを頼まなければ、このスレッドだけで呼ぶ
+        let calls = AtomicUsize::new(0);
+        assist(0, || {
+            assert_eq!(thread::current().id(), caller);
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn a_panic_in_a_helper_reaches_the_caller() {
+        let caller = thread::current().id();
+        let entered = AtomicBool::new(false);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            assist(1, || {
+                if thread::current().id() == caller {
+                    wait_until(|| entered.load(Ordering::SeqCst));
+                } else {
+                    entered.store(true, Ordering::SeqCst);
+                    panic!("from a helper");
+                }
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"from a helper"));
+    }
+
+    #[test]
+    fn waiting_for_a_full_pool_ends_at_a_deadline_or_a_cancel() {
+        let calls = AtomicUsize::new(0);
+        let run = |execution: &Execution| {
+            install_checked(Parallelism::Auto, execution, || {
+                calls.fetch_add(1, Ordering::SeqCst)
+            })
+        };
+        let full = fill_pool();
+        let start = Instant::now();
+        let late = Execution {
+            deadline: Some(start + Duration::from_millis(30)),
+            ..Execution::default()
+        };
+        assert_eq!(run(&late).unwrap_err().kind(), ErrorKind::TimeLimit);
+        let cancel = Cancel::new();
+        let stopped = Execution {
+            cancel: Some(cancel.clone()),
+            ..Execution::default()
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                cancel.cancel();
+            });
+            assert_eq!(run(&stopped).unwrap_err().kind(), ErrorKind::Cancelled);
+        });
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // 直列なら、プールを待たずにこのスレッドで呼ぶ
+        let live = Execution {
+            deadline: Some(start + Duration::from_secs(600)),
+            ..Execution::default()
+        };
+        let serial = install_checked(Parallelism::Serial, &live, || thread::current().id());
+        assert_eq!(serial.unwrap(), thread::current().id());
+        drop(full);
+        // 断った仕事は、プールが空いた後も呼ばれない
+        install(|| thread::sleep(Duration::from_millis(20)));
+        assert_eq!(run(&live).unwrap(), 0);
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn an_idle_pool_is_lent_to_one_caller() {
+        // ほかの試験がプールを使い終わるのを待って借りる
+        let lent = Cell::new(None);
+        wait_until(|| {
+            lent.set(idle_pool());
+            let pool = lent.take();
+            let got = pool.is_some();
+            lent.set(pool);
+            got
+        });
+        assert!(idle_pool().is_none());
+        assert_eq!(lent.take().unwrap().install(|| 7), 7);
     }
 
     /// 畳み込みの試験の値。

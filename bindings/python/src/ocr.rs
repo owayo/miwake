@@ -173,8 +173,8 @@ impl PyOcrEngine {
             beam_threshold,
             allowed_chars,
         )?;
-        run::cancellable(py, |cancel| {
-            options.execution.cancel = Some(cancel);
+        run::cancellable(py, run::Call::start(), |call| {
+            options.execution.cancel = Some(call.cancel);
             match roi {
                 Some(area) => self.0.recognize_in(&image, area, &options),
                 None => self.0.recognize(&image, &options),
@@ -231,8 +231,8 @@ impl PyOcrEngine {
             beam_threshold,
             allowed_chars,
         )?;
-        run::cancellable(py, |cancel| {
-            options.execution.cancel = Some(cancel);
+        run::cancellable(py, run::Call::start(), |call| {
+            options.execution.cancel = Some(call.cancel);
             self.0.recognize_lines(&image, &regions, &options)
         })
         .map(PyOcrResult)
@@ -274,8 +274,8 @@ impl PyOcrEngine {
             beam_threshold,
             allowed_chars,
         )?;
-        run::cancellable(py, |cancel| {
-            options.execution.cancel = Some(cancel);
+        run::cancellable(py, run::Call::start(), |call| {
+            options.execution.cancel = Some(call.cancel);
             self.0.recognize_line(&image, direction, &options)
         })
         .map(PyTextLine)

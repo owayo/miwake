@@ -780,19 +780,21 @@ fn op_body(op: &OpSpec, receiver: Option<&str>) -> Result<String, String> {
         format!("Ok({call})")
     };
     let run = match cancellable {
-        // 中断の合図は run::cancellable が作る。設定は閉じ込みが参照で使い、計算のあと GIL を
+        // 中断の合図と制限時間は run::Call が持つ。設定は閉じ込みが参照で使い、計算のあと GIL を
         // 持つ側で手放す
         Some(a) => {
             let runner = if op.name == "find" {
                 let image = receiver.ok_or("find needs an image receiver")?;
                 let template = ident(param_named(op, "template")?.name);
                 let options = ident(a.name);
-                format!("run::best_match(py, {image}, {options}.roi, [&{template}]")
+                format!(
+                    "run::best_match(py, run::Call::start(), {image}, {options}.roi, [&{template}]"
+                )
             } else {
-                "run::cancellable(py".to_string()
+                "run::cancellable(py, run::Call::start()".to_string()
             };
             format!(
-                "{runner}, |cancel_signal| {{\n{}.cancel = Some(cancel_signal);\n{call}\n}})",
+                "{runner}, |call| {{\ncall.limit(&mut {});\n{call}\n}})",
                 ident(a.name)
             )
         }

@@ -202,11 +202,13 @@ impl PyMatcher {
         layout: Option<&Bound<'_, PyAny>>,
         mut options: MatchOptions,
     ) -> PyResult<Option<PyMatch>> {
+        // 配列を取り込む時間も、制限時間に数える
+        let call = run::Call::start();
         let (img, origin) = PyMatcher::borrow(image, layout, &mut options)?;
         let matcher = &self.matcher;
         let templates = matcher.templates().iter().map(|t| &t.image);
-        let found = run::best_match(py, &img, options.roi, templates, |cancel| {
-            options.cancel = Some(cancel);
+        let found = run::best_match(py, call, &img, options.roi, templates, |call| {
+            call.limit(&mut options);
             matcher.find(&img, &options)
         })?;
         // 借りたバッファは GIL を持って手放す
@@ -222,10 +224,11 @@ impl PyMatcher {
         layout: Option<&Bound<'_, PyAny>>,
         mut options: MatchOptions,
     ) -> PyResult<Vec<PyMatch>> {
+        let call = run::Call::start();
         let (img, origin) = PyMatcher::borrow(image, layout, &mut options)?;
         let matcher = &self.matcher;
-        let found = run::cancellable(py, |cancel| {
-            options.cancel = Some(cancel);
+        let found = run::cancellable(py, call, |call| {
+            call.limit(&mut options);
             matcher.find_all(&img, &options)
         })?;
         drop(img);
