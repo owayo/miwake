@@ -525,12 +525,13 @@ def fuse_batchnorm(graph: OnnxGraph) -> int:
         scale, beta, mean, var = (p.astype(np.float32) for p in params)
         eps = float(attr(bn, "epsilon", 1e-5))
         w = weight.astype(np.float32)
-        has_bias = len(conv.input) > 2 and conv.input[2]
-        b = (
-            graph.consts[conv.input[2]].astype(np.float32)
-            if has_bias
-            else np.zeros(w.shape[0], dtype=np.float32)
-        )
+        if len(conv.input) > 2 and conv.input[2]:
+            bias = graph.consts.get(conv.input[2])
+            if bias is None:
+                raise ConversionError(f"{label(conv)}: the bias must be a constant")
+            b = bias.astype(np.float32)
+        else:
+            b = np.zeros(w.shape[0], dtype=np.float32)
         factor = scale / np.sqrt(var + eps)
         graph.consts[conv.input[1]] = w * factor.reshape(-1, 1, 1, 1)
         bias_name = f"{label(conv)}.bias"

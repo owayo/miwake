@@ -146,6 +146,8 @@ def convert(
         raise ConversionError("the license (an SPDX identifier) is required")
     if not options.golden_widths:
         raise ConversionError("at least one golden width is required")
+    if not options.probe_widths:
+        raise ConversionError("at least one probe width is required")
     width = Symbol("W", options.min_width, options.max_width, options.width_multiple)
     try:
         check_symbols([width])

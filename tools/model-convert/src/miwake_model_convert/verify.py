@@ -62,10 +62,17 @@ def verify(
         if digest != provenance["model"]["sha256"]:
             log(f"  NG: {onnx_path.name} is not the model this file was converted from")
             ok = False
-        original = (
-            ortexec.session(source, onnx_path.name),
-            onnx_path.name,
-        )
+        original_sess = ortexec.session(source, onnx_path.name)
+        inputs = len(original_sess.get_inputs())
+        outputs = len(original_sess.get_outputs())
+        if inputs != 1 or outputs != 1:
+            log(
+                f"  NG: {onnx_path.name} must have one input and one output "
+                f"(inputs: {inputs}, outputs: {outputs})"
+            )
+            ok = False
+        else:
+            original = (original_sess, onnx_path.name)
     if charset_path is not None:
         charset = read_charset(charset_path)
         classes = meta.get("recognition", {}).get("classes")
@@ -114,6 +121,13 @@ def verify(
         if original is not None:
             original_sess, original_name = original
             y0 = ortexec.run(original_sess, x, f"{original_name} at width {width}")
+            if y0.shape != y.shape:
+                log(
+                    f"  original width {width}: NG (output shape {y0.shape}, "
+                    f"expected {y.shape})"
+                )
+                ok = False
+                continue
             changed = golden.argmax_changes(y0, y).size
             diff = float(np.max(np.abs(y0 - y)))
             status = "ok" if changed == 0 else "NG"

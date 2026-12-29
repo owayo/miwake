@@ -209,6 +209,7 @@ def test_meta_has_no_local_paths(
         ({"license": ""}, "license"),
         ({"dtype": "bf16"}, "unknown dtype"),
         ({"golden_widths": []}, "at least one golden width"),
+        ({"probe_widths": []}, "at least one probe width"),
         ({"min_width": 9, "max_width": 15}, "no value of symbol 'W'"),
         ({"max_width": 60}, "multiples of the width multiple"),
         ({"min_width": 4}, "multiples of the width multiple"),
@@ -733,6 +734,50 @@ def test_verify_detects_a_different_source(
     assert any("is not the charset" in line for line in lines)
 
 
+@pytest.mark.parametrize(
+    ("inputs", "outputs", "shape", "message"),
+    [
+        (1, 1, [1, 4, 7], "output shape (1, 4, 7)"),
+        (1, 1, [1, 8, 5], "output shape (1, 8, 5)"),
+        (1, 1, [1, 1, 5], "output shape (1, 1, 5)"),
+        (2, 1, [1, 4, 5], "inputs: 2, outputs: 1"),
+        (0, 1, [1, 4, 5], "inputs: 0, outputs: 1"),
+        (1, 2, [1, 4, 5], "inputs: 1, outputs: 2"),
+    ],
+)
+def test_cli_verify_reports_a_different_onnx_graph(
+    tiny_f16: tuple[Result, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    inputs: int,
+    outputs: int,
+    shape: list[int],
+    message: str,
+) -> None:
+    """入出力の数や出力の形が違う ONNX は、検証の不一致として報告する。"""
+    # 入力を使わず、指定した形の定数を返す。1 フレームは NumPy が自動で繰り返せても不一致。
+    tensor = helper.make_tensor_value_info
+    input_shape = [1, 3, tiny.HEIGHT, "W"]
+    value = np.zeros(shape, dtype=np.float32)
+    graph = helper.make_graph(
+        [],
+        "other",
+        [tensor(f"x{i}", onnx.TensorProto.FLOAT, input_shape) for i in range(inputs)],
+        [tensor(f"y{i}", onnx.TensorProto.FLOAT, shape) for i in range(outputs)],
+        [numpy_helper.from_array(value, f"y{i}") for i in range(outputs)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    model.ir_version = 8
+    onnx.checker.check_model(model)
+    path = tmp_path / "other.onnx"
+    onnx.save(model, path)
+    assert main(["verify", str(tiny_f16[1]), "--onnx", str(path)]) == 1
+    out, err = capsys.readouterr()
+    assert not err
+    assert any("NG" in line and message in line for line in out.splitlines())
+    assert out.rstrip().endswith("verification failed")
+
+
 #: CLI の convert に付ける、試験用のモデルの変換のオプション (`tiny.options()` と同じ)。
 TINY_CONVERT_OPTIONS = [
     "--max-width",
@@ -794,6 +839,20 @@ def test_cli_closed_output_pipe(
             check=False,
         )
     assert (result.returncode, result.stderr) == (0, b"")
+
+
+def test_cli_rejects_empty_probe_widths(
+    tiny_files: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """調べる幅が空なら、変換を始める前に止まる。"""
+    out = tmp_path / "out.mwk"
+    args = ["convert", str(tiny_files[0]), "--charset", str(tiny_files[1])]
+    args += ["-o", str(out), "--license", "MIT", "--probe-widths", ","]
+    assert main(args) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        "error: at least one probe width is required"
+    ]
+    assert not out.exists()
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
@@ -953,6 +1012,20 @@ def _empty(directory: Path) -> Path:
     return path
 
 
+def _dynamic_bias(directory: Path) -> Path:
+    """最初の Conv のバイアスを、入力の高さごとの平均値 (8 要素) にする。"""
+
+    def edit(nodes: Any) -> None:
+        conv = next(n for n in nodes if n.op_type == "Conv")
+        conv.input.append("bias")
+        nodes.insert(
+            0,
+            helper.make_node("ReduceMean", ["x"], ["bias"], axes=[0, 1, 3], keepdims=0),
+        )
+
+    return _variant(directory, edit)
+
+
 def _fixed_length(directory: Path) -> Path:
     """幅 8 (T = 4) でしか動かない ONNX を書く。
 
@@ -1005,6 +1078,11 @@ def _fixed_length(directory: Path) -> Path:
             ["convert", "{sliced}", "--charset", "{charset}", "-o", "{out}"],
             r"ONNX Runtime rejected sliced\.onnx: .*Slice.*",
             id="convert-rejected-by-onnx-runtime",
+        ),
+        pytest.param(
+            ["convert", "{dynamic_bias}", "--charset", "{charset}", "-o", "{out}"],
+            r"Conv\.\d+: the bias must be a constant",
+            id="convert-dynamic-bias-before-batchnorm",
         ),
         pytest.param(
             ["convert", "{fixed}", "--charset", "{charset}", "-o", "{out}"],
@@ -1123,6 +1201,7 @@ def test_cli_reports_unusable_files(
             tmp_path, lambda extra: (extra.ints(3), extra.ints(1))
         ),
         "fixed": lambda: _fixed_length(tmp_path),
+        "dynamic_bias": lambda: _dynamic_bias(tmp_path),
         "broken": lambda: _broken_tensor(tmp_path),
         "operator": lambda: _non_utf8_operator(tmp_path),
         "empty": lambda: _empty(tmp_path),
