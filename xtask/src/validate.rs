@@ -109,6 +109,12 @@ fn check_args(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
                 arg.name
             ));
         }
+        if arg.default.is_some() && derives_default(arg) {
+            err(format!(
+                "Single argument {} must omit `default` when its param supplies one",
+                arg.name
+            ));
+        }
         check_build(arg, err);
         for p in arg.params {
             if !param_names.insert(p.name) {
@@ -525,6 +531,35 @@ mod tests {
             errors_of(&LATE),
             ["sample: required argument second comes after an optional one"]
         );
+    }
+
+    #[test]
+    fn a_single_argument_must_not_repeat_or_override_its_param_default() {
+        const ARG: Arg = int_arg(
+            "amount",
+            true,
+            &[int("amount", Presence::Default(Lit::Int(1)))],
+        );
+        const DIFFERENT: OpSpec = OpSpec {
+            args: &[Arg {
+                default: Some("2"),
+                ..ARG
+            }],
+            ..BASE
+        };
+        const SAME: OpSpec = OpSpec {
+            args: &[Arg {
+                default: Some("1"),
+                ..ARG
+            }],
+            ..BASE
+        };
+        for op in [&DIFFERENT, &SAME] {
+            assert_eq!(
+                errors_of(op),
+                ["sample: Single argument amount must omit `default` when its param supplies one"]
+            );
+        }
     }
 
     #[test]
