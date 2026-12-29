@@ -6,7 +6,9 @@ import _thread
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import miwake as mw
@@ -71,6 +73,49 @@ def rgba() -> mw.Image:
 
     """
     return mw.open(IMAGES / "rgba.png")
+
+
+@pytest.fixture
+def busy_pool() -> Callable[[mw.Image, mw.Image, float], AbstractContextManager[None]]:
+    """Keep two other searches running while a test uses the same pool.
+
+    Returns:
+        A context manager that checks the test finished before the searches timed out.
+
+    """
+
+    @contextmanager
+    def busy(image: mw.Image, template: mw.Image, seconds: float) -> Iterator[None]:
+        ready = threading.Barrier(3, timeout=30)
+        stop = threading.Event()
+
+        def search() -> None:
+            ready.wait()
+            while not stop.is_set():
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    # A fast machine can finish a map before the test is over.
+                    image.score_map(template, metric="ssd", deadline=remaining)
+                except mw.TimeLimitError:
+                    return
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(search) for _ in range(2)]
+            end = time.monotonic() + seconds
+            ready.wait()
+            try:
+                time.sleep(0.3)
+                yield
+                assert time.monotonic() < end
+                assert not any(task.done() for task in tasks)
+            finally:
+                stop.set()
+                for task in tasks:
+                    task.result()
+
+    return busy
 
 
 @pytest.fixture

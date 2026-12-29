@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
 
@@ -594,7 +595,7 @@ def test_ctrl_c_interrupts_a_long_search() -> None:
 
 @pytest.fixture(scope="module")
 def long_search() -> tuple[np.ndarray, np.ndarray]:
-    """Noise and a template of noise that take minutes to search with ssd.
+    """Noise and a template for a long search with ssd.
 
     Returns:
         A 3000x3000 and a 200x200 gray uint8 array.
@@ -619,6 +620,7 @@ def test_ctrl_c_interrupts_every_search(
 
 
 def test_searches_do_not_wait_for_other_searches(
+    busy_pool: Callable[[mw.Image, mw.Image, float], AbstractContextManager[None]],
     long_search: tuple[np.ndarray, np.ndarray],
     ctrl_c: Callable[[Callable[[], object]], None],
 ) -> None:
@@ -631,18 +633,7 @@ def test_searches_do_not_wait_for_other_searches(
     icon = screen.crop(40, 30, 16, 16)
     expected = screen.find(icon)
     assert expected is not None
-    busy = 4.0
-
-    def other() -> None:
-        with pytest.raises(mw.TimeLimitError):
-            image.score_map(template, metric="ssd", deadline=busy)
-
-    others = [threading.Thread(target=other) for _ in range(2)]
-    start = time.monotonic()
-    for t in others:
-        t.start()
-    time.sleep(0.3)
-    try:
+    with busy_pool(image, template, 4.0):
         assert screen.find(icon, deadline=2) == expected
         assert mw.Matcher([icon]).find(screen, deadline=2) is not None
         found: list[mw.Match | None] = []
@@ -653,10 +644,6 @@ def test_searches_do_not_wait_for_other_searches(
         with pytest.raises(mw.TimeLimitError):
             image.score_map(template, metric="ssd", deadline=0.1)
         ctrl_c(lambda: image.score_map(template, metric="ssd", deadline=60))
-        assert time.monotonic() - start < busy  # none of them waited for the others
-    finally:
-        for t in others:
-            t.join()
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs __buffer__")
