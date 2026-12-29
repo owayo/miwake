@@ -27,10 +27,10 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 pub(crate) enum Ty {
     /// `true` か `false`。
     Bool,
-    /// 0 以上、この値以下の整数。
-    UInt(u64),
-    /// 最小値以上、最大値以下の整数。
-    Int(i64, i64),
+    /// 0 以上、型の最大値以下の整数。宣言の範囲は誤りの文にだけ使う。
+    UInt(u64, Option<(u64, u64)>),
+    /// 型の最小値以上、最大値以下の整数。宣言の範囲は誤りの文にだけ使う。
+    Int(i64, i64, Option<(i64, i64)>),
     /// 有限の数。
     F64,
     /// 数の列。
@@ -567,18 +567,24 @@ fn scalar(p: &Param, s: &str) -> Result<Val, String> {
             "false" => Ok(Val::Bool(false)),
             _ => Err(bad("true or false".to_string())),
         },
-        Ty::UInt(max) => s
+        Ty::UInt(max, range) => s
             .parse::<u64>()
             .ok()
             .filter(|&n| n <= max)
             .map(Val::UInt)
-            .ok_or_else(|| bad(format!("an integer from 0 to {max}"))),
-        Ty::Int(min, max) => s
+            .ok_or_else(|| {
+                let (lo, hi) = range.unwrap_or((0, max));
+                bad(format!("an integer from {lo} to {hi}"))
+            }),
+        Ty::Int(min, max, range) => s
             .parse::<i64>()
             .ok()
             .filter(|n| (min..=max).contains(n))
             .map(Val::Int)
-            .ok_or_else(|| bad(format!("an integer from {min} to {max}"))),
+            .ok_or_else(|| {
+                let (lo, hi) = range.unwrap_or((min, max));
+                bad(format!("an integer from {lo} to {hi}"))
+            }),
         Ty::F64 => number(s).map(Val::Float).ok_or_else(|| {
             bad(if p.null {
                 "a finite number or none".to_string()
@@ -819,7 +825,17 @@ mod tests {
         assert_eq!(values("resize", "0x")[0], Some(Val::UInt(0)));
         assert!(error("resize", "320").contains("is not WIDTHxHEIGHT"));
         assert!(error("resize", "320X240").contains("is not WIDTHxHEIGHT"));
-        assert!(error("resize", "-1x").contains("an integer from 0"));
+        assert!(error("resize", "-1x").contains("an integer from 1"));
+    }
+
+    #[test]
+    fn integer_ranges_do_not_change_which_values_the_parser_accepts() {
+        let quality = crate::options::OUTPUT
+            .iter()
+            .find(|s| s.param.name == "quality")
+            .unwrap();
+        assert_eq!(quality.parse("101"), Ok(Val::UInt(101)));
+        assert_eq!(values("posterize", "1")[0], Some(Val::UInt(1)));
     }
 
     #[test]
@@ -946,11 +962,11 @@ mod tests {
         );
         assert_eq!(
             error("resize", "ax-1"),
-            "`width` must be an integer from 0 to 4294967295 (got `a`)"
+            "`width` must be an integer from 1 to 4294967295 (got `a`)"
         );
         assert_eq!(
             error("resize", "x-1"),
-            "`height` must be an integer from 0 to 4294967295 (got `-1`)"
+            "`height` must be an integer from 1 to 4294967295 (got `-1`)"
         );
     }
 

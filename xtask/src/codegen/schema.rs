@@ -1,7 +1,7 @@
 //! Pipeline の JSON 版 1 の JSON Schema (draft 2020-12)。
 
 use super::json::J;
-use super::{MARK, bound_number, float, pipeline_enums};
+use super::{MARK, bound_number, float, int_bounds, pipeline_enums};
 use crate::spec::{Bound, EnumSpec, Lit, OpSpec, Param, Presence, Range, Ty};
 
 /// JSON Schema を作る。
@@ -162,17 +162,13 @@ fn lit_value(lit: Lit) -> J {
 
 /// 型の範囲 (整数の型の端) と、宣言の範囲を合わせた Schema。
 fn value_schema(ty: Ty, range: Option<Range>) -> J {
-    let int = |min: Option<i64>, max: Option<i64>| {
-        let mut s = J::obj([("type", J::s("integer"))]);
-        let (lo, hi) = int_bounds(min, max, range);
-        if let Some(lo) = lo {
-            s.push("minimum", J::Int(lo));
-        }
+    if let Some((lo, hi)) = int_bounds(ty, range) {
+        let mut s = J::obj([("type", J::s("integer")), ("minimum", J::Int(lo))]);
         if let Some(hi) = hi {
             s.push("maximum", J::Int(hi));
         }
-        s
-    };
+        return s;
+    }
     let number = || {
         let mut s = J::obj([("type", J::s("number"))]);
         if let Some(r) = range {
@@ -191,10 +187,6 @@ fn value_schema(ty: Ty, range: Option<Range>) -> J {
     };
     match ty {
         Ty::Bool => J::obj([("type", J::s("boolean"))]),
-        Ty::U8 => int(Some(0), Some(255)),
-        Ty::U32 => int(Some(0), Some(i64::from(u32::MAX))),
-        Ty::U64 | Ty::Usize => int(Some(0), None),
-        Ty::I32 => int(Some(i64::from(i32::MIN)), Some(i64::from(i32::MAX))),
         Ty::F64 => number(),
         Ty::F64List => J::obj([("type", J::s("array")), ("items", number())]),
         Ty::Points => J::obj([
@@ -227,32 +219,6 @@ fn value_schema(ty: Ty, range: Option<Range>) -> J {
         Ty::Enum(e) => reference(e.name),
         _ => unreachable!("checked: not in a pipeline"),
     }
-}
-
-/// 整数の型の端と宣言の範囲の、きつい方。
-fn int_bounds(
-    min: Option<i64>,
-    max: Option<i64>,
-    range: Option<Range>,
-) -> (Option<i64>, Option<i64>) {
-    let Some(r) = range else {
-        return (min, max);
-    };
-    let lo = match r.min {
-        Some(Bound::Incl(v)) => Some(v.ceil() as i64),
-        Some(Bound::Excl(v)) => Some(v.floor() as i64 + 1),
-        None => None,
-    };
-    let hi = match r.max {
-        Some(Bound::Incl(v)) => Some(v.floor() as i64),
-        Some(Bound::Excl(v)) => Some(v.ceil() as i64 - 1),
-        None => None,
-    };
-    let tighter = |a: Option<i64>, b: Option<i64>, pick: fn(i64, i64) -> i64| match (a, b) {
-        (Some(a), Some(b)) => Some(pick(a, b)),
-        (a, b) => a.or(b),
-    };
-    (tighter(min, lo, i64::max), tighter(max, hi, i64::min))
 }
 
 fn channels_schema() -> J {

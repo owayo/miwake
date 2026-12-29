@@ -374,8 +374,9 @@ impl crate::image::PyImage {
     ) -> PyResult<()> {
         let path = convert::path(path, "path")?;
         let format = convert::optional(format, "format", enums::file_format)?;
-        let quality = convert::optional(quality, "quality", convert::u8)?;
-        let compression = convert::optional(compression, "compression", convert::u8)?;
+        let quality = convert::optional(quality, "quality", convert::integer::<u8>(1, 100))?;
+        let compression =
+            convert::optional(compression, "compression", convert::integer::<u8>(0, 9))?;
         let options =
             build::save_options(quality, compression).map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
@@ -407,8 +408,9 @@ impl crate::image::PyImage {
         compression: Kw<'py>,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
         let format = enums::file_format(format, "format")?;
-        let quality = convert::optional(quality, "quality", convert::u8)?;
-        let compression = convert::optional(compression, "compression", convert::u8)?;
+        let quality = convert::optional(quality, "quality", convert::integer::<u8>(1, 100))?;
+        let compression =
+            convert::optional(compression, "compression", convert::integer::<u8>(0, 9))?;
         let options =
             build::encode_options(quality, compression).map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
@@ -612,8 +614,8 @@ impl crate::image::PyImage {
         filter: Kw<'py>,
         linear: Kw<'py>,
     ) -> PyResult<crate::image::PyImage> {
-        let width = convert::optional(width, "width", convert::u32)?;
-        let height = convert::optional(height, "height", convert::u32)?;
+        let width = convert::optional(width, "width", convert::integer::<u32>(1, 4294967295))?;
+        let height = convert::optional(height, "height", convert::integer::<u32>(1, 4294967295))?;
         let fit =
             convert::or_default(fit, "fit", || miwake::ops::resize::Fit::Stretch, enums::fit)?;
         let filter = convert::or_default(
@@ -788,7 +790,8 @@ impl crate::image::PyImage {
         let y = convert::i32(y, "y")?;
         let width = convert::or_default(width, "width", || 1, convert::i32)?;
         let height = convert::or_default(height, "height", || 1, convert::i32)?;
-        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let levels =
+            convert::or_default(levels, "levels", || 256, convert::integer::<u32>(2, 256))?;
         let size = build::color_at_size(width, height).map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
         let result = run::compute(py, || {
@@ -831,7 +834,8 @@ impl crate::image::PyImage {
         let y = convert::i32(y, "y")?;
         let width = convert::or_default(width, "width", || 1, convert::i32)?;
         let height = convert::or_default(height, "height", || 1, convert::i32)?;
-        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let levels =
+            convert::or_default(levels, "levels", || 256, convert::integer::<u32>(2, 256))?;
         let palette = convert::optional(palette, "palette", convert::palette)?;
         let quiet = convert::or_default(quiet, "quiet", || false, convert::boolean)?;
         let size = build::color_name_at_size(width, height).map_err(|e| errors::to_py(py, e))?;
@@ -916,7 +920,8 @@ impl crate::image::PyImage {
         let length = convert::u32(length, "length")?;
         let color = convert::color_name(color, "color")?;
         let invert = convert::or_default(invert, "invert", || false, convert::boolean)?;
-        let levels = convert::or_default(levels, "levels", || 256, convert::u32)?;
+        let levels =
+            convert::or_default(levels, "levels", || 256, convert::integer::<u32>(2, 256))?;
         let palette = convert::optional(palette, "palette", convert::palette)?;
         let start = build::color_run_length_start(x, y).map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
@@ -1273,7 +1278,7 @@ impl crate::image::PyImage {
         levels: &Bound<'py, PyAny>,
         channels: Kw<'py>,
     ) -> PyResult<crate::image::PyImage> {
-        let levels = convert::u32(levels, "levels")?;
+        let levels = convert::integer::<u32>(2, 4294967295)(levels, "levels")?;
         let channels = convert::or_default(
             channels,
             "channels",
@@ -1346,7 +1351,12 @@ impl crate::image::PyImage {
     ) -> PyResult<crate::image::PyImage> {
         let rect = convert::rect(rect, "rect")?;
         let color = convert::f64_list(color, "color")?;
-        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        let thickness = convert::or_default(
+            thickness,
+            "thickness",
+            || 1,
+            convert::integer::<u32>(1, 4294967295),
+        )?;
         let receiver = self.image();
         let result = run::compute(py, || {
             miwake::ops::draw::draw_rect(receiver, rect, &color, thickness)
@@ -1381,9 +1391,14 @@ impl crate::image::PyImage {
         thickness: Kw<'py>,
     ) -> PyResult<crate::image::PyImage> {
         let center = convert::pixel_point(center, "center")?;
-        let radius = convert::u32(radius, "radius")?;
+        let radius = convert::integer::<u32>(1, 4294967295)(radius, "radius")?;
         let color = convert::f64_list(color, "color")?;
-        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        let thickness = convert::or_default(
+            thickness,
+            "thickness",
+            || 1,
+            convert::integer::<u32>(1, 4294967295),
+        )?;
         let receiver = self.image();
         let result = run::compute(py, || {
             miwake::ops::draw::draw_circle(receiver, center, radius, &color, thickness)
@@ -1407,7 +1422,8 @@ impl crate::image::PyImage {
         py: Python<'py>,
         bins: Kw<'py>,
     ) -> PyResult<crate::types::PyHistogram> {
-        let bins = convert::or_default(bins, "bins", || 256, convert::usize)?;
+        let bins =
+            convert::or_default(bins, "bins", || 256, convert::integer::<usize>(1, 1048576))?;
         let receiver = self.image();
         let result = run::compute(py, || miwake::ops::stats::histogram(receiver, bins))?;
         Ok(crate::types::PyHistogram::new(result))
@@ -1816,8 +1832,8 @@ impl crate::pipeline::PyPipeline {
         filter: Kw<'py>,
         linear: Kw<'py>,
     ) -> PyResult<crate::pipeline::PyPipeline> {
-        let width = convert::optional(width, "width", convert::u32)?;
-        let height = convert::optional(height, "height", convert::u32)?;
+        let width = convert::optional(width, "width", convert::integer::<u32>(1, 4294967295))?;
+        let height = convert::optional(height, "height", convert::integer::<u32>(1, 4294967295))?;
         let fit =
             convert::or_default(fit, "fit", || miwake::ops::resize::Fit::Stretch, enums::fit)?;
         let filter = convert::or_default(
@@ -2230,7 +2246,7 @@ impl crate::pipeline::PyPipeline {
         levels: &Bound<'py, PyAny>,
         channels: Kw<'py>,
     ) -> PyResult<crate::pipeline::PyPipeline> {
-        let levels = convert::u32(levels, "levels")?;
+        let levels = convert::integer::<u32>(2, 4294967295)(levels, "levels")?;
         let channels = convert::or_default(
             channels,
             "channels",
@@ -2295,7 +2311,12 @@ impl crate::pipeline::PyPipeline {
     ) -> PyResult<crate::pipeline::PyPipeline> {
         let rect = convert::rect(rect, "rect")?;
         let color = convert::f64_list(color, "color")?;
-        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        let thickness = convert::or_default(
+            thickness,
+            "thickness",
+            || 1,
+            convert::integer::<u32>(1, 4294967295),
+        )?;
         Ok(self.then(miwake::Op::DrawRect {
             rect,
             color,
@@ -2329,9 +2350,14 @@ impl crate::pipeline::PyPipeline {
         thickness: Kw<'py>,
     ) -> PyResult<crate::pipeline::PyPipeline> {
         let center = convert::pixel_point(center, "center")?;
-        let radius = convert::u32(radius, "radius")?;
+        let radius = convert::integer::<u32>(1, 4294967295)(radius, "radius")?;
         let color = convert::f64_list(color, "color")?;
-        let thickness = convert::or_default(thickness, "thickness", || 1, convert::u32)?;
+        let thickness = convert::or_default(
+            thickness,
+            "thickness",
+            || 1,
+            convert::integer::<u32>(1, 4294967295),
+        )?;
         Ok(self.then(miwake::Op::DrawCircle {
             center,
             radius,

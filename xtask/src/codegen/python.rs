@@ -26,7 +26,7 @@
 use std::fmt::Write as _;
 
 use super::rust_types::Target;
-use super::{MARK, bound_number, float, float_list, lit_rust, op_named, uses_enum};
+use super::{MARK, bound_number, float, float_list, int_range_rs, lit_rust, op_named, uses_enum};
 use crate::spec::{
     Arg, Build, Call, EnumSpec, Lit, OpSpec, Param, Presence, Range, Receiver, RustTy, Ty, camel,
     ident,
@@ -268,8 +268,12 @@ fn stub_base(ty: Ty) -> String {
 }
 
 /// param の変換の関数 (Python 拡張の `convert` モジュールと、生成した `enums`)。
-fn converter(ty: Ty) -> String {
-    match ty {
+fn converter(p: &Param) -> String {
+    let ty = Target::Python.value_ty(p.ty);
+    if let Some(range) = int_range_rs(p, &format!("{ty}::MAX")) {
+        return format!("convert::integer::<{ty}>{range}");
+    }
+    match p.ty {
         Ty::Bool => "convert::boolean".into(),
         Ty::U8 => "convert::u8".into(),
         Ty::U32 => "convert::u32".into(),
@@ -654,7 +658,7 @@ fn returns_doc(op: &OpSpec) -> Option<String> {
 /// param を Python の値から Rust の値にする文。
 fn convert_stmt(p: &Param) -> String {
     let var = ident(p.name);
-    let conv = converter(p.ty);
+    let conv = converter(p);
     let name = p.name;
     match p.presence {
         Presence::Required => format!("let {var} = {conv}({var}, \"{name}\")?;\n"),

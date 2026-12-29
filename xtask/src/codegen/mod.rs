@@ -267,6 +267,43 @@ pub fn bound_number(v: f64) -> String {
     }
 }
 
+/// 整数の型と宣言の両方に入る範囲 (両端を含む)。JSON Schema と、Python・CLI の誤りの文で使う。
+/// u64 と usize の型の上限は Schema には書かず、誤りの文では実行先の型の上限を使う。
+fn int_bounds(ty: Ty, range: Option<Range>) -> Option<(i64, Option<i64>)> {
+    let (min, max) = match ty {
+        Ty::U8 => (0, Some(i64::from(u8::MAX))),
+        Ty::U32 => (0, Some(i64::from(u32::MAX))),
+        Ty::U64 | Ty::Usize => (0, None),
+        Ty::I32 => (i64::from(i32::MIN), Some(i64::from(i32::MAX))),
+        _ => return None,
+    };
+    let Some(r) = range else {
+        return Some((min, max));
+    };
+    let lo = match r.min {
+        Some(Bound::Incl(v)) => min.max(v.ceil() as i64),
+        Some(Bound::Excl(v)) => min.max(v.floor() as i64 + 1),
+        None => min,
+    };
+    let hi = match r.max {
+        Some(Bound::Incl(v)) => Some(v.floor() as i64),
+        Some(Bound::Excl(v)) => Some(v.ceil() as i64 - 1),
+        None => None,
+    };
+    let hi = match (max, hi) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Some((lo, hi))
+}
+
+/// 範囲を宣言した整数の引数だけに渡す、誤りの文のための両端。
+fn int_range_rs(p: &Param, type_max: &str) -> Option<String> {
+    let (lo, hi) = int_bounds(p.ty, Some(p.range?))?;
+    let hi = hi.map_or_else(|| type_max.to_string(), |v| v.to_string());
+    Some(format!("({lo}, {hi})"))
+}
+
 /// 範囲の説明 (操作のリファレンス、コマンドのリファレンスと `--help`)。
 ///
 /// 両端を含む範囲は、英語では `a to b`、日本語では `a 以上 b 以下` と書く。そのほかは、英語は
@@ -379,6 +416,26 @@ mod tests {
     use super::*;
     use crate::ops::param;
     use crate::spec::{Unit, above, at_least, between, doc};
+
+    #[test]
+    fn integer_bounds_include_only_values_in_the_type_and_the_declaration() {
+        assert_eq!(
+            int_bounds(Ty::U8, between(-1.0, 300.0)),
+            Some((0, Some(255)))
+        );
+        assert_eq!(
+            int_bounds(Ty::U32, above(1.0)),
+            Some((2, Some(i64::from(u32::MAX))))
+        );
+        assert_eq!(int_bounds(Ty::I32, between(-2.5, 1.5)), Some((-2, Some(1))));
+        let range = Range {
+            min: None,
+            max: Some(Bound::Excl(5.0)),
+        };
+        assert_eq!(int_bounds(Ty::Usize, Some(range)), Some((0, Some(4))));
+        assert_eq!(int_bounds(Ty::U64, at_least(1.0)), Some((1, None)));
+        assert_eq!(int_bounds(Ty::F64, between(0.0, 1.0)), None);
+    }
 
     #[test]
     fn ranges_name_whether_each_end_is_included() {
