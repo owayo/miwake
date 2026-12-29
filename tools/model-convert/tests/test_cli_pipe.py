@@ -1,6 +1,7 @@
 """標準出力の読み手が先に閉じても、変換と検証を最後まで実行する。"""
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,26 @@ from miwake_model_convert import mwk
 from miwake_model_convert.convert import Result
 from miwake_model_convert.verify import verify
 from test_detection import db_model
+
+
+# 一部の Linux ランナーでは、セッション作成前に機器の検出が出す警告が混ざる。
+# パイプの切断や変換器のエラーと区別し、この 1 種類の警告だけを試験の比較から外す。
+_PCI_WARNING = re.compile(
+    rb"(?:\x1b\[[0-9;]*m)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ "
+    rb"\[W:onnxruntime:Default, device_discovery\.cc:\d+ GetPciBusId\] "
+    rb'Skipping pci_bus_id for PCI path at "[^"]+" because filename "[^"]+" '
+    rb"did not match expected pattern of "
+    + re.escape(b"[0-9a-f]+:[0-9a-f]+:[0-9a-f]+[.][0-9a-f]+")
+    + rb"(?:\x1b\[[0-9;]*m)?\r?\n"
+)
+
+
+def _cli_stderr(stderr: bytes) -> bytes:
+    return b"".join(
+        line
+        for line in stderr.splitlines(keepends=True)
+        if not _PCI_WARNING.fullmatch(line)
+    )
 
 
 def _closed_pipe(
@@ -41,7 +62,7 @@ def test_verify_reports_mismatch(
     path = tmp_path / "changed.mwk"
     path.write_bytes(mwk.pack(container.meta, container.payload))
     result = _closed_pipe("verify", path, unbuffered=unbuffered)
-    assert (result.returncode, result.stderr) == (1, b"")
+    assert (result.returncode, _cli_stderr(result.stderr)) == (1, b"")
 
 
 @pytest.mark.parametrize("writable", [True, False])
@@ -66,12 +87,13 @@ def test_convert_writes_model_or_reports_error(
         "8,32,64",
     )
     if writable:
-        assert (result.returncode, result.stderr) == (0, b"")
+        assert (result.returncode, _cli_stderr(result.stderr)) == (0, b"")
         assert verify(output, model, charset)
     else:
         assert result.returncode == 2
-        assert result.stderr.startswith(b"error: cannot write out.mwk:")
-        assert len(result.stderr.splitlines()) == 1
+        diagnostics = _cli_stderr(result.stderr)
+        assert diagnostics.startswith(b"error: cannot write out.mwk:")
+        assert len(diagnostics.splitlines()) == 1
 
 
 def test_convert_detection_writes_model(tmp_path: Path) -> None:
@@ -80,7 +102,7 @@ def test_convert_detection_writes_model(tmp_path: Path) -> None:
     output = tmp_path / "db.mwk"
     onnx.save(db_model(), model)
     result = _closed_pipe("convert-detection", model, "-o", output, "--license", "MIT")
-    assert (result.returncode, result.stderr) == (0, b"")
+    assert (result.returncode, _cli_stderr(result.stderr)) == (0, b"")
     assert verify(output, model)
 
 
