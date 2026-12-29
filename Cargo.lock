@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "miwake"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "crc32fast",
  "miwake-codec",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-cli"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "clap",
  "miwake",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-codec"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "image-webp",
  "jpeg-encoder",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-core"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "bytemuck",
  "rayon",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-match"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "miwake-core",
  "rayon",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-nn"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "crc32fast",
  "half",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-ocr"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "crc32fast",
  "daachorse",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-ops"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "bytemuck",
  "libm",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "miwake-python"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "miwake",
  "miwake-core",
@@ -1604,7 +1604,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "26.12.129"
+version = "26.12.130"
 dependencies = [
  "serde_json",
 ]
