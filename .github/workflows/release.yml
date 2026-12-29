@@ -40,6 +40,11 @@ jobs:
       - uses: ./.github/actions/setup-mise
         with:
           tools: rust python
+      - name: Check CI for the selected commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/check_release_ci.py
       - name: Select and verify the workspace version
         id: version
         env:
@@ -147,11 +152,12 @@ jobs:
           bin="target/$TARGET/release"
           "$bin/miwake" --version | tr -d '\r' | grep -Fx "miwake $VERSION"
           cp LICENSE LICENSE-APACHE-2.0 "$bin/"
+          python .github/scripts/licenses.py miwake-cli "$TARGET" "$bin/THIRD-PARTY-NOTICES.txt"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            (cd "$bin" && 7z a "$GITHUB_WORKSPACE/dist/$ZIP" miwake.exe LICENSE LICENSE-APACHE-2.0)
+            (cd "$bin" && 7z a "$GITHUB_WORKSPACE/dist/$ZIP" miwake.exe LICENSE LICENSE-APACHE-2.0 THIRD-PARTY-NOTICES.txt)
             echo "archive=dist/$ZIP" >> "$GITHUB_OUTPUT"
           else
-            tar czf "dist/$TARBALL" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0
+            tar czf "dist/$TARBALL" -C "$bin" miwake LICENSE LICENSE-APACHE-2.0 THIRD-PARTY-NOTICES.txt
             echo "archive=dist/$TARBALL" >> "$GITHUB_OUTPUT"
           fi
       - uses: ./.github/actions/build-wheel
@@ -256,6 +262,8 @@ jobs:
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
         run: python .github/scripts/release_version.py --apply "$VERSION"
+      - name: Check the packaged licenses
+        run: python .github/scripts/licenses.py --check-copies
       - name: Build all publishable crates from their packaged sources
         run: cargo publish --locked --workspace --dry-run ${{ inputs.dry_run && '--allow-dirty' || '' }}
       - name: Check links in the packaged READMEs

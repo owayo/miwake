@@ -1,0 +1,16 @@
+{
+  "miwake-cli": {
+    "x86_64-unknown-linux-gnu": "9e01c5e2ad63ef53e0a82a1ed8cd00ad481cd77899ddce114306b5907c49ecf2",
+    "x86_64-unknown-linux-musl": "9e01c5e2ad63ef53e0a82a1ed8cd00ad481cd77899ddce114306b5907c49ecf2",
+    "aarch64-unknown-linux-gnu": "9e01c5e2ad63ef53e0a82a1ed8cd00ad481cd77899ddce114306b5907c49ecf2",
+    "aarch64-unknown-linux-musl": "9e01c5e2ad63ef53e0a82a1ed8cd00ad481cd77899ddce114306b5907c49ecf2",
+    "aarch64-apple-darwin": "48522195b713a0a9d82e903d4037bf97cde7a4b066d1cf7916fb2f9ec8626497",
+    "x86_64-pc-windows-msvc": "daccee8c9bbb5dda3aa413933eb140868ca8468a9387829a7e6400ff66c0a667"
+  },
+  "miwake-python": {
+    "x86_64-unknown-linux-gnu": "462d0b59c6fb67401a9b18a1fbb43358b36b286292cf33a881a5327b4a0a6ef2",
+    "aarch64-unknown-linux-gnu": "462d0b59c6fb67401a9b18a1fbb43358b36b286292cf33a881a5327b4a0a6ef2",
+    "aarch64-apple-darwin": "4003e3c01eddb540bae1da26e471f90864f7f43f91341ace64b0743b98d08ae2",
+    "x86_64-pc-windows-msvc": "2be9e5212f9eb01f5705bfb7f683c41ddb8e9a51bbc6f50cf54c02bb58b44d65"
+  }
+}
