@@ -14,7 +14,8 @@ const FEATURES: [&str; 2] = ["codec", "match"];
 /// 宣言を検査する。食い違いをすべて集めて返す。
 pub fn check(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<(), String> {
     let mut errors = Vec::new();
-    let mut names = BTreeSet::new();
+    // 操作と列挙はリファレンスの見出しを共有する。
+    let mut names = BTreeSet::from(["channels", "rect"]);
     for op in ops {
         if !names.insert(op.name) {
             errors.push(format!("{}: declared twice", op.name));
@@ -23,8 +24,16 @@ pub fn check(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<(), String> {
             errors.push(format!("{}: {msg}", op.name))
         });
     }
+    // 列挙名はそのまま JSON Schema の $defs にも入る。
+    let mut defs = BTreeSet::from([String::from("op")]);
+    for op in ops.iter().filter(|op| op.pipeline) {
+        defs.insert(format!("op_{}", op.name));
+    }
     let mut wire = BTreeSet::new();
     for e in enums {
+        if !names.insert(e.name) || defs.contains(e.name) {
+            errors.push(format!("enum {}: public name is already used", e.name));
+        }
         if !wire.insert(e.wire) {
             errors.push(format!(
                 "enum {}: wire name {} is used twice",
@@ -422,6 +431,22 @@ mod tests {
     #[test]
     fn the_real_declarations_are_consistent() {
         assert_eq!(check(&crate::ops::all(), &crate::ops::enums()), Ok(()));
+    }
+
+    #[test]
+    fn public_names_are_unique_in_the_schema_and_reference() {
+        const VALUES: &[Variant] = &[value("two")];
+        for name in ["rect", "channels", "op", "op_sample", "sample", "unlisted"] {
+            let other = kind(name, "OtherV1", VALUES);
+            assert_eq!(
+                errors(&[&BASE], &[&UNLISTED, &other]),
+                [format!("enum {name}: public name is already used")]
+            );
+        }
+        for name in ["rect", "channels"] {
+            let op = OpSpec { name, ..PLAIN };
+            assert_eq!(errors_of(&op), [format!("{name}: declared twice")]);
+        }
     }
 
     #[test]
