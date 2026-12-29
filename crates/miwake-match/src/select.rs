@@ -8,7 +8,7 @@ use miwake_core::{Rect, Result};
 use crate::stop::Stop;
 
 /// NMS で中断と期限を確かめる間隔 (候補を 1 件見るのと、確定済みの 1 件と IoU を比べるのを、
-/// それぞれ 1 と数える)。
+/// それぞれ 1 と数える。空の区画を調べたときも 1 と数える)。
 const CHECK_EVERY: usize = 1 << 14;
 
 /// 仕事を `n` 数え、数えた量 (`work`) が [`CHECK_EVERY`] に届くたびに中断と期限を確かめる。
@@ -212,6 +212,60 @@ pub(crate) fn offer_best(best: &mut Option<Cand>, candidate: Cand) -> bool {
     }
 }
 
+/// 確定済みの候補を左上の位置で引く。幅と高さをそれぞれ 2 の累乗に切り上げた
+/// 大きさごとに分け、大きなテンプレートがあっても小さな候補を同じ区画に集めない。
+struct Grid {
+    cell: (u64, u64),
+    entries: HashMap<(u64, u64), Vec<usize>>,
+}
+
+impl Grid {
+    fn insert(grids: &mut Vec<Self>, r: Rect, index: usize) {
+        let cell = (
+            u64::from(r.width).next_power_of_two(),
+            u64::from(r.height).next_power_of_two(),
+        );
+        let grid = match grids.iter_mut().find(|g| g.cell == cell) {
+            Some(grid) => grid,
+            None => grids.push_mut(Grid {
+                cell,
+                entries: HashMap::new(),
+            }),
+        };
+        let key = (u64::from(r.x) / cell.0, u64::from(r.y) / cell.1);
+        grid.entries.entry(key).or_default().push(index);
+    }
+
+    /// この格子の矩形の幅は w 以下。r と重なり得る左端は x + 1 - w から
+    /// right - 1 まで。高さも同様で、r 自身が区画より大きくても見落とさない。
+    fn any_near(&self, r: Rect, mut check: impl FnMut(&[usize]) -> Result<bool>) -> Result<bool> {
+        let (w, h) = self.cell;
+        let x0 = (u64::from(r.x) + 1).saturating_sub(w) / w;
+        let y0 = (u64::from(r.y) + 1).saturating_sub(h) / h;
+        let x1 = (r.right() - 1) / w;
+        let y1 = (r.bottom() - 1) / h;
+        // 大きな矩形を細かい格子に照らすときは、空き区画を総当たりしない。
+        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > self.entries.len() as u64 {
+            for list in self.entries.values() {
+                if check(list)? {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    // 空の区画が続く間も中断と期限を確かめる。
+                    let list = self.entries.get(&(x, y)).map_or(&[][..], Vec::as_slice);
+                    if check(list)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// 良い順に並べ、貪欲な NMS をかけ、`limit` 件で打ち切る。
 ///
 /// 良い順に確定し、確定済みとの IoU が `max_overlap` を超えるものを落とす (等しいものは残す)。
@@ -237,39 +291,36 @@ pub(crate) fn nms(
         cands.truncate(limit);
         return Ok(cands);
     }
-    let cell_w = dims.iter().map(|d| d.0).max().unwrap_or(1).max(1) as i64;
-    let cell_h = dims.iter().map(|d| d.1).max().unwrap_or(1).max(1) as i64;
     let rect_of = |c: &Cand| {
         let (w, h) = dims[c.tpl as usize];
         Rect::new(c.x, c.y, w, h)
     };
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut grids: Vec<Grid> = Vec::new();
     let mut kept: Vec<Cand> = Vec::new();
     let mut work = 0;
-    for c in cands {
+    'candidate: for c in cands {
         pace(&mut work, 1, &stop)?;
         let r = rect_of(&c);
-        let (gx, gy) = (c.x as i64 / cell_w, c.y as i64 / cell_h);
-        let mut suppressed = false;
-        'outer: for dy in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(list) = grid.get(&(gx + dx, gy + dy)) {
-                    for part in list.chunks(CHECK_EVERY) {
-                        pace(&mut work, part.len(), &stop)?;
-                        for &i in part {
-                            if r.iou(&rect_of(&kept[i])) > max_overlap {
-                                suppressed = true;
-                                break 'outer;
-                            }
-                        }
+        for grid in &grids {
+            if grid.any_near(r, |list| {
+                if list.is_empty() {
+                    pace(&mut work, 1, &stop)?;
+                }
+                for part in list.chunks(CHECK_EVERY) {
+                    pace(&mut work, part.len(), &stop)?;
+                    if part
+                        .iter()
+                        .any(|&i| r.iou(&rect_of(&kept[i])) > max_overlap)
+                    {
+                        return Ok(true);
                     }
                 }
+                Ok(false)
+            })? {
+                continue 'candidate;
             }
         }
-        if suppressed {
-            continue;
-        }
-        grid.entry((gx, gy)).or_default().push(kept.len());
+        Grid::insert(&mut grids, r, kept.len());
         kept.push(c);
         if kept.len() >= limit {
             break;
@@ -304,6 +355,51 @@ mod tests {
         limit: Option<usize>,
     ) -> Vec<Cand> {
         nms(cands, dims, max_overlap, limit, Stop::default()).unwrap()
+    }
+
+    #[test]
+    fn large_matches_do_not_coarsen_the_grid_for_small_ones() {
+        let mut grids = Vec::new();
+        Grid::insert(&mut grids, Rect::new(0, 0, 96, 96), 0);
+        for i in 0..96 {
+            Grid::insert(&mut grids, Rect::new(i, 1, 1, 1), i as usize + 1);
+        }
+        let mut seen = Vec::new();
+        for grid in &grids {
+            grid.any_near(Rect::new(72, 1, 1, 1), |list| {
+                seen.extend_from_slice(list);
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert_eq!(seen, [0, 73]);
+    }
+
+    #[test]
+    fn mixed_grids_match_greedy_suppression() {
+        let dims = [(1, 1), (4, 3), (33, 2), (7, 29), (96, 96), (3, 4)];
+        let rect = |c: &Cand| {
+            let (w, h) = dims[c.tpl as usize];
+            Rect::new(c.x, c.y, w, h)
+        };
+        let mut input: Vec<_> = (0..400)
+            .map(|i| Cand {
+                tpl: i % dims.len() as u32,
+                ..cand(f64::from(i % 7), i * 23 % 89, i * 11 % 83)
+            })
+            .collect();
+        input.sort_unstable_by(order);
+        for overlap in [0.0, 1.0 / (96.0 * 96.0), 0.3, 0.9] {
+            let mut expected = Vec::new();
+            for c in &input {
+                if expected.iter().all(|b| rect(c).iou(&rect(b)) <= overlap) {
+                    expected.push(*c);
+                }
+            }
+            assert_eq!(run(input.clone(), &dims, overlap, None), expected);
+            expected.truncate(17);
+            assert_eq!(run(input.clone(), &dims, overlap, Some(17)), expected);
+        }
     }
 
     #[test]
