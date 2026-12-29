@@ -165,8 +165,8 @@ pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
         Layout::Rgba | Layout::Bgra => ColorType::Rgba,
     };
     let order = convert::canonical_order(layout);
-    let data: Cow<'_, [u8]> = match depth {
-        BitDepth::Sixteen => Cow::Owned(convert::packed_u16_be(img, order)),
+    let data = match depth {
+        BitDepth::Sixteen => convert::PackedPixels::Converted(convert::packed_u16_be(img, order)),
         _ => convert::packed_u8(img, order),
     };
 
@@ -179,7 +179,9 @@ pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
     let mut encoder = Encoder::with_info(&mut out, info).map_err(encode_error)?;
     set_compression(&mut encoder, opts.compression);
     let mut writer = encoder.write_header().map_err(encode_error)?;
-    writer.write_image_data(&data).map_err(encode_error)?;
+    writer
+        .write_image_data(data.as_bytes())
+        .map_err(encode_error)?;
     writer.finish().map_err(encode_error)?;
     Ok(out)
 }

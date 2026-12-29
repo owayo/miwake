@@ -241,7 +241,7 @@ pub(crate) fn encode(img: &Image, _opts: &EncodeOptions) -> Result<Vec<u8>> {
         encoder.set_icc_profile(icc.to_vec());
     }
     encoder
-        .encode(&data, width, height, color)
+        .encode(data.as_bytes(), width, height, color)
         .map_err(|e| Error::encode(format!("WebP: {e}")))?;
     Ok(out)
 }

@@ -1,7 +1,5 @@
 //! 書き出しの前提の検査と、書き出しのための画素の並べ替えと、乗算済みアルファの戻し。
 
-use std::borrow::Cow;
-
 use miwake_core::{Error, Image, Layout, Result, SampleType};
 
 /// u8 のサンプルしか書けない形式 (`format` は文の中の形式の名前) で、画像のサンプルの型を確かめる。
@@ -105,23 +103,41 @@ pub(crate) fn map_row<T: Sample>(
     }
 }
 
+/// エンコーダーに渡す、行を詰めた画素。切り抜きのコピーは画像のまま持ち、
+/// エンコードが終わったら作業領域を画像のプールに戻す。
+pub(crate) enum PackedPixels<'a> {
+    Borrowed(&'a [u8]),
+    Copied(Image),
+    Converted(Vec<u8>),
+}
+
+impl PackedPixels<'_> {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Copied(img) => img.packed_bytes().expect("Image::copy packs the rows"),
+            Self::Converted(bytes) => bytes,
+        }
+    }
+}
+
 /// `u8` の画像を、行を詰めて `order` の順に並べたバイト列にする。
 /// 並べ替えも乗算の戻しも要らず、行が詰まっていれば借りる。
-pub(crate) fn packed_u8<'a>(img: &'a Image, order: &[usize]) -> Cow<'a, [u8]> {
+pub(crate) fn packed_u8<'a>(img: &'a Image, order: &[usize]) -> PackedPixels<'a> {
     let alpha = premultiplied_alpha(img);
     let identity = order.len() == img.channels() && order.iter().enumerate().all(|(k, &i)| k == i);
-    if identity
-        && alpha.is_none()
-        && let Some(bytes) = img.packed_bytes()
-    {
-        return Cow::Borrowed(bytes);
+    if identity && alpha.is_none() {
+        return match img.packed_bytes() {
+            Some(bytes) => PackedPixels::Borrowed(bytes),
+            None => PackedPixels::Copied(img.copy()),
+        };
     }
     let row_len = img.width() as usize * order.len();
     let mut out = vec![0u8; row_len * img.height() as usize];
     for (y, dst) in out.chunks_exact_mut(row_len).enumerate() {
         map_row(img.row(y as u32), img.channels(), order, alpha, dst);
     }
-    Cow::Owned(out)
+    PackedPixels::Converted(out)
 }
 
 /// `u16` の画像を、行を詰めて `order` の順に並べた、ビッグエンディアンのバイト列にする。
@@ -142,6 +158,38 @@ pub(crate) fn packed_u16_be(img: &Image, order: &[usize]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_u8_borrows_tight_rows_and_skips_padding_in_views() {
+        for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Rgba] {
+            let img = Image::from_fn_u8(5, 3, layout, |x, y, c| (40 * y + 5 * x + c as u32) as u8)
+                .unwrap();
+            let order = canonical_order(layout);
+            assert!(matches!(packed_u8(&img, order), PackedPixels::Borrowed(_)));
+            let view = img.crop(miwake_core::Rect::new(1, 1, 3, 2)).unwrap();
+            let bytes = packed_u8(&view, order);
+            assert!(matches!(bytes, PackedPixels::Copied(_)));
+            let c = layout.channels();
+            assert_eq!(
+                bytes.as_bytes(),
+                [&img.row(1)[c..4 * c], &img.row(2)[c..4 * c]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn packed_u8_still_reorders_and_unpremultiplies_views() {
+        let img = Image::from_fn_u8(3, 2, Layout::Bgra, |_, _, c| [10, 20, 30, 85][c]).unwrap();
+        let view = img.crop(miwake_core::Rect::new(1, 0, 1, 2)).unwrap();
+        assert_eq!(
+            packed_u8(&view, canonical_order(Layout::Bgra)).as_bytes(),
+            &[30, 20, 10, 85].repeat(2)
+        );
+        assert_eq!(
+            packed_u8(&view.with_premultiplied(true), &[0, 1, 2, 3]).as_bytes(),
+            &[30, 60, 90, 85].repeat(2)
+        );
+    }
 
     #[test]
     fn unpremultiply_rounds_and_clamps() {
