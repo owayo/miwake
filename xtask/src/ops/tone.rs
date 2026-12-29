@@ -103,8 +103,11 @@ pub(crate) const GAMMA: OpSpec = OpSpec {
     name: "gamma",
     category: Category::Tone,
     doc: doc(
-        "Gamma correction, v' = v^(1/g). Values above 1 brighten the image.",
-        "ガンマ補正。v' = v^(1/g)。1 より大きいと明るくなる。",
+        "Gamma correction, v' = v^(1/g). Setting `g` above 1 brightens the midtones. For f32 \
+         images, this formula also applies to inputs above 1 without clamping. Negative inputs \
+         keep their sign with v' = -(-v)^(1/g).",
+        "ガンマ補正。v' = v^(1/g)。g が 1 より大きいと中間調が明るくなる。f32 の画像では、1 を超える値も\
+         そのまま式に通す。負の値は符号を保って v' = -(-v)^(1/g) とする。",
     ),
     receiver: Receiver::Image,
     args: &[
@@ -377,8 +380,10 @@ pub(crate) const POSTERIZE: OpSpec = OpSpec {
     name: "posterize",
     category: Category::Tone,
     doc: doc(
-        "Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).",
-        "各チャネルを levels 段に減らす。round(v × (L - 1)) / (L - 1)。",
+        "Reduce each channel to `levels` steps. With L = `levels`, the result is \
+         round(v × (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first.",
+        "各チャネルを levels 段に減らす。L = levels として round(v × (L - 1)) / (L - 1) を求める。\
+         f32 の画像では、計算の前に v を 0〜1 に収める。",
     ),
     receiver: Receiver::Image,
     args: &[

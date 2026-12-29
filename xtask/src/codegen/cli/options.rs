@@ -307,7 +307,7 @@ fn setting_long_help(x: &Setting) -> String {
     if matches!(p.presence, Presence::TriState(_)) {
         value.push_str(" or none");
     }
-    write!(value, ". Default: {}.", plain(&default_label(p, Lang::En))).unwrap();
+    write!(value, ". Default: {}.", plain(&x.default_label(Lang::En))).unwrap();
     append_unit_and_range(&mut value, p, Lang::En);
     if x.all_only {
         value.push_str(" Only with --all.");

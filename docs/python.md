@@ -88,9 +88,14 @@ passed by position or keyword; the others are keyword-only.
 - An omitted keyword takes the default of the reference.
 - `None` means what the reference says for null. Where null is not allowed, `None` is a
   `TypeError`.
-- `threshold` of `find` and `find_all` has three states: omitted is the metric's default
-  (0.8 for zncc), `None` is no threshold (the best position always matches), and a number is
-  that score.
+- Omitting `threshold` selects the metric's default (0.8 for zncc) when it has one.
+  A number sets the maximum score for `ssd`, `ssd_normed` and `sad`, and the minimum
+  score for the other metrics. For example, `metric="ssd", threshold=0` accepts only
+  exact matches. With `threshold=None`, `find` returns the best position. `find_all`
+  considers every position regardless of score, then removes overlaps and applies `limit`.
+- For a mask image in `find` or `find_all`, the gray value or any color channel must be
+  positive for the pixel to count. The mask's alpha is ignored. With `mask="alpha"`,
+  miwake uses positive alpha in the template itself, or all pixels if it has no alpha.
 - Rectangles (`roi`, `rect`) are a `mw.Rect` or an `(x, y, width, height)` tuple.
   `deadline` is a number of seconds or a `datetime.timedelta`.
 

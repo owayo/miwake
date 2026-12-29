@@ -253,7 +253,7 @@ miwake convert in.png out.webp --pipeline recipe.json --gray
 
 #### `--gamma`
 
-ガンマ補正。v' = v^(1/g)。1 より大きいと明るくなる。[リファレンス](operations.ja.md#gamma)
+ガンマ補正。v' = v^(1/g)。g が 1 より大きいと中間調が明るくなる。f32 の画像では、1 を超える値もそのまま式に通す。負の値は符号を保って v' = -(-v)^(1/g) とする。[リファレンス](operations.ja.md#gamma)
 
 `--gamma G,CHANNELS`
 
@@ -356,7 +356,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 
 #### `--posterize`
 
-各チャネルを levels 段に減らす。round(v × (L - 1)) / (L - 1)。[リファレンス](operations.ja.md#posterize)
+各チャネルを levels 段に減らす。L = levels として round(v × (L - 1)) / (L - 1) を求める。f32 の画像では、計算の前に v を 0〜1 に収める。[リファレンス](operations.ja.md#posterize)
 
 `--posterize LEVELS,CHANNELS`
 
@@ -447,10 +447,10 @@ miwake find screen.png icon.png --threshold 0.9 --all --json
 | オプション | 値 | 既定 | 説明 |
 |---|---|---|---|
 | `--metric METRIC` | `auto`、`pixel`、`pixel_rms`、`zncc`、`ncc`、`ssd`、`ssd_normed`、`ccorr`、`ccoeff`、`sad`、`sad_normed`、`exact` ([`metric`](operations.ja.md#metric)) | `auto` | 指標。 |
-| `--threshold THRESHOLD` | 数か `none` | 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。`none`: しきい値なし。スコアによらず最良の位置を返す | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。 |
+| `--threshold THRESHOLD` | 数か `none` | 指標の既定。zncc、ncc、sad_normed は 0.8、pixel と pixel_rms は 0.95、exact は 1、auto は選んだ指標の値、ほかの指標は指定が要る。`none`: しきい値なし。スコアによらず最良の位置を返す。`--all` と `--threshold none` を併用すると、スコアによらずすべての位置を候補にし、重なりの除去と `--limit` だけで絞る | 一致とみなすスコアの境 (大きいほど良い指標では以上、小さいほど良い指標では以下)。 |
 | `--tolerance TOLERANCE` | 数 | `0` | exact で許す、要素ごとの差 (最大値に対する比。最大値は u8 が 255、u16 が 65535、f32 が 1)。差 / 最大値 ≤ tolerance なら一致 (tolerance × 最大値 を丸めない)。単位: 正規化した値 (0〜1)。範囲: 0 以上。 |
 | `--roi X,Y,WIDTH,HEIGHT` | `x,y,width,height` | 画像全体 | 探す範囲。結果の座標は画像全体が基準。 |
-| `--mask MASK` | `alpha`、`off`、または画像ファイル | `alpha` | 照合に使うテンプレートの画素。"alpha" (アルファが 0 でない画素)、"off" (すべての画素)、またはテンプレートと同じ大きさのグレーの画像 (0 でない画素)。 |
+| `--mask MASK` | `alpha`、`off`、または画像ファイル | `alpha` | "alpha" ではテンプレートのアルファが正の画素 (アルファがなければ全画素)、"off" では全画素を使う。マスク画像はテンプレートと同じ大きさにし、グレーかいずれかの色チャネルが正の画素を使う。マスク画像のアルファは無視する。f32 の負の値と NaN は条件を満たさない。 |
 | `--deadline SECONDS` | 秒 | 制限なし | 制限時間。呼び出した時点から数える。超えたらどの段階でも止めて TimeLimit のエラーにし、途中までの結果は返さない。中止の合図が立っていればそちらが先。単位: 秒。範囲: 0 以上。 |
 | `--max-overlap MAX_OVERLAP` | 数 | `0.3` | NMS で残す重なりの上限。1 以上なら NMS をかけない。単位: IoU。範囲: 0 以上。`--all` のときだけ。 |
 | `--limit LIMIT` | 整数 | 無制限 | 返す件数の上限 (良い順)。`--all` のときだけ。 |

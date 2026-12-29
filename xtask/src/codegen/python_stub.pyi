@@ -458,7 +458,7 @@ class ChannelStats:
 @final
 class Template:
     """A template for Matcher: an image to look for, an optional name, and which of its pixels
-    count (mask: "alpha", "off" or a gray image of the same size, as in Image.find).
+    count (mask: "alpha", "off" or an image of the same size, as in Image.find).
 
     Matches report the name as Match.template; without a name they report the index.
     """
@@ -472,7 +472,7 @@ class Template:
         """Name reported as Match.template, or None."""
     @property
     def mask(self) -> _Mask:
-        """Which template pixels count: "alpha", "off" or a gray image."""
+        """Which template pixels count: "alpha", "off" or an image with a positive gray or color value at each pixel to include."""
 
 @final
 class Matcher:

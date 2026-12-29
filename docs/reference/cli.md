@@ -88,7 +88,7 @@ The output format is decided by the extension of `OUTPUT` (`.png`, `.jpg` or `.j
 | [`--normalize`](#--normalize) | `[=CHANNELS]` | `contrast_stretch` with black = 0.02 and white = 0.01, as ImageMagick's -normalize. |
 | [`--invert`](#--invert) | `[=CHANNELS]` | Invert, v' = 1 - v (maximum - v for integer samples). |
 | [`--threshold`](#--threshold) | `VALUE,CHANNELS` | Binarize: values above `value` become the maximum (1 for f32), the others 0. |
-| [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1). |
+| [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | Reduce each channel to `levels` steps. |
 | [`--lut`](#--lut) | `TABLE...` | Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear interpolation in between). |
 | [`--draw-rect`](#--draw-rect) | `X,Y,WIDTH,HEIGHT,COLOR...` | Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a thickness of half the width or height or more fills it). |
 | [`--draw-circle`](#--draw-circle) | `X,Y,RADIUS,COLOR...` | Draw a circle with its outline inside the radius. |
@@ -253,7 +253,7 @@ Example: `--levels 0.1,0.9,1.2` is `{"op": "levels", "black": 0.1, "white": 0.9,
 
 #### `--gamma`
 
-Gamma correction, v' = v^(1/g). Values above 1 brighten the image. [Reference](operations.md#gamma)
+Gamma correction, v' = v^(1/g). Setting `g` above 1 brightens the midtones. For f32 images, this formula also applies to inputs above 1 without clamping. Negative inputs keep their sign with v' = -(-v)^(1/g). [Reference](operations.md#gamma)
 
 `--gamma G,CHANNELS`
 
@@ -356,7 +356,7 @@ Example: `--threshold 0.5` is `{"op": "threshold", "value": 0.5}`.
 
 #### `--posterize`
 
-Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1). [Reference](operations.md#posterize)
+Reduce each channel to `levels` steps. With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first. [Reference](operations.md#posterize)
 
 `--posterize LEVELS,CHANNELS`
 
@@ -447,10 +447,10 @@ miwake find screen.png icon.png --threshold 0.9 --all --json
 | Option | Value | Default | Description |
 |---|---|---|---|
 | `--metric METRIC` | `auto`, `pixel`, `pixel_rms`, `zncc`, `ncc`, `ssd`, `ssd_normed`, `ccorr`, `ccoeff`, `sad`, `sad_normed` or `exact` ([`metric`](operations.md#metric)) | `auto` | Metric. |
-| `--threshold THRESHOLD` | number or `none` | the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; `none`: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). |
+| `--threshold THRESHOLD` | number or `none` | the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; `none`: no threshold: the best position is a match whatever its score. With `--all` and `--threshold none`, every position is a candidate regardless of score. Only overlap suppression and `--limit` restrict the results | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). |
 | `--tolerance TOLERANCE` | number | `0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `--roi X,Y,WIDTH,HEIGHT` | `x,y,width,height` | the whole image | Area to search. Results are in the coordinates of the whole image. |
-| `--mask MASK` | `alpha`, `off` or an image file | `alpha` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
+| `--mask MASK` | `alpha`, `off` or an image file | `alpha` | With "alpha", use positive template alpha (all pixels if absent). With "off", use all pixels. A mask image must match the template size. Use a pixel if any color or gray channel is positive. Ignore the mask's alpha. NaN and negative f32 values do not count. |
 | `--deadline SECONDS` | seconds | no time limit | Time limit, counted from the call. When it passes, the search stops at whatever stage it is in with a TimeLimit error and returns no partial result. A cancel request comes first. Unit: seconds. Range: ≥ 0. |
 | `--max-overlap MAX_OVERLAP` | number | `0.3` | Largest overlap kept by non-maximum suppression; 1 or more keeps every match. Unit: IoU. Range: ≥ 0. Only with `--all`. |
 | `--limit LIMIT` | integer | no limit | Most matches to return, best first. Only with `--all`. |

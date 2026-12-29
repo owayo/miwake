@@ -55,7 +55,7 @@ pub(crate) fn image_list(v: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Image
         .collect()
 }
 
-/// テンプレートのマスク: `"alpha"`、`"off"`、またはグレーの画像。
+/// テンプレートのマスク: `"alpha"`、`"off"`、またはテンプレートと同じ大きさの画像。
 pub(crate) fn mask(v: &Bound<'_, PyAny>, name: &str) -> PyResult<MaskMode> {
     if let Ok(s) = v.cast::<PyString>() {
         return match s.to_str()? {

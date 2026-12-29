@@ -63,6 +63,18 @@ const THRESHOLD_P: Param = Param {
     )
 };
 
+const THRESHOLD_ALL_P: Param = Param {
+    presence: Presence::TriState(&TriState {
+        null: doc(
+            "every position is a candidate regardless of score. Only overlap suppression and \
+             `limit` restrict the results",
+            "スコアによらずすべての位置を候補にし、重なりの除去と `limit` だけで絞る",
+        ),
+        ..THRESHOLD_STATES
+    }),
+    ..THRESHOLD_P
+};
+
 const TOLERANCE_P: Param = Param {
     unit: Some(Unit::Normalized),
     range: at_least(0.0),
@@ -103,10 +115,12 @@ const MASK_P: Param = Param {
         Ty::Mask,
         Presence::Default(Lit::Str("alpha")),
         doc(
-            "Which template pixels count: \"alpha\" (pixels whose alpha is not 0), \"off\" (all \
-             pixels), or a gray image of the template's size (pixels that are not 0).",
-            "照合に使うテンプレートの画素。\"alpha\" (アルファが 0 でない画素)、\"off\" (すべての\
-             画素)、またはテンプレートと同じ大きさのグレーの画像 (0 でない画素)。",
+            "With \"alpha\", use positive template alpha (all pixels if absent). With \"off\", use all \
+             pixels. A mask image must match the template size. Use a pixel if any color or gray \
+             channel is positive. Ignore the mask's alpha. NaN and negative f32 values do not count.",
+            "\"alpha\" ではテンプレートのアルファが正の画素 (アルファがなければ全画素)、\"off\" では\
+             全画素を使う。マスク画像はテンプレートと同じ大きさにし、グレーかいずれかの色チャネルが\
+             正の画素を使う。マスク画像のアルファは無視する。f32 の負の値と NaN は条件を満たさない。",
         ),
     )
 };
@@ -227,7 +241,7 @@ pub(crate) const FIND_ALL: OpSpec = OpSpec {
              limit, deadline, ..miwake_match::MatchOptions::default() }",
             &[
                 METRIC_P,
-                THRESHOLD_P,
+                THRESHOLD_ALL_P,
                 TOLERANCE_P,
                 ROI_P,
                 MASK_P,

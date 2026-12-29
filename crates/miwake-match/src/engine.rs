@@ -4,6 +4,7 @@
 //! 上界のキーが暫定の最良 (またはしきい値) を下回る位置と、同点でも順位が後ろの位置を省く。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use miwake_core::simd::SimdLevel;
@@ -86,6 +87,17 @@ impl Job<'_> {
     fn check(&self) -> Result<()> {
         self.stop.check()
     }
+
+    /// 次の中断確認までに評価する位置の数。マスクの外やアルファも読み得るので、
+    /// 1 窓の全要素で見積もる。1 窓だけで目安を超えるときは位置ごとに確かめる。
+    fn batch_width(&self) -> usize {
+        const ELEMENTS: usize = 1 << 20;
+        if self.stop.cancel.is_none() && self.stop.deadline.is_none() {
+            TILE_W
+        } else {
+            (ELEMENTS / (self.prep.row_len() * self.prep.h)).max(1)
+        }
+    }
 }
 
 /// 段階ごとの位置の数。
@@ -128,6 +140,17 @@ struct Tile {
     th: usize,
     /// 3 段目で再処理するとき、2 段目に渡した最後の候補 (上界、y、x)。
     last_top: Option<(f64, u32, u32)>,
+}
+
+impl Tile {
+    /// タイル内の行と列の範囲を走査順に返す。小さい窓なら 1 行をそのまま返す。
+    fn row_chunks(self, width: usize) -> impl Iterator<Item = (usize, Range<usize>)> {
+        (0..self.th).flat_map(move |yy| {
+            (0..self.tw)
+                .step_by(width)
+                .map(move |x| (yy, x..(x + width).min(self.tw)))
+        })
+    }
 }
 
 /// `Map` の出力のうち、1 枚のタイルが書く部分。
@@ -380,7 +403,7 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
         && matches!(job.metric, Metric::Pixel | Metric::PixelRms)
         && job.thr_key.is_none_or(|key| key <= 1.0)
         && p.sample == SampleType::U8
-        && p.bmask.is_none()
+        && !p.masked
         && p.m() <= 256
         && nx <= TILE_W
         && ny <= TILE_H_MAX
@@ -388,7 +411,9 @@ pub(crate) fn run(job: &Job) -> Result<Outcome> {
     {
         let hit = match p.cpp {
             1 => first_exact::<1>(job, nx, ny)?,
+            2 => first_exact::<2>(job, nx, ny)?,
             3 => first_exact::<3>(job, nx, ny)?,
+            4 => first_exact::<4>(job, nx, ny)?,
             _ => None,
         };
         if let Some((x, y)) = hit {
@@ -986,7 +1011,7 @@ fn head_sum_limit(diff: u64, squares: u64, count: u64) -> u64 {
         .max(count.saturating_mul(squares).isqrt())
 }
 
-/// マスクなしの `u8` のテンプレートの、1 行目の先頭の要素。`pixel_rms` の探索が、窓の全体を読む前に、
+/// 全画素を照合する `u8` のテンプレートの、1 行目の先頭の要素。`pixel_rms` の探索が、窓の全体を読む前に、
 /// 窓の 1 行目の先頭との差の絶対値の和だけで窓を捨てられるかを確かめるのに使う ([`head_sum_limit`])。
 #[derive(Clone, Copy)]
 enum Head<'a> {
@@ -1017,10 +1042,10 @@ impl<'a> Head<'a> {
 
     /// 窓の 1 行目 `row` (窓の左端から右) の先頭だけで、この窓を捨てられるか。
     #[inline(always)]
-    fn excludes(self, row: &[u8], limits: RmsLimits) -> bool {
+    fn excludes(self, row: &[u8], limits: RmsLimits, mask: Option<&[u8]>) -> bool {
         match self {
-            Head::Wide(head) => u64::from(kernels::sad_head(row, head)) > limits.wide,
-            Head::Narrow(head) => u64::from(kernels::sad_head(row, head)) > limits.narrow,
+            Head::Wide(head) => u64::from(kernels::sad_head(row, head, mask)) > limits.wide,
+            Head::Narrow(head) => u64::from(kernels::sad_head(row, head, mask)) > limits.narrow,
             Head::Short => false,
         }
     }
@@ -1096,19 +1121,23 @@ fn max_squares_any<S: Elem>(
 }
 
 /// `pixel_rms` の位置 (x, y) を評価して、スコアと同点を決める値を返す。`limits` を両方超えた窓は `None`。
-/// マスクなしの `u8` は、行ごとにまとめて計算するカーネルを使う。その前に、1 行目の先頭だけで捨てられる
+/// 全画素を照合する `u8` は、行ごとにまとめて計算するカーネルを使う。その前に、1 行目の先頭だけで捨てられる
 /// 窓を捨てる ([`Head`])。
 #[inline]
 fn eval_rms<S: Elem>(job: &Job<'_>, x: usize, y: usize, limits: RmsLimits) -> Option<(f64, Tie)> {
     let prep = job.prep;
     let x0 = x * prep.cpp;
-    let (diff, squares) = if prep.sample == SampleType::U8 && prep.bmask.is_none() {
+    let (diff, squares) = if prep.sample == SampleType::U8 && !prep.masked {
         let window = win_u8(job, x0, y);
-        if Head::of(prep).excludes(window.img, limits) {
+        if Head::of(prep).excludes(window.img, limits, window.mask) {
             return None;
         }
-        let (diff, squares) =
-            kernels::max_squares_win_both(&window, limits.diff.min(255) as u8, limits.squares)?;
+        let limit = limits.diff.min(255) as u8;
+        let (diff, squares) = if window.mask.is_some() {
+            kernels::max_squares_win_both::<true>(&window, limit, limits.squares)?
+        } else {
+            kernels::max_squares_win_both::<false>(&window, limit, limits.squares)?
+        };
         (u64::from(diff), squares)
     } else {
         max_squares_any::<S>(job, x0, y, limits)?
@@ -1119,21 +1148,29 @@ fn eval_rms<S: Elem>(job: &Job<'_>, x: usize, y: usize, limits: RmsLimits) -> Op
     ))
 }
 
+/// 画素の先頭から照合するチャネル数。GrayA と RGBA・BGRA は末尾のアルファを除く。
+const fn color_channels(cpp: usize) -> usize {
+    match cpp {
+        2 | 4 => cpp - 1,
+        _ => cpp,
+    }
+}
+
 /// 出力の行 `y` の、`x` から並ぶ `errors.len()` 個の位置について、要素の差の絶対値の最大を `errors` に
 /// 入れる (`errors` の初期値との最大を取る)。隣り合う位置をまとめて比べ、内側のループを SIMD にしやすくする。
 fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]) {
     let p = job.prep;
-    // RGB はチャネルごとの最大差を最後にまとめる。画素を分解せず、画像の並びのまま
-    // 16 画素 (48 バイト) ずつ差を取れる。端の余りは直接 errors に集計する。
+    // カラーはチャネルごとの最大差を最後にまとめる。画素を分解せず、画像の並びのまま
+    // 16 画素ずつ差を取り、アルファの差は集計から除く。端の余りは直接 errors に集計する。
     let mut peaks = [[0u8; C]; TILE_W];
-    let full = if C == 3 { errors.len() / 16 * 16 } else { 0 };
+    let full = if C >= 3 { errors.len() / 16 * 16 } else { 0 };
     let peaks = &mut peaks[..full];
     for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
         let row = job.img.row((y + dy) as u32);
         for (dx, color) in template_row.as_chunks::<C>().0.iter().enumerate() {
             let start = (x + dx) * C;
             let pixels = row[start..start + errors.len() * C].as_chunks::<C>().0;
-            if C == 3 {
+            if C >= 3 {
                 let colors = [*color; 16];
                 for (block, samples) in peaks
                     .as_chunks_mut::<16>()
@@ -1149,14 +1186,14 @@ fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]
                 }
             }
             for (worst, sample) in errors[full..].iter_mut().zip(&pixels[full..]) {
-                for c in 0..C {
+                for c in 0..color_channels(C) {
                     *worst = (*worst).max(color[c].abs_diff(sample[c]));
                 }
             }
         }
     }
     for (worst, channels) in errors.iter_mut().zip(peaks) {
-        for &diff in channels.iter() {
+        for &diff in &channels[..color_channels(C)] {
             *worst = (*worst).max(diff);
         }
     }
@@ -1173,7 +1210,7 @@ fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32
             let start = (x + dx) * C;
             let pixels = row[start..start + sums.len() * C].as_chunks::<C>().0;
             for (total, sample) in sums.iter_mut().zip(pixels) {
-                for c in 0..C {
+                for c in 0..color_channels(C) {
                     let diff = u32::from(color[c].abs_diff(sample[c]));
                     *total += diff * diff;
                 }
@@ -1186,8 +1223,9 @@ fn squares_row_u8<const C: usize>(job: &Job, x: usize, y: usize, sums: &mut [u32
 /// 行の比較に使う画素数が探索位置の数を超えたら通常の探索に戻す。
 fn first_exact<const C: usize>(job: &Job, nx: usize, ny: usize) -> Result<Option<(usize, usize)>> {
     let p = job.prep;
-    let first = &p.t8[..C];
-    let last = &p.t8[p.t8.len() - C..];
+    let colors = color_channels(C);
+    let first = &p.t8[..colors];
+    let last = &p.t8[p.t8.len() - C..][..colors];
     let tail = p.row_len() - C;
     let mut remaining = nx * ny;
     for y in 0..ny {
@@ -1197,14 +1235,23 @@ fn first_exact<const C: usize>(job: &Job, nx: usize, ny: usize) -> Result<Option
             .as_chunks::<C>()
             .0;
         for (x, (left, right)) in a.iter().zip(b).enumerate() {
-            if left != first || right != last {
+            if &left[..colors] != first || &right[..colors] != last {
                 continue;
             }
             let w = win_u8(job, x * C, y);
             let mut rows = w.img.chunks(w.stride).zip(w.tpl.chunks_exact(w.rl));
             if rows.all(|(row, target)| {
                 remaining = remaining.saturating_sub(p.w);
-                row[..w.rl] == *target
+                if colors == C {
+                    row[..w.rl] == *target
+                } else {
+                    row[..w.rl]
+                        .as_chunks::<C>()
+                        .0
+                        .iter()
+                        .zip(target.as_chunks::<C>().0)
+                        .all(|(a, b)| a[..colors] == b[..colors])
+                }
             }) {
                 return Ok(Some((x, y)));
             }
@@ -1216,25 +1263,30 @@ fn first_exact<const C: usize>(job: &Job, nx: usize, ny: usize) -> Result<Option
     Ok(None)
 }
 
-/// 5 画素以上のマスクなしの 8 ビット画像で、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
+/// 5 画素以上の 8 ビット画像の全画素を照合し、最良の位置 (最大の要素差が最も小さく、同じ差の中では差の
 /// 二乗和が最も小さい、走査順で最初の位置) を探す。
 ///
 /// 暫定の最良に勝てない窓は、途中で打ち切る。勝てないのは、最大の差が暫定の最良を超える窓と、
 /// 最大の差が同じで二乗和が暫定の最良以上の窓 (このタイルの暫定の最良は、いつも走査順で前にある)。
-fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -> Result<TileOut> {
+fn best_pixels_u8<const ALPHA: bool>(
+    job: &Job,
+    bar: &AtomicKey,
+    t: Tile,
+    mut sink: Sink<'_, '_>,
+) -> Result<TileOut> {
     let Tile { xs, ys, tw, th, .. } = t;
     let prep = job.prep;
     let mut counts = Counts {
         positions: (tw * th) as u64,
-        simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
     // 候補になる差の上限と、差がその上限と同じ窓が勝つのに要る二乗和 (これより小さいこと)
     let mut best_limit = u64::MAX;
     let mut enough = u64::MAX;
     let mut shared = f64::NEG_INFINITY;
-    'rows: for y in ys..ys + th {
+    'rows: for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
+        let y = ys + yy;
         // 他のタイルとは同点でも勝てるため、共有の下限は等号を含める。
         let key = bar.load();
         if key > shared {
@@ -1251,9 +1303,9 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
         // 両端の要素を先に調べ、残った窓だけを厳密に評価する。
         let row = job.img.row(y as u32);
         let last = job.img.row((y + prep.h - 1) as u32);
-        let end = prep.row_len() - 1;
-        let tail = prep.t8[prep.t8.len() - 1];
-        for x in xs..xs + tw {
+        let end = prep.row_len() - 1 - usize::from(ALPHA);
+        let tail = prep.t8[prep.t8.len() - 1 - usize::from(ALPHA)];
+        for x in xs + cols.start..xs + cols.end {
             let start = x * prep.cpp;
             if u64::from(row[start].abs_diff(prep.t8[0])) > best_limit
                 || u64::from(last[start + end].abs_diff(tail)) > best_limit
@@ -1262,7 +1314,9 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
             }
             let limit = best_limit.min(255) as u8;
             let window = win_u8(job, start, y);
-            if let Some((diff, squares)) = kernels::max_squares_win(&window, limit, enough) {
+            counts.simd = Some(SimdLevel::Scalar);
+            if let Some((diff, squares)) = kernels::max_squares_win::<ALPHA>(&window, limit, enough)
+            {
                 counts.evaluated += 1;
                 let score = pixel_score(u64::from(diff), 255);
                 sink.put_tied(x, y, score, mean_square(squares, &prep.ts));
@@ -1279,7 +1333,7 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
     Ok(sink.finish(t, counts))
 }
 
-/// [`best_pixels_u8`] の `pixel_rms` の版。5 画素以上のマスクなしの 8 ビット画像で、スコアが最も高い位置
+/// [`best_pixels_u8`] の `pixel_rms` の版。5 画素以上の 8 ビット画像の全画素を照合し、スコアが最も高い位置
 /// (同じスコアの中では差の二乗の平均が最も小さい、走査順で最初の位置) を探す。
 ///
 /// 暫定の最良のスコアに届かない窓を捨てる。届かないのは、要素の差の最大も、差の二乗和も、そのスコアに
@@ -1287,7 +1341,7 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
 /// ([`Head`])。1 行が 8 要素に満たなければ、両端の 2 要素) だけで確かめ、残った窓は行ごとに確かめる。
 /// 上限は、しきい値・ほかのタイルの最良・このタイルの最良が入った共有の下限から決める (等号を含むので、
 /// 同じスコアの窓は残り、差の二乗の平均で比べる)。
-fn best_pixel_rms_u8(
+fn best_pixel_rms_u8<const ALPHA: bool>(
     job: &Job,
     bar: &AtomicKey,
     t: Tile,
@@ -1297,12 +1351,12 @@ fn best_pixel_rms_u8(
     let prep = job.prep;
     let mut counts = Counts {
         positions: (tw * th) as u64,
-        simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
     let mut limits = RmsLimits::NONE;
     let mut shared = f64::NEG_INFINITY;
     let head = Head::of(prep);
+    let mask = if ALPHA { prep.bmask.as_deref() } else { None };
     // 共有の下限が上がっていたら、上限を決め直す。どの窓も届かなくなったら `false`
     let refresh = |limits: &mut RmsLimits, shared: &mut f64| {
         let key = bar.load();
@@ -1315,16 +1369,17 @@ fn best_pixel_rms_u8(
         }
         true
     };
-    'rows: for y in ys..ys + th {
+    'rows: for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
+        let y = ys + yy;
         if !refresh(&mut limits, &mut shared) {
             break;
         }
         let row = job.img.row(y as u32);
         let last = job.img.row((y + prep.h - 1) as u32);
-        let end = prep.row_len() - 1;
-        let tail = prep.t8[prep.t8.len() - 1];
-        for x in xs..xs + tw {
+        let end = prep.row_len() - 1 - usize::from(ALPHA);
+        let tail = prep.t8[prep.t8.len() - 1 - usize::from(ALPHA)];
+        for x in xs + cols.start..xs + cols.end {
             let start = x * prep.cpp;
             // 窓の一部だけで先に確かめる。1 行目の先頭の 16 要素か 8 要素の、差の絶対値の和。1 行が 8 要素に
             // 満たなければ、両端の 2 要素。二乗和の上限は要素の数に比例するので、2 要素だけでは大きい
@@ -1335,13 +1390,14 @@ fn best_pixel_rms_u8(
                 if limits.exclude(first.max(second), first * first + second * second) {
                     continue;
                 }
-            } else if head.excludes(&row[start..], limits) {
+            } else if head.excludes(&row[start..], limits, mask) {
                 continue;
             }
             let window = win_u8(job, start, y);
             let limit = limits.diff.min(255) as u8;
+            counts.simd = Some(SimdLevel::Scalar);
             let Some((diff, squares)) =
-                kernels::max_squares_win_both(&window, limit, limits.squares)
+                kernels::max_squares_win_both::<ALPHA>(&window, limit, limits.squares)
             else {
                 continue;
             };
@@ -1362,7 +1418,7 @@ fn best_pixel_rms_u8(
     Ok(sink.finish(t, counts))
 }
 
-/// マスクなしの 8 ビット画像で、タイルの 1 行をスコアマップに書き込む。
+/// 8 ビット画像の全画素を照合し、タイルの 1 行をスコアマップに書き込む。
 /// 全位置の値が要るので、しきい値による打ち切りも同点の判定も行わない。
 fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut [f32]) {
     let p = job.prep;
@@ -1373,8 +1429,12 @@ fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut 
     {
         for (xx, out) in output.iter_mut().enumerate() {
             let window = win_u8(job, (x + xx) * C, y);
-            let (diff, squares) = kernels::max_squares_win_both(&window, u8::MAX, u64::MAX)
-                .expect("unlimited window evaluation always completes");
+            let (diff, squares) = if color_channels(C) == C {
+                kernels::max_squares_win_both::<false>(&window, u8::MAX, u64::MAX)
+            } else {
+                kernels::max_squares_win_both::<true>(&window, u8::MAX, u64::MAX)
+            }
+            .expect("unlimited window evaluation always completes");
             *out = pixel_rms_score(u64::from(diff), squares, &p.ts) as f32;
         }
         return;
@@ -1396,7 +1456,7 @@ fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut 
     }
 }
 
-/// マスクのない 8 ビット画像の `pixel` と `pixel_rms` を、1 行ずつまとめて照合する。
+/// 全画素を使う 8 ビット画像の `pixel` と `pixel_rms` を、1 行ずつまとめて照合する。
 fn pixel_rows_u8<const C: usize>(
     job: &Job,
     bar: &AtomicKey,
@@ -1411,11 +1471,18 @@ fn pixel_rows_u8<const C: usize>(
         simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
-    for y in ys..ys + th {
+    // マップ以外は 4 画素以下の窓だけで、行単位で処理する。
+    let width = if job.mode == Mode::Map {
+        job.batch_width()
+    } else {
+        tw
+    };
+    for (yy, cols) in t.row_chunks(width) {
         job.check()?;
+        let y = ys + yy;
         if job.mode == Mode::Map {
-            pixel_map_row_u8::<C>(job, xs, y, sink.map_row(y));
-            counts.evaluated += tw as u64;
+            counts.evaluated += cols.len() as u64;
+            pixel_map_row_u8::<C>(job, xs + cols.start, y, &mut sink.map_row(y)[cols]);
             continue;
         }
 
@@ -1503,24 +1570,24 @@ fn tile_int<S: Elem>(
         ..Counts::default()
     };
     let mut sink = Sink::new(job, bar, t, part);
-    if job.route == Route::Direct
-        && prep.sample == SampleType::U8
-        && prep.bmask.is_none()
-        && matches!(prep.cpp, 1 | 3)
-    {
+    if job.route == Route::Direct && prep.sample == SampleType::U8 && !prep.masked {
         if (job.mode == Mode::Map || prep.w * prep.h <= 4)
             && matches!(job.metric, Metric::Pixel | Metric::PixelRms)
         {
-            return if prep.cpp == 1 {
-                pixel_rows_u8::<1>(job, bar, scr, t, sink)
-            } else {
-                pixel_rows_u8::<3>(job, bar, scr, t, sink)
+            return match prep.cpp {
+                1 => pixel_rows_u8::<1>(job, bar, scr, t, sink),
+                2 => pixel_rows_u8::<2>(job, bar, scr, t, sink),
+                3 => pixel_rows_u8::<3>(job, bar, scr, t, sink),
+                4 => pixel_rows_u8::<4>(job, bar, scr, t, sink),
+                _ => unreachable!("unsupported channel count"),
             };
         }
         if job.mode == Mode::Best {
-            match job.metric {
-                Metric::Pixel => return best_pixels_u8(job, bar, t, sink),
-                Metric::PixelRms => return best_pixel_rms_u8(job, bar, t, sink),
+            match (job.metric, prep.bmask.is_some()) {
+                (Metric::Pixel, false) => return best_pixels_u8::<false>(job, bar, t, sink),
+                (Metric::Pixel, true) => return best_pixels_u8::<true>(job, bar, t, sink),
+                (Metric::PixelRms, false) => return best_pixel_rms_u8::<false>(job, bar, t, sink),
+                (Metric::PixelRms, true) => return best_pixel_rms_u8::<true>(job, bar, t, sink),
                 _ => {}
             }
         }
@@ -1545,10 +1612,16 @@ fn tile_int<S: Elem>(
     let mut kth = f64::NEG_INFINITY;
     let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
-    for yy in 0..th {
+    // 上界と差分による積和は、どちらも大きさを制限したテンプレートで行全体を一度に計算する。
+    let width = if plan.is_some() || edges.is_some() {
+        tw
+    } else {
+        job.batch_width()
+    };
+    for (yy, cols) in t.row_chunks(width) {
         let y = ys + yy;
         job.check()?;
-        if need_sums {
+        if need_sums && cols.start == 0 {
             scr.sums.row::<S>(job.img, prep, y, &job.kernels);
         }
         if let Some(tile) = &mut edges {
@@ -1569,14 +1642,14 @@ fn tile_int<S: Elem>(
         match job.route {
             Route::Reference => {
                 counts.simd = Some(SimdLevel::Scalar);
-                for xx in 0..tw {
+                for xx in cols {
                     let x = xs + xx;
                     counts.evaluated += 1;
                     sink.put(x, y, reference::score_at(job.img, prep, job.metric, x, y));
                 }
             }
             Route::Direct => {
-                for xx in 0..tw {
+                for xx in cols {
                     let x = xs + xx;
                     if job.metric == Metric::PixelRms {
                         // `Map` は全位置のスコアを出すので、打ち切らない
@@ -1763,10 +1836,10 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
     let prep = job.prep;
     let Tile { xs, ys, tw, th, .. } = t;
     let mut sink = Sink::new(job, bar, t, part);
-    for yy in 0..th {
+    for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
         let y = ys + yy;
-        for xx in 0..tw {
+        for xx in cols {
             let x = xs + xx;
             let w = match (job.route, job.metric) {
                 (Route::Direct, Metric::Ssd) => WStatsF {

@@ -200,6 +200,15 @@ fn within_win_scalar(w: &Win, tol: u8) -> bool {
     (0..w.h).all(|ty| within_u8_scalar(w.row(ty), w.trow(ty), w.mrow(ty), tol))
 }
 
+/// テンプレートは照合しない要素が 0。画像の同じ要素も 0 にそろえる。
+#[inline(always)]
+fn masked_block<const N: usize>(a: &[u8; N], mask: &[u8], start: usize) -> [u8; N] {
+    let m = mask[start..]
+        .first_chunk::<N>()
+        .expect("mask covers the block");
+    std::array::from_fn(|i| a[i] & m[i])
+}
+
 /// `N` 要素の塊の、差の絶対値の最大と、差の二乗和。`N` が固定なので、ループが SIMD になる。
 /// 二乗和は `u32` に収まること (`N` は 16 以下で使う)。
 #[inline(always)]
@@ -218,8 +227,19 @@ fn max_squares_block<const N: usize>(a: &[u8; N], b: &[u8; N]) -> (u8, u32) {
 ///
 /// `pixel_rms` の探索が、窓の全体を読む前に、1 行目の先頭だけで窓を捨てられるかを確かめるのに使う。
 #[inline(always)]
-pub(crate) fn sad_head<const N: usize>(row: &[u8], head: &[u8; N]) -> u32 {
-    let row: &[u8; N] = row.first_chunk().expect("a row of at least N elements");
+pub(crate) fn sad_head<const N: usize>(row: &[u8], head: &[u8; N], mask: Option<&[u8]>) -> u32 {
+    let row = row
+        .first_chunk::<N>()
+        .expect("a row of at least N elements");
+    // RGB の幅 4 など、先頭が 8 要素のときは配列へのコピーを避ける。
+    if N == 8 && mask.is_none() {
+        return row
+            .iter()
+            .zip(head)
+            .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+            .sum();
+    }
+    let row = mask.map_or(*row, |m| masked_block(row, m, 0));
     let mut total = 0;
     for i in 0..N {
         total += u32::from(row[i].abs_diff(head[i]));
@@ -227,23 +247,31 @@ pub(crate) fn sad_head<const N: usize>(row: &[u8], head: &[u8; N]) -> u32 {
     total
 }
 
-/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和。行を 1 つ足すたびに、そこまでの最大と
+/// 窓の、要素の差の絶対値の最大と、差の二乗和。行を 1 つ足すたびに、そこまでの最大と
 /// 二乗和を `stop` に渡し、`true` が返ったら打ち切って `None` を返す。
+///
+/// マスクの有無は窓を走査する前に決める。マスクなしの端数は画像を配列にコピーせず、
+/// そのまま `max_squares_block` に渡す。8 要素の端数がある行でコピーの負担が大きいため。
 ///
 /// 行ごとに、16 要素の塊、残りは 8 要素と 4 要素の塊、最後に 1 要素ずつの順で計算する。要素ごとには
 /// 打ち切らない。16×16 の RGB の窓 (1 行 48 要素) を最後まで読むのに、1 要素ずつ足す形は 2.5 倍、
 /// 要素ごとに打ち切る走査と二乗和の走査に分ける形は 10 倍かかった。4×4 と 8×8 は、端数を 1 要素ずつ
 /// 足すと 2 倍かかった。
 #[inline(always)]
-fn max_squares_rows(w: &Win, stop: impl Fn(u8, u64) -> bool) -> Option<(u8, u64)> {
-    debug_assert!(w.mask.is_none());
+fn max_squares_rows<const MASKED: bool>(
+    w: &Win,
+    stop: impl Fn(u8, u64) -> bool,
+) -> Option<(u8, u64)> {
+    debug_assert_eq!(MASKED, w.mask.is_some());
     let (mut largest, mut total) = (0u8, 0u64);
     for ty in 0..w.h {
+        let mask = if MASKED { w.mrow(ty) } else { None };
         let (blocks, rest) = w.row(ty).as_chunks::<16>();
         let (target_blocks, target_rest) = w.trow(ty).as_chunks::<16>();
         // 16 要素の塊は、最大をレーンごとに持ち、行の終わりにまとめる
         let mut high = [0u8; 16];
-        for (a, b) in blocks.iter().zip(target_blocks) {
+        for (j, (a, b)) in blocks.iter().zip(target_blocks).enumerate() {
+            let a = mask.map_or(*a, |m| masked_block(a, m, j * 16));
             let mut diff = [0u8; 16];
             for i in 0..16 {
                 diff[i] = a[i].abs_diff(b[i]);
@@ -256,21 +284,33 @@ fn max_squares_rows(w: &Win, stop: impl Fn(u8, u64) -> bool) -> Option<(u8, u64)
         if !rest.is_empty() {
             // 16 要素に満たない残り。二乗和は `u32` に収まる (255² × 15)
             let mut squares = 0;
+            let offset = blocks.len() * 16;
             let (eights, rest) = rest.as_chunks::<8>();
             let (target_eights, target_rest) = target_rest.as_chunks::<8>();
             for (a, b) in eights.iter().zip(target_eights) {
-                let (top, sum) = max_squares_block(a, b);
+                let (top, sum) = if let Some(m) = mask {
+                    max_squares_block(&masked_block(a, m, offset), b)
+                } else {
+                    max_squares_block(a, b)
+                };
                 largest = largest.max(top);
                 squares += sum;
             }
+            let offset = offset + eights.len() * 8;
             let (fours, rest) = rest.as_chunks::<4>();
             let (target_fours, target_rest) = target_rest.as_chunks::<4>();
             for (a, b) in fours.iter().zip(target_fours) {
-                let (top, sum) = max_squares_block(a, b);
+                let (top, sum) = if let Some(m) = mask {
+                    max_squares_block(&masked_block(a, m, offset), b)
+                } else {
+                    max_squares_block(a, b)
+                };
                 largest = largest.max(top);
                 squares += sum;
             }
-            for (&a, &b) in rest.iter().zip(target_rest) {
+            let offset = offset + fours.len() * 4;
+            for (j, (&a, &b)) in rest.iter().zip(target_rest).enumerate() {
+                let a = a & mask.map_or(255, |m| m[offset + j]);
                 let diff = a.abs_diff(b);
                 largest = largest.max(diff);
                 squares += u32::from(diff) * u32::from(diff);
@@ -284,15 +324,19 @@ fn max_squares_rows(w: &Win, stop: impl Fn(u8, u64) -> bool) -> Option<(u8, u64)
     Some((largest, total))
 }
 
-/// 窓 (マスクなし) の、要素の差の絶対値の最大と、差の二乗和 (`pixel` 用)。次のどちらかになった行で
+/// 窓の、要素の差の絶対値の最大と、差の二乗和 (`pixel` 用)。次のどちらかになった行で
 /// 打ち切って `None` を返す。
 ///
 /// - そこまでの最大が `limit` を超えた。
 /// - そこまでの最大が `limit` と同じで、そこまでの二乗和が `enough` 以上になった。最大が `limit` と同じ
 ///   窓は二乗和が `enough` より小さくなければ要らない、というときに使う (使わないなら `u64::MAX`)。
 #[inline]
-pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u64)> {
-    max_squares_rows(w, |largest, total| {
+pub(crate) fn max_squares_win<const MASKED: bool>(
+    w: &Win,
+    limit: u8,
+    enough: u64,
+) -> Option<(u8, u64)> {
+    max_squares_rows::<MASKED>(w, |largest, total| {
         largest > limit || (largest == limit && total >= enough)
     })
 }
@@ -300,8 +344,12 @@ pub(crate) fn max_squares_win(w: &Win, limit: u8, enough: u64) -> Option<(u8, u6
 /// [`max_squares_win`] の `pixel_rms` 用。そこまでの最大が `diff` を超え、かつ、そこまでの二乗和が
 /// `squares` を超えた行で打ち切って `None` を返す (どちらかが上限以内なら、最後まで計算する)。
 #[inline]
-pub(crate) fn max_squares_win_both(w: &Win, diff: u8, squares: u64) -> Option<(u8, u64)> {
-    max_squares_rows(w, |largest, total| largest > diff && total > squares)
+pub(crate) fn max_squares_win_both<const MASKED: bool>(
+    w: &Win,
+    diff: u8,
+    squares: u64,
+) -> Option<(u8, u64)> {
+    max_squares_rows::<MASKED>(w, |largest, total| largest > diff && total > squares)
 }
 
 pub(crate) fn dot_u16(a: &[u16], b: &[u16]) -> u64 {
@@ -638,7 +686,7 @@ mod tests {
                         rows.push((largest, total));
                     }
                     let whole = (largest, total);
-                    assert_eq!(max_squares_win(&w, 255, u64::MAX), Some(whole));
+                    assert_eq!(max_squares_win::<false>(&w, 255, u64::MAX), Some(whole));
                     for limit in [
                         largest,
                         largest.saturating_sub(1),
@@ -649,7 +697,7 @@ mod tests {
                                 .iter()
                                 .any(|&(top, sum)| top > limit || (top == limit && sum >= enough));
                             assert_eq!(
-                                max_squares_win(&w, limit, enough),
+                                max_squares_win::<false>(&w, limit, enough),
                                 (!cut).then_some(whole),
                                 "rl={rl} h={h} spread={spread} limit={limit} enough={enough}"
                             );
@@ -675,14 +723,14 @@ mod tests {
         };
         let whole = Some((20, 449));
         // どちらかが上限以内なら、最後まで計算する (等号は上限以内)
-        assert_eq!(max_squares_win_both(&w, 20, 0), whole);
-        assert_eq!(max_squares_win_both(&w, 0, 449), whole);
-        assert_eq!(max_squares_win_both(&w, 255, u64::MAX), whole);
+        assert_eq!(max_squares_win_both::<false>(&w, 20, 0), whole);
+        assert_eq!(max_squares_win_both::<false>(&w, 0, 449), whole);
+        assert_eq!(max_squares_win_both::<false>(&w, 255, u64::MAX), whole);
         // 1 行目で両方を超える
-        assert_eq!(max_squares_win_both(&w, 6, 48), None);
+        assert_eq!(max_squares_win_both::<false>(&w, 6, 48), None);
         // 1 行目は二乗和が上限以内 (49)、3 行目で両方を超える
-        assert_eq!(max_squares_win_both(&w, 6, 49), None);
-        assert_eq!(max_squares_win_both(&w, 19, 448), None);
+        assert_eq!(max_squares_win_both::<false>(&w, 6, 49), None);
+        assert_eq!(max_squares_win_both::<false>(&w, 19, 448), None);
         // 二乗和は、`u32` を超えても足せる (255² × 70,000 要素)
         let (a, b) = (vec![255u8; 70_000], vec![0u8; 70_000]);
         let w = Win {
@@ -694,7 +742,7 @@ mod tests {
             h: 2,
         };
         assert_eq!(
-            max_squares_win(&w, 255, u64::MAX),
+            max_squares_win::<false>(&w, 255, u64::MAX),
             Some((255, 65_025 * 70_000))
         );
     }
@@ -707,13 +755,13 @@ mod tests {
         // 先頭の 8 要素の中に差 7、16 要素の中に差 250、その後ろに差 190
         (row[3], row[15], row[16]) = (17, 255, 200);
         wide[15] = 5;
-        assert_eq!(sad_head(&row, &wide), 7 + 250);
-        assert_eq!(sad_head(&row[..16], &wide), 7 + 250);
+        assert_eq!(sad_head(&row, &wide, None), 7 + 250);
+        assert_eq!(sad_head(&row[..16], &wide, None), 7 + 250);
         let narrow: [u8; 8] = wide[..8].try_into().unwrap();
-        assert_eq!(sad_head(&row, &narrow), 7);
-        assert_eq!(sad_head(&[10; 16], &[10; 16]), 0);
-        assert_eq!(sad_head(&[255; 16], &[0; 16]), 16 * 255);
-        assert_eq!(sad_head(&[0; 8], &[255; 8]), 8 * 255);
+        assert_eq!(sad_head(&row, &narrow, None), 7);
+        assert_eq!(sad_head(&[10; 16], &[10; 16], None), 0);
+        assert_eq!(sad_head(&[255; 16], &[0; 16], None), 16 * 255);
+        assert_eq!(sad_head(&[0; 8], &[255; 8], None), 8 * 255);
     }
 
     #[test]

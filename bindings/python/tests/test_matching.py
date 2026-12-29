@@ -111,6 +111,18 @@ def test_threshold_is_omitted_none_or_a_value(
     assert screen.find(icon_a, metric="exact") is not None
 
 
+def test_find_all_without_a_threshold_keeps_worse_scores() -> None:
+    """With SSD, zero keeps only exact matches and None includes higher scores."""
+    image = mw.Image.from_buffer(np.array([[20, 10, 12]], dtype=np.uint8))
+    template = image.crop(1, 0, 1, 1)
+    exact = image.find_all(template, metric="ssd", threshold=0)
+    assert [m.x for m in exact] == [1]
+    hits = image.find_all(template, metric="ssd", threshold=None)
+    assert [m.x for m in hits] == [1, 2, 0]
+    assert image.find(template, metric="ssd", threshold=None) == hits[0]
+    assert image.find_all(template, metric="ssd", threshold=None, limit=2) == hits[:2]
+
+
 def test_roi_accepts_rects_and_tuples(screen: mw.Image, icon_a: mw.Image) -> None:
     """The roi is a Rect or a tuple; results are in the coordinates of the image."""
     for roi in (mw.Rect(50, 30, 40, 30), (50, 30, 40, 30), [50, 30, 40, 30]):
@@ -729,3 +741,14 @@ def test_sparse_alpha_uses_visible_pixels_for_auto_metric() -> None:
         mw.Image.from_buffer(icon, layout="rgba")
     )
     assert hit and (hit.x, hit.y) == (5, 2) and hit.score == 1
+
+
+def test_mask_selects_green_and_ignores_its_own_alpha() -> None:
+    """The second pixel differs and only the green mask channel includes it."""
+    image = mw.Image.from_buffer(np.array([[10, 10]], dtype=np.uint8))
+    template = mw.Image.from_buffer(np.array([[10, 11]], dtype=np.uint8))
+    for green in (0, 1):
+        pixels = np.array([[[255, 0, 0, 0], [0, green, 0, 255]]], dtype=np.uint8)
+        mask = mw.Image.from_buffer(pixels, layout="rgba")
+        hit = image.find(template, metric="exact", mask=mask)
+        assert (hit is None) == bool(green)

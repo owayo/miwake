@@ -978,7 +978,7 @@ fn settings_table(out: &mut String, settings: &[Setting], lang: Lang, ops_doc: &
             "| `--{} {}` | {ty} | {} | {desc} |",
             s.long,
             setting_value_name(p),
-            default_label(p, lang)
+            s.default_label(lang)
         )
         .unwrap();
     }

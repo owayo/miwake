@@ -141,6 +141,74 @@ fn prepared(
     Prepared::new(image, template, mask, metric, tolerance, Stop::default()).unwrap()
 }
 
+/// アルファの値が異なる同点を作り、照合する色だけを並べた場合と、全位置のスコアと
+/// 同点の選び方が変わらないことを確かめる。切り抜きの左右に余白を残す。
+#[test]
+fn pixel_ignores_source_alpha_on_short_windows() {
+    for layout in [Layout::Bgr, Layout::Rgb, Layout::Gray] {
+        let data = |x: u32, y: u32, c: usize| ((x % 23 * 79 + y * 67 + c as u32 * 37) % 251) as u8;
+        let plain = Image::from_fn_u8(306, 21, layout, data).unwrap();
+        let alpha = Image::from_fn_u8(306, 21, layout.with_alpha(), |x, y, c| {
+            if c == layout.channels() {
+                (x ^ y) as u8
+            } else {
+                data(x, y, c)
+            }
+        })
+        .unwrap();
+        for (w, h) in [(1, 1), (2, 2), (1, 7), (3, 5), (4, 4), (7, 6), (16, 16)] {
+            let template = plain.crop(Rect::new(12, 3, w, h)).unwrap();
+            for metric in [Metric::Pixel, Metric::PixelRms] {
+                let options = MatchOptions {
+                    metric,
+                    roi: Some(Rect::new(2, 1, 300, 19)),
+                    threshold: Threshold::Value(1.0),
+                    ..Default::default()
+                };
+                let best = find(&plain, &template, &options).unwrap().unwrap();
+                assert_eq!(find(&alpha, &template, &options).unwrap(), Some(best));
+                assert_eq!(
+                    find_all(&alpha, &template, &options).unwrap(),
+                    find_all(&plain, &template, &options).unwrap()
+                );
+                assert_eq!(
+                    score_map(&alpha, &template, &options)
+                        .unwrap()
+                        .to_packed_vec(),
+                    score_map(&plain, &template, &options)
+                        .unwrap()
+                        .to_packed_vec()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_exact_search_with_alpha_uses_first_matching_color() {
+    let img = Image::from_fn_u8(96, 96, Layout::Bgra, |x, y, c| {
+        if c == 3 {
+            (x + y) as u8
+        } else if c == 1 {
+            y as u8
+        } else {
+            (x % 32) as u8
+        }
+    })
+    .unwrap();
+    let tpl = img.crop(Rect::new(51, 63, 8, 8)).unwrap();
+    for metric in [Metric::Pixel, Metric::PixelRms] {
+        let opts = MatchOptions {
+            metric,
+            ..Default::default()
+        };
+        let (best, report) = find_with_report(&img, &tpl, &opts).unwrap();
+        let best = best.unwrap();
+        assert_eq!((best.x, best.y, best.score), (19, 63, 1.0));
+        assert_eq!(report.evaluated, 1);
+    }
+}
+
 #[test]
 fn score_map_with_color_runs_matches_direct_in_every_pixel() {
     for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Bgra] {
@@ -300,16 +368,19 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<Naive
             _ => vec![(0, 0)],
         };
     pairs.sort_unstable();
-    let source = match &opts.mask {
-        MaskMode::Off => None,
-        MaskMode::Alpha => template.layout().alpha_index().map(|a| (template, a)),
-        MaskMode::Image(mask) => Some((mask, 0)),
-    };
     let kept = |x: usize, y: usize| {
-        source.is_none_or(|(img, channel)| {
+        let positive = |img: &Image, channel| {
             let (int, float) = element(img, x, y, channel);
             int != 0 || float > 0.0
-        })
+        };
+        match &opts.mask {
+            MaskMode::Off => true,
+            MaskMode::Alpha => template
+                .layout()
+                .alpha_index()
+                .is_none_or(|a| positive(template, a)),
+            MaskMode::Image(mask) => (0..mask.layout().color_channels()).any(|c| positive(mask, c)),
+        }
     };
     let mut out = Vec::with_capacity(nx * ny);
     for y in 0..ny {
@@ -592,6 +663,61 @@ fn image_mask_and_roi() {
             check_all_paths(&img, &t, &base, &[None, Some(2), Some(4)]);
         }
     }
+}
+
+#[test]
+fn image_mask_uses_all_color_channels() {
+    let img = Image::from_fn_u8(2, 1, Layout::Gray, |_, _, _| 10).unwrap();
+    let t = Image::from_fn_u8(2, 1, Layout::Gray, |x, _, _| 10 + x as u8).unwrap();
+    let exact = |mask| {
+        let opts = MatchOptions {
+            metric: Metric::Exact,
+            mask: MaskMode::Image(mask),
+            ..MatchOptions::default()
+        };
+        find(&img, &t, &opts)
+    };
+    // 左は赤、違いのある右は緑か青。どちらを塗っても完全一致にはならない。
+    for layout in [Layout::Rgb, Layout::Bgr, Layout::Rgba, Layout::Bgra] {
+        let [r, g, b] = layout.rgb_indices().unwrap();
+        for right in [g, b] {
+            let mask = Image::from_fn_u8(2, 1, layout, |x, _, c| {
+                u8::from(c == [r, right][x as usize])
+            })
+            .unwrap();
+            assert_eq!(exact(mask).unwrap(), None, "{layout:?} {right}");
+        }
+    }
+    // 左が白で右が黒なら左だけを照合する。アルファは逆にしても影響しない。
+    for layout in Layout::ALL {
+        let mask = Image::from_fn_u8(2, 1, layout, |x, _, c| {
+            if Some(c) == layout.alpha_index() {
+                [0, 255][x as usize]
+            } else {
+                [255, 0][x as usize]
+            }
+        })
+        .unwrap();
+        assert!(exact(mask).unwrap().is_some(), "{layout:?}");
+    }
+    let black = Image::from_fn_u8(2, 1, Layout::Rgba, |_, _, c| u8::from(c == 3)).unwrap();
+    assert!(matches!(exact(black), Err(Error::InvalidArgument(_))));
+    let wrong_size = Image::from_fn_u8(1, 2, Layout::Rgb, |_, _, _| 1).unwrap();
+    assert!(matches!(exact(wrong_size), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn image_mask_uses_its_own_sample_type() {
+    let t = Image::from_fn_u8(2, 1, Layout::Gray, |_, _, _| 10).unwrap();
+    let kept = |mask| prepared(&t, &t, &MaskMode::Image(mask), Metric::Exact, 0.0).mask;
+    let mut bgr = ImageBuf::new(2, 1, PixelFormat::new(SampleType::U16, Layout::Bgr)).unwrap();
+    bgr.row_u16_mut(0).copy_from_slice(&[0, 0, 256, 0, 0, 0]);
+    assert_eq!(kept(bgr.into_image()), [1, 0]);
+
+    let mut rgba = ImageBuf::new(2, 1, PixelFormat::new(SampleType::F32, Layout::Rgba)).unwrap();
+    rgba.row_f32_mut(0)
+        .copy_from_slice(&[-1.0, f32::NAN, 0.0, 1.0, f32::NAN, 0.01, -1.0, 0.0]);
+    assert_eq!(kept(rgba.into_image()), [0, 1]);
 }
 
 #[test]
@@ -3175,6 +3301,89 @@ fn every_stage_checks_for_a_stop() {
     assert_eq!(e.kind(), ErrorKind::Cancelled);
 }
 
+/// 1 行を何度かに分けて評価しても、列の途中で窓の和を次の行に進めず、端数の列まで
+/// 同じスコアを返す。完全一致を 2 行目の最後の列に置く。
+#[test]
+fn checking_within_a_row_preserves_results() {
+    let mut rng = Rng(286);
+    let bytes = make_u8(&mut rng, 196, 129, Layout::Gray, Kind::Noise);
+    let words = to_u16(&bytes, &mut rng);
+    let floats = to_f32(&bytes);
+    let rect = Rect::new(68, 1, 128, 128);
+    for (img, metric) in [
+        (&bytes, Metric::Zncc),
+        (&words, Metric::Zncc),
+        (&floats, Metric::Zncc),
+        (&bytes, Metric::Pixel),
+        (&bytes, Metric::PixelRms),
+    ] {
+        let template = img.crop(rect).unwrap();
+        let base = MatchOptions {
+            metric,
+            path: Path::Direct,
+            threshold: Threshold::Value(0.99),
+            ..MatchOptions::default()
+        };
+        let timed = MatchOptions {
+            deadline: Some(Duration::from_secs(60)),
+            ..base.clone()
+        };
+        let best = find(img, &template, &base).unwrap().unwrap();
+        assert_eq!((best.x, best.y), (68, 1));
+        assert_eq!(find(img, &template, &timed).unwrap(), Some(best));
+        assert_eq!(
+            find_all(img, &template, &timed).unwrap(),
+            find_all(img, &template, &base).unwrap()
+        );
+        assert_eq!(
+            score_map(img, &template, &timed).unwrap().to_packed_vec(),
+            score_map(img, &template, &base).unwrap().to_packed_vec()
+        );
+    }
+}
+
+/// 1 行しかない探索で、最初の窓を評価したときに中止を求める。時計の速さに依存せず、
+/// 同じ行の中で中止を確かめることと、次の確認までの仕事量を検査する。
+#[test]
+fn cancel_during_a_single_tile_row() {
+    use crate::engine::{self, Job, Mode, Route};
+    use miwake_core::{Cancel, ErrorKind};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CANCEL: LazyLock<Cancel> = LazyLock::new(Cancel::new);
+    static WINDOWS: AtomicUsize = AtomicUsize::new(0);
+    let image = Image::from_fn_u8(288, 256, Layout::Gray, |_, _, _| 0).unwrap();
+    let tpl = image.crop(Rect::new(0, 0, 256, 256)).unwrap();
+    let prep = prepared(&image, &tpl, &MaskMode::Off, Metric::Sad, 0.0);
+    let mut kernels = Kernels::select();
+    kernels.sad_win = |_, _| {
+        WINDOWS.fetch_add(1, Ordering::Relaxed);
+        CANCEL.cancel();
+        Some(0)
+    };
+    let job = Job {
+        map_edges: None,
+        img: &image,
+        prep: &prep,
+        metric: Metric::Sad,
+        thr_key: None,
+        mode: Mode::Map,
+        route: Route::Direct,
+        plan: None,
+        kernels,
+        stop: Stop {
+            cancel: Some(&CANCEL),
+            deadline: None,
+        },
+        tpl: 0,
+        lead: None,
+    };
+    let result = engine::run(&job);
+    assert!((1..=16).contains(&WINDOWS.load(Ordering::Relaxed)));
+    assert_eq!(result.err().unwrap().kind(), ErrorKind::Cancelled);
+}
+
 /// 探索の途中で別のスレッドから中止しても、成功を返すなら止めなかったときと同じ結果になる
 /// (途中までの結果を成功として返さない)。止まったときは [`ErrorKind::Cancelled`]。
 #[test]
@@ -3222,6 +3431,37 @@ fn a_cancel_during_the_search_never_gives_a_partial_result() {
         match map {
             Ok(v) => assert!(v.same_pixels(&want_map), "{delay}"),
             Err(e) => cancelled(e),
+        }
+    }
+}
+
+#[test]
+fn pixel_best_reports_simd_only_when_evaluating_a_window() {
+    let img = Image::from_fn_u8(64, 64, Layout::Gray, |_, _, _| 0).unwrap();
+    let tpl = img.crop(Rect::new(8, 8, 8, 8)).unwrap();
+    // 先頭の行と両端が一致し、窓の差を計算する途中で打ち切る。
+    let mismatch =
+        Image::from_fn_u8(8, 8, Layout::Gray, |x, y, _| u8::from((x, y) == (4, 4))).unwrap();
+    for metric in [Metric::Pixel, Metric::PixelRms] {
+        let options = MatchOptions {
+            metric,
+            threshold: Threshold::Value(1.5),
+            ..Default::default()
+        };
+        let best = find_with_report(&img, &tpl, &options).unwrap().1;
+        let all = find_all_with_report(&img, &tpl, &options).unwrap().1;
+        for report in [best, all] {
+            assert_eq!((report.evaluated, report.simd), (0, None), "{metric:?}");
+        }
+
+        let exact = MatchOptions {
+            threshold: Threshold::Value(1.0),
+            ..options
+        };
+        for (image, evaluated) in [(&mismatch, 0), (&tpl, 1)] {
+            let report = find_with_report(image, &tpl, &exact).unwrap().1;
+            assert_eq!(report.evaluated, evaluated, "{metric:?}");
+            assert_eq!(report.simd, Some(SimdLevel::Scalar), "{metric:?}");
         }
     }
 }

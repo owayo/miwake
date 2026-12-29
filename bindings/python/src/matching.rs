@@ -15,7 +15,7 @@ use crate::types::PyMatch;
 use crate::{buffer, convert, errors, run};
 
 /// A template for Matcher: an image to look for, an optional name, and which of its pixels
-/// count (mask: "alpha", "off" or a gray image of the same size, as in Image.find).
+/// count (mask: "alpha", "off" or an image of the same size, as in Image.find).
 ///
 /// Matches report the name as Match.template; without a name they report the index.
 #[pyclass(module = "miwake", name = "Template", frozen)]
@@ -69,7 +69,7 @@ impl PyTemplate {
         self.name.as_deref()
     }
 
-    /// Which template pixels count: "alpha", "off" or a gray image.
+    /// Which template pixels count: "alpha", "off" or an image with a positive gray or color value at each pixel to include.
     #[getter]
     fn mask<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         mask_to_py(py, &self.template.mask)

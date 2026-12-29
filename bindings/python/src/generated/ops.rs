@@ -1002,7 +1002,9 @@ impl crate::image::PyImage {
 
     /// Gamma correction, v' = v^(1/g).
     ///
-    /// Values above 1 brighten the image.
+    /// Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+    /// applies to inputs above 1 without clamping. Negative inputs keep their sign
+    /// with v' = -(-v)^(1/g).
     ///
     /// Args:
     ///     g: Gamma. Range: greater than 0.
@@ -1267,7 +1269,10 @@ impl crate::image::PyImage {
         Ok(crate::image::PyImage::new(result))
     }
 
-    /// Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+    /// Reduce each channel to `levels` steps.
+    ///
+    /// With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+    /// clamp v to the range 0 to 1 first.
     ///
     /// Args:
     ///     levels: Number of steps. Range: at least 2.
@@ -1476,9 +1481,10 @@ impl crate::image::PyImage {
     ///     roi: Area to search. Results are in the coordinates of the whole image. A
     ///         Rect or an (x, y, width, height) tuple. Omitted or None: the whole
     ///         image.
-    ///     mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-    ///         "off" (all pixels), or a gray image of the template's size (pixels that
-    ///         are not 0). Defaults to "alpha".
+    ///     mask: With "alpha", use positive template alpha (all pixels if absent).
+    ///         With "off", use all pixels. A mask image must match the template size.
+    ///         Use a pixel if any color or gray channel is positive. Ignore the mask's
+    ///         alpha. NaN and negative f32 values do not count. Defaults to "alpha".
     ///     deadline: Time limit, counted from the call. When it passes, the search
     ///         stops at whatever stage it is in with a TimeLimit error and returns no
     ///         partial result. A cancel request comes first. A number of seconds or a
@@ -1549,7 +1555,8 @@ impl crate::image::PyImage {
     ///         at most for lower-is-better ones). Omitted: the default of the metric:
     ///         0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
     ///         exact; auto uses the selected metric; the other metrics need a value.
-    ///         None: no threshold: the best position is a match whatever its score.
+    ///         None: every position is a candidate regardless of score. Only overlap
+    ///         suppression and `limit` restrict the results.
     ///     tolerance: Allowed difference per sample for `exact`, as a fraction of the
     ///         maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when
     ///         difference / maximum ≤ tolerance (tolerance × maximum is not rounded).
@@ -1557,9 +1564,10 @@ impl crate::image::PyImage {
     ///     roi: Area to search. Results are in the coordinates of the whole image. A
     ///         Rect or an (x, y, width, height) tuple. Omitted or None: the whole
     ///         image.
-    ///     mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-    ///         "off" (all pixels), or a gray image of the template's size (pixels that
-    ///         are not 0). Defaults to "alpha".
+    ///     mask: With "alpha", use positive template alpha (all pixels if absent).
+    ///         With "off", use all pixels. A mask image must match the template size.
+    ///         Use a pixel if any color or gray channel is positive. Ignore the mask's
+    ///         alpha. NaN and negative f32 values do not count. Defaults to "alpha".
     ///     max_overlap: Largest overlap kept by non-maximum suppression; 1 or more
     ///         keeps every match. Unit: IoU. Range: at least 0. Defaults to 0.3.
     ///     limit: Most matches to return, best first. Omitted or None: no limit.
@@ -1645,9 +1653,10 @@ impl crate::image::PyImage {
     ///     roi: Area to search. Results are in the coordinates of the whole image. A
     ///         Rect or an (x, y, width, height) tuple. Omitted or None: the whole
     ///         image.
-    ///     mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-    ///         "off" (all pixels), or a gray image of the template's size (pixels that
-    ///         are not 0). Defaults to "alpha".
+    ///     mask: With "alpha", use positive template alpha (all pixels if absent).
+    ///         With "off", use all pixels. A mask image must match the template size.
+    ///         Use a pixel if any color or gray channel is positive. Ignore the mask's
+    ///         alpha. NaN and negative f32 values do not count. Defaults to "alpha".
     ///     deadline: Time limit, counted from the call. When it passes, the search
     ///         stops at whatever stage it is in with a TimeLimit error and returns no
     ///         partial result. A cancel request comes first. A number of seconds or a
@@ -2000,7 +2009,9 @@ impl crate::pipeline::PyPipeline {
 
     /// Gamma correction, v' = v^(1/g).
     ///
-    /// Values above 1 brighten the image.
+    /// Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+    /// applies to inputs above 1 without clamping. Negative inputs keep their sign
+    /// with v' = -(-v)^(1/g).
     ///
     /// Args:
     ///     g: Gamma. Range: greater than 0.
@@ -2236,7 +2247,10 @@ impl crate::pipeline::PyPipeline {
         Ok(self.then(miwake::Op::Threshold { value, channels }))
     }
 
-    /// Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+    /// Reduce each channel to `levels` steps.
+    ///
+    /// With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+    /// clamp v to the range 0 to 1 first.
     ///
     /// Args:
     ///     levels: Number of steps. Range: at least 2.
@@ -2480,7 +2494,8 @@ impl crate::matching::PyMatcher {
     ///         at most for lower-is-better ones). Omitted: the default of the metric:
     ///         0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for
     ///         exact; auto uses the selected metric; the other metrics need a value.
-    ///         None: no threshold: the best position is a match whatever its score.
+    ///         None: every position is a candidate regardless of score. Only overlap
+    ///         suppression and `limit` restrict the results.
     ///     roi: Area to search. Results are in the coordinates of the whole image. A
     ///         Rect or an (x, y, width, height) tuple. Omitted or None: the whole
     ///         image.

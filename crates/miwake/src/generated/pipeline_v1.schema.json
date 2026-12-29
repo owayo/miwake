@@ -460,7 +460,7 @@
       "additionalProperties": false
     },
     "op_gamma": {
-      "description": "Gamma correction, v' = v^(1/g). Values above 1 brighten the image.",
+      "description": "Gamma correction, v' = v^(1/g). Setting `g` above 1 brightens the midtones. For f32 images, this formula also applies to inputs above 1 without clamping. Negative inputs keep their sign with v' = -(-v)^(1/g).",
       "type": "object",
       "properties": {
         "op": {
@@ -659,7 +659,7 @@
       "additionalProperties": false
     },
     "op_posterize": {
-      "description": "Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).",
+      "description": "Reduce each channel to `levels` steps. With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first.",
       "type": "object",
       "properties": {
         "op": {
