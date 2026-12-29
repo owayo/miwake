@@ -50,9 +50,21 @@ python -m miwake models install
 
 `ja` は、常用漢字表が新字体に添えている旧字体の一部 (「戰」「步」「學」など 95 字) も候補から外します。小さい文字の「戦」を「戰」と読む誤りを防ぐためです。外すのは、新字体の画像と取り違えやすい旧字体と、外しても新字体として読める旧字体です。新字体と形が大きく違う旧字体 (「龍」「澤」「國」など) は、`ja` でも候補に残します。外した旧字体 ([一覧](../crates/miwake-ocr/src/ja_old_forms.txt)) で書かれた字は、新字体として読めることが多いものの、別の字になったり、欠けたりすることがあります。旧字体も候補に残すには、`--charset full` を指定してください。
 
+既定の `auto` は各行を 1 回読みます。`accurate` は元の画像、画を太らせた画像、細らせた画像の読みで多数決を取るため、かえって誤りが増えることがあります。[画面 23 枚の 605 行での比較](https://github.com/owayo/miwake/issues/298) では所要時間が 28 秒から 117 秒に、誤った字が 33 字から 40 字に増えました。`accurate` は廃止予定です。
+
 ## 範囲や行を指定する
 
-ダイアログの範囲だけが分かるときは、Python の `engine.recognize(image, roi=(120, 80, 360, 180))` や Rust の `engine.recognize_in(&image, roi, &options)` で、その中の行を検出して読めます。画像と重なる部分を切り出したときと同じ方式で検出し、行とルビの枠は入力画像の座標で返します。結果の幅と高さも入力画像のものです。重なる画素がない場合はエラーになります。
+| 操作 | CLI | Python | Rust |
+|---|---|---|---|
+| 検出範囲 | `--roi X,Y,幅,高さ` | `recognize(roi=...)` | `Engine::recognize_in` |
+| 読む字の制限 | `--allowed-chars TEXT` | `allowed_chars` | `Options::allowed_chars` |
+| モデルの場所 | `--model-dir DIR` | `OcrEngine(model_dir=...)` | `Engine::open_dir` |
+| 指定した横書きの行の上下の余白を減らす | `--trim-line-margins` | `OcrEngine(trim_line_margins=True)` | `Engine::with_trimmed_line_margins` |
+| 補正辞書 | 非対応 | 非対応 | `Engine::with_dictionary` |
+
+`miwake recognize page.png --roi 120,80,360,180 --allowed-chars 0123456789/` は指定範囲と画像の重なる部分で行を検出し、数字とスラッシュだけを候補にします。Python では `engine.recognize(image, roi=(120, 80, 360, 180), allowed_chars="0123456789/")` と書きます。Rust では `engine.recognize_in(&image, roi, &options)` を使います。`--roi` と `--regions`、`--line` は併用できません。
+
+画像と重なる部分を切り出したときと同じ方式で検出し、行とルビの枠は入力画像の座標で返します。結果の幅と高さも入力画像のものです。重なる画素がない場合はエラーになります。
 
 長い行は、縮めずに読みます。行の画像は高さ 48 画素に縮尺してからモデルに渡し、縦横比が約 43 を超える行 (高さ 20 画素なら幅 860 画素以上) は、重なりのある窓に分けて読んで 1 行につなぎます。返す行の数と枠は変わりません。縦横比が約 170 を超える行は、その長さまで横を縮めて読みます。行の長さによらず、字が細かい行は誤りが増えます。目安は、1 字の幅が行の画像の高さの 1/4 を下回る行です。行の上下の余白が大きいときは、余白を詰めた領域を渡すか、`--trim-line-margins` を指定してください。
 
@@ -60,7 +72,9 @@ python -m miwake models install
 
 横書きの指定行で、両隣より下に小さな字が離れているときは、字の位置をそろえて読み直すことがあります。元の読みの途中に小書き仮名が 1 字だけ増えた場合に採用します。指定した矩形は変わりません。読み取る文字を制限したときは、この処理を省きます。
 
-横書きのラベルで上下の余白が広く、字が小さくなりすぎるときは、`--line` または `--regions` に `--trim-line-margins` を加えてください。上下の背景がほぼ一様な行だけ余白を少し詰めて読みます。出力の矩形は変わりません。Rust では `engine.with_trimmed_line_margins()` で有効にできます。
+横書きのラベルで上下の余白が広く、字が小さくなりすぎるときは、`--line` または `--regions` に `--trim-line-margins` を加えてください。上下の背景がほぼ一様な行だけ余白を少し詰めて読みます。出力の矩形は変わりません。Python では `mw.OcrEngine(trim_line_margins=True)`、Rust では `engine.with_trimmed_line_margins()` で有効にできます。
+
+倍率 1 を指定しても、配布モデルに渡すときに 3840×2160 は 0.5 倍、1080×12000 は約 0.09 倍に縮小され、小さい字を見落とすことがあります。行間で区切れる場合は、例えば `--roi 0,0,1080,1000` と `--roi 0,1000,1080,1000` のように分けると、各範囲を等倍で検出できます。自動分割はしません。範囲を重ねると同じ行を 2 回読むことがあるため、元の画像上の矩形で重複を確かめてください。
 
 ## 行検出とモデルの選択
 
@@ -79,7 +93,7 @@ CLI の既定の動作と `--model-dir`、Rust の `Engine::load_default()` と 
 
 設定ファイルで指定したモデルが見つからない場合や、ファイルが壊れている場合はエラーになります。別のモデルに切り替わることはありません。
 
-検出モデルを指定するときは `--detector=FILE` または `OcrEngine(detector=path)` を使います。モデルに渡す画像は、元の解像度を 32 の倍数に丸め、最大 1920×1088 に収めます。小さい文字を読む場合は `--detector-scale 1.5` で拡大できます。`--format json` の出力では、`models` に読み込んだモデル、`pages[0].detection` に実際の検出方法と倍率が入ります。
+検出モデルを指定するときは `--detector=FILE` または `OcrEngine(detector=path)` を使います。小さい字は検出モデルの入力の上限まで `--detector-scale 1.5` などで拡大できます。`--format json` の `models` に読み込んだファイルが入ります。学習済みの検出では、`pages[0].detection.scale` は指定した倍率、`effective_scale` は入力を 1920×1088 に収めてから各辺を 32 の倍数に丸める前の倍率です。後者は Python と Rust では `effective_detector_scale` です。Python の `page.detector_scale` と Rust の `Detection::Learned { scale }` は指定した値のままです。
 
 ## ルビと行の端の扱い
 

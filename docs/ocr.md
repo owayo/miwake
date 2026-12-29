@@ -50,7 +50,19 @@ The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese
 
 `ja` also leaves out some old forms of kanji (kyūjitai). It excludes 95 forms listed alongside modern forms in the Jōyō kanji table, including 戰, 步 and 學. This keeps a small 戦 from being read as 戰. The list has the old forms that are confused with their current forms, and those that are still read as the current form without them. Old forms that look very different from the current form (龍, 澤, 國) stay available with `ja`. A character written in an excluded old form ([list](../crates/miwake-ocr/src/ja_old_forms.txt)) is usually read as its current form, but it can also become another character or be dropped. Use `--charset full` to keep the old forms available.
 
+Use the default `auto` mode to read each line once. The deprecated `accurate` mode takes a majority vote across the original image and versions with thicker and thinner strokes. In [a comparison on 605 lines from 23 screens](https://github.com/owayo/miwake/issues/298), this increased reading time from 28 to 117 seconds and character errors from 33 to 40.
+
 ## Reading specific regions and lines
+
+| Operation | CLI | Python | Rust |
+|---|---|---|---|
+| Detection area | `--roi X,Y,WIDTH,HEIGHT` | `recognize(roi=...)` | `Engine::recognize_in` |
+| Allowed characters | `--allowed-chars TEXT` | `allowed_chars` | `Options::allowed_chars` |
+| Model directory | `--model-dir DIR` | `OcrEngine(model_dir=...)` | `Engine::open_dir` |
+| Trim vertical margins of supplied horizontal lines | `--trim-line-margins` | `OcrEngine(trim_line_margins=True)` | `Engine::with_trimmed_line_margins` |
+| Correction dictionary | Unavailable | Unavailable | `Engine::with_dictionary` |
+
+Use `miwake recognize page.png --roi 120,80,360,180 --allowed-chars 0123456789/` to detect lines in part of the image and read digits and slashes. In Python, use `engine.recognize(image, roi=(120, 80, 360, 180), allowed_chars="0123456789/")`. The area is clipped to the image and must overlap it. Boxes retain image coordinates. Choose just one of `--roi`, `--regions` and `--line`.
 
 Long lines are read without squeezing them. A line image is scaled to a height of 48 pixels for the model. A line with an aspect ratio above about 43 (860 pixels or wider at a height of 20 pixels) is read in overlapping windows and joined into one line; the number of lines and their boxes do not change. A line with an aspect ratio above about 170 is squeezed to that length. Whatever the length, lines of fine print have more errors: as a guide, lines whose characters are narrower than 1/4 of the height of the line image. If the line has wide margins above and below, pass a tighter region or use `--trim-line-margins`.
 
@@ -58,7 +70,9 @@ When the positions of the lines are known (a subtitle area, the labels of a UI, 
 
 If a small character sits below its neighbors in a supplied horizontal line, the engine may read the line again with the character aligned to its neighbors. It accepts the second reading only if it adds a single small kana inside the original text. The output box stays the same. Restricting the allowed characters disables this check.
 
-If wide margins make the text in a horizontal label too small, add `--trim-line-margins` to `--line` or `--regions`. This reduces the top and bottom margins slightly when both have a nearly uniform background. The output boxes stay the same. In Rust, use `engine.with_trimmed_line_margins()`.
+If wide margins make the text in a horizontal label too small, add `--trim-line-margins` to `--line` or `--regions`. This reduces the top and bottom margins slightly when both have a nearly uniform background. The output boxes stay the same. Use `mw.OcrEngine(trim_line_margins=True)` in Python or `engine.with_trimmed_line_margins()` in Rust.
+
+At requested scale 1, the distributed detector shrinks a 3840×2160 image to scale 0.5 and a 1080×12000 image to about 0.09. Small text can disappear. To keep scale 1, split at gaps between lines, for example with `--roi 0,0,1080,1000` followed by `--roi 0,1000,1080,1000`. The engine does not split automatically. If areas overlap, check boxes in image coordinates for duplicate lines.
 
 ## Line detection and model selection
 
@@ -77,7 +91,7 @@ On wide crops up to 64 px high, projection and connected components filter out s
 
 If the settings name a missing or broken model, miwake returns an error without switching models.
 
-Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. The detector reads at the original scale, rounded to multiples of 32 and capped at 1920×1088. Use `--detector-scale 1.5` for small text. With `--format json`, the output names the loaded models (`models`) and the detection method and scale used for the image (`pages[0].detection`).
+Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. Use `--detector-scale 1.5` for small text if the scaled area fits the model. With `--format json`, `models` lists the loaded files. For learned detection, `pages[0].detection.scale` gives the requested scale and `effective_scale` gives the scale after fitting the input to 1920×1088, before rounding each dimension to a multiple of 32. Python and Rust report this second value as `effective_detector_scale`. The requested value remains in Python’s `page.detector_scale` and Rust’s `Detection::Learned { scale }`.
 
 ## Furigana and line boundaries
 
