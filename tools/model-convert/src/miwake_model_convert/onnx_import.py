@@ -1034,18 +1034,6 @@ class _Builder:
             return ("tensor", self.tensor_id[name])
         raise ConversionError(f"value {name!r} is read before it is produced")
 
-    def rank(self, name: str) -> int:
-        """値の軸の数を返す。
-
-        Args:
-            name: 値の名前。
-
-        Returns:
-            最も狭い幅で測った値の軸の数。
-
-        """
-        return self.probes[min(self.probes)][name].ndim
-
     def src_dims(self, node: onnx.NodeProto) -> list[Dim]:
         """ノードの最初の入力の形を返す。
 
@@ -1053,19 +1041,20 @@ class _Builder:
             node: ノード。
 
         Returns:
-            最初の入力 (足した値) の形。
+            最初の入力 (値または定数) の形。
 
         """
-        # 定数だけを読むノードは畳んであるので、最初の入力は必ず値
-        return self.values[self.value_id[node.input[0]]].dims
+        name = node.input[0]
+        if name in self.graph.consts:
+            return [Dim(const=n) for n in self.graph.consts[name].shape]
+        return self.values[self.value_id[name]].dims
 
-    def axis_of(self, node: onnx.NodeProto, axis: int, name: str) -> int:
-        """軸の番号を、値の軸の数で確かめて 0 以上にする。
+    def axis_of(self, node: onnx.NodeProto, axis: int) -> int:
+        """最初の入力の軸の数で軸の番号を確かめて 0 以上にする。
 
         Args:
             node: 軸を指定したノード。
             axis: 軸 (負なら後ろから数える)。
-            name: 軸を数える値の名前。
 
         Returns:
             0 以上の軸の番号。
@@ -1074,7 +1063,7 @@ class _Builder:
             ConversionError: 軸が範囲の外。
 
         """
-        r = self.rank(name)
+        r = len(self.src_dims(node))
         if not -r <= axis < r:
             raise ConversionError(f"{label(node)}: axis {axis} is out of range")
         return axis % r
@@ -1166,7 +1155,7 @@ class _Builder:
                 raise ConversionError(f"{name}: count_include_pad=1 is not supported")
             mwk_op = "max_pool2d" if op == "MaxPool" else "avg_pool2d"
         elif op in ("ReduceMean", "GlobalAveragePool"):
-            if self.rank(node.input[0]) != 4:
+            if len(self.src_dims(node)) != 4:
                 raise ConversionError(f"{name}: global pooling needs a rank-4 input")
             if op == "ReduceMean":
                 axes = _reduce_axes(node, graph)
@@ -1201,20 +1190,17 @@ class _Builder:
                     raise ConversionError(f"{name}: scale and bias must be constants")
                 inputs.append(self.ref(node.input[slot]))
             params = {
-                "axis": self.axis_of(node, int(attr(node, "axis", -1)), node.input[0]),
+                "axis": self.axis_of(node, int(attr(node, "axis", -1))),
                 "epsilon": float(np.float32(attr(node, "epsilon", 1e-5))),
             }
             mwk_op = "layer_norm"
         elif op == "Softmax":
-            r = self.rank(node.input[0])
             axis = self.axis_of(
-                node,
-                int(attr(node, "axis", 1 if graph.opset < 13 else -1)),
-                node.input[0],
+                node, int(attr(node, "axis", 1 if graph.opset < 13 else -1))
             )
             # opset 12 までの Softmax は axis 以降を平らにして正規化するので、
             # 最後の軸に限る
-            if graph.opset < 13 and axis != r - 1:
+            if graph.opset < 13 and axis != len(self.src_dims(node)) - 1:
                 raise ConversionError(
                     f"{name}: Softmax before opset 13 must use the last axis"
                 )
@@ -1228,14 +1214,12 @@ class _Builder:
                     )
             mwk_op = "reshape"
         elif op == "Transpose":
-            r = self.rank(node.input[0])
+            r = len(self.src_dims(node))
             perm = attr(node, "perm", list(range(r - 1, -1, -1)))
             params = {"perm": [int(p) for p in perm]}
             mwk_op = "transpose"
         elif op == "Concat":
-            params = {
-                "axis": self.axis_of(node, int(attr(node, "axis")), node.input[0])
-            }
+            params = {"axis": self.axis_of(node, int(attr(node, "axis")))}
             mwk_op = "concat"
         elif op == "Slice":
             params = self.slice_params(node)
@@ -1360,10 +1344,12 @@ class _Builder:
             raise ConversionError(f"{name}: only single-axis slices are supported")
         if steps[0] < 1:
             raise ConversionError(f"{name}: only positive steps are supported")
-        axis = self.axis_of(node, axes[0], node.input[0])
+        axis = self.axis_of(node, axes[0])
+        length = self.src_dims(node)[axis]
 
-        def clamped(dims: list[int], n: int) -> tuple[int, int]:
+        def clamped(dims: list[int]) -> tuple[int, int]:
             # 負の端は後ろから数え、軸の外にはみ出す端は切り詰める
+            n = length.eval(dims)
             s, e = starts[0].eval(dims), ends[0].eval(dims)
             s = min(max(s + n if s < 0 else s, 0), n)
             e = min(max(e + n if e < 0 else e, 0), n)
@@ -1371,20 +1357,15 @@ class _Builder:
 
         begin, stop = {}, {}
         for w in sorted(self.probes):
-            n = self.probes[w][node.input[0]].shape[axis]
-            begin[w], stop[w] = clamped(list(w) if isinstance(w, tuple) else [w], n)
+            begin[w], stop[w] = clamped(list(w) if isinstance(w, tuple) else [w])
         start_dim, end_dim = _fit_probe_dim(begin), _fit_probe_dim(stop)
         if start_dim is None or end_dim is None:
             raise ConversionError(f"{name}: the slice bounds are not linear in W")
         # 定数の端は、軸がそれより長くなる大きさで初めて効く。測った大きさだけでは、`min(400, W)`
         # が `W` に見える
-        length = self.src_dims(node)[axis]
         for size in _sizes(self.width, self.height):
             dims = list(size)
-            if clamped(dims, length.eval(dims)) != (
-                start_dim.eval(dims),
-                end_dim.eval(dims),
-            ):
+            if clamped(dims) != (start_dim.eval(dims), end_dim.eval(dims)):
                 raise ConversionError(
                     f"{name}: the slice bounds are not linear at {size}"
                 )
