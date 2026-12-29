@@ -758,6 +758,19 @@ pub(crate) static OUTPUT: &[Setting] = &[
         help: "PNG compression level; higher is smaller and slower",
         long_help: "PNG compression level; higher is smaller and slower. Ignored by the other\nformats.\n\nValue: integer. Default: the encoder's default (about 6). Range: 0 to 9.",
     },
+    Setting {
+        param: Param {
+            name: "sync_new_file",
+            ty: Ty::Bool,
+            required: false,
+            null: false,
+        },
+        long: "sync-new-file",
+        all_only: false,
+        value_name: "SYNC_NEW_FILE",
+        help: "Wait for disk sync on new files [default: true]",
+        long_help: "Wait for disk sync on new files. With false, skip it where hard links work.\nA power loss can leave an incomplete file and delayed disk space errors may\ngo undetected. Replacements always wait.\n\nValue: true or false. Default: true.",
+    },
 ];
 
 /// `find` の設定。値の無い設定は宣言の既定値にする。
@@ -846,6 +859,7 @@ pub(crate) fn save(
 ) -> miwake::Result<(
     Option<miwake::codec::FileFormat>,
     miwake::codec::EncodeOptions,
+    bool,
 )> {
     let format = crate::syntax::setting(matches, "format")
         .map(<miwake::codec::FileFormat as crate::syntax::FromVal>::from_val);
@@ -857,7 +871,11 @@ pub(crate) fn save(
         quality,
         compression,
     };
-    Ok((format, options))
+    let sync_new_file = match crate::syntax::setting(matches, "sync_new_file") {
+        Some(v) => <bool as crate::syntax::FromVal>::from_val(v),
+        None => true,
+    };
+    Ok((format, options, sync_new_file))
 }
 
 impl crate::syntax::FromVal for miwake::matching::Metric {

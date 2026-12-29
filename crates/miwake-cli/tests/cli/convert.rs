@@ -397,6 +397,9 @@ fn output_format_and_encode_options() {
     dir.run(&["convert", "in.png", "out.jpg", "--quality", "80"])
         .success();
     assert_eq!(read("out.jpg"), encoded(FileFormat::Jpeg, Some(80), None));
+    dir.run(&["convert", "in.png", "new.png", "--sync-new-file", "false"])
+        .success();
+    assert_eq!(read("new.png"), encoded(FileFormat::Png, None, None));
     // 拡張子より --format
     dir.run(&["convert", "in.png", "out.img", "--format", "webp"])
         .success();

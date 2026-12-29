@@ -265,6 +265,21 @@ pub fn write_file(
     format: Option<FileFormat>,
     opts: &EncodeOptions,
 ) -> Result<()> {
+    write_file_with_sync(img, path, format, opts, true)
+}
+
+/// [`write_file`] の新規保存時に、同期を待つか選ぶ。
+///
+/// `sync_new_file` が `false` なら、ハードリンクで新しい名前を作れる場合に限って
+/// 同期を省く。保存直後の電源断で画像が欠けたり、遅れて報告される容量不足を
+/// 検出できなかったりする。既存の通常ファイルを置き換える前には必ず同期する。
+pub fn write_file_with_sync(
+    img: &Image,
+    path: impl AsRef<Path>,
+    format: Option<FileFormat>,
+    opts: &EncodeOptions,
+    sync_new_file: bool,
+) -> Result<()> {
     let path = path.as_ref();
     let format = match format {
         Some(f) => f,
@@ -278,12 +293,14 @@ pub fn write_file(
     if format == FileFormat::Bmp {
         return guard_encode(format, || {
             let encoder = bmp::prepare(img)?;
-            output::write_buffered(path, encoder.file_size(), |out| encoder.write_to(out))
-                .map_err(|e| with_path(e, path).into())
+            output::write_buffered(path, encoder.file_size(), sync_new_file, |out| {
+                encoder.write_to(out)
+            })
+            .map_err(|e| with_path(e, path).into())
         });
     }
     let bytes = encode(img, format, opts)?;
-    output::write(path, &bytes).map_err(|e| with_path(e, path).into())
+    output::write(path, &bytes, sync_new_file).map_err(|e| with_path(e, path).into())
 }
 
 /// 形式を判定する。判定できなければ [`Error::UnsupportedFormat`]。

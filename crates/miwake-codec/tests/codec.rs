@@ -2795,6 +2795,9 @@ fn files_round_trip() {
         assert_eq!(d.format, f);
         assert_eq!((d.image.width(), d.image.height()), (9, 6));
         assert_eq!(probe_file(&path).unwrap().format, f);
+        std::fs::remove_file(&path).unwrap();
+        miwake_codec::write_file_with_sync(&img, &path, None, &none, false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), enc(&img, f));
     }
     // 形式を指定すれば拡張子と違ってよい。読み込みは中身で判定する
     let path = dir.join("e.png");

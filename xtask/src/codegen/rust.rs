@@ -182,6 +182,21 @@ pub fn image_ext(ops: &[&OpSpec], aliases: &[(&str, &str)]) -> String {
         };
         writeln!(impls, "{cfg}{sig} -> {ret} {{\n{body}\n}}\n").unwrap();
 
+        // 保存の同期を選べるようになる前の呼び出しも受け付ける。
+        if op.name == "save" {
+            let legacy: Vec<_> = op
+                .args
+                .iter()
+                .filter(|a| a.name != "sync_new_file")
+                .collect();
+            let parameters = params_decl(&legacy);
+            writeln!(
+                decls,
+                "/// 形式と圧縮方法を指定して保存する。新規保存でも同期を待つ。\n{cfg}fn save_with(&self{parameters}) -> {ret} {{ self.save_with_sync(path, format, options, true) }}\n"
+            )
+            .unwrap();
+        }
+
         // すべての引数を取る形
         if op.has_with() {
             let mut paragraphs = op_paragraphs(op);
@@ -227,7 +242,8 @@ pub fn image_ext(ops: &[&OpSpec], aliases: &[(&str, &str)]) -> String {
         &[
             "画像の操作のメソッド。`use miwake::prelude::*;` で使えるようになる。".to_string(),
             "`name(必須の引数)` は省略できる引数を既定値にした形、`name_with(すべての引数)` は\n\
-             すべてを指定する形で、省略できる引数がある操作にだけある。どのメソッドも実装の\n\
+             すべてを指定する形で、省略できる引数がある操作にだけある。\n\
+             保存の全引数は `save_with_sync` で指定する。どのメソッドも実装の\n\
              クレートの関数をそのまま呼ぶ。miwake の外では実装できない。"
                 .to_string(),
         ],

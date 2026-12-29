@@ -77,7 +77,7 @@ Write the image to a file, embedding its ICC profile.
 
 | | |
 |---|---|
-| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions) -> Result<()>` |
+| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with_sync(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions, sync_new_file: bool) -> Result<()>` |
 | Pipeline | no |
 | feature | `codec` |
 
@@ -89,6 +89,7 @@ In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptio
 | `format` | [`file_format`](#file_format) | omitted or null: decided by the file extension | File format. |
 | `quality` | integer | omitted or null: 90 | JPEG quality. Below 90, color is stored at half the resolution in each direction (4:2:0). Ignored by the other formats. Range: 1 to 100. |
 | `compression` | integer | omitted or null: the encoder's default (about 6) | PNG compression level; higher is smaller and slower. Ignored by the other formats. Range: 0 to 9. |
+| `sync_new_file` | boolean | `true` | Wait for disk sync on new files. With false, skip it where hard links work. A power loss can leave an incomplete file and delayed disk space errors may go undetected. Replacements always wait. |
 
 ### `encode`
 

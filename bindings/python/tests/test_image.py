@@ -1434,6 +1434,11 @@ def test_lossless_files_keep_the_pixels(
     rgba.save(path)
     assert mw.open(path).same_pixels(rgba)
     assert mw.open(str(path)).same_pixels(rgba)
+    another = tmp_path / f"another.{fmt}"
+    rgba.save(another, sync_new_file=False)
+    assert another.read_bytes() == path.read_bytes()
+    rgba.save(another, sync_new_file=False)
+    assert mw.open(another).same_pixels(rgba)
     data = rgba.encode(fmt)
     assert mw.decode(data).same_pixels(rgba)
     assert mw.decode(bytearray(data)).same_pixels(rgba)

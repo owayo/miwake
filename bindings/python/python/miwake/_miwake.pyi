@@ -168,6 +168,7 @@ class Image:
         format: _FileFormat | None = None,
         quality: SupportsIndex | None = None,
         compression: SupportsIndex | None = None,
+        sync_new_file: bool = True,
     ) -> None:
         """Write the image to a file, embedding its ICC profile.
 
@@ -181,6 +182,10 @@ class Image:
             compression: PNG compression level; higher is smaller and slower. Ignored
                 by the other formats. Range: 0 to 9. Omitted or None: the encoder's
                 default (about 6).
+            sync_new_file: Wait for disk sync on new files. With false, skip it where
+                hard links work. A power loss can leave an incomplete file and delayed
+                disk space errors may go undetected. Replacements always wait. Defaults
+                to True.
         """
     def encode(
         self,
