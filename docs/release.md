@@ -8,6 +8,8 @@ After CI passes on `main`, select **Run workflow** on the [Release workflow](htt
 
 Before selecting a version, Release checks the latest push or manual CI run for the exact commit on `main` selected at startup. All Linux and Windows jobs, including the wheel builds, must succeed. Unfinished or cancelled macOS jobs produce warnings. Missing or failed jobs block publication. If a documentation change skipped CI, run [CI](https://github.com/owayo/miwake/actions/workflows/ci.yml) manually on `main` and check the results before starting Release. Trial builds (`dry_run`) skip this check.
 
+GitHub can report `failure` for the entire CI run when it cancels macOS jobs. In this case, Release proceeds only if every other job succeeded and the job records and annotations confirm that GitHub could not assign a runner to each cancelled job.
+
 | Input | Effect |
 |---|---|
 | `dry_run` | Build and check the packages and models, generate checksums and test model installation. Skip the commit, tag and publication. |
