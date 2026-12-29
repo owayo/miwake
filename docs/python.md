@@ -358,11 +358,13 @@ results (it needs NumPy):
 ```python
 from miwake import compat as cv2
 
-result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
-_, score, _, (x, y) = cv2.min_max_loc(result)
+result = cv2.matchTemplate(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.minMaxLoc(result)
 ```
 
-When you omit `result`, `match_template` returns a writable `float32` array backed by the
+The same functions are available as `match_template` and `min_max_loc`.
+
+When you omit `result`, `matchTemplate` returns a writable `float32` array backed by the
 score buffer. The array has `OWNDATA=False`. Views keep the buffer alive, and each call
 uses storage independent of the inputs and other results. If you pass `result`, the
 function writes the scores to that array after the computation finishes.

@@ -321,11 +321,13 @@ PNG の `tRNS` などで透明色が指定されていれば、`from_pil` は `1
 ```python
 from miwake import compat as cv2
 
-result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
-_, score, _, (x, y) = cv2.min_max_loc(result)
+result = cv2.matchTemplate(frame, icon, cv2.TM_CCOEFF_NORMED)
+_, score, _, (x, y) = cv2.minMaxLoc(result)
 ```
 
-`result` を省略すると、`match_template` はスコアの格納領域を直接参照する書き込み可能な
+`match_template` と `min_max_loc` の名前でも同じ関数を呼べる。
+
+`result` を省略すると、`matchTemplate` はスコアの格納領域を直接参照する書き込み可能な
 `float32` 配列を返す。配列の `OWNDATA` は偽で、ビューが残っている間も領域は有効である。
 入力や別の呼び出しの結果とは共有しない。`result` を指定すると、計算後にその配列に書き込む。
 

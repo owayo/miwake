@@ -263,3 +263,36 @@ def test_ctrl_c_leaves_match_template_in_other_threads_alone(
         lambda: compat.match_template(image, templ, compat.TM_SQDIFF)
     )
     assert np.array_equal(scores, expected)
+
+
+def test_opencv_names_are_exported() -> None:
+    """Both spellings of each function are public."""
+    names = {"matchTemplate", "minMaxLoc", "match_template", "min_max_loc"}
+    assert names <= set(compat.__all__)
+
+
+def test_opencv_match_template_arguments() -> None:
+    """The OpenCV alias accepts result and mask by position or keyword."""
+    image = np.array([[1, 2, 4, 7]], np.uint8)
+    templ = np.array([[2, 1]], np.uint8)
+    mask = np.array([[1, 0]], np.uint8)
+    out = np.empty((1, 3), np.float32)
+    scores = compat.matchTemplate(image, templ, compat.TM_SQDIFF, out, mask)
+    assert scores is out
+    assert np.array_equal(scores, [[1, 0, 4]])
+
+    out.fill(-1)
+    scores = compat.matchTemplate(
+        image=image, templ=templ, method=compat.TM_SQDIFF, result=out, mask=mask
+    )
+    assert scores is out
+    assert np.array_equal(scores, [[1, 0, 4]])
+
+
+def test_opencv_min_max_loc_arguments() -> None:
+    """The OpenCV alias accepts src and mask by position or keyword."""
+    src = np.array([[0, 2], [5, 7]], np.float32)
+    mask = np.array([[0, 1], [1, 0]], np.uint8)
+    expected = (2.0, 5.0, (1, 0), (0, 1))
+    assert compat.minMaxLoc(src, mask) == expected
+    assert compat.minMaxLoc(src=src, mask=mask) == expected

@@ -1,14 +1,16 @@
 """OpenCV-compatible template matching: cv2.matchTemplate and cv2.minMaxLoc.
 
-match_template takes the arguments of cv2.matchTemplate and returns the same score map,
-a float32 NumPy array of shape (H - h + 1, W - w + 1). min_max_loc takes the arguments
-of cv2.minMaxLoc and returns (min_val, max_val, min_loc, max_loc), locations as (x, y).
-Code written for OpenCV keeps working after replacing the import:
+This module supports only matchTemplate, minMaxLoc and the TM_* constants from
+OpenCV. Functions such as imread are unavailable.
 
     from miwake import compat as cv2
 
-    result = cv2.match_template(frame, icon, cv2.TM_CCOEFF_NORMED)
-    _, score, _, (x, y) = cv2.min_max_loc(result)
+    result = cv2.matchTemplate(frame, icon, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (x, y) = cv2.minMaxLoc(result)
+
+matchTemplate (also match_template) returns a float32 NumPy array of shape
+(H - h + 1, W - w + 1). minMaxLoc (also min_max_loc) returns
+(min_val, max_val, min_loc, max_loc) with locations as (x, y).
 
 Inputs are NumPy arrays (or other buffers, or miwake.Image) of shape (H, W) or (H, W, 3)
 with uint8 or float32 elements. Mutable inputs are copied before matching.
@@ -40,7 +42,9 @@ __all__ = [
     "TM_CCORR_NORMED",
     "TM_SQDIFF",
     "TM_SQDIFF_NORMED",
+    "matchTemplate",
     "match_template",
+    "minMaxLoc",
     "min_max_loc",
 ]
 
@@ -129,3 +133,7 @@ def min_max_loc(
 
     """
     return _min_max_loc(src, mask)
+
+
+matchTemplate = match_template
+minMaxLoc = min_max_loc
