@@ -14,17 +14,22 @@ pub(crate) fn document(engine: &Engine, page: &OcrResult) -> Value {
         "pages": [{
             "width": page.width,
             "height": page.height,
-            "detection": detection_json(page.detection),
+            "detection": detection_json(page),
             "lines": lines,
         }],
         "models": models_json(engine),
     })
 }
 
-/// その画像の行を見つけるのに使った方式。`scale` は学習した検出のときだけ (指定した入力の倍率)。
-fn detection_json(detection: Detection) -> Value {
+/// その画像の行を見つけるのに使った方式。学習した検出では指定と上限適用後の倍率も返す。
+fn detection_json(page: &OcrResult) -> Value {
+    let detection = page.detection;
     match detection {
-        Detection::Learned { scale } => json!({"method": detection.name(), "scale": scale}),
+        Detection::Learned { scale } => json!({
+            "method": detection.name(),
+            "scale": scale,
+            "effective_scale": page.effective_detector_scale,
+        }),
         _ => json!({"method": detection.name()}),
     }
 }

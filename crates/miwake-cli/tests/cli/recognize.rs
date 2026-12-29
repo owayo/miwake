@@ -1,3 +1,5 @@
+mod options;
+
 use crate::{Dir, with_input};
 use miwake::prelude::*;
 use serde_json::{Value, json};
@@ -80,7 +82,7 @@ fn the_default_set_of_the_model_directory_selects_the_detector() {
     let default = read(&dir, &["page.png"]);
     assert_eq!(
         default["pages"][0]["detection"],
-        json!({"method": "learned", "scale": 1.0})
+        json!({"method": "learned", "scale": 1.0, "effective_scale": 1.0})
     );
     assert_eq!(default["pages"][0]["lines"].as_array().unwrap().len(), 1);
     let models = &default["models"];
@@ -109,10 +111,23 @@ fn the_default_set_of_the_model_directory_selects_the_detector() {
     assert_eq!(text.success().stdout().lines().count(), 1);
 
     // 倍率は、既定の検出にも効く
+    let tall = Image::from_fn_u8(128, 2176, Layout::Gray, |_, _, _| 255).unwrap();
+    dir.image("tall.png", &tall);
+    let whole = read(&dir, &["tall.png"]);
+    assert_eq!(
+        whole["pages"][0]["detection"],
+        json!({"method": "learned", "scale": 1.0, "effective_scale": 0.5})
+    );
+    let part = read(&dir, &["tall.png", "--roi", "0,100,120,150"]);
+    assert_eq!(
+        part["pages"][0]["detection"],
+        default["pages"][0]["detection"]
+    );
+
     let scaled = read(&dir, &["page.png", "--detector-scale", "1.5"]);
     assert_eq!(
         scaled["pages"][0]["detection"],
-        json!({"method": "learned", "scale": 1.5})
+        json!({"method": "learned", "scale": 1.5, "effective_scale": 1.5})
     );
 
     // 環境変数のディレクトリでも、同じ組を読む
