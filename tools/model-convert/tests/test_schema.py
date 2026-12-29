@@ -2,8 +2,8 @@
 
 受け付ける・拒む meta の表 (crates/miwake-nn/tests/data/metadata-cases.json) は
 Rust の試験と共有する。各行の `patch` (JSON Patch の add・remove・replace) を
-`tiny.mwk` の meta に当てて組み直したファイルの読み込みが、`accept` のとおりに
-通るか拒まれるかを確かめる。エラーの文は表に入れず、項目の名指しはここで確かめる。
+`model` (省略時は `tiny.mwk`) の meta に当てて組み直したファイルを、`accept` のとおりに
+読めるか拒まれるかを確かめる。エラーの文は表に入れず、項目の名指しはここで確かめる。
 """
 
 from __future__ import annotations
@@ -79,33 +79,37 @@ def _apply(meta: dict[str, Any], patch: list[dict[str, Any]]) -> None:
             target[at] = value
 
 
-def _patched(patch: list[dict[str, Any]]) -> tuple[dict[str, Any], bytes]:
-    """`tiny.mwk` の meta に変更を当て、元の payload と組み直す。
+def _patched(
+    patch: list[dict[str, Any]], model: Path = TINY
+) -> tuple[dict[str, Any], bytes]:
+    """試験用のモデルの meta に変更を当て、元の payload と組み直す。
 
     Args:
         patch: 変更の並び。
+        model: 変更を当てるモデルのファイル。
 
     Returns:
         (変更した meta, CRC の正しいファイルのバイト列)。
 
     """
-    container = mwk.unpack(TINY.read_bytes())
+    container = mwk.unpack(model.read_bytes())
     meta = container.meta
     _apply(meta, patch)
     return meta, mwk.pack(meta, container.payload)
 
 
-def _read(patch: list[dict[str, Any]]) -> schema.Model:
+def _read(patch: list[dict[str, Any]], model: Path = TINY) -> schema.Model:
     """変更を当てたファイルを、読み手と同じ検査を通して読む。
 
     Args:
         patch: 変更の並び。
+        model: 変更を当てるモデルのファイル。
 
     Returns:
         検査済みのモデル。
 
     """
-    return schema.read_model(mwk.unpack(_patched(patch)[1]))
+    return schema.read_model(mwk.unpack(_patched(patch, model)[1]))
 
 
 def test_the_cases_have_distinct_ids() -> None:
@@ -130,11 +134,12 @@ def test_the_shared_metadata_cases_load_as_listed(case: dict[str, Any]) -> None:
         case: 表の行。
 
     """
+    model = DATA / case.get("model", TINY.name)
     if case["accept"]:
-        _read(case["patch"])
+        _read(case["patch"], model)
     else:
         with pytest.raises(REJECTED):
-            _read(case["patch"])
+            _read(case["patch"], model)
 
 
 def test_read_model_returns_the_checked_model() -> None:
@@ -273,6 +278,43 @@ def _patch_of(case_id: str) -> list[dict[str, Any]]:
 
     """
     return next(c["patch"] for c in CASES if c["id"] == case_id)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "message"),
+    [
+        ("detection-color-unknown", 'meta.detection.color: unknown color "rgb"'),
+        (
+            "detection-normalize-unknown",
+            'meta.detection.normalize: unknown normalize "imagenet_256"',
+        ),
+        (
+            "detection-resize-unknown",
+            'meta.detection.resize: unknown resize "bilinear_half_pixel_round64"',
+        ),
+        ("detection-output-unknown", 'meta.detection.output: unknown output "logits"'),
+        (
+            "detection-color-number",
+            "invalid metadata: meta.detection.color: expected a string",
+        ),
+        (
+            "detection-resize-array",
+            "invalid metadata: meta.detection.resize: expected a string",
+        ),
+    ],
+)
+def test_inspect_and_verify_report_detection_errors(
+    case_id: str,
+    message: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """検出の知らない名前と型の誤りを、inspect と verify が区別して報告する。"""
+    path = tmp_path / f"{case_id}.mwk"
+    path.write_bytes(_patched(_patch_of(case_id), DATA / "tiny-det.mwk")[1])
+    for command in ("inspect", "verify"):
+        assert main([command, str(path)]) == 2, command
+        assert capsys.readouterr() == ("", f"error: {message}\n"), command
 
 
 @pytest.mark.parametrize(

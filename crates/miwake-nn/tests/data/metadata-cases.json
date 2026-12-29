@@ -1,6 +1,14 @@
 [
   {"id": "unchanged", "patch": [], "accept": true},
 
+  {"id": "detection-unchanged", "model": "tiny-det.mwk", "patch": [], "accept": true},
+  {"id": "detection-color-unknown", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/color", "value": "rgb"}], "accept": false, "error": "UnsupportedFormat"},
+  {"id": "detection-normalize-unknown", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/normalize", "value": "imagenet_256"}], "accept": false, "error": "UnsupportedFormat"},
+  {"id": "detection-resize-unknown", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/resize", "value": "bilinear_half_pixel_round64"}], "accept": false, "error": "UnsupportedFormat"},
+  {"id": "detection-output-unknown", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/output", "value": "logits"}], "accept": false, "error": "UnsupportedFormat"},
+  {"id": "detection-color-number", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/color", "value": 1}], "accept": false, "error": "Decode"},
+  {"id": "detection-resize-array", "model": "tiny-det.mwk", "patch": [{"op": "replace", "path": "/detection/resize", "value": []}], "accept": false, "error": "Decode"},
+
   {"id": "top-level-unknown-key", "patch": [{"op": "add", "path": "/comment", "value": "a key a newer writer may add"}], "accept": true},
   {"id": "top-level-unknown-object", "patch": [{"op": "add", "path": "/extension", "value": {"name": "x", "values": [1, 2.5, null]}}], "accept": true},
   {"id": "missing-required-features", "patch": [{"op": "remove", "path": "/required_features"}], "accept": false},

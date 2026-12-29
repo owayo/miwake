@@ -37,7 +37,7 @@
 
 この文書のキーは、省略可と書いたもの以外すべて必須。既定値はない。
 
-知らないキーは、最上位と `provenance` の中 (情報だけの節) では無視する。それ以外の場所では `UnsupportedFormat` にして、意味を変えるキーを古い読み手が読み飛ばさないようにする。知らない名前 (種類、型、演算、活性化、色の変換、縮尺の規則、出力の値) も `UnsupportedFormat`。
+知らないキーは、最上位と `provenance` の中 (情報だけの節) では無視する。それ以外の場所では `UnsupportedFormat` にして、意味を変えるキーを古い読み手が読み飛ばさないようにする。知らない名前 (種類、型、演算、活性化、色の変換、縮尺の規則、出力の値) も `UnsupportedFormat`。検出モデルの `detection.color`、`detection.normalize`、`detection.resize`、`detection.output` に知らない文字列を指定した場合も同じ。型が違う場合は `Decode`。
 
 `f32` の値を表す数は、最も近い `f32` に丸めて読み、有限でなければならない。JSON には NaN も無限大もない。
 

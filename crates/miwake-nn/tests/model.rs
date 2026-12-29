@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::container::{build_sections, frame, split, split_sections};
+use common::container::{build_sections, edit_meta, frame, split, split_sections};
 use common::{TINY, TINY_NODES, load_error, patch_header, tiny_with};
 use miwake_core::ErrorKind;
 use miwake_nn::{
@@ -17,9 +17,9 @@ type Edit = fn(&mut Value);
 /// 受け付ける・拒む meta の共有の表。変換器の試験 (`tools/model-convert/tests/test_schema.py`) も
 /// 同じ表を読み、読み込みの成否をそろえる。
 ///
-/// 各行は `{"id", "patch", "accept"}`。`patch` は `tiny.mwk` の meta に当てる変更 (JSON Patch の
-/// `add`・`remove`・`replace`。場所は JSON Pointer)、`accept` は読み込みが通るかどうか。エラーの文は
-/// 表に入れず、項目の名指しは各言語の試験で確かめる。
+/// `patch` は `model` (省略時は `tiny.mwk`) の meta に当てる変更 (JSON Patch の `add`・`remove`・
+/// `replace`。場所は JSON Pointer)。`accept` は読み込みが通るかどうか。`error` があれば、拒むときの
+/// エラーの種類も確かめる。エラーの文は表に入れず、項目の名指しは各言語の試験で確かめる。
 const METADATA_CASES: &str = include_str!("data/metadata-cases.json");
 
 /// meta に JSON Patch (RFC 6902) の `add`・`remove`・`replace` を当てる。当てられない変更は表の誤り。
@@ -70,9 +70,24 @@ fn the_shared_metadata_cases_load_as_listed() {
         assert!(ids.insert(id), "{id} is listed twice");
         let patch = case["patch"].as_array().expect("a patch");
         let accept = case["accept"].as_bool().expect("accept");
-        match Model::from_bytes(tiny_with(|m| apply_patch(m, patch))) {
-            Ok(_) if !accept => wrong.push(format!("{id}: accepted")),
-            Err(e) if accept => wrong.push(format!("{id}: rejected ({e})")),
+        let model = match case["model"].as_str() {
+            None | Some("tiny.mwk") => TINY,
+            Some("tiny-det.mwk") => include_bytes!("data/tiny-det.mwk"),
+            Some(name) => panic!("{id}: unknown model {name}"),
+        };
+        let expected = match case["error"].as_str() {
+            None => None,
+            Some("UnsupportedFormat") => Some(ErrorKind::UnsupportedFormat),
+            Some("Decode") => Some(ErrorKind::Decode),
+            Some(name) => panic!("{id}: unknown error {name}"),
+        };
+        let bytes = edit_meta(model, |m| apply_patch(m, patch));
+        match (Model::from_bytes(bytes), expected) {
+            (Ok(_), _) if !accept => wrong.push(format!("{id}: accepted")),
+            (Err(e), _) if accept => wrong.push(format!("{id}: rejected ({e})")),
+            (Err(e), Some(kind)) if kind != e.kind() => {
+                wrong.push(format!("{id}: expected {kind:?}, got {:?} ({e})", e.kind()));
+            }
             _ => {}
         }
     }
