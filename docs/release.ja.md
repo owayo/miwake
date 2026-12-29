@@ -6,6 +6,8 @@
 
 `main` の CI が通ったら、[Release ワークフロー](https://github.com/owayo/miwake/actions/workflows/release.yml) の **Run workflow** で `main` を選びます。最初に `dry_run` で配布物を検証できます。
 
+本番では版を決める前に、開始時の `main` と同じコミットに対する最新の CI（push または手動実行）を確認します。Linux と Windows の全ジョブ（wheel を含む）の成功が必要です。macOS だけが未完了または取り消しなら警告して進みますが、失敗やジョブの欠落は公開を止めます。文書だけの変更などで実行がなければ、[CI](https://github.com/owayo/miwake/actions/workflows/ci.yml) を `main` で手動実行し、結果を確認してから Release を開始してください。`dry_run` ではこの確認を省きます。
+
 | 入力 | 動作 |
 |---|---|
 | `dry_run` | ビルド、モデルと配布物の検証、チェックサムの作成、モデルのインストール試験まで実行します。コミット、タグ、公開は行いません。 |
@@ -20,6 +22,8 @@
 ## 配布物の検証
 
 CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。Linux の wheel は glibc 2.28 の [manylinux のコンテナ](../.github/actions/build-wheel/action.yml)の中でビルドし、ファイル名のタグを検査します。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。Linux の wheel は、glibc 2.28 のコンテナでも読み込みます。CI も同じ手順で Linux の wheel を作り、Python 拡張の試験を実行します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
+
+各クレートと wheel には、ルートと同じ `LICENSE` と `LICENSE-APACHE-2.0` を同梱します。CLI のアーカイブと wheel には、対象ごとの実行時依存から著作権表示とライセンス本文を集めた `THIRD-PARTY-NOTICES.txt` も入れます。依存を変更したときは、追加されたライセンスと本文を確認し、`python .github/scripts/licenses.py --update` で [照合用の SHA-256](../.github/scripts/license-digests.json) を更新してください。未確認のライセンス式、本文の欠落、照合値の不一致があれば処理が止まります。
 
 認識モデルは PP-OCRv6 medium の公式 ONNX に、特定のコミットで固定した、追加学習した重みの差分を適用して作ります。文字表は、公式 ONNX と同じ版の設定から取り出します。上流ファイル、差分、復元した ONNX、変換後の重み、MWK 全体の SHA-256 を[変換設定](../.github/model-inputs/pp-ocrv6-medium.json)と照合します。
 

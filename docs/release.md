@@ -6,6 +6,8 @@
 
 After CI passes on `main`, select **Run workflow** on the [Release workflow](https://github.com/owayo/miwake/actions/workflows/release.yml) and choose `main`. Use `dry_run` to verify the assets first.
 
+Before selecting a version, Release checks the latest push or manual CI run for the exact commit on `main` selected at startup. All Linux and Windows jobs, including the wheel builds, must succeed. Unfinished or cancelled macOS jobs produce warnings. Missing or failed jobs block publication. If a documentation change skipped CI, run [CI](https://github.com/owayo/miwake/actions/workflows/ci.yml) manually on `main` and check the results before starting Release. Trial builds (`dry_run`) skip this check.
+
 | Input | Effect |
 |---|---|
 | `dry_run` | Build and check the packages and models, generate checksums and test model installation. Skip the commit, tag and publication. |
@@ -20,6 +22,8 @@ Before building, the workflow pushes the release commit and annotated tag togeth
 ## Verifying the assets
 
 Build and run the CLI on Linux x86-64 and ARM64 (GNU and musl), macOS Apple Silicon and Windows x64. Build, install and test Python wheels on all four glibc, macOS and Windows targets. The Linux wheels are built inside a [manylinux container](../.github/actions/build-wheel/action.yml) with glibc 2.28, checked for the matching tag in their file names, and also loaded in that container. CI builds the Linux wheels the same way and runs the tests of the Python extension with them. The workflow also checks that every publishable Rust crate builds from its packaged sources.
+
+Each crate and wheel includes the same `LICENSE` and `LICENSE-APACHE-2.0` as the repository root. CLI archives and wheels also include `THIRD-PARTY-NOTICES.txt` with the copyright notices and license texts of their runtime dependencies for that target. When dependencies change, review the new licenses and texts, then run `python .github/scripts/licenses.py --update` to refresh the [expected SHA-256 digests](../.github/scripts/license-digests.json). Unreviewed license expressions, missing texts and digest mismatches stop the build.
 
 For recognition, the workflow applies a patch with the fine-tuned weights from a pinned commit to the official PP-OCRv6 medium ONNX graph. It extracts the character table from the matching upstream configuration. The [recognition recipe](../.github/model-inputs/pp-ocrv6-medium.json) pins the SHA-256 digests of the upstream files, patch, fine-tuned ONNX graph, converted weights and final MWK.
 
