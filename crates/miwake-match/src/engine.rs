@@ -4,6 +4,7 @@
 //! 上界のキーが暫定の最良 (またはしきい値) を下回る位置と、同点でも順位が後ろの位置を省く。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use miwake_core::simd::SimdLevel;
@@ -86,6 +87,17 @@ impl Job<'_> {
     fn check(&self) -> Result<()> {
         self.stop.check()
     }
+
+    /// 次の中断確認までに評価する位置の数。マスクの外やアルファも読み得るので、
+    /// 1 窓の全要素で見積もる。1 窓だけで目安を超えるときは位置ごとに確かめる。
+    fn batch_width(&self) -> usize {
+        const ELEMENTS: usize = 1 << 20;
+        if self.stop.cancel.is_none() && self.stop.deadline.is_none() {
+            TILE_W
+        } else {
+            (ELEMENTS / (self.prep.row_len() * self.prep.h)).max(1)
+        }
+    }
 }
 
 /// 段階ごとの位置の数。
@@ -128,6 +140,17 @@ struct Tile {
     th: usize,
     /// 3 段目で再処理するとき、2 段目に渡した最後の候補 (上界、y、x)。
     last_top: Option<(f64, u32, u32)>,
+}
+
+impl Tile {
+    /// タイル内の行と列の範囲を走査順に返す。小さい窓なら 1 行をそのまま返す。
+    fn row_chunks(self, width: usize) -> impl Iterator<Item = (usize, Range<usize>)> {
+        (0..self.th).flat_map(move |yy| {
+            (0..self.tw)
+                .step_by(width)
+                .map(move |x| (yy, x..(x + width).min(self.tw)))
+        })
+    }
 }
 
 /// `Map` の出力のうち、1 枚のタイルが書く部分。
@@ -1233,8 +1256,9 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
     let mut best_limit = u64::MAX;
     let mut enough = u64::MAX;
     let mut shared = f64::NEG_INFINITY;
-    'rows: for y in ys..ys + th {
+    'rows: for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
+        let y = ys + yy;
         // 他のタイルとは同点でも勝てるため、共有の下限は等号を含める。
         let key = bar.load();
         if key > shared {
@@ -1253,7 +1277,7 @@ fn best_pixels_u8(job: &Job, bar: &AtomicKey, t: Tile, mut sink: Sink<'_, '_>) -
         let last = job.img.row((y + prep.h - 1) as u32);
         let end = prep.row_len() - 1;
         let tail = prep.t8[prep.t8.len() - 1];
-        for x in xs..xs + tw {
+        for x in xs + cols.start..xs + cols.end {
             let start = x * prep.cpp;
             if u64::from(row[start].abs_diff(prep.t8[0])) > best_limit
                 || u64::from(last[start + end].abs_diff(tail)) > best_limit
@@ -1315,8 +1339,9 @@ fn best_pixel_rms_u8(
         }
         true
     };
-    'rows: for y in ys..ys + th {
+    'rows: for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
+        let y = ys + yy;
         if !refresh(&mut limits, &mut shared) {
             break;
         }
@@ -1324,7 +1349,7 @@ fn best_pixel_rms_u8(
         let last = job.img.row((y + prep.h - 1) as u32);
         let end = prep.row_len() - 1;
         let tail = prep.t8[prep.t8.len() - 1];
-        for x in xs..xs + tw {
+        for x in xs + cols.start..xs + cols.end {
             let start = x * prep.cpp;
             // 窓の一部だけで先に確かめる。1 行目の先頭の 16 要素か 8 要素の、差の絶対値の和。1 行が 8 要素に
             // 満たなければ、両端の 2 要素。二乗和の上限は要素の数に比例するので、2 要素だけでは大きい
@@ -1411,11 +1436,18 @@ fn pixel_rows_u8<const C: usize>(
         simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
-    for y in ys..ys + th {
+    // マップ以外は 4 画素以下の窓だけで、行単位で処理する。
+    let width = if job.mode == Mode::Map {
+        job.batch_width()
+    } else {
+        tw
+    };
+    for (yy, cols) in t.row_chunks(width) {
         job.check()?;
+        let y = ys + yy;
         if job.mode == Mode::Map {
-            pixel_map_row_u8::<C>(job, xs, y, sink.map_row(y));
-            counts.evaluated += tw as u64;
+            counts.evaluated += cols.len() as u64;
+            pixel_map_row_u8::<C>(job, xs + cols.start, y, &mut sink.map_row(y)[cols]);
             continue;
         }
 
@@ -1545,10 +1577,16 @@ fn tile_int<S: Elem>(
     let mut kth = f64::NEG_INFINITY;
     let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
-    for yy in 0..th {
+    // 上界と差分による積和は、どちらも大きさを制限したテンプレートで行全体を一度に計算する。
+    let width = if plan.is_some() || edges.is_some() {
+        tw
+    } else {
+        job.batch_width()
+    };
+    for (yy, cols) in t.row_chunks(width) {
         let y = ys + yy;
         job.check()?;
-        if need_sums {
+        if need_sums && cols.start == 0 {
             scr.sums.row::<S>(job.img, prep, y, &job.kernels);
         }
         if let Some(tile) = &mut edges {
@@ -1569,14 +1607,14 @@ fn tile_int<S: Elem>(
         match job.route {
             Route::Reference => {
                 counts.simd = Some(SimdLevel::Scalar);
-                for xx in 0..tw {
+                for xx in cols {
                     let x = xs + xx;
                     counts.evaluated += 1;
                     sink.put(x, y, reference::score_at(job.img, prep, job.metric, x, y));
                 }
             }
             Route::Direct => {
-                for xx in 0..tw {
+                for xx in cols {
                     let x = xs + xx;
                     if job.metric == Metric::PixelRms {
                         // `Map` は全位置のスコアを出すので、打ち切らない
@@ -1763,10 +1801,10 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
     let prep = job.prep;
     let Tile { xs, ys, tw, th, .. } = t;
     let mut sink = Sink::new(job, bar, t, part);
-    for yy in 0..th {
+    for (yy, cols) in t.row_chunks(job.batch_width()) {
         job.check()?;
         let y = ys + yy;
-        for xx in 0..tw {
+        for xx in cols {
             let x = xs + xx;
             let w = match (job.route, job.metric) {
                 (Route::Direct, Metric::Ssd) => WStatsF {

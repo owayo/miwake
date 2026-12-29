@@ -3175,6 +3175,89 @@ fn every_stage_checks_for_a_stop() {
     assert_eq!(e.kind(), ErrorKind::Cancelled);
 }
 
+/// 1 行を何度かに分けて評価しても、列の途中で窓の和を次の行に進めず、端数の列まで
+/// 同じスコアを返す。完全一致を 2 行目の最後の列に置く。
+#[test]
+fn checking_within_a_row_preserves_results() {
+    let mut rng = Rng(286);
+    let bytes = make_u8(&mut rng, 196, 129, Layout::Gray, Kind::Noise);
+    let words = to_u16(&bytes, &mut rng);
+    let floats = to_f32(&bytes);
+    let rect = Rect::new(68, 1, 128, 128);
+    for (img, metric) in [
+        (&bytes, Metric::Zncc),
+        (&words, Metric::Zncc),
+        (&floats, Metric::Zncc),
+        (&bytes, Metric::Pixel),
+        (&bytes, Metric::PixelRms),
+    ] {
+        let template = img.crop(rect).unwrap();
+        let base = MatchOptions {
+            metric,
+            path: Path::Direct,
+            threshold: Threshold::Value(0.99),
+            ..MatchOptions::default()
+        };
+        let timed = MatchOptions {
+            deadline: Some(Duration::from_secs(60)),
+            ..base.clone()
+        };
+        let best = find(img, &template, &base).unwrap().unwrap();
+        assert_eq!((best.x, best.y), (68, 1));
+        assert_eq!(find(img, &template, &timed).unwrap(), Some(best));
+        assert_eq!(
+            find_all(img, &template, &timed).unwrap(),
+            find_all(img, &template, &base).unwrap()
+        );
+        assert_eq!(
+            score_map(img, &template, &timed).unwrap().to_packed_vec(),
+            score_map(img, &template, &base).unwrap().to_packed_vec()
+        );
+    }
+}
+
+/// 1 行しかない探索で、最初の窓を評価したときに中止を求める。時計の速さに依存せず、
+/// 同じ行の中で中止を確かめることと、次の確認までの仕事量を検査する。
+#[test]
+fn cancel_during_a_single_tile_row() {
+    use crate::engine::{self, Job, Mode, Route};
+    use miwake_core::{Cancel, ErrorKind};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CANCEL: LazyLock<Cancel> = LazyLock::new(Cancel::new);
+    static WINDOWS: AtomicUsize = AtomicUsize::new(0);
+    let image = Image::from_fn_u8(288, 256, Layout::Gray, |_, _, _| 0).unwrap();
+    let tpl = image.crop(Rect::new(0, 0, 256, 256)).unwrap();
+    let prep = prepared(&image, &tpl, &MaskMode::Off, Metric::Sad, 0.0);
+    let mut kernels = Kernels::select();
+    kernels.sad_win = |_, _| {
+        WINDOWS.fetch_add(1, Ordering::Relaxed);
+        CANCEL.cancel();
+        Some(0)
+    };
+    let job = Job {
+        map_edges: None,
+        img: &image,
+        prep: &prep,
+        metric: Metric::Sad,
+        thr_key: None,
+        mode: Mode::Map,
+        route: Route::Direct,
+        plan: None,
+        kernels,
+        stop: Stop {
+            cancel: Some(&CANCEL),
+            deadline: None,
+        },
+        tpl: 0,
+        lead: None,
+    };
+    let result = engine::run(&job);
+    assert!((1..=16).contains(&WINDOWS.load(Ordering::Relaxed)));
+    assert_eq!(result.err().unwrap().kind(), ErrorKind::Cancelled);
+}
+
 /// 探索の途中で別のスレッドから中止しても、成功を返すなら止めなかったときと同じ結果になる
 /// (途中までの結果を成功として返さない)。止まったときは [`ErrorKind::Cancelled`]。
 #[test]
