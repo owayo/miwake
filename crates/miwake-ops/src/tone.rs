@@ -2,8 +2,9 @@
 //! コントラストの引き伸ばし、反転、2 値化、ポスタリゼーション、対応表。
 //!
 //! 値は 0〜1 に正規化して扱う。整数の画像では `f64` で対応表 (`u8` は 256 項目、`u16` は
-//! 65,536 項目) を作る。ガンマ補正などで対象の `u16` サンプルが 65,536 個未満なら、表と同じ
-//! 式を各サンプルに直接当てる。どちらも結果は OS・CPU・スレッド数によらずビット単位で
+//! 65,536 項目) を作る。自動レベル、引き伸ばし、ガンマ補正などで対象の `u16` サンプルが
+//! 65,536 個未満なら、表と同じ式を各サンプルに直接当てる。
+//! どちらも結果は OS・CPU・スレッド数によらずビット単位で
 //! 同じになる。べき乗などは `libm` で計算し、整数に直すときは最近接 (ちょうど半分は
 //! 切り上げ) に丸めて 0〜最大値に収める。`f32` の画像は値ごとに同じ式を `f64` で計算し、
 //! 範囲外の値の扱いは関数ごとに書く。
@@ -383,24 +384,21 @@ pub fn normalize(img: &Image, ch: Channels) -> Result<Image> {
 }
 
 /// 整数の画像を引き伸ばす。黒点と白点が一致すれば `None`。
-fn stretch_int<T: IntSample>(img: &Image, mask: u8, black: f64, white: f64) -> Option<Image> {
+fn stretch_int<T: IntSample + Ord>(img: &Image, mask: u8, black: f64, white: f64) -> Option<Image> {
     let (lo, hi) = stretch_points_int::<T>(img, mask, black, white).filter(|(lo, hi)| hi > lo)?;
-    let max = T::MAX;
     let range = (hi - lo) as f64;
-    let table: Vec<T> = (0..=max)
-        .map(|v| {
-            let q = if v <= lo {
-                0
-            } else if v >= hi {
-                max
-            } else {
-                // 分子は整数で正確。割り算の丸めは 1 回だけなので、ちょうど半分も正しく扱える
-                (((v - lo) as u64 * max as u64) as f64 / range + 0.5).floor() as u32
-            };
-            T::from_u32(q.min(max))
-        })
-        .collect();
+    // 差と積は f64 で正確に表せる整数。割り算の後に from_raw で丸め、範囲外は端に寄せる。
+    let stretch = |v: u32| T::from_raw((v as f64 - lo as f64) * T::MAX as f64 / range);
+    if small_u16::<T>(img, mask) {
+        return Some(map_samples::<T>(img, mask, |v| stretch(v.get())));
+    }
+    let table: Vec<T> = (0..=T::MAX).map(stretch).collect();
     Some(map_samples::<T>(img, mask, |v| table[v.get() as usize]))
+}
+
+/// 対象のサンプルが 16 ビットの全階調より少ないか。選択しないアルファなどは数えない。
+fn small_u16<T: IntSample>(img: &Image, mask: u8) -> bool {
+    T::MAX == u16::MAX as u32 && img.pixel_count() * u64::from(mask.count_ones()) < 65_536
 }
 
 /// `f32` の画像を引き伸ばす。黒点と白点が一致すれば `None`。
@@ -440,7 +438,7 @@ fn for_each_stretch_sample<T: SampleMath>(img: &Image, mask: u8, mut visit: impl
 }
 
 /// 整数の黒点と白点。両端を切らないときは、度数表を作らずに最小値と最大値を求める。
-fn stretch_points_int<T: IntSample>(
+fn stretch_points_int<T: IntSample + Ord>(
     img: &Image,
     mask: u8,
     black: f64,
@@ -455,13 +453,23 @@ fn stretch_points_int<T: IntSample>(
         });
         return (lo <= hi).then_some((lo, hi));
     }
-    let per_channel = stats::value_counts::<T>(img);
-    let mut counts = vec![0u64; T::MAX as usize + 1];
-    for (c, h) in per_channel.iter().enumerate() {
-        if (mask >> c) & 1 == 1 {
-            for (t, k) in counts.iter_mut().zip(h) {
-                *t += k;
-            }
+    if small_u16::<T>(img, mask) {
+        // 対象だけを集め、度数の累計が指定の割合を超える最初の値を順位で選ぶ。
+        let len = img.pixel_count() as usize * mask.count_ones() as usize;
+        let mut values = Vec::with_capacity(len);
+        for_each_stretch_sample(img, mask, |v: T| values.push(v));
+        let (lo, hi) = stretch_ranks(&mut values, black, white, T::cmp)?;
+        return Some((lo.get(), hi.get()));
+    }
+    // 最初の対象チャネルの度数表に足し込む。グレーなら表をそのまま使える。
+    let mut selected = stats::value_counts::<T>(img)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(c, counts)| ((mask >> c) & 1 == 1).then_some(counts));
+    let mut counts = selected.next()?;
+    for h in selected {
+        for (t, k) in counts.iter_mut().zip(h) {
+            *t += k;
         }
     }
     let total: u64 = counts.iter().sum();
@@ -506,6 +514,16 @@ fn stretch_points_f32(img: &Image, mask: u8, black: f64, white: f64) -> Option<(
             values.push(v);
         }
     });
+    let (lo, hi) = stretch_ranks(&mut values, black, white, f32::total_cmp)?;
+    Some((lo as f64, hi as f64))
+}
+
+fn stretch_ranks<T: Copy>(
+    values: &mut [T],
+    black: f64,
+    white: f64,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Copy,
+) -> Option<(T, T)> {
     let len = values.len();
     if len == 0 {
         return None;
@@ -513,9 +531,9 @@ fn stretch_points_f32(img: &Image, mask: u8, black: f64, white: f64) -> Option<(
     // 下から数えた割合が black を超える最初の値は、昇順で floor(black × len) 番目
     let k_low = ((black * len as f64).floor() as usize).min(len - 1);
     let k_high = len - 1 - ((white * len as f64).floor() as usize).min(len - 1);
-    let lo = *values.select_nth_unstable_by(k_low, f32::total_cmp).1;
-    let hi = *values.select_nth_unstable_by(k_high, f32::total_cmp).1;
-    Some((lo as f64, hi as f64))
+    let lo = *values.select_nth_unstable_by(k_low, cmp).1;
+    let hi = *values.select_nth_unstable_by(k_high, cmp).1;
+    Some((lo, hi))
 }
 
 /// 反転。`v' = 1 - v` (整数は `max - v`)。`f32` の範囲外の値もそのまま式に通す。
@@ -689,8 +707,7 @@ fn map_channels<F: Fn(f64) -> f64 + Sync>(img: &Image, mask: u8, f: &F) -> Image
         }
         SampleType::U16 => {
             // 対象が全階調より少なければ、直接計算すると f の呼び出しが減り、128 KiB の表も要らない。
-            let samples = img.pixel_count() * u64::from(mask.count_ones());
-            if samples < 65_536 {
+            if small_u16::<u16>(img, mask) {
                 return map_samples::<u16>(img, mask, |v| u16::from_unit(f(v.unit())));
             }
             let table = build_table::<u16>(f);
@@ -1154,6 +1171,42 @@ mod tests {
                 assert!(ys.windows(2).all(|w| w[0] <= w[1]));
             } else {
                 assert!(ys.windows(2).all(|w| w[0] >= w[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn u16_stretch_matches_a_repeated_image_across_the_table_boundary() {
+        // 同じ画素を 2 回並べても両端の順位で選ぶ値は変わらない。2 枚分なら必ず表を使う。
+        for (layout, ch, w, h) in [
+            (Layout::Gray, Channels::Color, 255, 257), // 65,535
+            (Layout::Gray, Channels::Color, 256, 256), // 65,536
+            (Layout::Gray, Channels::Color, 65_537, 1),
+            (Layout::Rgb, Channels::Color, 85, 257),
+            (Layout::Rgb, Channels::Color, 86, 257),
+            (Layout::Rgba, Channels::Color, 85, 257),
+            (Layout::Rgba, Channels::All, 128, 128),
+            (Layout::Rgba, Channels::Mask(0b0101), 127, 258),
+            (Layout::Rgba, Channels::Alpha, 255, 257),
+        ] {
+            let doubled = testutil::from_fn::<u16>(w, h * 2, layout, |x, y, c| {
+                // 同じ値が重なり、両端を切らなくても引き伸ばしが起きる範囲にする。
+                (testutil::hash(x, y % h, c as u32, 15) % 20_001 + 1_000) as u16
+            });
+            let rect = miwake_core::Rect::new(0, 0, w, h);
+            let src = testutil::strided(&doubled.crop(rect).unwrap());
+            let run = |img: &Image| {
+                [
+                    auto_level(img, ch).unwrap(),
+                    contrast_stretch(img, 0.125, 0.0, ch).unwrap(),
+                    normalize(img, ch).unwrap(),
+                ]
+            };
+            for (out, full) in run(&src).iter().zip(run(&doubled)) {
+                assert!(
+                    out.same_pixels(&full.crop(rect).unwrap()),
+                    "{layout:?} {ch:?} {w}x{h}"
+                );
             }
         }
     }

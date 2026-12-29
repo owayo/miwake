@@ -77,6 +77,8 @@ impl ChannelStats {
 pub fn stats(img: &Image) -> Result<Vec<ChannelStats>> {
     Ok(match img.sample_type() {
         SampleType::U8 => int_stats::<u8>(img),
+        // 8,192 画素未満なら並べ替えに使う 2 本の配列を合わせても 32 KiB に収まる。
+        SampleType::U16 if img.pixel_count() < 8192 => small_u16_stats(img),
         SampleType::U16 => int_stats::<u16>(img),
         SampleType::F32 => float_stats(img),
     })
@@ -121,6 +123,71 @@ fn int_stats<T: IntSample>(img: &Image) -> Vec<ChannelStats> {
         .iter()
         .map(|c| stats_from_counts(c, T::MAX as f64))
         .collect()
+}
+
+/// 小さい画像では 65,536 階調の度数表を作らず、チャネルごとに値を並べて同じ値をまとめる。
+fn small_u16_stats(img: &Image) -> Vec<ChannelStats> {
+    let len = img.pixel_count() as usize;
+    let n = img.channels();
+    let mut values = vec![0u16; len];
+    let mut scratch = vec![0u16; len];
+    (0..n)
+        .map(|c| {
+            // 取り出すときに上位・下位バイトの度数と、平均のための和も求めておく。
+            let mut low = [0usize; 256];
+            let mut high = [0usize; 256];
+            let mut sum = 0u64;
+            for (y, dst) in values.chunks_exact_mut(img.width() as usize).enumerate() {
+                let src = img.row_u16(y as u32).iter().skip(c).step_by(n);
+                for (out, &v) in dst.iter_mut().zip(src) {
+                    *out = v;
+                    low[v as u8 as usize] += 1;
+                    high[(v >> 8) as usize] += 1;
+                    sum += u64::from(v);
+                }
+            }
+            let mean = sum as f64 / len as f64;
+            // 下位、上位の順に 1 バイトずつ安定に並べる基数ソート。
+            sort_by_byte(&values, &mut scratch, low, |v| v as u8);
+            sort_by_byte(&scratch, &mut values, high, |v| (v >> 8) as u8);
+            // stats_from_counts と同じ順に、値ごとに 1 回だけ加算する。
+            let mut squares = 0.0;
+            let mut count = 0u32;
+            for (i, &v) in values.iter().enumerate() {
+                count += 1;
+                if values.get(i + 1) != Some(&v) {
+                    let d = f64::from(v) - mean;
+                    squares += f64::from(count) * d * d;
+                    count = 0;
+                }
+            }
+            let variance = squares / len as f64;
+            let median = (f64::from(values[(len - 1) / 2]) + f64::from(values[len / 2])) / 2.0;
+            let max = f64::from(u16::MAX);
+            ChannelStats {
+                min: f64::from(values[0]) / max,
+                max: f64::from(values[len - 1]) / max,
+                mean: mean / max,
+                stddev: variance.sqrt() / max,
+                median: median / max,
+            }
+        })
+        .collect()
+}
+
+/// 度数を各バイト値の書き込み位置に変え、同じバイト値の中では元の順序を保つ。
+fn sort_by_byte(src: &[u16], dst: &mut [u16], mut offsets: [usize; 256], byte: impl Fn(u16) -> u8) {
+    let mut start = 0;
+    for offset in &mut offsets {
+        let count = *offset;
+        *offset = start;
+        start += count;
+    }
+    for &v in src {
+        let i = &mut offsets[byte(v) as usize];
+        dst[*i] = v;
+        *i += 1;
+    }
 }
 
 /// チャネルごとの、値ごとの度数 (`u8` は 256、`u16` は 65536 の項目)。
@@ -644,6 +711,31 @@ mod tests {
             (s.min, s.max, s.mean, s.stddev, s.median),
             (0.0, 1.0, 0.5, 0.5, 0.5)
         );
+    }
+
+    #[test]
+    fn u16_stats_match_all_five_values_from_counts() {
+        let bits = |s: ChannelStats| [s.min, s.max, s.mean, s.stddev, s.median].map(f64::to_bits);
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Rgba] {
+            for (w, h) in [
+                (1, 1),
+                (16, 16),
+                (64, 64),
+                (127, 43),
+                (8191, 1),
+                (128, 64),
+                (8193, 1),
+            ] {
+                let img =
+                    testutil::noise_with_edges(w, h, PixelFormat::new(SampleType::U16, layout), 25);
+                let actual = stats(&testutil::strided(&img)).unwrap();
+                assert_eq!(actual.len(), layout.channels());
+                for (s, counts) in actual.into_iter().zip(value_counts::<u16>(&img)) {
+                    let expected = stats_from_counts(&counts, f64::from(u16::MAX));
+                    assert_eq!(bits(s), bits(expected), "{layout:?} {w}x{h}");
+                }
+            }
+        }
     }
 
     #[test]
