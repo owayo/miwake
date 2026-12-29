@@ -436,7 +436,7 @@ fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Imag
         if same_w { t.out_w } else { img.width() },
         if same_h { t.out_h } else { img.height() },
     );
-    let src = if crop == img.bounds() {
+    let mut src = if crop == img.bounds() {
         img.clone()
     } else {
         img.crop(crop)?
@@ -452,7 +452,13 @@ fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Imag
     } else {
         let h = match same_w {
             true => None,
-            false => Some(Weights::new(src.width(), t.virt_w, t.x0, t.out_w, filter)?),
+            false => {
+                let mut weights = Weights::new(src.width(), t.virt_w, t.x0, t.out_w, filter)?;
+                if t.virt_w > u64::from(t.out_w) {
+                    src = weights.crop_columns(src)?;
+                }
+                Some(weights)
+            }
         };
         let v = match same_h {
             true => None,
@@ -551,6 +557,20 @@ struct Weights<W> {
 }
 
 impl<W> Weights<W> {
+    /// Cover で出力に使う列だけを作業行に読み込む。元の幅で決めた重みと
+    /// 端の窓を保ち、入力の切り出しに合わせて各窓の開始位置だけを移す。
+    fn crop_columns(&mut self, src: Image) -> Result<Image> {
+        let (lo, hi) = self.span(0, self.start.len());
+        if lo == 0 && hi == src.width() as usize {
+            return Ok(src);
+        }
+        let view = src.crop(Rect::new(lo as u32, 0, (hi - lo) as u32, src.height()))?;
+        for start in &mut self.start {
+            *start -= lo;
+        }
+        Ok(view)
+    }
+
     /// 出力の位置 `[i0, i1)` が読む入力の範囲。
     fn span(&self, i0: usize, i1: usize) -> (usize, usize) {
         let lo = self.start[i0..i1].iter().copied().min().unwrap_or(0);
@@ -2015,6 +2035,45 @@ mod tests {
         // 縮尺が変わらなければ切り出すだけ
         let crop = resize(&img, &size(Some(60), Some(40), Fit::Cover)).unwrap();
         assert!(crop.same_pixels(&img.crop(Rect::new(15, 0, 60, 40)).unwrap()));
+    }
+
+    #[test]
+    fn cover_loads_only_the_columns_in_the_filter_windows() {
+        let img = noise_u8(4096, 1, Layout::Rgb, 7);
+        let mut weights = Weights::new(4096, 2048, 960, 128, Filter::Lanczos3).unwrap();
+        let view = weights.crop_columns(img.clone()).unwrap();
+        assert!(view.same_pixels(&img.crop(Rect::new(1915, 0, 266, 1)).unwrap()));
+        assert_eq!(weights.span(0, 128), (0, 266));
+    }
+
+    #[test]
+    fn cover_of_a_wide_view_keeps_filter_margins_and_phase() {
+        let img = testutil::strided(&noise_u8(121, 23, Layout::Rgba, 5));
+        for filter in FILTERS {
+            for (w, h) in [(9, 11), (19, 37)] {
+                for linear in [false, true] {
+                    let opts = ResizeOptions::size(w, h)
+                        .unwrap()
+                        .with_fit(Fit::Cover)
+                        .with_filter(filter)
+                        .with_linear(linear);
+                    let t = target_for(&img, &opts).unwrap();
+                    let full = resize(
+                        &img,
+                        &ResizeOptions::size(t.virt_w as u32, h)
+                            .unwrap()
+                            .with_filter(filter)
+                            .with_linear(linear),
+                    )
+                    .unwrap();
+                    let center = full.crop(Rect::new(t.x0 as u32, 0, w, h)).unwrap();
+                    assert!(
+                        resize(&img, &opts).unwrap().same_pixels(&center),
+                        "{filter:?} {w}x{h}, linear={linear}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
