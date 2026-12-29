@@ -735,12 +735,24 @@ fn map_samples<T: SampleMath>(img: &Image, mask: u8, g: impl Fn(T) -> T + Sync) 
     let mut buf = ImageBuf::new_like(img);
     let every = mask == pixel::all_bits(img.layout());
     let selected: Vec<bool> = (0..n).map(|c| (mask >> c) & 1 == 1).collect();
-    pixel::map_rows::<T, T, _>(img, &mut buf, |s, d| {
-        if every {
+    pixel::map_rows::<T, T, _>(img, &mut buf, |s, d| match selected.as_slice() {
+        _ if every => {
             for (o, &v) in d.iter_mut().zip(s) {
                 *o = g(v);
             }
-        } else {
+        }
+        // RGBA・BGRA と GrayA で色だけを変えるときは、画素内でマスクを判定しない。
+        [true, true, true, false] => {
+            for (&[x, y, z, a], o) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0) {
+                *o = [g(x), g(y), g(z), a];
+            }
+        }
+        [true, false] => {
+            for (&[y, a], o) in s.as_chunks::<2>().0.iter().zip(d.as_chunks_mut::<2>().0) {
+                *o = [g(y), a];
+            }
+        }
+        _ => {
             for (o, p) in d.chunks_exact_mut(n).zip(s.chunks_exact(n)) {
                 for c in 0..n {
                     o[c] = if selected[c] { g(p[c]) } else { p[c] };
@@ -1529,6 +1541,30 @@ mod tests {
                 .unwrap()
                 .same_pixels(&invert(&img, Channels::All).unwrap())
         );
+    }
+
+    #[test]
+    fn invert_every_mask_matches_inverting_separate_planes() {
+        for img in testutil::every_kind_of_image(19, 3, 55) {
+            let img = testutil::strided(&img);
+            let straight = color::unpremultiply(&img).unwrap();
+            for mask in 1..=pixel::all_bits(img.layout()) {
+                let mut planes = color::split(&straight);
+                for (c, plane) in planes.iter_mut().enumerate() {
+                    if mask & (1 << c) != 0 {
+                        *plane = invert(plane, Channels::All).unwrap();
+                    }
+                }
+                let merged = color::merge(&planes, img.layout()).unwrap();
+                let want = restore_premultiplied(&img, merged).unwrap();
+                let got = invert(&img, Channels::Mask(mask)).unwrap();
+                assert!(
+                    got.same_pixels(&want),
+                    "{:?}, mask={mask:#06b}",
+                    img.format()
+                );
+            }
+        }
     }
 
     #[test]
