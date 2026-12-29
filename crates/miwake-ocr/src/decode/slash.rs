@@ -124,6 +124,8 @@ fn diagonal(input: &Tensor, frames: usize, left: usize, at: usize, right: usize)
 
 #[cfg(test)]
 mod tests {
+    use miwake_core::Execution;
+
     use super::*;
     use crate::Charset;
     use crate::decode::{ListedFrom, decode};
@@ -146,7 +148,7 @@ mod tests {
         frames[4] = [0.01, 0.0, 0.99 - slash, slash];
         frames[7] = frames[1];
         let output = Tensor::new(vec![1, 9, 4], frames.as_flattened().to_vec()).unwrap();
-        decode(&output, &classes, options)
+        decode(&output, &classes, options, &Execution::default()).unwrap()
     }
 
     fn stroke(ink: f32, x: impl Fn(usize) -> usize) -> Tensor {

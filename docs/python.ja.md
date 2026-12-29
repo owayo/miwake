@@ -194,6 +194,16 @@ python -m miwake models install
 
 配置先を変えるには、インストール時と Python の実行時に `MIWAKE_MODEL_DIR` を設定します。インストール時だけ `--model-dir DIR` で指定することもできます。[手動での配置と既定のパス](ocr.ja.md#ocr-モデルのダウンロードと配置)
 
+| 操作 | CLI | Python | Rust |
+|---|---|---|---|
+| 検出範囲 | `--roi X,Y,幅,高さ` | `recognize(roi=...)` | `Engine::recognize_in` |
+| 読む字の制限 | `--allowed-chars TEXT` | `allowed_chars` | `Options::allowed_chars` |
+| モデルの場所 | `--model-dir DIR` | `OcrEngine(model_dir=...)` | `Engine::open_dir` |
+| 指定した横書きの行の上下の余白を減らす | `--trim-line-margins` | `OcrEngine(trim_line_margins=True)` | `Engine::with_trimmed_line_margins` |
+| 補正辞書 | 非対応 | 非対応 | `Engine::with_dictionary` |
+
+`mw.OcrEngine(model_dir="models")` はこのエンジンだけに使うディレクトリを指定する。ファイルを渡す `model` とは併用できない。`trim_line_margins=True` をエンジンに指定すると、`recognize_lines` と `recognize_line` に渡した横書きの行の上下に広い均一な余白があるときに少し減らす。返す矩形は変わらない。
+
 モデルは一度読み込み、複数の画像で使い回せる。`OcrEngine()` は `MIWAKE_MODEL_DIR`、省略時は OS のユーザーデータディレクトリ下の `miwake/models` から、インストーラが置いた既定の組 (認識モデル・行の検出モデル・検出の倍率) を読む。組の設定 (`miwake-ocr-default.txt`) が無いディレクトリでは、認識モデルだけを読み、行は射影と連結成分で検出する。
 
 ```python
@@ -203,6 +213,10 @@ for line in page.lines:
     print(line.text, line.bbox, line.confidence)
 print(page.detection, engine.model_path, engine.detector_path)
 ```
+
+`beam_width` (0〜100、既定 5) と `beam_threshold` (0〜1、既定 0.5) は廃止予定。通常の読みの確信度がしきい値を下回った行だけ、指定した幅でビーム探索を行う。幅を 0 か 1 にしたとき、`charset="jis"` または `allowed_chars` を指定したときは探索しない。現行の配布モデルでは、幅やしきい値を上げても読みはほとんど変わらず、時間がかかる。幅が 100 を超えると `InvalidArgumentError` になる。
+
+各行を 1 回読む既定の `mode="auto"` を使う。廃止予定の `mode="accurate"` は元の画像、画を太くした画像、細くした画像の読みで多数決を取る。[605 行での比較](https://github.com/owayo/miwake/issues/298) では所要時間が約 4 倍になり、誤った字が 33 字から 40 字に増えた。
 
 `detector` で行の検出を選ぶ。倍率は `detector_scale` で変える (既定は組の倍率、検出モデルを指定したときは 1)。検出モデルを使わない組み合わせで倍率を渡すとエラーになる。
 
@@ -214,7 +228,13 @@ print(page.detection, engine.model_path, engine.detector_path)
 | `OcrEngine(detector="det.mwk")` | 指定の検出モデル |
 | `OcrEngine("rec.mwk")` | 認識モデルを 1 つだけ読む。組は読まず、射影と連結成分 (`detector=True` は同じディレクトリの検出モデル) |
 
-短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出の倍率。
+短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出に指定した倍率。`page.effective_detector_scale` は画像または画像内に収めた ROI を検出モデルの上限に収めてから、各辺を 32 の倍数に丸める前の倍率。射影と連結成分を使うときや行を指定したときはどちらも `None` になる。[大きな画像や縦長の画像](ocr.ja.md#範囲や行を指定する) は領域に分けて読むと縮小を避けられる。
+
+ダイアログ内だけを検出するには `engine.recognize(image, roi=(120, 80, 360, 180))` のように指定する。
+`roi` は `Rect` または 0 以上の整数の組 `(x, y, 幅, 高さ)`。右端と下端は画像内に収め、重なりが空なら `InvalidArgumentError` になる。空白だけなら 0 行になる。
+検出方法と倍率は画像に収めた範囲で決まる。ページの幅・高さと行・ルビの矩形は元の画像を基準にする。例では切り出し内の (8, 12) は (128, 92) になる。省略時と `None` では画像全体を読む。
+
+`OcrResult` と `TextLine` は値で比較でき、`repr` でルビの矩形を含む各項目を確認できる。コピーや `pickle` での保存と復元にモデルの読み込みは要らない。
 
 `recognize` の `page.lines` は、どれも文字を持つ。検出した枠から何も読めなかったとき (アイコンや枠線に出た枠など) は、その行を返さない。領域を渡す `recognize_lines` は、下のとおり、領域ごとに 1 行を返す。
 
@@ -229,7 +249,7 @@ print(page.detection, engine.model_path, engine.detector_path)
 外した旧字体 ([一覧](../crates/miwake-ocr/src/ja_old_forms.txt)) で書かれた字は、新字体として読めることが多いが、別の字になったり、欠けたりすることがある。旧字体も候補に残すには `charset="full"` を使う。`"jis"` は旧字体を外さない。
 
 数字やカウンターには `engine.recognize(image, allowed_chars="0123456789/")` を使う。
-指定した文字のうち `charset` に含まれるものと CTC の blank だけを復号候補に残し、自動の空白挿入、小書きの仮名の補正、辞書置換を省く。
+指定した文字のうち `charset` に含まれるものと CTC の blank だけを復号候補に残し、自動の空白挿入と小書きの仮名の補正を省く。
 指定から外した区切り記号 (`,`、`.`、`:`、`/`、全角も含む) は飛ばす。数字だけを指定すると `1,000` は `1000`、`2/2` は `22` になる。
 区切りを残すときは、その記号も指定する。ほかの字は、形の近い指定の字として読むことがある (数字だけを指定したときの `o` を `0`)。
 見た目で見分けの付かない記号は、どの符号位置で指定してもよい (「・」と「·」、「〜」と「～」、「−」と「-」、「µ」と「μ」)。「–」「—」「ー」は別の字として扱う。読みは、指定とは別の符号位置で返ることがある (「・」を指定して読んだ `10・20` は `10·20`)。

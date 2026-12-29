@@ -13,10 +13,26 @@ use miwake::ocr::{
 };
 
 use crate::report::Failure;
+use crate::syntax::{FromVal, Param, Setting, Ty, setting};
 use crate::{input, regions, report};
 
 /// 行の検出をしない読み方 (`--regions`、`--line`) と併用できない、行の検出の指定。
-const DETECTION_OPTIONS: [&str; 4] = ["detector", "no-detector", "detector-scale", "ruby"];
+const DETECTION_OPTIONS: [&str; 5] = ["detector", "no-detector", "detector-scale", "ruby", "roi"];
+
+/// `find --roi` と同じ矩形の書き方で、行を検出する範囲を指定する。
+const ROI: Setting = Setting {
+    param: Param {
+        name: "roi",
+        ty: Ty::Rect,
+        required: false,
+        null: false,
+    },
+    long: "roi",
+    all_only: false,
+    value_name: "X,Y,WIDTH,HEIGHT",
+    help: "Detect lines only in this area of the image",
+    long_help: "Detect lines only where this area overlaps the image. An empty intersection is an error. Line and ruby boxes use the coordinates of the whole image.",
+};
 
 pub(crate) fn command() -> Command {
     Command::new("recognize")
@@ -62,6 +78,7 @@ pub(crate) fn command() -> Command {
                 .value_parser(value_parser!(f64))
                 .help("Scale the detector input (default: the scale of the default set, or 1; capped by model dimensions)"),
         )
+        .arg(ROI.arg())
         .arg(
             Arg::new("regions")
                 .long("regions")
@@ -107,7 +124,8 @@ pub(crate) fn command() -> Command {
             Arg::new("mode")
                 .long("mode")
                 .value_parser(["auto", "accurate"])
-                .default_value("auto"),
+                .default_value("auto")
+                .help("Use auto to read each line once. The deprecated accurate mode takes a majority vote across three readings (original, thicker and thinner strokes). On 605 lines from screenshots, it took about 4 times as long as auto and made more errors."),
         )
         .arg(
             Arg::new("charset")
@@ -115,6 +133,12 @@ pub(crate) fn command() -> Command {
                 .value_parser(["ja", "full", "jis"])
                 .default_value(Charset::default().name())
                 .help("Character set for decoding (ja keeps Japanese, English letters, numbers, symbols, spaces and the Greek letters common in units, and leaves out the old kanji forms that are confused with their current forms or are read as them anyway, so a character in such a form may be misread or dropped; full allows every class of the model)"),
+        )
+        .arg(
+            Arg::new("allowed-chars")
+                .long("allowed-chars")
+                .value_name("TEXT")
+                .help("Restrict decoding to characters in both TEXT and --charset. Include separators such as commas or periods to keep them"),
         )
         .arg(
             Arg::new("ruby")
@@ -136,7 +160,7 @@ pub(crate) fn wants_json(args: &ArgMatches) -> bool {
 /// コマンドラインの誤りと、`main` まで届いたパニックも JSON で報告するため (`main` の
 /// `json_requested` が使う)。`args` はサブコマンド recognize の後の引数で、`--` より前のもの
 /// (後のものは値)。`--format json` (2 つの引数) か `--format=json` があれば真。recognize の
-/// オプションは `-` で始まる値を取らないので、`--format` がほかのオプションの値になることは無い。
+/// オプションは `--` で始まる値を取らないので、`--format` がほかのオプションの値になることは無い。
 ///
 /// `--format` を重ねたコマンドラインは clap が誤りにするが、どれかが `json` なら真にする。変わる
 /// のは、その誤りを JSON と文のどちらで書くかだけ。
@@ -151,6 +175,7 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     let mut opts = Options {
         mode: Mode::parse(args.get_one::<String>("mode").expect("default"))?,
         charset: Charset::parse(args.get_one::<String>("charset").expect("default"))?,
+        allowed_chars: args.get_one::<String>("allowed-chars").cloned(),
         ruby_separation: args.get_flag("ruby"),
         ..Options::default()
     };
@@ -208,9 +233,10 @@ pub(crate) fn run(args: &ArgMatches, json_output: bool) -> Result<ExitCode, Fail
     if args.get_flag("trim-line-margins") {
         engine = engine.with_trimmed_line_margins();
     }
-    let page = match &given {
-        Some(regions) => engine.recognize_lines(&image, regions, &opts)?,
-        None => engine.recognize(&image, &opts)?,
+    let page = match (&given, setting(args, "roi")) {
+        (Some(regions), _) => engine.recognize_lines(&image, regions, &opts)?,
+        (None, Some(roi)) => engine.recognize_in(&image, miwake::Rect::from_val(roi), &opts)?,
+        (None, None) => engine.recognize(&image, &opts)?,
     };
     if json_output {
         report::print_json(&ocr_json::document(&engine, &page))?;
@@ -227,6 +253,16 @@ mod tests {
     /// 引数の列を `OsString` にする (`std::env::args_os` と同じ型)。
     fn os_args(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn accurate_is_deprecated_but_still_accepted() {
+        let help = command().render_long_help().to_string();
+        assert!(help.contains("deprecated accurate"), "{help}");
+        let args = command().get_matches_from(["recognize", "in.png"]);
+        assert_eq!(args.get_one::<String>("mode").unwrap(), "auto");
+        let args = command().get_matches_from(["recognize", "in.png", "--mode", "accurate"]);
+        assert_eq!(args.get_one::<String>("mode").unwrap(), "accurate");
     }
 
     #[test]

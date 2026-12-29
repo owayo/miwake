@@ -196,6 +196,16 @@ python -m miwake models install
 
 Set `MIWAKE_MODEL_DIR` for both commands and Python programs to use another directory. The installer also accepts `--model-dir DIR` for a single installation. [Manual installation and default paths](ocr.md#download-and-install-the-ocr-models)
 
+| Operation | CLI | Python | Rust |
+|---|---|---|---|
+| Detection area | `--roi X,Y,WIDTH,HEIGHT` | `recognize(roi=...)` | `Engine::recognize_in` |
+| Allowed characters | `--allowed-chars TEXT` | `allowed_chars` | `Options::allowed_chars` |
+| Model directory | `--model-dir DIR` | `OcrEngine(model_dir=...)` | `Engine::open_dir` |
+| Trim vertical margins of supplied horizontal lines | `--trim-line-margins` | `OcrEngine(trim_line_margins=True)` | `Engine::with_trimmed_line_margins` |
+| Correction dictionary | Unavailable | Unavailable | `Engine::with_dictionary` |
+
+Use `mw.OcrEngine(model_dir="models")` to select a directory for one engine. Choose either a file with `model` or a directory with `model_dir`. Set `trim_line_margins=True` on the engine to reduce wide, uniform top and bottom margins on horizontal lines passed to `recognize_lines` or `recognize_line`. The reported boxes stay unchanged.
+
 Load the models once and reuse them for multiple images. With no path, `OcrEngine()` reads the default set that the installer placed in `MIWAKE_MODEL_DIR` or the platform’s user data directory under `miwake/models`: the recognition model, the line detector and its scale. A directory without the set file (`miwake-ocr-default.txt`) loads its recognition model alone and finds lines by projection and connected components.
 
 ```python
@@ -205,6 +215,10 @@ for line in page.lines:
     print(line.text, line.bbox, line.confidence)
 print(page.detection, engine.model_path, engine.detector_path)
 ```
+
+`beam_width` (0 to 100, default 5) and `beam_threshold` (0 to 1, default 0.5) are deprecated. Only lines below the confidence threshold enter beam search. A width of 0 or 1, `charset="jis"` or `allowed_chars` disables the search. Increasing either value takes more time and rarely changes the text with current models. A width above 100 raises `InvalidArgumentError`.
+
+Use the default `mode="auto"` to read each line once. The deprecated `mode="accurate"` takes a majority vote across the original image and versions with thicker and thinner strokes. [On 605 lines](https://github.com/owayo/miwake/issues/298), this took about four times as long and increased character errors from 33 to 40.
 
 `detector` chooses how lines are found, and `detector_scale` scales the input of the detector (default: the scale of the set, or 1 for a detector given here). A scale without a detector is an error.
 
@@ -216,7 +230,9 @@ print(page.detection, engine.model_path, engine.detector_path)
 | `OcrEngine(detector="det.mwk")` | That detector model |
 | `OcrEngine("rec.mwk")` | Loads one recognition model without the set, with projection and connected components (`detector=True` is the detector in the same directory) |
 
-Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the scale of the learned detector.
+Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the requested scale for learned detection. `page.effective_detector_scale` is the scale after fitting the image or clipped ROI to the detector input limits, before rounding each dimension to a multiple of 32. Both values are `None` for classic detection and supplied regions. For [large or tall pages](ocr.md#reading-specific-regions-and-lines), detect lines in smaller areas to avoid shrinking the text.
+
+`OcrResult` and `TextLine` compare by value. Their `repr` shows the fields, including ruby boxes. You can copy them or save and restore them with `pickle` without loading the models again.
 
 Every line in the `page.lines` of `recognize` has text. A detected box in which nothing is read (a box on an icon or a frame, for example) is left out. `recognize_lines`, which reads given regions, keeps one line per region, as described below.
 
@@ -245,8 +261,7 @@ its current form, but it can also become another character or be dropped; use `c
 forms available. `"jis"` keeps the old forms.
 
 For a counter, use `engine.recognize(image, allowed_chars="0123456789/")`. Decoding
-keeps the listed characters in the selected `charset` and the CTC blank. It skips automatic spacing, the small-kana correction
-and dictionary corrections. The decoder skips unlisted separators (`,`, `.`, `:`, `/` and their full-width forms).
+keeps the listed characters in the selected `charset` and the CTC blank. It skips automatic spacing and the small-kana correction. The decoder skips unlisted separators (`,`, `.`, `:`, `/` and their full-width forms).
 With digits only, `1,000` becomes `1000` and `2/2` becomes `22`. Include a separator in the list to keep it.
 The decoder may read other unlisted characters as similar listed ones, such as `o` as `0` when only digits are listed.
 Symbols that look the same match whichever code point the list uses (`・` and `·`, `〜` and `～`, `−` and `-`, `µ` and `μ`). `–`, `—` and `ー` stay separate characters. The text can come back with another code point than the listed one (`10・20` read with `・` in the list is `10·20`).

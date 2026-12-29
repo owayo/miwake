@@ -13,7 +13,7 @@ use miwake::ocr::{
     OcrResult, Options, TextLine,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyString, PyTuple};
 
 /// Python の `-m miwake models install` から、CLI と同じ配置処理を呼ぶ。
 #[pyfunction(name = "_install_models")]
@@ -70,10 +70,10 @@ fn read_options<'py>(
 
 /// A reusable OCR engine.
 ///
-/// With no model path, load the default set of the model directory: the recognition model, the
-/// line detector and its scale that the model installer selected. A directory without a set
-/// reads its recognition model with classic line detection (projection and connected
-/// components). With a model path, load that recognition model alone.
+/// Pass a recognition model file as model or a directory as model_dir. With neither, use
+/// MIWAKE_MODEL_DIR or the user data directory. A directory selects its default set of
+/// recognition model, line detector and scale. Without a set, it selects miwake-ocr-ja.mwk
+/// with classic line detection (projection and connected components).
 ///
 /// detector chooses the line detector: None follows the set (classic detection with a model
 /// path), False is classic detection, True is the detector model installed in the model
@@ -83,20 +83,45 @@ fn read_options<'py>(
 ///
 /// Images whose short side is 64 px or less, or whose long side is 96 px or less, are always
 /// read with classic detection.
+///
+/// Use the default mode="auto" to read each line once. The deprecated mode="accurate" votes
+/// across three readings. This can increase both running time and recognition errors.
+///
+/// beam_width (0 to 100, default 5) and beam_threshold (0 to 1, default 0.5) are deprecated.
+/// Beam search runs only below this confidence threshold. A width of 0 or 1, charset="jis"
+/// or allowed_chars disables it. Increasing either value costs time and rarely changes the
+/// text with the current models.
+///
+/// Set trim_line_margins=True to reduce wide, uniform top and bottom margins of horizontal
+/// lines passed to recognize_line or recognize_lines. The reported boxes stay unchanged.
 #[pyclass(module = "miwake", name = "OcrEngine", frozen)]
 pub(crate) struct PyOcrEngine(Engine);
 
 #[pymethods]
 impl PyOcrEngine {
     #[new]
-    #[pyo3(signature = (model=None, *, detector=None, detector_scale=None))]
+    #[pyo3(
+        signature = (model=None, *, model_dir=None, detector=None, detector_scale=None, trim_line_margins=Kw::omitted()),
+        text_signature = "(model=None, *, model_dir=None, detector=None, detector_scale=None, trim_line_margins=False)"
+    )]
     fn new(
         py: Python<'_>,
         model: Option<&Bound<'_, PyAny>>,
+        model_dir: Option<&Bound<'_, PyAny>>,
         detector: Option<&Bound<'_, PyAny>>,
         detector_scale: Option<&Bound<'_, PyAny>>,
+        trim_line_margins: Kw<'_>,
     ) -> PyResult<Self> {
         let model = model.map(|m| convert::path(m, "model")).transpose()?;
+        let model_dir = model_dir
+            .map(|d| convert::path(d, "model_dir"))
+            .transpose()?;
+        let trim = convert::or_default(
+            trim_line_margins,
+            "trim_line_margins",
+            || false,
+            convert::boolean,
+        )?;
         let choice = match detector {
             None => DetectorChoice::Default,
             Some(v) => match v.cast::<PyBool>() {
@@ -114,9 +139,28 @@ impl PyOcrEngine {
         if let Some(scale) = detector_scale {
             options = options.detector_scale(convert::f64(scale, "detector_scale")?);
         }
-        run::compute(py, move || match model {
-            Some(path) => Engine::open_with(path, &options),
-            None => Engine::load_default_with(&options),
+        run::compute(py, move || {
+            let engine = match (model, model_dir) {
+                (Some(_), Some(_)) => {
+                    return Err(miwake::Error::invalid(
+                        "model and model_dir are mutually exclusive",
+                    ));
+                }
+                (Some(path), None) if path.is_dir() => {
+                    return Err(miwake::Error::invalid(format!(
+                        "model must be a file. Use model_dir for the directory {}",
+                        path.display()
+                    )));
+                }
+                (Some(path), None) => Engine::open_with(path, &options),
+                (None, Some(dir)) => Engine::open_dir_with(dir, &options),
+                (None, None) => Engine::load_default_with(&options),
+            }?;
+            Ok(if trim {
+                engine.with_trimmed_line_margins()
+            } else {
+                engine
+            })
         })
         .map(Self)
     }
@@ -133,7 +177,7 @@ impl PyOcrEngine {
         self.0.detector().map(|(p, _)| p.display().to_string())
     }
 
-    /// Scale of the input of the line detector, or None without a detector model.
+    /// Requested input scale of the line detector, or None without a detector model.
     #[getter]
     fn detector_scale(&self) -> Option<f64> {
         self.0.detector().map(|(_, scale)| scale)
@@ -348,7 +392,8 @@ impl PyLineRegion {
 }
 
 /// Text recognized in one image.
-#[pyclass(module = "miwake", name = "OcrResult", frozen)]
+#[pyclass(module = "miwake", name = "OcrResult", frozen, eq)]
+#[derive(PartialEq)]
 pub(crate) struct PyOcrResult(OcrResult);
 
 #[pymethods]
@@ -373,13 +418,19 @@ impl PyOcrResult {
         self.0.detection.name()
     }
 
-    /// Scale of the input of the detector model for this image, or None with classic detection.
+    /// Requested detector scale for this image, or None for classic or given lines.
     #[getter]
     fn detector_scale(&self) -> Option<f64> {
         match self.0.detection {
             Detection::Learned { scale } => Some(scale),
             _ => None,
         }
+    }
+
+    /// Scale after fitting the image or ROI to the detector limits, before rounding each dimension. None for classic or given lines.
+    #[getter]
+    fn effective_detector_scale(&self) -> Option<f64> {
+        self.0.effective_detector_scale
     }
 
     /// Recognized lines in reading order. With recognize_lines, one line for each region in
@@ -394,10 +445,83 @@ impl PyOcrResult {
     fn full_text(&self) -> String {
         self.0.full_text()
     }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "OcrResult(width={}, height={}, detection='{}', detector_scale={}, effective_detector_scale={}, lines={})",
+            self.width(),
+            self.height(),
+            self.detection(),
+            self.detector_scale().into_pyobject(py)?.repr()?,
+            self.effective_detector_scale().into_pyobject(py)?.repr()?,
+            self.lines().into_pyobject(py)?.repr()?,
+        ))
+    }
+
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        let page = slf.get();
+        let args = (
+            page.width(),
+            page.height(),
+            page.detection(),
+            page.detector_scale(),
+            page.effective_detector_scale(),
+            page.lines(),
+        );
+        Ok((
+            slf.get_type().getattr("_from_state")?,
+            args.into_pyobject(slf.py())?,
+        ))
+    }
+
+    /// Restore a pickled recognition result.
+    #[staticmethod]
+    #[pyo3(signature = (width, height, detection, detector_scale, effective_detector_scale, lines))]
+    fn _from_state(
+        py: Python<'_>,
+        width: &Bound<'_, PyAny>,
+        height: &Bound<'_, PyAny>,
+        detection: &Bound<'_, PyAny>,
+        detector_scale: Option<&Bound<'_, PyAny>>,
+        effective_detector_scale: Option<&Bound<'_, PyAny>>,
+        lines: Vec<Bound<'_, PyTextLine>>,
+    ) -> PyResult<Self> {
+        let width = convert::u32(width, "width")?;
+        let height = convert::u32(height, "height")?;
+        let detection = convert::choice(detection, "detection")?;
+        let scale = detector_scale
+            .map(|s| convert::f64(s, "detector_scale"))
+            .transpose()?;
+        let effective = effective_detector_scale
+            .map(|s| convert::f64(s, "effective_detector_scale"))
+            .transpose()?;
+        let detection = match (detection.as_ref(), scale, effective) {
+            ("classic", None, None) => Detection::Classic,
+            ("given", None, None) => Detection::Given,
+            ("learned", Some(scale), Some(actual))
+                if scale.is_finite() && actual > 0.0 && actual <= scale =>
+            {
+                Detection::Learned { scale }
+            }
+            _ => {
+                return Err(errors::invalid(
+                    py,
+                    "inconsistent detection, detector_scale or effective_detector_scale",
+                ));
+            }
+        };
+        let lines = lines.iter().map(|line| line.get().0.clone()).collect();
+        Ok(Self(OcrResult::new(
+            width, height, detection, effective, lines,
+        )))
+    }
 }
 
 /// One recognized line and its position in the image.
-#[pyclass(module = "miwake", name = "TextLine", frozen)]
+#[pyclass(module = "miwake", name = "TextLine", frozen, eq)]
+#[derive(PartialEq)]
 pub(crate) struct PyTextLine(TextLine);
 
 #[pymethods]
@@ -430,5 +554,59 @@ impl PyTextLine {
     #[getter]
     fn ruby(&self) -> Vec<PyRect> {
         self.0.ruby.iter().copied().map(PyRect::new).collect()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "TextLine(text={}, bbox={}, direction='{}', confidence={}, ruby={})",
+            PyString::new(py, self.text()).repr()?,
+            self.bbox().into_pyobject(py)?.repr()?,
+            self.direction(),
+            self.confidence().into_pyobject(py)?.repr()?,
+            self.ruby().into_pyobject(py)?.repr()?,
+        ))
+    }
+
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        let line = slf.get();
+        let args = (
+            line.text(),
+            line.bbox(),
+            line.direction(),
+            line.confidence(),
+            line.ruby(),
+        );
+        Ok((
+            slf.get_type().getattr("_from_state")?,
+            args.into_pyobject(slf.py())?,
+        ))
+    }
+
+    /// Restore a pickled text line.
+    #[staticmethod]
+    fn _from_state(
+        py: Python<'_>,
+        text: &Bound<'_, PyAny>,
+        bbox: &PyRect,
+        direction: &Bound<'_, PyAny>,
+        confidence: &Bound<'_, PyAny>,
+        ruby: Vec<Bound<'_, PyRect>>,
+    ) -> PyResult<Self> {
+        let text = convert::string(text, "text")?;
+        let direction = self::direction(py, direction, "direction")?;
+        let confidence = convert::f32(confidence, "confidence")?;
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(errors::invalid(py, "confidence must be between 0 and 1"));
+        }
+        let ruby = ruby.iter().map(|r| r.get().rect()).collect();
+        Ok(Self(TextLine::new(
+            text,
+            bbox.rect(),
+            direction,
+            confidence,
+            ruby,
+        )))
     }
 }
