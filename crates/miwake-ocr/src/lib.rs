@@ -127,6 +127,7 @@ mod input;
 mod install;
 mod kana;
 mod layout;
+mod long_line;
 mod low_glyph;
 mod model_path;
 mod morph;

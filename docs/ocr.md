@@ -52,6 +52,8 @@ The default `--charset ja` keeps Japanese kanji (JIS X 0213 and Windows Japanese
 
 ## Reading specific regions and lines
 
+Long lines are read without squeezing them. A line image is scaled to a height of 48 pixels for the model. A line with an aspect ratio above about 43 (860 pixels or wider at a height of 20 pixels) is read in overlapping windows and joined into one line; the number of lines and their boxes do not change. A line with an aspect ratio above about 170 is squeezed to that length. Whatever the length, lines of fine print have more errors: as a guide, lines whose characters are narrower than 1/4 of the height of the line image. If the line has wide margins above and below, pass a tighter region or use `--trim-line-margins`.
+
 When the positions of the lines are known (a subtitle area, the labels of a UI, the output of another detector), read them without detecting lines. `miwake recognize page.png --regions regions.json` reads each listed region as one line, and `miwake recognize line.png --line` reads the whole image as one line (`--line=vertical` for a vertical line). The output has one line per region, in the order given. Rust callers use `engine.recognize_lines(&image, &regions, &options)` and `engine.recognize_line(&image, direction, &options)`, and Python callers `engine.recognize_lines(image, regions)` and `engine.recognize_line(image)`.
 
 If a small character sits below its neighbors in a supplied horizontal line, the engine may read the line again with the character aligned to its neighbors. It accepts the second reading only if it adds a single small kana inside the original text. The output box stays the same. Restricting the allowed characters disables this check.

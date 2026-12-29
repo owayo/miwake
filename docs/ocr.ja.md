@@ -54,6 +54,8 @@ python -m miwake models install
 
 ダイアログの範囲だけが分かるときは、Python の `engine.recognize(image, roi=(120, 80, 360, 180))` や Rust の `engine.recognize_in(&image, roi, &options)` で、その中の行を検出して読めます。画像と重なる部分を切り出したときと同じ方式で検出し、行とルビの枠は入力画像の座標で返します。結果の幅と高さも入力画像のものです。重なる画素がない場合はエラーになります。
 
+長い行は、縮めずに読みます。行の画像は高さ 48 画素に縮尺してからモデルに渡し、縦横比が約 43 を超える行 (高さ 20 画素なら幅 860 画素以上) は、重なりのある窓に分けて読んで 1 行につなぎます。返す行の数と枠は変わりません。縦横比が約 170 を超える行は、その長さまで横を縮めて読みます。行の長さによらず、字が細かい行は誤りが増えます。目安は、1 字の幅が行の画像の高さの 1/4 を下回る行です。行の上下の余白が大きいときは、余白を詰めた領域を渡すか、`--trim-line-margins` を指定してください。
+
 行の位置が分かっているとき (字幕の領域、UI のラベル、ほかの検出の結果) は、行を検出せずに読めます。`miwake recognize page.png --regions regions.json` は一覧の領域を 1 つずつ 1 行として読み、`miwake recognize line.png --line` は画像の全体を 1 行として読みます (縦書きは `--line=vertical`)。出力には、渡した順に、領域ごとの 1 行が入ります。Rust では `engine.recognize_lines(&image, &regions, &options)` と `engine.recognize_line(&image, direction, &options)`、Python では `engine.recognize_lines(image, regions)` と `engine.recognize_line(image)` を使います。
 
 横書きの指定行で、両隣より下に小さな字が離れているときは、字の位置をそろえて読み直すことがあります。元の読みの途中に小書き仮名が 1 字だけ増えた場合に採用します。指定した矩形は変わりません。読み取る文字を制限したときは、この処理を省きます。

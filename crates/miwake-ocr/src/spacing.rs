@@ -79,7 +79,7 @@ fn pitch(spans: &[Span], centers: &[f32], h: usize, compression: f32) -> Option<
 
 /// 列ごとの、インクが 2 画素以上あるかどうか。`channel` は入力の 1 チャネル (高さ `h`、幅 `w`)。
 /// 値が負の画素が半分より多ければ明るい文字 (正の画素がインク)、そうでなければ負の画素がインク。
-fn occupied_columns(channel: &[f32], h: usize, w: usize) -> Vec<bool> {
+pub(crate) fn occupied_columns(channel: &[f32], h: usize, w: usize) -> Vec<bool> {
     let light_on_dark = channel.iter().filter(|&&v| v < 0.0).count() > h * w / 2;
     (0..w)
         .map(|x| {

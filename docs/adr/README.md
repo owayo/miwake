@@ -9,3 +9,4 @@
 | 0003 | [数字の区切りを桁に数えず、「1」と「/」を画の傾きで見分ける](0003-numeric-separators.md) | 採用 |
 | 0004 | [単色のボタンで検出から漏れた文字を補う](0004-button-labels.md) | 採用 |
 | 0005 | [照合は呼び出したスレッドが始め、プールのスレッドが加わる](0005-search-starts-on-the-calling-thread.md) | 採用 |
+| 0006 | [長い行を縮めずに、重なりのある窓に分けて読む](0006-long-lines-are-read-in-windows.md) | 採用 |
