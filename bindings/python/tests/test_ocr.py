@@ -141,6 +141,23 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def test_install_help_is_specific_to_missing_default_models(installed: Path) -> None:
+    """Invalid arguments and explicit file errors should point to their own cause."""
+    with pytest.raises(mw.InvalidArgumentError, match="scale") as scale:
+        mw.OcrEngine(detector_scale=0)
+    with pytest.raises(mw.IoError, match="nowhere") as detector:
+        mw.OcrEngine(detector=installed / "nowhere.mwk")
+    for error in (scale, detector):
+        assert "MIWAKE_MODEL_DIR" not in str(error.value)
+        assert "miwake-ocr-default.txt" not in str(error.value)
+        assert "models install" not in str(error.value)
+
+    (installed / "miwake-ocr-default.txt").unlink()
+    (installed / "miwake-ocr-ja.mwk").unlink()
+    with pytest.raises(mw.IoError, match="python -m miwake models install"):
+        mw.OcrEngine()
+
+
 def test_the_default_set_selects_the_detector(installed: Path) -> None:
     """With no arguments the engine follows the set of the model directory."""
     recognition = str(installed / "miwake-ocr-ja.mwk")

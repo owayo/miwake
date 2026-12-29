@@ -118,11 +118,16 @@ pub(crate) fn is_page(image: &Image) -> bool {
     image.width().min(image.height()) > 64 && image.width().max(image.height()) > 96
 }
 
+pub(crate) fn check_scale(scale: f64) -> Result<()> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::invalid("detector scale must be positive and finite"));
+    }
+    Ok(())
+}
+
 impl Detector {
     pub(crate) fn open(path: &Path, scale: f64) -> Result<Self> {
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(Error::invalid("detector scale must be positive and finite"));
-        }
+        check_scale(scale)?;
         let model = Model::open(path)
             .and_then(|model| match model.meta().detection() {
                 Some(_) => Ok(model),
