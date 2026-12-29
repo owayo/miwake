@@ -83,6 +83,34 @@ fn smooth_strip(gray: &Plane, rect: Rect) -> bool {
     })
 }
 
+/// 本文が短いか無い場合も、画像の端から端まで単色で埋まった長い線は認識しない。
+/// 配布モデルの入力の縦横比の上限 (2048 / 48) は、隙間なく続くダッシュも超える。
+/// 32 px の「――」が 64 × 1 画素になる書体があるので、太さの 64 倍までは残す。
+pub(super) fn mark_full_length(
+    binary: &Plane,
+    gray: &Plane,
+    bounds: &[Rect],
+    direction: Direction,
+    shapes: &mut [LineShape],
+) {
+    let (page, _) = axes(binary.bounds(), direction);
+    for (&rect, shape) in bounds.iter().zip(shapes) {
+        let (along, across) = axes(rect, direction);
+        if along != page || across.is_empty() || along.len() <= across.len().saturating_mul(64) {
+            continue;
+        }
+        let xs = rect.x as usize..rect.right() as usize;
+        let mut ys = rect.y as usize..rect.bottom() as usize;
+        let shade = gray.at(xs.start, ys.start);
+        if ys.all(|y| {
+            binary.row(y)[xs.clone()].iter().all(|&v| v == 0)
+                && gray.row(y)[xs.clone()].iter().all(|&v| v == shade)
+        }) {
+            *shape = LineShape::Rule;
+        }
+    }
+}
+
 /// 同じページの字の行と太さを比べ、何文字分も途切れずに続く線だけを除く。
 pub(super) fn mark(
     plane: &Plane,
@@ -215,7 +243,91 @@ fn is_bar(plane: &Plane, gray: &Plane, rect: Rect, direction: Direction) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binarize::binarize_page;
+    use crate::layout::tests::{binary, glyphs, turned};
+    use crate::layout::{detect_lines, include_row_margins};
     use crate::testutil::plane;
+
+    fn candidates(mut gray: Plane) -> Vec<Rect> {
+        let (_, binary, binarization) = binarize_page(&mut gray);
+        let ink = binarization.ink();
+        let mut lines = detect_lines(&binary, &gray, ink, true).unwrap();
+        include_row_margins(&binary, ink, &mut lines);
+        discard_crop_background(&gray, &mut lines);
+        let rects: Vec<_> = lines.candidates.iter().map(|c| c.rect).collect();
+        assert_eq!(rects, lines.layout.lines);
+        rects
+    }
+
+    #[test]
+    fn full_length_rules_leave_only_the_short_body() {
+        for text in [false, true] {
+            for vertical in [false, true] {
+                let crop = |thickness| {
+                    let ink = |x, y| {
+                        y < thickness
+                            || y >= 60 - thickness
+                            || text && glyphs((x, y), (20, 18), 5, (22, 2))
+                    };
+                    if vertical {
+                        turned(300, 60, ink)
+                    } else {
+                        binary(300, 60, ink)
+                    }
+                };
+                let plain = candidates(crop(0));
+                assert_eq!(plain.len(), usize::from(text));
+                for thickness in [1, 2, 4] {
+                    assert_eq!(
+                        candidates(crop(thickness)),
+                        plain,
+                        "{thickness} {vertical} {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_pixel_rules_leave_no_lines_to_recognize() {
+        let crop = binary(96, 48, |_, y| y % 2 == 0);
+        assert!(candidates(crop).is_empty());
+        let single = binary(65, 24, |_, y| y == 12);
+        assert!(candidates(single).is_empty());
+    }
+
+    #[test]
+    fn a_gap_or_a_change_of_shade_keeps_a_long_bar() {
+        for shade in [255, 12] {
+            let crop = plane(300, 60, |x, y| {
+                if !(29..31).contains(&y) {
+                    255
+                } else if x == 150 {
+                    shade
+                } else {
+                    0
+                }
+            });
+            assert_eq!(candidates(crop).len(), 1);
+        }
+    }
+
+    #[test]
+    fn short_bars_and_runs_of_dashes_are_kept() {
+        // 左右の余白がない「一」「ー」「―」や「――」、字と並んだダッシュ、余白のある長いダッシュ。
+        for width in [19, 20, 24, 48, 64] {
+            let dash = binary(width, 24, |_, y| y == 12);
+            assert_eq!(candidates(dash).len(), 1, "{width}");
+        }
+        let inline = binary(300, 60, |x, y| {
+            glyphs((x, y), (0, 18), 2, (22, 2)) || x >= 48 && (29..31).contains(&y)
+        });
+        let line = candidates(inline);
+        assert_eq!(line.len(), 1);
+        assert_eq!(line[0].width, 300);
+        let long = binary(128, 32, |x, y| (16..112).contains(&x) && y == 16);
+        assert_eq!(candidates(long).len(), 1);
+    }
 
     #[test]
     fn faint_strokes_and_dots_are_not_smooth_shading() {

@@ -1,10 +1,12 @@
 //! 小書きの仮名の補正。
 //!
 //! モデルは行をどれも同じ高さに縮尺するので、1 文字だけの行では「あ」と「ぁ」の見分けが付かない。
-//! 大きさでは分けられないが、小書きの仮名は字面の下寄りに書く。1 字だけを切り出した画像
-//! (行が 1 つだけのページ) では、ページが字の枠になるので、枠の中の上下の位置で分けられる。
-//! 行が 1 つだけのページの 1 文字の行で、行の中心がページの高さの [`SMALL_KANA_CENTER`] 以上の
-//! 下にあれば、小書きに直す (下限の値は旧エンジンと同じ)。
+//! 小書きの仮名は字面の下寄りに書く。1 字だけを切り出した画像では、ページが字の枠になるので、
+//! 行の中心がページの上端から高さの [`SMALL_KANA_CENTER`] 以上の位置にあれば、小書きに直す。
+//! この中心位置の下限は旧エンジンと同じ。
+//!
+//! 行が 1 つでも、行の高さがページの高さの 1/6 未満なら、余白が広すぎて字の枠にならない。
+//! 例えば大きな画面の下半分に「あ」が 1 字だけあっても、「ぁ」には直さない。
 //!
 //! 行が 2 つ以上あるページには当てない。行の上下の位置はページのどこに書いたかで決まり、字の大きさを
 //! 表さない (ページの下半分にある 1 文字の行が、どれも小書きになってしまう)。
@@ -136,7 +138,7 @@ pub(crate) fn correct_small_kana(
     direction: Direction,
     page: Page,
 ) -> Option<String> {
-    if page.lines != Some(1) {
+    if page.lines != Some(1) || bbox.height < page.height.div_ceil(6) {
         return None;
     }
     let tall = f64::from(page.height) > f64::from(page.width) * f64::from(GLYPH_FRAME_ASPECT);
@@ -202,6 +204,12 @@ mod tests {
             Some("ョ")
         );
         assert_eq!(correct_small_kana("つ", &high, frame(100)), None);
+        // 行の高さがページの 1/6 なら位置で決めるが、1/6 に満たないときは直さない
+        assert_eq!(
+            correct_small_kana("つ", &low, frame(120)).as_deref(),
+            Some("っ")
+        );
+        assert_eq!(correct_small_kana("つ", &low, frame(121)), None);
         // 対応の無い字、2 文字以上、高さ 0 は直さない
         assert_eq!(correct_small_kana("ん", &low, frame(100)), None);
         assert_eq!(correct_small_kana("つつ", &low, frame(100)), None);
@@ -210,15 +218,30 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_kana_on_a_large_page_keeps_its_size_at_any_height() {
+        let page = Page {
+            width: 1280,
+            height: 720,
+            lines: Some(1),
+        };
+        for y in 0..=page.height - 48 {
+            let bbox = Rect::new(600, y, 48, 48);
+            for text in ["あ", "え", "お", "か", "け"] {
+                assert_eq!(correct_small_kana(text, &bbox, page), None, "{text} at {y}");
+            }
+        }
+    }
+
+    #[test]
     fn the_threshold_is_inclusive() {
         // 中心 52.5 / 100
-        let at = Rect::new(0, 50, 10, 5);
+        let at = Rect::new(0, 30, 45, 45);
         assert_eq!(line_center("あ", &at, 100), Some(0.525));
         assert_eq!(
             correct_small_kana("あ", &at, frame(100)).as_deref(),
             Some("ぁ")
         );
-        let above = Rect::new(0, 49, 10, 5);
+        let above = Rect::new(0, 29, 45, 45);
         assert_eq!(correct_small_kana("あ", &above, frame(100)), None);
         assert_eq!(line_center("ab", &at, 100), None);
     }
@@ -252,7 +275,7 @@ mod tests {
     #[test]
     fn a_vertical_line_on_a_tall_page_keeps_the_large_kana() {
         // 縦に長いページの列の下のほうにある 1 字。ページは字の枠ではないので、位置では決めない
-        let low = Rect::new(40, 150, 20, 20);
+        let low = Rect::new(25, 135, 50, 50);
         let tall = frame(201);
         let vertical = |page| super::correct_small_kana("つ", &low, Direction::Vertical, page);
         assert_eq!(vertical(tall), None);

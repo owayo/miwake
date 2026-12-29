@@ -155,15 +155,20 @@ pub(crate) fn restore_word_spaces(
     let minimum_gap = (pitch * 0.55)
         .max(usual_gap.min(pitch * 0.75) * 1.4)
         .max(h as f32 * compression * 0.3);
+    let frame_width = w as f32 / frames as f32;
     let protected = identifier_boundaries(spans);
     let mut result = String::with_capacity(text.len() + spans.len() / 4);
     for (index, span) in spans.iter().enumerate() {
         if index > 0 {
             let previous = spans[index - 1].character;
             let current = span.character;
+            let word_pair = is_word_character(previous) && is_word_character(current);
+            // 字送りが 2 フレームだと、細い字の位置が 1 フレームずれるだけで間隔が 1.5 倍になる。
+            // 英数字どうしのときだけ、そのずれを見込む。
+            let minimum_distance = pitch * 1.5 + if word_pair { frame_width } else { 0.0 };
             if !protected[index]
                 && can_separate(previous, current)
-                && centers[index] - centers[index - 1] >= pitch * 1.5
+                && centers[index] - centers[index - 1] >= minimum_distance
             {
                 let left = centers[index - 1].ceil().max(0.0) as usize;
                 let right = (centers[index].floor().max(0.0) as usize).min(w);
@@ -176,7 +181,7 @@ pub(crate) fn restore_word_spaces(
                         .get(x.saturating_sub(radius)..x.saturating_add(radius).min(w))
                         .is_some_and(|pixels| pixels.iter().any(|&ink| ink))
                 };
-                let boundary_gap = if is_word_character(previous) && is_word_character(current) {
+                let boundary_gap = if word_pair {
                     minimum_gap
                 } else {
                     minimum_gap.max(pitch * 0.85)
@@ -282,6 +287,43 @@ mod tests {
             let (plain, spans, input, bbox) = image_and_spans(text, true);
             assert_eq!(restore(&plain, &spans, &input, &bbox), plain);
         }
+    }
+
+    #[test]
+    fn a_one_frame_shift_between_thin_letters_does_not_split_a_word() {
+        // 字送りは 2 フレーム (16 画素)。2 つ目の l の位置だけが 1 フレーム右にずれた。
+        let text = "Hello world";
+        let (h, w) = (40, 16 * (text.len() + 1));
+        let mut data = vec![1.0; h * w];
+        let mut spans = Vec::new();
+        for (cell, character) in text.chars().enumerate() {
+            if character == ' ' {
+                continue;
+            }
+            let center = 12 + cell * 16;
+            let half = if character == 'l' { 1 } else { 6 };
+            for row in data.chunks_exact_mut(w).take(32).skip(8) {
+                row[center - half..center + half].fill(-1.0);
+            }
+            let start = center / 8 + usize::from(cell == 3);
+            spans.push(Span {
+                character,
+                start,
+                end: start + 1,
+            });
+        }
+        let input = Tensor::new(vec![1, 1, h, w], data).unwrap();
+        let bbox = Rect::new(0, 0, w as u32, h as u32);
+        assert_eq!(restore("Helloworld", &spans, &input, &bbox), text);
+    }
+
+    #[test]
+    fn mixed_script_gaps_keep_the_original_distance_threshold() {
+        let (plain, mut spans, input, bbox) = image_and_spans("人々 42", false);
+        // 々 の位置を右に寄せ、中心の間隔を字送りの 1.5 倍 (60 画素) より 4 画素だけ広くする。
+        spans[1].start += 2;
+        spans[1].end += 2;
+        assert_eq!(restore(&plain, &spans, &input, &bbox), "人々 42");
     }
 
     #[test]

@@ -127,10 +127,19 @@ fn neutral_labels(
             if row.len() < 5 {
                 continue;
             }
-            for group in runs(block.clone(), row.len().clamp(8, 24), |x| {
+            let groups: Vec<_> = runs(block.clone(), row.len().clamp(8, 24), |x| {
                 ink.any_in_column(x, row.clone())
-            }) {
-                for part in split_stacked(&ink, group, row.clone()) {
+            })
+            .collect();
+            let mut rest = groups.as_slice();
+            while let Some((group, tail)) = rest.split_first() {
+                let dots = dot_run(&ink, &row, rest);
+                if dots >= 8 {
+                    rest = &rest[dots..];
+                    continue;
+                }
+                rest = tail;
+                for part in split_stacked(&ink, group.clone(), row.clone()) {
                     let first = labels.len();
                     for (columns, rows) in part {
                         let Some((columns, rows)) = trim_ink(&ink, columns, rows) else {
@@ -237,6 +246,27 @@ impl InkMask {
     fn any_in_column(&self, x: usize, mut ys: Range<usize>) -> bool {
         ys.any(|y| self.at(x, y))
     }
+}
+
+/// `groups` の先頭から同じ大きさ・間隔で続く小さい点の数。8 個以上続けば背景の模様とし、点ごとの
+/// 認識用の入力面を作らない。文字を残すため、ほぼ正方形で塗りつぶしたものに限る。
+fn dot_run(ink: &InkMask, row: &Range<usize>, groups: &[Range<usize>]) -> usize {
+    let [first, second, ..] = groups else {
+        return 0;
+    };
+    let filled = |cols: &Range<usize>| row.clone().all(|y| cols.clone().all(|x| ink.at(x, y)));
+    if row.len() > 12 || first.len().abs_diff(row.len()) > 1 || !filled(first) {
+        return 0;
+    }
+    let step = second.start - first.start;
+    1 + groups
+        .windows(2)
+        .take_while(|pair| {
+            pair[1].start - pair[0].start == step
+                && pair[1].len() == first.len()
+                && filled(&pair[1])
+        })
+        .count()
 }
 
 /// まとまり `group` (行 `row` の中の列の範囲) を、上下 2 段の部分とその左右に分ける。部分ごとに、

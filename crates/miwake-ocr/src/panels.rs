@@ -615,15 +615,18 @@ fn detach_ruby(group: &mut Vec<Candidate>, marks: &[Mark], ink: &PanelInk, inclu
 /// ラベル `k` (`rects` の番号) が、何段にもまたがるか (上下に離れた 2 つのラベルに、上下が重なる)。
 fn spans_rows(rects: &[Rect], k: usize) -> bool {
     let target = rects[k];
-    let crossed: Vec<Rect> = rects
-        .iter()
-        .enumerate()
-        .filter(|&(i, r)| i != k && vertical_overlap(r, &target) > 0)
-        .map(|(_, &r)| r)
-        .collect();
-    crossed
-        .iter()
-        .any(|a| crossed.iter().any(|b| a.bottom() <= u64::from(b.y)))
+    // 重なるラベルに共通の行がなくなれば、下端が最も上のものと上端が最も下のものは離れている。
+    let (mut min_bottom, mut max_top) = (u64::MAX, 0);
+    for (i, r) in rects.iter().enumerate() {
+        if i != k && vertical_overlap(r, &target) > 0 {
+            min_bottom = min_bottom.min(r.bottom());
+            max_top = max_top.max(u64::from(r.y));
+            if min_bottom <= max_top {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// ラベル `rect` の上下の範囲といちばん重なる行 (`rows` の番号)。重なる行が無ければ `None`。
@@ -706,6 +709,81 @@ mod tests {
     use crate::testutil::{STACKED_UNIT_LABELS, plane, seen, stacked_unit, tiny_engine};
     use miwake_core::{Layout, PixelFormat, SampleType};
     use std::ops::Range;
+
+    #[test]
+    fn spanning_matches_all_pairs_of_overlapping_labels() {
+        let mut seed = 0xa7c5_28d1_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..500 {
+            let rects: Vec<_> = (0..1 + next() % 24)
+                .map(|_| Rect::new(next() % 32, next() % 32, 1 + next() % 16, 1 + next() % 16))
+                .collect();
+            for (k, target) in rects.iter().enumerate() {
+                let crossed: Vec<_> = rects
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, r)| i != k && vertical_overlap(r, target) > 0)
+                    .map(|(_, r)| r)
+                    .collect();
+                let expected = crossed
+                    .iter()
+                    .any(|a| crossed.iter().any(|b| a.bottom() <= u64::from(b.y)));
+                assert_eq!(spans_rows(&rects, k), expected, "{rects:?}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grid_of_dots_beside_a_bar_does_not_create_a_line_per_dot() {
+        let engine = tiny_engine();
+        for (w, h) in [(480, 270), (1920, 1080), (240, 135)] {
+            let bar = w / 48;
+            let image = Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| {
+                let dot = x >= bar + 8
+                    && (x - bar - 8) % 17 < 7
+                    && y >= 4
+                    && (y - 4) % 16 < 7
+                    && y + 4 < h
+                    && x + 8 < w;
+                if x < bar || dot { 220 } else { 30 }
+            })
+            .unwrap();
+            let prep = engine.prepare(&image, &Options::default()).unwrap();
+            assert!(
+                prep.lines.len() <= 1,
+                "{w} × {h}: {} lines",
+                prep.lines.len()
+            );
+            assert!(prep.layout.panel_refinement.is_none());
+        }
+    }
+
+    #[test]
+    fn labels_within_a_row_of_dots_keep_their_order() {
+        // 同じ大きさ・間隔で並ぶ点の途中に、同じ外接矩形の「口」と「日」がある。
+        let image = Image::from_fn_u8(480, 96, Layout::Gray, |x, y, _| {
+            if !(18..467).contains(&x) || !(36..43).contains(&y) {
+                return 30;
+            }
+            let (i, dx) = ((x - 18) / 17, (x - 18) % 17);
+            let ink = match i {
+                12 | 13 => dx == 0 || dx == 6 || y == 36 || y == 42 || (i == 13 && y == 39),
+                _ => true,
+            };
+            if dx < 7 && ink { 220 } else { 30 }
+        })
+        .unwrap();
+        let labels = labels_in_band(&image, image.bounds(), false).unwrap();
+        assert_eq!(
+            labels.iter().map(|c| c.rect).collect::<Vec<_>>(),
+            [Rect::new(222, 36, 7, 7), Rect::new(239, 36, 7, 7)]
+        );
+    }
 
     fn screen(labels: bool) -> Image {
         Image::from_fn_u8(384, 160, Layout::Rgb, |x, y, c| {

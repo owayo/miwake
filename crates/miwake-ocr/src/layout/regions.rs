@@ -67,7 +67,7 @@ pub(super) fn detect(
     // 二値化したページの、射影の行と列だけ (局所のしきい値の二値の画像 (Ink::Rims) で地がインクに
     // なるのは、面ではなく、明るい字のまわり)
     let projected = matches!(method, LineMethod::Projection | LineMethod::Columns);
-    let shapes = if projected && ink == Ink::Strokes {
+    let mut shapes = if projected && ink == Ink::Strokes {
         let mut shapes: Vec<_> = bounds
             .iter()
             .map(|&b| {
@@ -83,6 +83,8 @@ pub(super) fn detect(
     } else {
         vec![LineShape::Text; bounds.len()]
     };
+    // 本文がなく、射影で拾わない太さ 1 画素の罫線だけのときは、連結成分の行になる。
+    rules::mark_full_length(binary, gray, &bounds, direction, &mut shapes);
     Ok(Regions {
         method,
         direction,
