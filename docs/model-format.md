@@ -265,7 +265,13 @@ For example, `a\r\nあ\n\nxy\n` gives `[null, "a", "あ", " ", "xy", " "]`. The 
 
 The required feature `ocr.detection.db` selects a page detector with input `[1,3,H,W]` and output `[1,1,H,W]`. Its two independent symbols are height first and width second. Both use multiples of 32. The converter accepts heights from 32 through 1,088 and widths from 32 through 1,920, and checks the graph at every supported size.
 
-`detection` specifies `color="bgr"`, `normalize="imagenet_255"`, `resize="bilinear_half_pixel_round32"` and `output="probability_map"`. Choose a uniform scale that fits the model and round each scaled dimension to the nearest allowed multiple of 32 (ties to even). Sample bilinearly at half-pixel centers with edge replication. For each BGR channel in order, compute `(pixel / 255 - mean) / std` with means `[0.485,0.456,0.406]` and standard deviations `[0.229,0.224,0.225]`. Each output cell gives the text probability at the corresponding input pixel. Map rectangle edges back to the source using its actual width and height divided by the respective model dimensions.
+`detection` specifies `color="bgr"`, `normalize="imagenet_255"`, `resize="bilinear_half_pixel_round32"` and `output="probability_map"`. Choose a uniform scale that fits the model and round each scaled dimension to the nearest allowed multiple of 32 (ties to an even multiple).
+
+1. Sample the 8-bit BGR image bilinearly at half-pixel centers with edge replication. On each axis, map destination index `i` to source coordinate `p = (i + 0.5) * source_size / destination_size - 0.5` in `f64`. Clamp `p` to `[0, source_size - 1]` and convert its fractional part to `f32` to get the interpolation weight `f`.
+2. For each channel, interpolate horizontally and then vertically. Compute `(1 - f) * a + f * b` in `f32` using adjacent values `a` and `b` and the weight for that axis. Round the result to the nearest integer only after vertical interpolation, rounding ties up (for example, `100.5` becomes `101`).
+3. Use the rounded pixel value in `(pixel / 255 - mean) / std`, computed in `f32`. The means are `[0.485,0.456,0.406]` and the standard deviations are `[0.229,0.224,0.225]`, both in BGR order.
+
+Each output cell gives the text probability at the corresponding input pixel. Map rectangle edges back to the source using its actual width and height divided by the respective model dimensions.
 
 The `resize_nearest2d` operator takes positive integer scales `[sy,sx]`. Output pixel `(y,x)` copies input pixel `(y / sy,x / sx)` using integer division. The `relu` operator applies `max(x,0)`. Both operators require their names in `required_features`. The converter lowers an unpadded 2×2 stride-2 transposed convolution to a 1×1 convolution followed by reshape, transpose and reshape.
 
