@@ -21,8 +21,8 @@ TAR_TARGETS = (
     "aarch64-apple-darwin",
 )
 WHEEL_PLATFORMS = (
-    r"manylinux_\d+_\d+_x86_64",
-    r"manylinux_\d+_\d+_aarch64",
+    "manylinux_2_28_x86_64",
+    "manylinux_2_28_aarch64",
     r"macosx_\d+_\d+_arm64",
     "win_amd64",
 )

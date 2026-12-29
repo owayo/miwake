@@ -19,7 +19,7 @@
 
 ## 配布物の検証
 
-CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
+CLI は Linux の x86_64 と ARM64 で GNU 版と musl 版、macOS で Apple Silicon 版、Windows で x64 版を作ります。Python wheel は Linux の GNU 版 2 種と macOS、Windows の計 4 種です。Linux の wheel は glibc 2.28 の [manylinux のコンテナ](../.github/actions/build-wheel/action.yml)の中でビルドし、ファイル名のタグを検査します。各環境で CLI を起動し、wheel は仮想環境にインストールして、版とモデルの読み込みを確認します。Linux の wheel は、glibc 2.28 のコンテナでも読み込みます。CI も同じ手順で Linux の wheel を作り、Python 拡張の試験を実行します。公開対象の Rust クレートはパッケージに収めたソースからビルドします。
 
 認識モデルは PP-OCRv6 medium の公式 ONNX に、特定のコミットで固定した、追加学習した重みの差分を適用して作ります。文字表は、公式 ONNX と同じ版の設定から取り出します。上流ファイル、差分、復元した ONNX、変換後の重み、MWK 全体の SHA-256 を[変換設定](../.github/model-inputs/pp-ocrv6-medium.json)と照合します。
 

@@ -63,7 +63,7 @@ Across three runs, miwake’s median OCR time ranged from 0.68 to 0.77 seconds p
 
 | System | Supported CPUs and libraries |
 |---|---|
-| Linux | x86-64 and ARM64. The CLI supports GNU and musl. Python wheels require glibc. |
+| Linux | x86-64 and ARM64. The CLI supports GNU and musl. Python wheels require glibc 2.28 or later (Debian 10, Ubuntu 20.04, RHEL 8 or newer). |
 | macOS | Apple Silicon (ARM64) |
 | Windows | x64 (MSVC) |
 

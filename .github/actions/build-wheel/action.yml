@@ -1,0 +1,84 @@
+name: Build the Python wheel
+description: Build the wheel of a target the way it is released, check it, and load it.
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+outputs:
+  path:
+    description: Path of the wheel in the workspace
+    value: ${{ steps.build.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Build the wheel
+      id: build
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        # 像を替えるときは、公開から 14 日以上たったタグの digest にする。glibc の版を上げるときは、README と
+        # .github/scripts/release_assets.py も直す
+        IMAGE_X86_64: quay.io/pypa/manylinux_2_28_x86_64:2026.12.11-1@sha256:a68affc83eb85ea2d53c3ae9a72166148da53633b0a0e78b09b4ada08d958f5e
+        IMAGE_AARCH64: quay.io/pypa/manylinux_2_28_aarch64:2026.12.11-1@sha256:daedec8eee37001857cff8e048a301ccb6b70ac8e3c7200b6c431a8748028e96
+      run: |
+        set -euo pipefail
+        args=(build --release --locked --manifest-path bindings/python/Cargo.toml --target "$TARGET" --out dist -v)
+        log="$RUNNER_TEMP/wheel-build.log"
+        case "$TARGET" in
+          x86_64-unknown-linux-gnu) image="$IMAGE_X86_64" ;;
+          aarch64-unknown-linux-gnu) image="$IMAGE_AARCH64" ;;
+          *) image= ;;
+        esac
+        if [[ -n "$image" ]]; then
+          # ランナーの glibc は新しく、そこでリンクした拡張は古い環境で読み込めない。glibc 2.28 の像の中で、
+          # ランナーに入れた Rust と maturin を使ってビルドする。ランナーで作ったビルドスクリプトや C の
+          # 成果物が混ざらないように、出力先を分ける
+          tools="$(dirname "$(mise which maturin)"):$(dirname "$(mise which cargo)")"
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$HOME:$HOME" --workdir "$PWD" \
+            --env HOME --env CARGO_TERM_COLOR --env "RUSTUP_TOOLCHAIN=$(rustc --version | cut -d ' ' -f 2)" \
+            "$image" bash -euc 'PATH="$1:$PATH"; shift; exec maturin "$@"' _ "$tools" "${args[@]}" \
+            --target-dir target/manylinux --interpreter /opt/python/cp311-cp311/bin/python \
+            --compatibility manylinux_2_28 2>&1 | tee "$log"
+        else
+          maturin "${args[@]}" --compatibility pypi 2>&1 | tee "$log"
+        fi
+        wheels=(dist/miwake-*-cp311-abi3-*.whl)
+        if [[ ${#wheels[@]} != 1 || ! -s "${wheels[0]}" ]]; then
+          echo "::error::expected one wheel, got ${wheels[*]}"
+          exit 1
+        fi
+        if [[ -n "$image" && "${wheels[0]}" != *-manylinux_2_28_"${TARGET%%-*}".whl ]]; then
+          echo "::error::${wheels[0]} does not have the manylinux_2_28 tag"
+          exit 1
+        fi
+        echo "path=${wheels[0]}" >> "$GITHUB_OUTPUT"
+        echo "image=$image" >> "$GITHUB_OUTPUT"
+    - name: Check the loop alignment flag
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: bash .github/scripts/check_loop_alignment.sh "$RUNNER_TEMP/wheel-build.log" _miwake cdylib "$TARGET"
+    - name: Load the wheel
+      shell: bash
+      env:
+        WHEEL: ${{ steps.build.outputs.path }}
+        IMAGE: ${{ steps.build.outputs.image }}
+      run: |
+        set -euo pipefail
+        name="${WHEEL##*/}"
+        version="${name#miwake-}"
+        version="${version%%-*}"
+        code='import miwake, sys; assert miwake.__version__ == sys.argv[1]; miwake.OcrEngine("crates/miwake-nn/tests/data/tiny.mwk")'
+        python -m venv "$RUNNER_TEMP/check-wheel"
+        py="$RUNNER_TEMP/check-wheel/bin/python"
+        if [[ "$RUNNER_OS" == Windows ]]; then py="$RUNNER_TEMP/check-wheel/Scripts/python"; fi
+        "$py" -m pip install --no-index "$WHEEL"
+        "$py" -c "$code" "$version"
+        if [[ -n "$IMAGE" ]]; then
+          # いちばん古い対象の glibc でも読み込めること
+          docker run --rm --volume "$PWD:$PWD:ro" --workdir "$PWD" "$IMAGE" bash -euc '
+            ldd --version | head -n 1
+            /opt/python/cp311-cp311/bin/python -m venv /tmp/check
+            /tmp/check/bin/python -m pip install --no-index "$1"
+            /tmp/check/bin/python -c "$2" "$3"' _ "$WHEEL" "$code" "$version"
+        fi

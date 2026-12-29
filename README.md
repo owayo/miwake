@@ -63,7 +63,7 @@ miwake の画面 OCR は、3 回の計測で 1 枚あたりの中央値が 0.68�
 
 | 環境 | 対応する CPU・ライブラリ |
 |---|---|
-| Linux | x86_64、ARM64。CLI は GNU と musl、Python wheel は glibc 向け |
+| Linux | x86_64、ARM64。CLI は GNU と musl、Python wheel は glibc 2.28 以降（Debian 10、Ubuntu 20.04、RHEL 8 以降）向け |
 | macOS | Apple Silicon（ARM64） |
 | Windows | x64（MSVC） |
 
