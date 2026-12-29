@@ -368,16 +368,19 @@ fn naive_ties(image: &Image, template: &Image, opts: &MatchOptions) -> Vec<Naive
             _ => vec![(0, 0)],
         };
     pairs.sort_unstable();
-    let source = match &opts.mask {
-        MaskMode::Off => None,
-        MaskMode::Alpha => template.layout().alpha_index().map(|a| (template, a)),
-        MaskMode::Image(mask) => Some((mask, 0)),
-    };
     let kept = |x: usize, y: usize| {
-        source.is_none_or(|(img, channel)| {
+        let positive = |img: &Image, channel| {
             let (int, float) = element(img, x, y, channel);
             int != 0 || float > 0.0
-        })
+        };
+        match &opts.mask {
+            MaskMode::Off => true,
+            MaskMode::Alpha => template
+                .layout()
+                .alpha_index()
+                .is_none_or(|a| positive(template, a)),
+            MaskMode::Image(mask) => (0..mask.layout().color_channels()).any(|c| positive(mask, c)),
+        }
     };
     let mut out = Vec::with_capacity(nx * ny);
     for y in 0..ny {
@@ -660,6 +663,61 @@ fn image_mask_and_roi() {
             check_all_paths(&img, &t, &base, &[None, Some(2), Some(4)]);
         }
     }
+}
+
+#[test]
+fn image_mask_uses_all_color_channels() {
+    let img = Image::from_fn_u8(2, 1, Layout::Gray, |_, _, _| 10).unwrap();
+    let t = Image::from_fn_u8(2, 1, Layout::Gray, |x, _, _| 10 + x as u8).unwrap();
+    let exact = |mask| {
+        let opts = MatchOptions {
+            metric: Metric::Exact,
+            mask: MaskMode::Image(mask),
+            ..MatchOptions::default()
+        };
+        find(&img, &t, &opts)
+    };
+    // 左は赤、違いのある右は緑か青。どちらを塗っても完全一致にはならない。
+    for layout in [Layout::Rgb, Layout::Bgr, Layout::Rgba, Layout::Bgra] {
+        let [r, g, b] = layout.rgb_indices().unwrap();
+        for right in [g, b] {
+            let mask = Image::from_fn_u8(2, 1, layout, |x, _, c| {
+                u8::from(c == [r, right][x as usize])
+            })
+            .unwrap();
+            assert_eq!(exact(mask).unwrap(), None, "{layout:?} {right}");
+        }
+    }
+    // 左が白で右が黒なら左だけを照合する。アルファは逆にしても影響しない。
+    for layout in Layout::ALL {
+        let mask = Image::from_fn_u8(2, 1, layout, |x, _, c| {
+            if Some(c) == layout.alpha_index() {
+                [0, 255][x as usize]
+            } else {
+                [255, 0][x as usize]
+            }
+        })
+        .unwrap();
+        assert!(exact(mask).unwrap().is_some(), "{layout:?}");
+    }
+    let black = Image::from_fn_u8(2, 1, Layout::Rgba, |_, _, c| u8::from(c == 3)).unwrap();
+    assert!(matches!(exact(black), Err(Error::InvalidArgument(_))));
+    let wrong_size = Image::from_fn_u8(1, 2, Layout::Rgb, |_, _, _| 1).unwrap();
+    assert!(matches!(exact(wrong_size), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn image_mask_uses_its_own_sample_type() {
+    let t = Image::from_fn_u8(2, 1, Layout::Gray, |_, _, _| 10).unwrap();
+    let kept = |mask| prepared(&t, &t, &MaskMode::Image(mask), Metric::Exact, 0.0).mask;
+    let mut bgr = ImageBuf::new(2, 1, PixelFormat::new(SampleType::U16, Layout::Bgr)).unwrap();
+    bgr.row_u16_mut(0).copy_from_slice(&[0, 0, 256, 0, 0, 0]);
+    assert_eq!(kept(bgr.into_image()), [1, 0]);
+
+    let mut rgba = ImageBuf::new(2, 1, PixelFormat::new(SampleType::F32, Layout::Rgba)).unwrap();
+    rgba.row_f32_mut(0)
+        .copy_from_slice(&[-1.0, f32::NAN, 0.0, 1.0, f32::NAN, 0.01, -1.0, 0.0]);
+    assert_eq!(kept(rgba.into_image()), [0, 1]);
 }
 
 #[test]

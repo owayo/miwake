@@ -747,7 +747,7 @@ In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `deadline` are given
 | `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
 | `tolerance` | number | `0.0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `roi` | [`rect`](#rect) | omitted or null: the whole image | Area to search. Results are in the coordinates of the whole image. |
-| `mask` | mask | `"alpha"` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
+| `mask` | mask | `"alpha"` | With "alpha", use positive template alpha (all pixels if absent). With "off", use all pixels. A mask image must match the template size. Use a pixel if any color or gray channel is positive. Ignore the mask's alpha. NaN and negative f32 values do not count. |
 | `deadline` | seconds (number) | omitted or null: no time limit | Time limit, counted from the call. When it passes, the search stops at whatever stage it is in with a TimeLimit error and returns no partial result. A cancel request comes first. Unit: seconds. Range: ≥ 0. |
 
 ### `find_all`
@@ -769,7 +769,7 @@ In Rust, `metric`, `threshold`, `tolerance`, `roi`, `mask`, `max_overlap`, `limi
 | `threshold` | number | omitted: the default of the metric: 0.8 for zncc, ncc and sad_normed, 0.95 for pixel and pixel_rms, 1 for exact; auto uses the selected metric; the other metrics need a value; null: no threshold: the best position is a match whatever its score | Score a match must reach (at least for higher-is-better metrics, at most for lower-is-better ones). In Rust, `Threshold`: `Threshold::Default` when omitted, `Threshold::Off` for null, `Threshold::Value(v)` for a value. |
 | `tolerance` | number | `0.0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `roi` | [`rect`](#rect) | omitted or null: the whole image | Area to search. Results are in the coordinates of the whole image. |
-| `mask` | mask | `"alpha"` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
+| `mask` | mask | `"alpha"` | With "alpha", use positive template alpha (all pixels if absent). With "off", use all pixels. A mask image must match the template size. Use a pixel if any color or gray channel is positive. Ignore the mask's alpha. NaN and negative f32 values do not count. |
 | `max_overlap` | number | `0.3` | Largest overlap kept by non-maximum suppression; 1 or more keeps every match. Unit: IoU. Range: ≥ 0. |
 | `limit` | integer | omitted or null: no limit | Most matches to return, best first. |
 | `deadline` | seconds (number) | omitted or null: no time limit | Time limit, counted from the call. When it passes, the search stops at whatever stage it is in with a TimeLimit error and returns no partial result. A cancel request comes first. Unit: seconds. Range: ≥ 0. |
@@ -792,7 +792,7 @@ In Rust, `metric`, `tolerance`, `roi`, `mask`, `deadline` are given together as 
 | `metric` | [`metric`](#metric) | `"auto"` | Metric. |
 | `tolerance` | number | `0.0` | Allowed difference per sample for `exact`, as a fraction of the maximum (255 for u8, 65535 for u16, 1 for f32): a sample matches when difference / maximum ≤ tolerance (tolerance × maximum is not rounded). Unit: normalized (0 to 1). Range: ≥ 0. |
 | `roi` | [`rect`](#rect) | omitted or null: the whole image | Area to search. Results are in the coordinates of the whole image. |
-| `mask` | mask | `"alpha"` | Which template pixels count: "alpha" (pixels whose alpha is not 0), "off" (all pixels), or a gray image of the template's size (pixels that are not 0). |
+| `mask` | mask | `"alpha"` | With "alpha", use positive template alpha (all pixels if absent). With "off", use all pixels. A mask image must match the template size. Use a pixel if any color or gray channel is positive. Ignore the mask's alpha. NaN and negative f32 values do not count. |
 | `deadline` | seconds (number) | omitted or null: no time limit | Time limit, counted from the call. When it passes, the search stops at whatever stage it is in with a TimeLimit error and returns no partial result. A cancel request comes first. Unit: seconds. Range: ≥ 0. |
 
 ## Enumerations

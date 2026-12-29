@@ -840,9 +840,10 @@ class Image:
             roi: Area to search. Results are in the coordinates of the whole image. A
                 Rect or an (x, y, width, height) tuple. Omitted or None: the whole
                 image.
-            mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-                "off" (all pixels), or a gray image of the template's size (pixels that
-                are not 0). Defaults to "alpha".
+            mask: With "alpha", use positive template alpha (all pixels if absent).
+                With "off", use all pixels. A mask image must match the template size.
+                Use a pixel if any color or gray channel is positive. Ignore the mask's
+                alpha. NaN and negative f32 values do not count. Defaults to "alpha".
             deadline: Time limit, counted from the call. When it passes, the search
                 stops at whatever stage it is in with a TimeLimit error and returns no
                 partial result. A cancel request comes first. A number of seconds or a
@@ -885,9 +886,10 @@ class Image:
             roi: Area to search. Results are in the coordinates of the whole image. A
                 Rect or an (x, y, width, height) tuple. Omitted or None: the whole
                 image.
-            mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-                "off" (all pixels), or a gray image of the template's size (pixels that
-                are not 0). Defaults to "alpha".
+            mask: With "alpha", use positive template alpha (all pixels if absent).
+                With "off", use all pixels. A mask image must match the template size.
+                Use a pixel if any color or gray channel is positive. Ignore the mask's
+                alpha. NaN and negative f32 values do not count. Defaults to "alpha".
             max_overlap: Largest overlap kept by non-maximum suppression; 1 or more
                 keeps every match. Unit: IoU. Range: at least 0. Defaults to 0.3.
             limit: Most matches to return, best first. Omitted or None: no limit.
@@ -925,9 +927,10 @@ class Image:
             roi: Area to search. Results are in the coordinates of the whole image. A
                 Rect or an (x, y, width, height) tuple. Omitted or None: the whole
                 image.
-            mask: Which template pixels count: "alpha" (pixels whose alpha is not 0),
-                "off" (all pixels), or a gray image of the template's size (pixels that
-                are not 0). Defaults to "alpha".
+            mask: With "alpha", use positive template alpha (all pixels if absent).
+                With "off", use all pixels. A mask image must match the template size.
+                Use a pixel if any color or gray channel is positive. Ignore the mask's
+                alpha. NaN and negative f32 values do not count. Defaults to "alpha".
             deadline: Time limit, counted from the call. When it passes, the search
                 stops at whatever stage it is in with a TimeLimit error and returns no
                 partial result. A cancel request comes first. A number of seconds or a
@@ -1261,7 +1264,7 @@ class ChannelStats:
 @final
 class Template:
     """A template for Matcher: an image to look for, an optional name, and which of its pixels
-    count (mask: "alpha", "off" or a gray image of the same size, as in Image.find).
+    count (mask: "alpha", "off" or an image of the same size, as in Image.find).
 
     Matches report the name as Match.template; without a name they report the index.
     """
@@ -1281,7 +1284,7 @@ class Template:
         """Name reported as Match.template, or None."""
     @property
     def mask(self) -> _Mask:
-        """Which template pixels count: "alpha", "off" or a gray image."""
+        """Which template pixels count: "alpha", "off" or an image with a positive gray or color value at each pixel to include."""
 
 @final
 class Matcher:

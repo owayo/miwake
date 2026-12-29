@@ -673,8 +673,8 @@ pub(crate) static FIND: &[Setting] = &[
         long: "mask",
         all_only: false,
         value_name: "MASK",
-        help: "Which template pixels count: \"alpha\" (pixels whose alpha is not 0), \"off\" (all pixels), or a gray image of the template's size (pixels that are not 0) [default: alpha]",
-        long_help: "Which template pixels count: \"alpha\" (pixels whose alpha is not 0), \"off\"\n(all pixels), or a gray image of the template's size (pixels that are not\n0).\n\nValue: alpha, off or an image file. Default: alpha.",
+        help: "With \"alpha\", use positive template alpha (all pixels if absent) [default: alpha]",
+        long_help: "With \"alpha\", use positive template alpha (all pixels if absent). With\n\"off\", use all pixels. A mask image must match the template size. Use a\npixel if any color or gray channel is positive. Ignore the mask's alpha. NaN\nand negative f32 values do not count.\n\nValue: alpha, off or an image file. Default: alpha.",
     },
     Setting {
         param: Param {

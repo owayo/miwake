@@ -1,5 +1,7 @@
 //! テンプレートを画像のチャネルの並びに合わせて展開し、統計を前計算する。
 
+use std::ops::Range;
+
 use miwake_core::{Error, Image, Layout, Result, SampleType};
 
 use crate::metric::Metric;
@@ -15,15 +17,17 @@ type RowRuns = Vec<Vec<(usize, usize)>>;
 /// チャネルごとの合計 (照合するチャネルの順)。
 type ChannelSums = [u64; MAX_C];
 
-/// マスクの指定。
+/// マスクの指定。判定に使う値が `u8`・`u16` なら 0 以外、`f32` なら 0 より大きいときに
+/// その画素を照合する。`NaN` は条件を満たさない。
 #[derive(Clone, Debug, Default)]
 pub enum MaskMode {
-    /// テンプレートのアルファが 0 の画素を除く。アルファが無ければマスクなし。
+    /// テンプレートのアルファで判定する。アルファが無ければマスクなし。
     #[default]
     Alpha,
     /// マスクを使わない。アルファも無視して全画素を照合する。
     Off,
-    /// テンプレートと同じ大きさの画像。最初のチャネルが 0 の画素を除く。
+    /// テンプレートと同じ大きさの画像。グレーの値か、カラーなら色のチャネルのいずれかが
+    /// 条件を満たす画素を照合する。マスク画像のアルファは無視する。
     Image(Image),
 }
 
@@ -292,17 +296,15 @@ impl Prepared {
 
 /// 画素ごとのマスク (1 = 照合する)。長さ w*h。行ごとに中断と期限を確かめる。
 ///
-/// アルファはテンプレートのアルファ、マスクの画像は最初のチャネルで決める。整数のサンプルは 0 でなければ、
-/// `f32` は 0 より大きければ照合する。型は、判定に使う画像のもの (マスクの画像なら、その画像自身の型で、
-/// テンプレートの型と違ってよい)。
+/// [`MaskMode`] の判定には、テンプレートと型が違ってもマスク画像自身の型を使う。
 fn pixel_mask(template: &Image, mode: &MaskMode, stop: Stop<'_>) -> Result<Vec<u8>> {
     let (w, h) = (template.width() as usize, template.height() as usize);
     let mut mask = vec![1u8; w * h];
     // 判定に使う画像と、そのチャネル
-    let (src, ch) = match mode {
+    let (src, channels) = match mode {
         MaskMode::Off => return Ok(mask),
         MaskMode::Alpha => match template.layout().alpha_index() {
-            Some(ai) => (template, ai),
+            Some(ai) => (template, ai..ai + 1),
             None => return Ok(mask),
         },
         MaskMode::Image(mimg) => {
@@ -313,22 +315,33 @@ fn pixel_mask(template: &Image, mode: &MaskMode, stop: Stop<'_>) -> Result<Vec<u
                     mimg.height()
                 )));
             }
-            (mimg, 0)
+            (mimg, 0..mimg.layout().color_channels())
         }
     };
     let cpp = src.channels();
-    for y in 0..h {
+    for (y, out) in mask.chunks_exact_mut(w).enumerate() {
         stop.check()?;
-        for x in 0..w {
-            let on = match src.sample_type() {
-                SampleType::U8 => src.row(y as u32)[x * cpp + ch] != 0,
-                SampleType::U16 => src.row_u16(y as u32)[x * cpp + ch] != 0,
-                SampleType::F32 => src.row_f32(y as u32)[x * cpp + ch] > 0.0,
-            };
-            mask[y * w + x] = on as u8;
+        let y = y as u32;
+        match src.sample_type() {
+            SampleType::U8 => mask_row(src.row(y), cpp, channels.clone(), out),
+            SampleType::U16 => mask_row(src.row_u16(y), cpp, channels.clone(), out),
+            SampleType::F32 => mask_row(src.row_f32(y), cpp, channels.clone(), out),
         }
     }
     Ok(mask)
+}
+
+/// 指定したチャネルのいずれかが正の画素を残す。
+fn mask_row<T: PartialOrd + From<u8>>(
+    row: &[T],
+    cpp: usize,
+    channels: Range<usize>,
+    out: &mut [u8],
+) {
+    let zero = T::from(0);
+    for (pixel, keep) in row.chunks_exact(cpp).zip(out) {
+        *keep = u8::from(pixel[channels.clone()].iter().any(|v| *v > zero));
+    }
 }
 
 /// 行ごとのマスクの内側の連なりと、内側の画素の数。行ごとに中断と期限を確かめる。

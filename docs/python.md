@@ -91,6 +91,9 @@ passed by position or keyword; the others are keyword-only.
 - `threshold` of `find` and `find_all` has three states: omitted is the metric's default
   (0.8 for zncc), `None` is no threshold (the best position always matches), and a number is
   that score.
+- For a mask image in `find` or `find_all`, the gray value or any color channel must be
+  positive for the pixel to count. The mask's alpha is ignored. With `mask="alpha"`,
+  miwake uses positive alpha in the template itself, or all pixels if it has no alpha.
 - Rectangles (`roi`, `rect`) are a `mw.Rect` or an `(x, y, width, height)` tuple.
   `deadline` is a number of seconds or a `datetime.timedelta`.
 

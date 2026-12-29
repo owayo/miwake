@@ -729,3 +729,14 @@ def test_sparse_alpha_uses_visible_pixels_for_auto_metric() -> None:
         mw.Image.from_buffer(icon, layout="rgba")
     )
     assert hit and (hit.x, hit.y) == (5, 2) and hit.score == 1
+
+
+def test_mask_selects_green_and_ignores_its_own_alpha() -> None:
+    """The second pixel differs and only the green mask channel includes it."""
+    image = mw.Image.from_buffer(np.array([[10, 10]], dtype=np.uint8))
+    template = mw.Image.from_buffer(np.array([[10, 11]], dtype=np.uint8))
+    for green in (0, 1):
+        pixels = np.array([[[255, 0, 0, 0], [0, green, 0, 255]]], dtype=np.uint8)
+        mask = mw.Image.from_buffer(pixels, layout="rgba")
+        hit = image.find(template, metric="exact", mask=mask)
+        assert (hit is None) == bool(green)
