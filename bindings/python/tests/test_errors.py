@@ -313,23 +313,55 @@ def test_integer_arguments_of_a_wrong_type_raise_type_error(
         call(rgb, value)
 
 
+@pytest.mark.parametrize("value", [np.float32(0.5), np.int64(1), Decimal("0.5")])
+def test_numbers_accept_numpy_scalars_and_decimal(value: float) -> None:
+    """NumPy numbers and Decimal keep their value as a match score."""
+    assert mw.Match(0, 0, 1, 1, value).score == float(value)
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        pytest.param(
+            lambda img, v: img.find(img, threshold=v),
+            "threshold must be a number, not {}",
+            id="threshold",
+        ),
+        pytest.param(
+            lambda img, v: img.find(img, deadline=v),
+            "deadline must be a number of seconds or a datetime.timedelta, not {}",
+            id="deadline",
+        ),
+        pytest.param(
+            lambda img, v: mw.Match(0, 0, 1, 1, v),
+            "score must be a number, not {}",
+            id="score",
+        ),
+        pytest.param(
+            lambda img, v: img.gamma(v), "g must be a number, not {}", id="gamma"
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("value", "type_name"),
     [
         pytest.param(True, "bool", id="bool"),
+        pytest.param(np.True_, "numpy.bool", id="np.True_"),
+        pytest.param(np.False_, "numpy.bool", id="np.False_"),
         pytest.param("1", "str", id="str"),
         pytest.param(1j, "complex", id="complex"),
     ],
 )
-def test_deadlines_of_a_wrong_type_raise_type_error(
-    screen: mw.Image, icon_a: mw.Image, value: object, type_name: str
+def test_number_arguments_of_a_wrong_type_raise_type_error(
+    rgb: mw.Image,
+    call: Callable[[mw.Image, object], object],
+    message: str,
+    value: object,
+    type_name: str,
 ) -> None:
-    """A deadline that is not a number or a timedelta raises TypeError."""
-    expected = "a number of seconds or a datetime.timedelta"
-    with pytest.raises(
-        TypeError, match=exactly(f"deadline must be {expected}, not {type_name}")
-    ):
-        screen.find(icon_a, deadline=value)  # type: ignore[arg-type]
+    """Numeric arguments reject booleans even when they convert to a float."""
+    with pytest.raises(TypeError, match=exactly(message.format(type_name))):
+        call(rgb, value)
 
 
 @pytest.mark.parametrize(
