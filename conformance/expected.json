@@ -351,6 +351,24 @@
         }
       }
     },
+    "trim/null-background": {
+      "trim": {
+        "image": {
+          "crc32": "be79a81f",
+          "height": 23,
+          "layout": "rgb",
+          "premultiplied": false,
+          "sample_type": "u8",
+          "width": 28
+        },
+        "rect": {
+          "height": 23,
+          "width": 28,
+          "x": 5,
+          "y": 3
+        }
+      }
+    },
     "trim/fuzz-and-background": {
       "trim": {
         "image": {
@@ -1401,6 +1419,26 @@
         }
       ]
     },
+    "find_all/null-options": {
+      "matches": [
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 10,
+          "y": 8
+        },
+        {
+          "height": 10,
+          "index": 0,
+          "score": 1.0,
+          "width": 12,
+          "x": 60,
+          "y": 40
+        }
+      ]
+    },
     "find_all/limit": {
       "matches": [
         {
@@ -1608,6 +1646,18 @@
           "width": 12,
           "x": 60,
           "y": 40
+        }
+      ]
+    },
+    "matcher/null-options": {
+      "matches": [
+        {
+          "height": 9,
+          "index": 0,
+          "score": 1.0,
+          "width": 9,
+          "x": 40,
+          "y": 20
         }
       ]
     },
