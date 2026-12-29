@@ -196,18 +196,50 @@ pub fn to_layout(img: &Image, layout: Layout) -> Result<Image> {
     })
 }
 
+/// 行を固定長の画素に分け、各画素を `f` で写す。
+fn map_layout_row<T: Sample, const N: usize, const M: usize>(
+    s: &[T],
+    d: &mut [T],
+    f: impl Fn([T; N]) -> [T; M],
+) {
+    for (&p, o) in s.as_chunks::<N>().0.iter().zip(d.as_chunks_mut::<M>().0) {
+        *o = f(p);
+    }
+}
+
 fn convert_layout<T: Luma>(img: &Image, buf: &mut ImageBuf, plan: &[Source]) {
+    use Source::{Channel as C, Opaque};
+
     let n = img.channels();
     let on = plan.len();
     let opaque = T::from_unit(1.0);
     pixel::map_rows::<T, T, _>(img, buf, |s, d| {
-        for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(on)) {
-            for (v, src) in o.iter_mut().zip(plan) {
-                *v = match *src {
-                    Source::Channel(c) => p[c],
-                    Source::Opaque => opaque,
-                    Source::Luma([r, g, b]) => T::luma(p[r], p[g], p[b], GrayWeights::Bt601),
-                };
+        // 輝度の計算が要らないときは、出どころの判定を画素のループの外で済ませる。
+        match (n, plan) {
+            (1, [C(0), Opaque]) => map_layout_row(s, d, |[y]| [y, opaque]),
+            (2, [C(0)]) => map_layout_row(s, d, |[y, _]| [y]),
+            (1, [C(0), C(0), C(0)]) => map_layout_row(s, d, |[y]| [y; 3]),
+            (2, [C(0), C(0), C(0)]) => map_layout_row(s, d, |[y, _]| [y; 3]),
+            (1, [C(0), C(0), C(0), Opaque]) => map_layout_row(s, d, |[y]| [y, y, y, opaque]),
+            (2, [C(0), C(0), C(0), C(1)]) => map_layout_row(s, d, |[y, a]| [y, y, y, a]),
+            (3, [C(2), C(1), C(0)]) => map_layout_row(s, d, |[x, y, z]| [z, y, x]),
+            (4, [C(2), C(1), C(0), C(3)]) => map_layout_row(s, d, |[x, y, z, a]| [z, y, x, a]),
+            (3, [C(0), C(1), C(2), Opaque]) => map_layout_row(s, d, |[x, y, z]| [x, y, z, opaque]),
+            (3, [C(2), C(1), C(0), Opaque]) => map_layout_row(s, d, |[x, y, z]| [z, y, x, opaque]),
+            (4, [C(0), C(1), C(2)]) => map_layout_row(s, d, |[x, y, z, _]| [x, y, z]),
+            (4, [C(2), C(1), C(0)]) => map_layout_row(s, d, |[x, y, z, _]| [z, y, x]),
+            _ => {
+                for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(on)) {
+                    for (v, src) in o.iter_mut().zip(plan) {
+                        *v = match *src {
+                            Source::Channel(c) => p[c],
+                            Source::Opaque => opaque,
+                            Source::Luma([r, g, b]) => {
+                                T::luma(p[r], p[g], p[b], GrayWeights::Bt601)
+                            }
+                        };
+                    }
+                }
             }
         }
     });
@@ -744,6 +776,30 @@ mod tests {
         let pm = noise_u8(2, 2, Layout::Rgba, 3).with_premultiplied(true);
         assert!(to_layout(&pm, Layout::Bgra).unwrap().format().premultiplied);
         assert!(!to_layout(&pm, Layout::Rgb).unwrap().format().premultiplied);
+    }
+
+    #[test]
+    fn layout_copies_f32_bits_without_arithmetic() {
+        // ダイジェストで区別しない NaN の符号・ペイロードも、写すだけのチャネルでは残す。
+        let values = [0x7fc0_1234, 0xffc0_5678, 0x8000_0000, 0x7fc0_9abc];
+        for from in Layout::ALL {
+            let img = testutil::from_fn::<f32>(19, 3, from, |x, y, c| {
+                f32::from_bits(values[((x + y) as usize + c) % 4])
+            });
+            let img = testutil::strided(&img);
+            for to in Layout::ALL {
+                let out = to_layout(&img, to).unwrap();
+                for (i, src) in layout_plan(from, to).into_iter().enumerate() {
+                    if let Source::Channel(c) = src {
+                        let want = channel(&img, c).unwrap();
+                        assert!(
+                            channel(&out, i).unwrap().same_pixels(&want),
+                            "{from:?} -> {to:?}, {i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

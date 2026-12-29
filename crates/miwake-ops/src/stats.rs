@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use miwake_core::{Error, Image, Result, Sample, SampleType};
+use miwake_core::{Error, Image, Parallelism, Result, Sample, SampleType};
 use rayon::prelude::*;
 
 use crate::pixel::{self, IntSample};
@@ -77,6 +77,8 @@ impl ChannelStats {
 pub fn stats(img: &Image) -> Result<Vec<ChannelStats>> {
     Ok(match img.sample_type() {
         SampleType::U8 => int_stats::<u8>(img),
+        // 8,192 画素未満なら並べ替えに使う 2 本の配列を合わせても 32 KiB に収まる。
+        SampleType::U16 if img.pixel_count() < 8192 => small_u16_stats(img),
         SampleType::U16 => int_stats::<u16>(img),
         SampleType::F32 => float_stats(img),
     })
@@ -123,6 +125,71 @@ fn int_stats<T: IntSample>(img: &Image) -> Vec<ChannelStats> {
         .collect()
 }
 
+/// 小さい画像では 65,536 階調の度数表を作らず、チャネルごとに値を並べて同じ値をまとめる。
+fn small_u16_stats(img: &Image) -> Vec<ChannelStats> {
+    let len = img.pixel_count() as usize;
+    let n = img.channels();
+    let mut values = vec![0u16; len];
+    let mut scratch = vec![0u16; len];
+    (0..n)
+        .map(|c| {
+            // 取り出すときに上位・下位バイトの度数と、平均のための和も求めておく。
+            let mut low = [0usize; 256];
+            let mut high = [0usize; 256];
+            let mut sum = 0u64;
+            for (y, dst) in values.chunks_exact_mut(img.width() as usize).enumerate() {
+                let src = img.row_u16(y as u32).iter().skip(c).step_by(n);
+                for (out, &v) in dst.iter_mut().zip(src) {
+                    *out = v;
+                    low[v as u8 as usize] += 1;
+                    high[(v >> 8) as usize] += 1;
+                    sum += u64::from(v);
+                }
+            }
+            let mean = sum as f64 / len as f64;
+            // 下位、上位の順に 1 バイトずつ安定に並べる基数ソート。
+            sort_by_byte(&values, &mut scratch, low, |v| v as u8);
+            sort_by_byte(&scratch, &mut values, high, |v| (v >> 8) as u8);
+            // stats_from_counts と同じ順に、値ごとに 1 回だけ加算する。
+            let mut squares = 0.0;
+            let mut count = 0u32;
+            for (i, &v) in values.iter().enumerate() {
+                count += 1;
+                if values.get(i + 1) != Some(&v) {
+                    let d = f64::from(v) - mean;
+                    squares += f64::from(count) * d * d;
+                    count = 0;
+                }
+            }
+            let variance = squares / len as f64;
+            let median = (f64::from(values[(len - 1) / 2]) + f64::from(values[len / 2])) / 2.0;
+            let max = f64::from(u16::MAX);
+            ChannelStats {
+                min: f64::from(values[0]) / max,
+                max: f64::from(values[len - 1]) / max,
+                mean: mean / max,
+                stddev: variance.sqrt() / max,
+                median: median / max,
+            }
+        })
+        .collect()
+}
+
+/// 度数を各バイト値の書き込み位置に変え、同じバイト値の中では元の順序を保つ。
+fn sort_by_byte(src: &[u16], dst: &mut [u16], mut offsets: [usize; 256], byte: impl Fn(u16) -> u8) {
+    let mut start = 0;
+    for offset in &mut offsets {
+        let count = *offset;
+        *offset = start;
+        start += count;
+    }
+    for &v in src {
+        let i = &mut offsets[byte(v) as usize];
+        dst[*i] = v;
+        *i += 1;
+    }
+}
+
 /// チャネルごとの、値ごとの度数 (`u8` は 256、`u16` は 65536 の項目)。
 pub(crate) fn value_counts<T: IntSample>(img: &Image) -> Vec<Vec<u64>> {
     count_bins::<T>(img, T::MAX as usize + 1, |v| Some(v.get() as usize))
@@ -135,8 +202,35 @@ fn count_bins<T: Sample>(
     bin: impl Fn(T) -> Option<usize> + Sync + Send,
 ) -> Vec<Vec<u64>> {
     let n = img.channels();
+    let rows = histogram_band_rows(img, size);
+    // 大きな f32 の表は 1 枚だけ使い、各チャネルを別のスレッドで数える。
+    // 画像を行に分けるより、表の複製を作らずに済む。
+    if n > 1
+        && size * n * size_of::<u64>() > 4 * 1024 * 1024
+        && pixel::is_large(img.pixel_count())
+        && miwake_core::parallel::thread_count_hint(Parallelism::Auto) > 1
+    {
+        return miwake_core::parallel::install(|| {
+            (0..n)
+                .into_par_iter()
+                .map(|channel| {
+                    let mut counts = vec![0u64; size];
+                    for y in 0..img.height() {
+                        let row: &[T] = pixel::cast(img.row(y));
+                        for &v in row[channel..].iter().step_by(n) {
+                            if let Some(b) = bin(v) {
+                                counts[b] += 1;
+                            }
+                        }
+                    }
+                    counts
+                })
+                .collect()
+        });
+    }
     fold_rows(
         img,
+        rows,
         || (0..n).map(|_| vec![0u64; size]).collect::<Vec<_>>(),
         |acc, rows| match acc.as_mut_slice() {
             [a] => count_band(img, rows, [a], &bin),
@@ -178,22 +272,42 @@ fn add_counts(mut a: Vec<Vec<u64>>, b: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
     a
 }
 
-/// 行の束ごとに `step` で数え、`merge` でまとめる。大きな画像は並列。
+/// 度数表が大きいときは行をまとめ、表の初期化と加算の回数を抑える。
+fn histogram_band_rows(img: &Image, bins: usize) -> u32 {
+    if !pixel::is_large(img.pixel_count()) {
+        return img.height();
+    }
+    let rows = pixel::default_band_rows(img.width()) as u32;
+    let bytes = bins * img.channels() * size_of::<u64>();
+    if bytes <= 64 * 1024 {
+        return rows;
+    }
+
+    // 度数表は合計 8 MiB まで (16 ビット RGBA の全階調なら 4 枚)。
+    // 1 ビンあたり平均 4 画素を下回る分割も避ける。表は最低 1 枚必要。
+    let tables = (8 * 1024 * 1024 / bytes)
+        .min(img.pixel_count() as usize / (4 * bins))
+        .min(miwake_core::parallel::thread_count_hint(Parallelism::Auto))
+        .max(1);
+    rows.max(img.height().div_ceil(tables as u32))
+}
+
+/// 行の束ごとに `step` で数え、`merge` でまとめる。束が複数なら並列。
 ///
 /// 整数の度数のように、まとめる順によらない値に使う。
 fn fold_rows<A: Send>(
     img: &Image,
+    rows: u32,
     init: impl Fn() -> A + Sync + Send,
     step: impl Fn(&mut A, Range<u32>) + Sync + Send,
     merge: impl Fn(A, A) -> A + Sync + Send,
 ) -> A {
     let h = img.height();
-    if !pixel::is_large(img.pixel_count()) {
+    if rows >= h {
         let mut acc = init();
         step(&mut acc, 0..h);
         return acc;
     }
-    let rows = pixel::default_band_rows(img.width()) as u32;
     let bands = h.div_ceil(rows);
     miwake_core::parallel::install(|| {
         (0..bands)
@@ -600,6 +714,31 @@ mod tests {
     }
 
     #[test]
+    fn u16_stats_match_all_five_values_from_counts() {
+        let bits = |s: ChannelStats| [s.min, s.max, s.mean, s.stddev, s.median].map(f64::to_bits);
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Rgba] {
+            for (w, h) in [
+                (1, 1),
+                (16, 16),
+                (64, 64),
+                (127, 43),
+                (8191, 1),
+                (128, 64),
+                (8193, 1),
+            ] {
+                let img =
+                    testutil::noise_with_edges(w, h, PixelFormat::new(SampleType::U16, layout), 25);
+                let actual = stats(&testutil::strided(&img)).unwrap();
+                assert_eq!(actual.len(), layout.channels());
+                for (s, counts) in actual.into_iter().zip(value_counts::<u16>(&img)) {
+                    let expected = stats_from_counts(&counts, f64::from(u16::MAX));
+                    assert_eq!(bits(s), bits(expected), "{layout:?} {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn float_stats_skip_nan() {
         let f = testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| {
             [f32::NAN, 1.0, 2.0, 4.0][x as usize]
@@ -618,6 +757,59 @@ mod tests {
         assert_eq!(stats(&even).unwrap()[0].median, 2.5);
         let nan = testutil::from_fn::<f32>(2, 1, Layout::Gray, |_, _, _| f32::NAN);
         assert!(stats(&nan).unwrap()[0].mean.is_nan());
+    }
+
+    #[test]
+    fn wide_float_histograms_count_each_channel_in_a_crop() {
+        let img = testutil::from_fn::<f32>(1032, 530, Layout::Rgba, |x, y, c| {
+            match (x + 5 * y + c as u32) % 97 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => f32::INFINITY,
+                _ => testutil::hash(x, y, c as u32, 42) as f32 / u32::MAX as f32,
+            }
+        });
+        let view = img.crop(miwake_core::Rect::new(1, 2, 1025, 513)).unwrap();
+        let results = || histogram(&view, MAX_BINS).unwrap();
+        let expected = testutil::with_threads(1, results);
+        for threads in [2, 4] {
+            testutil::with_threads(threads, || {
+                assert!(results() == expected, "threads={threads}");
+            });
+        }
+    }
+
+    #[test]
+    fn large_histograms_limit_the_number_of_partial_tables() {
+        let img = testutil::from_fn::<u16>(1920, 1080, Layout::Rgba, |x, y, c| {
+            testutil::hash(x, y, c as u32, 42) as u16
+        });
+        // 度数表の代わりに 1 を足して、初期化した表の枚数を数える。
+        let tables = |bins| {
+            let rows = histogram_band_rows(&img, bins);
+            fold_rows(&img, rows, || 1usize, |_, _| {}, |a, b| a + b)
+        };
+        let results = || (histogram(&img, 65536).unwrap(), stats(&img).unwrap());
+        let expected = testutil::with_threads(1, results);
+        for threads in [1, 4, 16] {
+            testutil::with_threads(threads, || {
+                let count = tables(65536);
+                assert!(count <= threads.min(4), "threads={threads}, tables={count}");
+                assert_eq!(tables(MAX_BINS), 1);
+                assert_eq!(
+                    histogram_band_rows(&img, 256),
+                    pixel::default_band_rows(img.width()) as u32
+                );
+                if threads > 1 {
+                    assert!(results() == expected, "threads={threads}");
+                }
+            });
+        }
+        // 画素数からは 2 枚まで。最後の束は 1 行少ない。
+        let view = img.crop(miwake_core::Rect::new(0, 0, 1024, 513)).unwrap();
+        testutil::with_threads(16, || {
+            assert_eq!(histogram_band_rows(&view, 65536), 257);
+        });
     }
 
     #[test]

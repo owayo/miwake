@@ -8,7 +8,7 @@ use miwake_core::{
 };
 use rayon::prelude::*;
 
-use crate::pixel::{self, IntSample};
+use crate::pixel::{self, SampleMath};
 
 /// 画像を左にそろえて縦に連結する。出力は 8 bit RGB で、幅が足りない行の右側は黒になる。
 pub fn vertical_join(images: &[Image]) -> Result<Image> {
@@ -206,9 +206,13 @@ pub fn trim(img: &Image, fuzz: f64, background: Option<&[f64]>) -> Result<(Image
         }
     };
     let found = match img.sample_type() {
-        SampleType::U8 => content_box_int::<u8>(img, &background, fuzz),
-        SampleType::U16 => content_box_int::<u16>(img, &background, fuzz),
-        SampleType::F32 => content_box_f32(img, &background, fuzz),
+        SampleType::U8 => content_box_u8(img, &background, fuzz),
+        // 1 チャネルのサンプル数 (画素数) が階調数に満たないときは直接比べる。
+        SampleType::U16 if img.pixel_count() < 65_536 => {
+            content_box_direct::<u16>(img, &background, fuzz)
+        }
+        SampleType::U16 => content_box_u16(img, &background, fuzz),
+        SampleType::F32 => content_box_direct::<f32>(img, &background, fuzz),
     };
     let rect = found.unwrap_or(Rect::new(0, 0, 1, 1));
     Ok((img.crop(rect)?, rect))
@@ -220,34 +224,69 @@ pub fn trim(img: &Image, fuzz: f64, background: Option<&[f64]>) -> Result<(Image
 /// `u16` の 1 段 (約 1.5e-5) よりずっと小さい。
 const FUZZ_EPSILON: f64 = 1e-9;
 
-/// 整数の画像で、背景でない画素を囲む矩形を探す。
-fn content_box_int<T: IntSample>(img: &Image, background: &[f64], fuzz: f64) -> Option<Rect> {
+/// `u8` の画像で、背景でない画素を囲む矩形を探す。
+fn content_box_u8(img: &Image, background: &[f64], fuzz: f64) -> Option<Rect> {
     let n = img.channels();
     // チャネルごとに、各値が背景の範囲に入るかどうかの表を作る
     let tables: Vec<Vec<bool>> = background
         .iter()
         .map(|&bg| {
-            (0..=T::MAX)
-                .map(|v| (T::from_u32(v).unit() - bg).abs() <= fuzz + FUZZ_EPSILON)
+            (0..=u8::MAX)
+                .map(|v| (v.unit() - bg).abs() <= fuzz + FUZZ_EPSILON)
                 .collect()
         })
         .collect();
     content_box(img, |y| {
-        let row: &[T] = pixel::cast(img.row(y));
-        let is_background = |p: &[T]| p.iter().zip(&tables).all(|(v, t)| t[v.get() as usize]);
+        let row = img.row(y);
+        let is_background = |p: &[u8]| p.iter().zip(&tables).all(|(&v, t)| t[v as usize]);
         row_extent(row, n, is_background)
     })
 }
 
-/// `f32` の画像で、背景でない画素を囲む矩形を探す。
-fn content_box_f32(img: &Image, background: &[f64], fuzz: f64) -> Option<Rect> {
+/// 大きい `u16` 画像では、背景に含まれる値の範囲をチャネルごとに一度だけ求める。
+fn content_box_u16(img: &Image, background: &[f64], fuzz: f64) -> Option<Rect> {
+    let ranges: Vec<_> = background
+        .iter()
+        .map(|&bg| background_range(bg, fuzz))
+        .collect();
+    content_box(img, |y| {
+        row_extent(img.row_u16(y), img.channels(), |p| {
+            p.iter()
+                .zip(&ranges)
+                .all(|(&v, r)| r.contains(&u32::from(v)))
+        })
+    })
+}
+
+/// 差は画素値に対して単調。直接比較と同じ式を二分探索し、境界での丸めもそろえる。
+fn background_range(bg: f64, fuzz: f64) -> std::ops::Range<u32> {
+    let limit = fuzz + FUZZ_EPSILON;
+    let boundary = |lower: bool| {
+        let (mut lo, mut hi) = (0, 65_536);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let diff = (mid as u16).unit() - bg;
+            let before = if lower { diff < -limit } else { diff <= limit };
+            if before {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    boundary(true)..boundary(false)
+}
+
+/// 小さい `u16` の画像と `f32` の画像では、各サンプルを直接背景と比べる。
+fn content_box_direct<T: SampleMath>(img: &Image, background: &[f64], fuzz: f64) -> Option<Rect> {
     let n = img.channels();
     content_box(img, |y| {
-        let row: &[f32] = pixel::cast(img.row(y));
-        let is_background = |p: &[f32]| {
+        let row: &[T] = pixel::cast(img.row(y));
+        let is_background = |p: &[T]| {
             p.iter()
                 .zip(background)
-                .all(|(&v, &bg)| (v as f64 - bg).abs() <= fuzz + FUZZ_EPSILON)
+                .all(|(&v, &bg)| (v.unit() - bg).abs() <= fuzz + FUZZ_EPSILON)
         };
         row_extent(row, n, is_background)
     })
@@ -698,6 +737,53 @@ mod tests {
         // 切り出したビューでも同じ
         let (_, r2) = trim(&testutil::strided(&img), 0.0, None).unwrap();
         assert_eq!(r2, Rect::new(3, 2, 3, 3));
+    }
+
+    #[test]
+    fn u16_background_ranges_match_direct_comparisons() {
+        for (bg, fuzz) in [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.5, 0.0),
+            (0.5, 0.5),
+            (128.0 / 65535.0, 2.0 / 65535.0),
+            (-0.1, 0.01),
+            (1.1, 0.1),
+            (f64::MAX, f64::MAX),
+        ] {
+            let range = background_range(bg, fuzz);
+            for v in 0..=u16::MAX {
+                assert_eq!(
+                    range.contains(&u32::from(v)),
+                    (v.unit() - bg).abs() <= fuzz + FUZZ_EPSILON
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn u16_trim_keeps_the_fuzz_boundary_on_each_channel() {
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Rgba] {
+            for (w, h) in [(16, 16), (64, 64), (255, 257), (256, 256), (65_537, 1)] {
+                let img = testutil::from_fn::<u16>(w, h, layout, |x, y, c| {
+                    let bg = (c as u16 + 1) * 1_000;
+                    match (x, y, c) {
+                        (0, 0, _) => bg,
+                        (2, 0, 0) => bg - 3,
+                        _ if x == w - 4 && y == h - 1 && c == layout.channels() - 1 => bg + 3,
+                        _ => bg + 2,
+                    }
+                });
+                let view = testutil::strided(&img);
+                let (out, rect) = trim(&view, 2.0 / 65535.0, None).unwrap();
+                assert_eq!(rect, Rect::new(2, 0, w - 5, h), "{layout:?} {w}x{h}");
+                assert!(out.same_pixels(&img.crop(rect).unwrap()));
+                assert_eq!(
+                    trim(&view, 3.0 / 65535.0, None).unwrap().1,
+                    Rect::new(0, 0, 1, 1)
+                );
+            }
+        }
     }
 
     #[test]
