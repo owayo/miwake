@@ -14,7 +14,8 @@ const FEATURES: [&str; 2] = ["codec", "match"];
 /// 宣言を検査する。食い違いをすべて集めて返す。
 pub fn check(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<(), String> {
     let mut errors = Vec::new();
-    let mut names = BTreeSet::new();
+    // 操作と列挙はリファレンスの見出しを共有する。
+    let mut names = BTreeSet::from(["channels", "rect"]);
     for op in ops {
         if !names.insert(op.name) {
             errors.push(format!("{}: declared twice", op.name));
@@ -23,8 +24,16 @@ pub fn check(ops: &[&OpSpec], enums: &[&EnumSpec]) -> Result<(), String> {
             errors.push(format!("{}: {msg}", op.name))
         });
     }
+    // 列挙名はそのまま JSON Schema の $defs にも入る。
+    let mut defs = BTreeSet::from([String::from("op")]);
+    for op in ops.iter().filter(|op| op.pipeline) {
+        defs.insert(format!("op_{}", op.name));
+    }
     let mut wire = BTreeSet::new();
     for e in enums {
+        if !names.insert(e.name) || defs.contains(e.name) {
+            errors.push(format!("enum {}: public name is already used", e.name));
+        }
         if !wire.insert(e.wire) {
             errors.push(format!(
                 "enum {}: wire name {} is used twice",
@@ -106,6 +115,12 @@ fn check_args(op: &OpSpec, enums: &[&EnumSpec], err: &mut dyn FnMut(String)) {
         } else if seen_optional {
             err(format!(
                 "required argument {} comes after an optional one",
+                arg.name
+            ));
+        }
+        if arg.default.is_some() && derives_default(arg) {
+            err(format!(
+                "Single argument {} must omit `default` when its param supplies one",
                 arg.name
             ));
         }
@@ -419,6 +434,22 @@ mod tests {
     }
 
     #[test]
+    fn public_names_are_unique_in_the_schema_and_reference() {
+        const VALUES: &[Variant] = &[value("two")];
+        for name in ["rect", "channels", "op", "op_sample", "sample", "unlisted"] {
+            let other = kind(name, "OtherV1", VALUES);
+            assert_eq!(
+                errors(&[&BASE], &[&UNLISTED, &other]),
+                [format!("enum {name}: public name is already used")]
+            );
+        }
+        for name in ["rect", "channels"] {
+            let op = OpSpec { name, ..PLAIN };
+            assert_eq!(errors_of(&op), [format!("{name}: declared twice")]);
+        }
+    }
+
+    #[test]
     fn the_name_and_the_call_are_checked() {
         const NAME: OpSpec = OpSpec {
             name: "Sample",
@@ -525,6 +556,35 @@ mod tests {
             errors_of(&LATE),
             ["sample: required argument second comes after an optional one"]
         );
+    }
+
+    #[test]
+    fn a_single_argument_must_not_repeat_or_override_its_param_default() {
+        const ARG: Arg = int_arg(
+            "amount",
+            true,
+            &[int("amount", Presence::Default(Lit::Int(1)))],
+        );
+        const DIFFERENT: OpSpec = OpSpec {
+            args: &[Arg {
+                default: Some("2"),
+                ..ARG
+            }],
+            ..BASE
+        };
+        const SAME: OpSpec = OpSpec {
+            args: &[Arg {
+                default: Some("1"),
+                ..ARG
+            }],
+            ..BASE
+        };
+        for op in [&DIFFERENT, &SAME] {
+            assert_eq!(
+                errors_of(op),
+                ["sample: Single argument amount must omit `default` when its param supplies one"]
+            );
+        }
     }
 
     #[test]

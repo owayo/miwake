@@ -358,7 +358,7 @@ impl Unit {
     }
 }
 
-/// 値の範囲。検査は実装の関数が行い、ここはリファレンスと JSON Schema のための記述。
+/// 値の範囲。リファレンス、JSON Schema、整数の変換エラーに使う。検査は実装の関数が行う。
 #[derive(Clone, Copy, Debug)]
 pub struct Range {
     pub min: Option<Bound>,

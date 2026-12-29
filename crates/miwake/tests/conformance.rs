@@ -293,6 +293,11 @@ fn string<'a>(what: &str, v: &'a Value) -> &'a str {
         .unwrap_or_else(|| panic!("{what} must be a string, not {v}"))
 }
 
+/// null を省略と同じに扱う引数だけに使う。
+fn non_null(v: &Value) -> Option<&Value> {
+    (!v.is_null()).then_some(v)
+}
+
 fn rect(v: &Value) -> Rect {
     let o = object("a rectangle", v);
     check_keys("a rectangle", o, &["x", "y", "width", "height"]);
@@ -337,14 +342,18 @@ fn set_option(options: &mut MatchOptions, key: &str, v: &Value) -> miwake::Resul
             }
         }
         "tolerance" => options.tolerance = number(key, v),
-        "roi" => options.roi = Some(rect(v)),
+        "roi" => options.roi = non_null(v).map(rect),
         "mask" => options.mask = mask(v)?,
         "max_overlap" => options.max_overlap = number(key, v),
         "limit" => {
-            let n = v.as_u64().expect("limit must be an integer");
-            options.limit = Some(usize::try_from(n).expect("a small limit"));
+            options.limit = non_null(v).map(|v| {
+                let n = v.as_u64().expect("limit must be an integer");
+                usize::try_from(n).expect("a small limit")
+            });
         }
-        "deadline" => options.deadline = Some(Duration::from_secs_f64(number(key, v))),
+        "deadline" => {
+            options.deadline = non_null(v).map(|v| Duration::from_secs_f64(number(key, v)))
+        }
         other => panic!("unknown option {other:?}"),
     }
     Ok(())
@@ -453,7 +462,7 @@ fn image_call(img: &Image, call: &Map<String, Value>) -> miwake::Result<Value> {
         "trim" => {
             check_keys("trim", call, &["op", "fuzz", "background"]);
             let fuzz = call.get("fuzz").map_or(0.0, |v| number("fuzz", v));
-            let background: Option<Vec<f64>> = call.get("background").map(|v| {
+            let background: Option<Vec<f64>> = call.get("background").and_then(non_null).map(|v| {
                 v.as_array()
                     .expect("background is an array")
                     .iter()

@@ -222,10 +222,10 @@ def keyword(key: str, value: Any, way: Way) -> Any:
         way: How to run the pipelines of image references.
 
     Returns:
-        A Rect for roi, an Image for image references, otherwise the value.
+        A Rect for a non-null roi, an Image for image references, otherwise the value.
 
     """
-    if key == "roi":
+    if key == "roi" and value is not None:
         return mw.Rect(**value)
     if isinstance(value, dict):
         return load(value, way)

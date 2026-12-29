@@ -359,11 +359,14 @@ miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ご�
 コメントと同じにする。試験は共有の [適合試験](../conformance/README.md) を回し、スタブと拡張の
 食い違いも確かめる。
 
-[mise](https://mise.jdx.dev) を使う場合 (Python、uv、maturin の版は `mise.toml` で固定している):
+[mise](https://mise.jdx.dev) を使う場合 (Python、uv、maturin、mypy の版は `mise.toml` で固定している):
 
 ```bash
 cd bindings/python
 mise exec -- uv sync                       # 試験の依存を .venv に入れる
 mise exec -- maturin develop --uv          # 拡張をビルドして .venv に入れる
 mise exec -- uv run --no-sync pytest
+mise exec -- mypy --strict --python-executable .venv/bin/python typechecks/numeric_inputs.py
 ```
+
+Windows では `.venv/bin/python` を `.venv/Scripts/python.exe` に置き換える。型検査では NumPy の数値を受ける例、不正な引数を拒む例、戻り値の型を確かめる。

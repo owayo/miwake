@@ -128,6 +128,12 @@ url = "https://github.com/PyO3/maturin/releases/download/v1.16.0/maturin-x86_64-
 url_api = "https://api.github.com/repos/PyO3/maturin/releases/assets/688760479"
 provenance = "github-attestations"
 
+[[tools."pypi:mypy"]]
+version = "2.4.1"
+backend = "pypi:mypy"
+specifiers = ["2.4.1"]
+uv = { path = ".mise/locks/pypi-mypy/2.4.1", digest = "sha256:e6e269b8af4b2647686462df8e0bece6e3869a15909fcee29e7b9538bedbf924" }
+
 [[tools.python]]
 version = "3.14.11"
 backend = "core:python"

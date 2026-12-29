@@ -12,25 +12,25 @@ pub(crate) static OPS: &[OpOption] = &[
         params: &[
             Param {
                 name: "x",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: true,
                 null: false,
             },
             Param {
                 name: "y",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: true,
                 null: false,
             },
             Param {
                 name: "width",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: true,
                 null: false,
             },
             Param {
                 name: "height",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: true,
                 null: false,
             },
@@ -47,25 +47,25 @@ pub(crate) static OPS: &[OpOption] = &[
         params: &[
             Param {
                 name: "left",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: false,
                 null: false,
             },
             Param {
                 name: "top",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: false,
                 null: false,
             },
             Param {
                 name: "right",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: false,
                 null: false,
             },
             Param {
                 name: "bottom",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, None),
                 required: false,
                 null: false,
             },
@@ -120,7 +120,7 @@ pub(crate) static OPS: &[OpOption] = &[
         form: Form::Value,
         params: &[Param {
             name: "turns",
-            ty: Ty::Int(i32::MIN as i64, i32::MAX as i64),
+            ty: Ty::Int(i32::MIN as i64, i32::MAX as i64, None),
             required: false,
             null: false,
         }],
@@ -136,13 +136,13 @@ pub(crate) static OPS: &[OpOption] = &[
         params: &[
             Param {
                 name: "width",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((1, 4294967295))),
                 required: false,
                 null: false,
             },
             Param {
                 name: "height",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((1, 4294967295))),
                 required: false,
                 null: false,
             },
@@ -248,7 +248,7 @@ pub(crate) static OPS: &[OpOption] = &[
         form: Form::Value,
         params: &[Param {
             name: "i",
-            ty: Ty::UInt(usize::MAX as u64),
+            ty: Ty::UInt(usize::MAX as u64, None),
             required: true,
             null: false,
         }],
@@ -490,7 +490,7 @@ pub(crate) static OPS: &[OpOption] = &[
         params: &[
             Param {
                 name: "levels",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((2, 4294967295))),
                 required: true,
                 null: false,
             },
@@ -548,7 +548,7 @@ pub(crate) static OPS: &[OpOption] = &[
             },
             Param {
                 name: "thickness",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((1, 4294967295))),
                 required: false,
                 null: false,
             },
@@ -571,7 +571,7 @@ pub(crate) static OPS: &[OpOption] = &[
             },
             Param {
                 name: "radius",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((1, 4294967295))),
                 required: true,
                 null: false,
             },
@@ -583,7 +583,7 @@ pub(crate) static OPS: &[OpOption] = &[
             },
             Param {
                 name: "thickness",
-                ty: Ty::UInt(u32::MAX as u64),
+                ty: Ty::UInt(u32::MAX as u64, Some((1, 4294967295))),
                 required: false,
                 null: false,
             },
@@ -705,7 +705,7 @@ pub(crate) static FIND: &[Setting] = &[
     Setting {
         param: Param {
             name: "limit",
-            ty: Ty::UInt(usize::MAX as u64),
+            ty: Ty::UInt(usize::MAX as u64, None),
             required: false,
             null: false,
         },
@@ -735,7 +735,7 @@ pub(crate) static OUTPUT: &[Setting] = &[
     Setting {
         param: Param {
             name: "quality",
-            ty: Ty::UInt(u8::MAX as u64),
+            ty: Ty::UInt(u8::MAX as u64, Some((1, 100))),
             required: false,
             null: false,
         },
@@ -748,7 +748,7 @@ pub(crate) static OUTPUT: &[Setting] = &[
     Setting {
         param: Param {
             name: "compression",
-            ty: Ty::UInt(u8::MAX as u64),
+            ty: Ty::UInt(u8::MAX as u64, Some((0, 9))),
             required: false,
             null: false,
         },

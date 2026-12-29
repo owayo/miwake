@@ -396,11 +396,14 @@ attributes of `Image`, `Rect`, `Match` and so on) are declared in the template
 `bindings/python/src/`. The tests run the shared
 [conformance cases](../conformance/README.md) and check the stubs against the module.
 
-With [mise](https://mise.jdx.dev) (Python, uv and maturin are pinned in `mise.toml`):
+With [mise](https://mise.jdx.dev) (Python, uv, maturin and mypy are pinned in `mise.toml`):
 
 ```bash
 cd bindings/python
 mise exec -- uv sync                       # test dependencies into .venv
 mise exec -- maturin develop --uv          # build the extension into .venv
 mise exec -- uv run --no-sync pytest
+mise exec -- mypy --strict --python-executable .venv/bin/python typechecks/numeric_inputs.py
 ```
+
+On Windows, replace `.venv/bin/python` with `.venv/Scripts/python.exe`. The type checks cover NumPy numeric arguments, invalid inputs and the types of returned values.

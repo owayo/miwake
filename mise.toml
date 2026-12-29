@@ -13,6 +13,8 @@ python = "3.14.11"
 uv = "0.14.0"
 # Python 拡張のビルドと開発用のインストール (maturin develop) に使う
 maturin = "1.16.0"
+# ビルドした wheel を使って Python の入力と戻り値の型を検査する
+"pypi:mypy" = "2.4.1"
 
 [env]
 # uv に mise の python を使わせる。未指定だと uv は自前で取得した python を優先し、

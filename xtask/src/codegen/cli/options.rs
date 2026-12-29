@@ -8,7 +8,7 @@ use super::{
     lit_cli, positional, setting_value_name, type_label, value_name,
 };
 use crate::codegen::rust_types::Target;
-use crate::codegen::{Lang, MARK, append_unit_and_range, lit_rust};
+use crate::codegen::{Lang, MARK, append_unit_and_range, int_range_rs, lit_rust};
 use crate::spec::{Arg, Build, EnumSpec, Param, Presence, Ty, ident};
 
 impl Cli {
@@ -142,21 +142,29 @@ fn param_rs(p: &Param) -> String {
     format!(
         "Param {{ name: {:?}, ty: {}, required: {}, null: {} }}",
         p.name,
-        ty_rs(p.ty),
+        ty_rs(p),
         matches!(p.presence, Presence::Required),
         matches!(p.presence, Presence::TriState(_)),
     )
 }
 
 /// 表の型 (`Ty::..`)。
-fn ty_rs(ty: Ty) -> String {
-    match ty {
+fn ty_rs(p: &Param) -> String {
+    let range = |max: &str| match int_range_rs(p, max) {
+        Some(bounds) => format!("Some({bounds})"),
+        None => "None".to_string(),
+    };
+    let uint = |max: &str| format!("Ty::UInt({max}, {})", range(max));
+    match p.ty {
         Ty::Bool => "Ty::Bool".to_string(),
-        Ty::U8 => "Ty::UInt(u8::MAX as u64)".to_string(),
-        Ty::U32 => "Ty::UInt(u32::MAX as u64)".to_string(),
-        Ty::U64 => "Ty::UInt(u64::MAX)".to_string(),
-        Ty::Usize => "Ty::UInt(usize::MAX as u64)".to_string(),
-        Ty::I32 => "Ty::Int(i32::MIN as i64, i32::MAX as i64)".to_string(),
+        Ty::U8 => uint("u8::MAX as u64"),
+        Ty::U32 => uint("u32::MAX as u64"),
+        Ty::U64 => uint("u64::MAX"),
+        Ty::Usize => uint("usize::MAX as u64"),
+        Ty::I32 => format!(
+            "Ty::Int(i32::MIN as i64, i32::MAX as i64, {})",
+            range("i32::MAX as i64")
+        ),
         Ty::F64 => "Ty::F64".to_string(),
         Ty::F64List => "Ty::F64List".to_string(),
         Ty::Points => "Ty::Points".to_string(),

@@ -26,7 +26,7 @@
 use std::fmt::Write as _;
 
 use super::rust_types::Target;
-use super::{MARK, bound_number, float, float_list, lit_rust, op_named, uses_enum};
+use super::{MARK, bound_number, float, float_list, int_range_rs, lit_rust, op_named, uses_enum};
 use crate::spec::{
     Arg, Build, Call, EnumSpec, Lit, OpSpec, Param, Presence, Range, Receiver, RustTy, Ty, camel,
     ident,
@@ -245,11 +245,11 @@ fn enum_alias(e: &EnumSpec) -> String {
 fn stub_base(ty: Ty) -> String {
     match ty {
         Ty::Bool => "bool".into(),
-        Ty::U8 | Ty::U32 | Ty::U64 | Ty::I32 | Ty::Usize => "int".into(),
-        Ty::F64 => "float".into(),
-        Ty::F64List => "Sequence[float]".into(),
-        Ty::Points => "Sequence[tuple[float, float]]".into(),
-        Ty::PixelPoint => "tuple[int, int]".into(),
+        Ty::U8 | Ty::U32 | Ty::U64 | Ty::I32 | Ty::Usize => "SupportsIndex".into(),
+        Ty::F64 => "_Number".into(),
+        Ty::F64List => "Sequence[_Number]".into(),
+        Ty::Points => "Sequence[tuple[_Number, _Number]]".into(),
+        Ty::PixelPoint => "tuple[SupportsIndex, SupportsIndex]".into(),
         Ty::Rect => "_RectLike".into(),
         Ty::Channels => "_Channels".into(),
         Ty::Enum(e) if ALIASED.contains(&e.name) => format!("{} | str", enum_alias(e)),
@@ -260,16 +260,20 @@ fn stub_base(ty: Ty) -> String {
         Ty::Mask => "_Mask".into(),
         Ty::Path => "_StrPath".into(),
         Ty::Bytes => "Buffer".into(),
-        Ty::Palette => "dict[str, tuple[int, int, int]]".into(),
+        Ty::Palette => "dict[str, _PaletteValue]".into(),
         Ty::ColorName => "str".into(),
         Ty::SampleRect => "_RectLike".into(),
-        Ty::Rgb8 => "tuple[int, int, int]".into(),
+        Ty::Rgb8 => "_Rgb8".into(),
     }
 }
 
 /// param の変換の関数 (Python 拡張の `convert` モジュールと、生成した `enums`)。
-fn converter(ty: Ty) -> String {
-    match ty {
+fn converter(p: &Param) -> String {
+    let ty = Target::Python.value_ty(p.ty);
+    if let Some(range) = int_range_rs(p, &format!("{ty}::MAX")) {
+        return format!("convert::integer::<{ty}>{range}");
+    }
+    match p.ty {
         Ty::Bool => "convert::boolean".into(),
         Ty::U8 => "convert::u8".into(),
         Ty::U32 => "convert::u32".into(),
@@ -654,7 +658,7 @@ fn returns_doc(op: &OpSpec) -> Option<String> {
 /// param を Python の値から Rust の値にする文。
 fn convert_stmt(p: &Param) -> String {
     let var = ident(p.name);
-    let conv = converter(p.ty);
+    let conv = converter(p);
     let name = p.name;
     match p.presence {
         Presence::Required => format!("let {var} = {conv}({var}, \"{name}\")?;\n"),

@@ -160,9 +160,10 @@ pub(crate) fn int<'py>(v: &Bound<'py, PyAny>, name: &str, expected: &str) -> PyR
 /// 整数として受ける値の説明 (型の誤りの文に書く)。
 const AN_INT: &str = "an int";
 
-/// 範囲のある整数。範囲の外なら、どんな大きさでも
+/// 型に入らない整数は、どんな大きさでも
 /// `{name} must be between {min} and {max} (got {値})` の InvalidArgumentError。`expected` は
 /// 型の誤りの文に書く、受ける値の説明 (整数のほかの型も受ける引数では、それも書く)。
+/// `min` と `max` は誤りの文にだけ使う。型に入った値は、操作ごとに検査する。
 pub(crate) fn int_in<T: TryFrom<i128> + fmt::Display>(
     v: &Bound<'_, PyAny>,
     name: &str,
@@ -177,6 +178,14 @@ pub(crate) fn int_in<T: TryFrom<i128> + fmt::Display>(
             format!("{name} must be between {min} and {max} (got {n})"),
         )
     })
+}
+
+/// 操作の宣言に範囲がある整数の変換。
+pub(crate) fn integer<T: TryFrom<i128> + fmt::Display>(
+    min: T,
+    max: T,
+) -> impl FnOnce(&Bound<'_, PyAny>, &str) -> PyResult<T> {
+    move |v, name| int_in(v, name, AN_INT, min, max)
 }
 
 pub(crate) fn u8(v: &Bound<'_, PyAny>, name: &str) -> PyResult<u8> {
@@ -222,11 +231,12 @@ pub(crate) fn f32(v: &Bound<'_, PyAny>, name: &str) -> PyResult<f32> {
     Ok(narrowed)
 }
 
-/// 数: float と、`__float__` か `__index__` を持つ値 (int、numpy の数、Decimal など)。bool と
-/// str は受けない。float に入らない大きさの値は `{name} is out of range` の
+/// 数: float と、`__float__` か `__index__` を持つ値 (int、numpy の数、Decimal など)。
+/// bool、numpy.bool_、str は受けない。float に入らない大きさの値は `{name} is out of range` の
 /// InvalidArgumentError。`expected` は型の誤りの文に書く、受ける値の説明。
 fn number(v: &Bound<'_, PyAny>, name: &str, expected: &str) -> PyResult<f64> {
-    if v.is_instance_of::<PyBool>() || v.is_instance_of::<PyString>() {
+    // numpy.bool_ は bool を継承せず __float__ を持つので、boolean と同じ判定で除く。
+    if v.extract::<bool>().is_ok() || v.is_instance_of::<PyString>() {
         return Err(type_error(name, expected, v));
     }
     let py = v.py();
