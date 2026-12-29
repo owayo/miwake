@@ -24,7 +24,7 @@ jobs:
   install:
     strategy:
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - run: git config --global core.autocrlf false
