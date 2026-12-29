@@ -27,6 +27,8 @@ pub(crate) struct Classes {
     blank: usize,
     /// クラスごとの文字。
     chars: Vec<Option<char>>,
+    /// 文字の指定と照らし合わせるときの、クラスごとの代表の字 ([`crate::width::allowlist_key`])。
+    allowlist_keys: Vec<Option<char>>,
     /// 半角・全角の「/」のクラス。「1」と取り違えた可能性のあるフレームで確率を調べる。
     pub(crate) slashes: Vec<usize>,
     /// 文字をほかのクラスと共有するか。
@@ -58,6 +60,10 @@ impl Classes {
                 }
             })
             .collect();
+        let allowlist_keys = chars
+            .iter()
+            .map(|c| c.map(crate::width::allowlist_key))
+            .collect();
         let slashes = chars
             .iter()
             .enumerate()
@@ -85,6 +91,7 @@ impl Classes {
         Classes {
             blank,
             chars,
+            allowlist_keys,
             slashes,
             shared,
             japanese,
@@ -126,15 +133,13 @@ impl Classes {
     /// 指定した文字と元の文字集合との共通部分。CTC の blank は常に有効。
     pub fn character_mask(&self, allowed: &str, charset: Charset) -> Vec<bool> {
         let mask = self.mask(charset);
-        let allowed: std::collections::HashSet<char> =
-            crate::width::normalize(allowed).chars().collect();
-        self.chars
+        let allowed = crate::width::allowlist_keys(allowed);
+        self.allowlist_keys
             .iter()
             .enumerate()
-            .map(|(id, ch)| {
+            .map(|(id, key)| {
                 id == self.blank
-                    || (mask.is_none_or(|m| m[id])
-                        && ch.is_some_and(|c| allowed.contains(&crate::width::fold(c))))
+                    || (mask.is_none_or(|m| m[id]) && key.is_some_and(|c| allowed.contains(&c)))
             })
             .collect()
     }
@@ -177,12 +182,17 @@ fn old_form_pairs() -> impl Iterator<Item = (char, char)> {
         })
 }
 
-/// 記号と数字を残し、文字は仮名、英字 (ローマ字の長音を含む) と日本語の漢字に絞る。`kanji` は
-/// [`japanese_kanji`]。
+/// 日本語の文字集合に入れるギリシャ文字とマイクロ記号 (U+00B5)。単位や記号に使い、英字と見分けの付く字
+/// だけを選んだ。「Α」「ο」のように英字と同じ形の字は、英字と取り違えるので入れない。
+const JA_GREEK: &str = "αβγδθλμπσφωΓΔΘΛΠΣΦΩ\u{b5}";
+
+/// 記号と数字を残し、文字は仮名、英字 (ローマ字の長音を含む)、単位や記号に使うギリシャ文字
+/// ([`JA_GREEK`]) と日本語の漢字に絞る。`kanji` は [`japanese_kanji`]。
 fn japanese_char(c: char, kanji: &[char]) -> bool {
     matches!(c, '々' | '〆' | '〻' | 'ぁ'..='ヿ' | 'ㇰ'..='ㇿ' | 'ｦ'..='ﾟ'
         | 'A'..='Z' | 'a'..='z' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
         || "ĀĪŪĒŌāīūēōÂÎÛÊÔâîûêô".contains(c)
+        || JA_GREEK.contains(c)
         || c.is_numeric()
         || (!c.is_alphabetic() && !c.is_control())
         || kanji.binary_search(&c).is_ok()
@@ -228,6 +238,57 @@ mod tests {
         }
         for c in "汉语减继书两韩한글ᄒㅏﾡ".chars() {
             assert!(!japanese_char(c, &kanji), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn japanese_keeps_greek_letters_that_do_not_look_like_latin() {
+        let kanji = japanese_kanji();
+        for c in "αβγδθλμπσφωΓΔΘΛΠΣΦΩ\u{b5}".chars() {
+            assert!(japanese_char(c, &kanji), "{c:?}");
+        }
+        // 英字と同じ形の字 (Α、Β、Ο、ο、ν、ρ、χ など) と、使わない字は選ばない
+        for c in "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧΞΨεζηικνξορτυχψϕ".chars() {
+            assert!(!japanese_char(c, &kanji), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_matches_symbols_by_shape() {
+        let read = |allowed: &str, charset| -> String {
+            let labels = [
+                "・", "·", "〜", "～", "~", "−", "－", "-", "–", "—", "ー", "が", "μ", "\u{b5}",
+                "Ω",
+            ];
+            let classes = Classes::from_labels(
+                std::iter::once(None).chain(labels.iter().map(|label| Some(*label))),
+                0,
+            );
+            let mask = classes.character_mask(allowed, charset);
+            assert!(mask[0], "blank");
+            let kept = labels.iter().zip(&mask[1..]).filter(|(_, kept)| **kept);
+            kept.map(|(label, _)| *label).collect()
+        };
+        for charset in [Charset::Japanese, Charset::Full] {
+            // 見た目の同じ記号は、どの符号位置で指定しても同じ
+            for (allowed, want) in [
+                ("・･·", "・·"),
+                ("〜～~", "〜～~"),
+                ("−－-", "−－-"),
+                ("μ\u{b5}", "μ\u{b5}"),
+            ] {
+                for c in allowed.chars() {
+                    assert_eq!(read(&c.to_string(), charset), want, "{c:?} {charset:?}");
+                }
+            }
+            // 長さや意味の違う線は別の字
+            for c in ["–", "—", "ー"] {
+                assert_eq!(read(c, charset), c, "{charset:?}");
+            }
+            // 分解した形 (NFD) の仮名と、オーム記号 (U+2126)
+            assert_eq!(read("か\u{3099}", charset), "が", "{charset:?}");
+            assert_eq!(read("\u{2126}", charset), "Ω", "{charset:?}");
+            assert_eq!(read("0123456789", charset), "", "{charset:?}");
         }
     }
 

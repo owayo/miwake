@@ -225,6 +225,7 @@ Omit `roi` or pass `None` to read the whole image.
 
 The `charset` argument to `recognize`, `recognize_lines` and `recognize_line` selects the decoding candidates.
 The default `"ja"` keeps Japanese kanji (JIS X 0213 and Windows Japanese extensions), kana, English letters, numbers, symbols and spaces.
+Of the Greek letters, it keeps the ones used in units and symbols that do not look like English letters (α β γ δ θ λ μ π σ φ ω Γ Δ Θ Λ Π Σ Φ Ω).
 Use `charset="full"` for all model classes, for example when a name contains a rare kanji outside that list.
 The older `"jis"` uses a separate list that excludes spaces and some symbols, and disables beam search.
 
@@ -241,6 +242,7 @@ keeps the listed characters in the selected `charset` and the CTC blank. It skip
 and dictionary corrections. The decoder skips unlisted separators (`,`, `.`, `:`, `/` and their full-width forms).
 With digits only, `1,000` becomes `1000` and `2/2` becomes `22`. Include a separator in the list to keep it.
 The decoder may read other unlisted characters as similar listed ones, such as `o` as `0` when only digits are listed.
+Symbols that look the same match whichever code point the list uses (`・` and `·`, `〜` and `～`, `−` and `-`, `µ` and `μ`). `–`, `—` and `ー` stay separate characters. The text can come back with another code point than the listed one (`10・20` read with `・` in the list is `10·20`).
 Character widths are still normalized (narrow Latin letters, digits and punctuation, full-width katakana).
 An old form that `"ja"` leaves out is not selected even when `allowed_chars` lists it. To allow old forms,
 combine the list with `charset="full"`, as in `engine.recognize(image, charset="full", allowed_chars="挑戦戰")`.

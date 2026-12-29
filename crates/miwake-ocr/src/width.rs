@@ -1,5 +1,8 @@
 //! 表示幅の統一。丸数字、組文字や互換漢字に別の意味を与える互換分解は行わない。
 
+use std::collections::HashSet;
+
+use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::{compose, decompose_compatible};
 
 pub(crate) fn fold(c: char) -> char {
@@ -60,6 +63,33 @@ pub(crate) fn normalize(text: &str) -> String {
         }
     }
     out
+}
+
+/// 出力してよい文字の指定とモデルの字を照らし合わせるときの、同じ字とみなす組の代表。
+///
+/// 幅 ([`fold`]) と合成した形 (NFC) をそろえ、見た目で見分けの付かない記号は、どの符号位置で指定しても
+/// 同じ字にする (「・」と「·」、「〜」と「～」、「−」と「-」、「µ」と「μ」)。長さや意味の違う「–」「—」「ー」は、
+/// 別の字のままにする。
+pub(crate) fn allowlist_key(c: char) -> char {
+    let c = fold(c);
+    let mut composed = std::iter::once(c).nfc();
+    let c = match (composed.next(), composed.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    };
+    match c {
+        '\u{b7}' => '･',
+        '\u{301c}' => '~',
+        '\u{2212}' => '-',
+        '\u{b5}' => '\u{3bc}',
+        _ => c,
+    }
+}
+
+/// 出力してよい文字の指定に含まれる字の代表 ([`allowlist_key`])。分解した形 (NFD) の仮名も合成する。
+pub(crate) fn allowlist_keys(allowed: &str) -> HashSet<char> {
+    let composed: String = allowed.nfc().collect();
+    normalize(&composed).chars().map(allowlist_key).collect()
 }
 
 #[cfg(test)]
