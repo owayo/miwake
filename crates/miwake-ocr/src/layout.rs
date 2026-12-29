@@ -374,20 +374,24 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
             panel_refinement: None,
             lines: regions.iter().map(|region| region.rect).collect(),
         },
-        candidates: regions
-            .iter()
-            .map(|region| Candidate {
-                rect: region.rect,
-                direction: region.direction,
-                ruby: Vec::new(),
-                normalized: None,
-                unextended: None,
-            })
-            .collect(),
+        candidates: given_candidates(regions),
         end_marks: Vec::new(),
         end_bars: Vec::new(),
         end_glyphs: Vec::new(),
     }
+}
+
+pub(crate) fn given_candidates(regions: &[LineRegion]) -> Vec<Candidate> {
+    regions
+        .iter()
+        .map(|region| Candidate {
+            rect: region.rect,
+            direction: region.direction,
+            ruby: Vec::new(),
+            normalized: None,
+            unextended: None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

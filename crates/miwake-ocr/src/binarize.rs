@@ -1279,21 +1279,19 @@ fn hull(rows: &[(u32, u32, u32)]) -> Vec<(i64, i64)> {
 }
 
 /// 明るい地に、地より明るい文字の画像か。`threshold` と `foreground_ratio` はいまの Otsu のしきい値と
-/// その暗い側の割合、`binary` はその二値の画像。
+/// その暗い側の割合。二値の画像を作る前に判定できる条件だけを調べる。
 ///
 /// [`is_dark_background`] から外れた白い文字 (地との差が小さい 1 行など) は、Sauvola では紙だけが
 /// 残る。
-/// 二値の画像に前景が無く、輝度の下半分が空で、縁と面積の大半を地が占めるときだけ真。
-fn is_pale_text_on_light(
+/// 輝度の下半分が空で、縁と面積の大半を地が占めるときに、二値の画像で前景の有無を調べる。
+fn may_have_pale_text(
     gray: &Plane,
     histogram: &[usize; 256],
     threshold: u8,
     foreground_ratio: f32,
-    binary: &Plane,
 ) -> bool {
     (0.60..=0.99).contains(&foreground_ratio)
         && threshold >= 128
-        && !binary.data.contains(&0)
         && has_pale_contrast(histogram)
         && has_dark_border(gray, threshold)
 }
@@ -1586,11 +1584,20 @@ fn sauvola_pixel(v: u8, window: Window, inverted: bool) -> u8 {
 /// 暗い背景の反転と二値化。反転したときは `gray` の画素も反転する。
 ///
 /// Otsu のしきい値を求め、暗い地の画像 ([`is_dark_background`]) なら反転してしきい値を
-/// 求め直し、二値化する。まだ反転していなければ、明るい地の明るい文字 ([`is_pale_text_on_light`]) を
+/// 求め直し、二値化する。まだ反転していなければ、明るい地の明るい文字 ([`may_have_pale_text`]) を
 /// 確かめ、当たれば反転して Otsu で二値化し直す。[`Inversion`] のしきい値と暗い側の割合は、どちらの
 /// 反転でも、最初に求めた値。反転の判定と二値化で、画素のヒストグラムと、局所のしきい値の窓の和を
 /// 共用する (判定で窓の和を作ったら、反転してもしなくても、局所のしきい値はその和から求める)。
 pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization) {
+    process_page(gray, true).expect("the binary image was requested")
+}
+
+/// 指定された横書きの行を読むために、通常のページと同じ向きに明暗をそろえる。
+pub(crate) fn normalize_polarity(gray: &mut Plane) {
+    let _ = process_page(gray, false);
+}
+
+fn process_page(gray: &mut Plane, need_binary: bool) -> Option<(Inversion, Plane, Binarization)> {
     let mut histogram = [0usize; 256];
     for &v in &gray.data {
         histogram[v as usize] += 1;
@@ -1620,6 +1627,12 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
         (threshold, foreground) = split(&histogram);
     }
     let foreground_ratio = foreground as f32 / pixels as f32;
+    // 淡い文字を反転するかの判定には、二値化しても前景が残らないことの確認が要る。
+    let check_pale =
+        !inversion.inverted && may_have_pale_text(gray, &histogram, threshold, foreground_ratio);
+    if !need_binary && !check_pale {
+        return None;
+    }
     let sauvola_needed = !(0.01..0.60).contains(&foreground_ratio);
     let binarization = Binarization {
         threshold,
@@ -1646,11 +1659,11 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
             None => sauvola(gray),
         }
     };
-    // 反対の極性で文字を探すのは、まだ反転していないときだけ
-    if !inversion.inverted
-        && is_pale_text_on_light(gray, &histogram, threshold, foreground_ratio, &binary)
-    {
+    if check_pale && !binary.data.contains(&0) {
         invert(gray, &mut histogram);
+        if !need_binary {
+            return None;
+        }
         inversion.inverted = true;
         let (threshold, foreground) = split(&histogram);
         let recovered = Binarization {
@@ -1658,9 +1671,9 @@ pub(crate) fn binarize_page(gray: &mut Plane) -> (Inversion, Plane, Binarization
             foreground_ratio: foreground as f32 / pixels as f32,
             method: BinarizeMethod::Otsu,
         };
-        return (inversion, binarize_at(gray, threshold), recovered);
+        return Some((inversion, binarize_at(gray, threshold), recovered));
     }
-    (inversion, binary, binarization)
+    Some((inversion, binary, binarization))
 }
 
 #[cfg(test)]
@@ -1707,6 +1720,16 @@ mod tests {
     }
 
     #[test]
+    fn polarity_alone_skips_binarization_on_both_sides_of_one_percent() {
+        for count in [99, 100] {
+            let mut gray = plane(100, 100, |x, y| if y == 0 && x < count { 0 } else { 255 });
+            let original = gray.clone();
+            assert!(process_page(&mut gray, false).is_none());
+            assert_eq!(gray, original);
+        }
+    }
+
+    #[test]
     fn pale_single_line_is_recovered_only_when_the_background_has_contrast() {
         // 1 行で左右の余白の合計が高さの 2 倍に満たない。背景も文字も明るい。地との差が 8 以上
         // あれば、明るい地の救済で反転する (暗い地の判定には当たらない。塗った縦線は字の画の形では
@@ -1725,7 +1748,10 @@ mod tests {
             assert!(!is_dark_background(
                 &gray, &histogram, threshold, dark, &mut None
             ));
+            let mut for_reading = gray.clone();
+            normalize_polarity(&mut for_reading);
             let (inversion, binary, _) = binarize_page(&mut gray);
+            assert_eq!(for_reading, gray);
             assert_eq!(inversion.inverted, expected);
             assert_eq!(binary.at(0, 0), 255);
             assert_eq!(binary.at(14, 8), if expected { 0 } else { 255 });
