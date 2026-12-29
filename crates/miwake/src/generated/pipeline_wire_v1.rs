@@ -842,7 +842,7 @@ pub(crate) enum FilterV1 {
     /// 最近傍。
     #[serde(rename = "nearest")]
     Nearest,
-    /// 箱 (台 0.5)。縮小では面積の平均になる。
+    /// 箱 (台 0.5)。縮小では、出力画素と重なる面積に応じて入力画素を加重平均する。
     #[serde(rename = "box")]
     Box,
     /// 双線形 (三角、台 1)。

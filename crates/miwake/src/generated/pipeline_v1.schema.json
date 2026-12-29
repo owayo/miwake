@@ -946,7 +946,7 @@
         },
         {
           "const": "box",
-          "description": "Box (support 0.5); area average when shrinking."
+          "description": "Box (support 0.5). When shrinking, weight each source pixel by the area it shares with the output pixel."
         },
         {
           "const": "bilinear",

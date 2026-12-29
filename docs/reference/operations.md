@@ -856,7 +856,7 @@ Resampling filter.
 | Value | Description |
 |---|---|
 | `nearest` | Nearest neighbor. |
-| `box` | Box (support 0.5); area average when shrinking. |
+| `box` | Box (support 0.5). When shrinking, weight each source pixel by the area it shares with the output pixel. |
 | `bilinear` | Bilinear (triangle, support 1). |
 | `bicubic` | Bicubic (Catmull-Rom, a = -0.5, support 2). |
 | `mitchell` | Mitchell-Netravali (B = C = 1/3, support 2). |

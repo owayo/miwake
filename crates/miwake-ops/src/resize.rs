@@ -2,7 +2,8 @@
 //!
 //! 横、縦の順に、分離した 2 回の畳み込みで再標本化する。座標は画素の中心を合わせ
 //! (`src = (dst + 0.5) × src_len / dst_len - 0.5`)、縮小ではフィルタの台を縮小率に合わせて
-//! 広げる。画像の外にはみ出すタップは捨て、残りの重みの和が 1 になるよう正規化し直す
+//! 広げる。箱で縮小するときは、画素の中心の距離に代えて区間が重なる長さを重みにする。
+//! 画像の外にはみ出すタップは捨て、残りの重みの和が 1 になるよう正規化し直す
 //! (Pillow と同じ)。大きさが変わらない軸は、畳み込まずにそのまま写す (Mitchell のように
 //! 補間しないフィルタでも、同じ大きさならぼけない)。
 //!
@@ -60,7 +61,7 @@ impl Fit {
 pub enum Filter {
     /// 最近傍。出力の画素の中心にある入力の画素を取る。
     Nearest,
-    /// 箱 (台 0.5)。縮小では面積の平均になる。
+    /// 箱 (台 0.5)。縮小では入力と出力の画素が重なる面積に応じて加重平均する。
     Box,
     /// 双線形 (三角、台 1)。
     Bilinear,
@@ -603,13 +604,28 @@ impl Weights<f64> {
         let support = filter.support() * filterscale;
         let inv = 1.0 / filterscale;
         let center = |i: usize| ((offset + i as u64) as f64 + 0.5) * scale;
+        let shrink = src_len as u64 > virt_len;
+        // 箱で縮小するときは、入力の 1 画素を virt_len、出力の 1 画素を src_len と数える。
+        // 境界はすべて整数で、右端でも virt_len × src_len < 2^64。
+        let box_interval = |i: usize| {
+            (filter == Filter::Box && shrink).then(|| {
+                let left = (offset + i as u64) * src_len as u64;
+                (left, left + src_len as u64)
+            })
+        };
         let count = count as usize;
         let last = src_len as i64 - 1;
-        // 窓は Pillow と同じく、0.5 を足して 0 の方向に切り捨てる。丸めの誤差で空にならないよう
-        // 少なくとも 1 タップにする (どちらの端も単調に増えるまま)
         let mut start = Vec::with_capacity(count);
         let mut taps = Vec::with_capacity(count);
         for i in 0..count {
+            if let Some((left, right)) = box_interval(i) {
+                let lo = left / virt_len;
+                start.push(lo as usize);
+                taps.push((right.div_ceil(virt_len) - lo) as usize);
+                continue;
+            }
+            // 窓は Pillow と同じく、0.5 を足して 0 の方向に切り捨てる。丸めの誤差で空にならないよう
+            // 少なくとも 1 タップにする (どちらの端も単調に増えるまま)
             let c = center(i);
             let lo = ((c - support + 0.5) as i64).clamp(0, last);
             let hi = ((c + support + 0.5) as i64).clamp(lo + 1, last + 1);
@@ -627,8 +643,17 @@ impl Weights<f64> {
             })?;
         let mut w = vec![0.0f64; len];
         for (i, k) in w.chunks_exact_mut(ksize).enumerate() {
-            let (lo, c) = (start[i], center(i));
+            let lo = start[i];
             let k = &mut k[..taps[i]];
+            if let Some((left, right)) = box_interval(i) {
+                for (t, v) in k.iter_mut().enumerate() {
+                    let x = (lo + t) as u64 * virt_len;
+                    let overlap = right.min(x + virt_len) - left.max(x);
+                    *v = overlap as f64 / src_len as f64;
+                }
+                continue;
+            }
+            let c = center(i);
             let mut sum = 0.0;
             for (t, v) in k.iter_mut().enumerate() {
                 *v = filter.kernel(((lo + t) as f64 - c + 0.5) * inv);
@@ -648,7 +673,7 @@ impl Weights<f64> {
             start,
             taps,
             ksize,
-            shrink: src_len as u64 > virt_len,
+            shrink,
             w,
         })
     }
@@ -1432,6 +1457,10 @@ mod tests {
         );
         let two = gray_u8(2, 1, &[0, 100]);
         assert_eq!(
+            bytes(&resize_exact(&two, 3, 1, Filter::Box).unwrap()),
+            [0, 100, 100]
+        );
+        assert_eq!(
             bytes(&resize_exact(&two, 4, 1, Filter::Bilinear).unwrap()),
             [0, 25, 75, 100]
         );
@@ -1452,6 +1481,69 @@ mod tests {
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [1]);
         let sq = gray_u8(2, 2, &[0, 0, 0, 1]);
         assert_eq!(bytes(&resize_exact(&sq, 1, 1, Filter::Box).unwrap()), [0]);
+    }
+
+    #[test]
+    fn box_splits_pixels_by_overlap() {
+        let row = gray_u8(3, 1, &[0, 255, 0]);
+        assert_eq!(
+            bytes(&resize_exact(&row, 2, 1, Filter::Box).unwrap()),
+            [85, 85]
+        );
+        // 2 番目の画素が 1:2 に分かれ、出力の各画素に占める割合は 1/4 と 1/2。
+        let row =
+            testutil::from_fn::<f32>(4, 1, Layout::Gray, |x, _, _| if x == 1 { 1.0 } else { 0.0 });
+        let out = resize_exact(&row, 3, 1, Filter::Box).unwrap();
+        assert_eq!(testutil::values::<f32>(&out), [0.25, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn box_keeps_a_line_centered_on_an_output_boundary() {
+        let mut row = [0; 1366];
+        row[1024] = 255;
+        let out = resize_exact(&gray_u8(1366, 1, &row), 1280, 1, Filter::Box).unwrap();
+        assert_eq!(&bytes(&out)[959..961], &[119, 119]);
+
+        let mut col = [0; 720];
+        col[22] = 255;
+        let out = resize_exact(&gray_u8(1, 720, &col), 1, 224, Filter::Box).unwrap();
+        assert_eq!(&bytes(&out)[6..8], &[40, 40]);
+
+        let mut row = [0; 13];
+        row[6] = 255;
+        let out = resize_exact(&gray_u8(13, 1, &row), 6, 1, Filter::Box).unwrap();
+        assert_eq!(bytes(&out), [0, 0, 59, 59, 0, 0]);
+    }
+
+    #[test]
+    fn box_keeps_every_column_when_shrinking_small_images() {
+        for src in 3..=72 {
+            // 対角線だけ白くし、各行で別の列を試す。縮小するのは横だけ。
+            let img = Image::from_fn_u8(
+                src,
+                src,
+                Layout::Gray,
+                |x, y, _| {
+                    if x == y { 255 } else { 0 }
+                },
+            )
+            .unwrap();
+            for dst in 2..src {
+                let out = resize_exact(&img, dst, src, Filter::Box).unwrap();
+                for (x, row) in bytes(&out).chunks_exact(dst as usize).enumerate() {
+                    assert!(row.iter().any(|&v| v > 0), "{src}->{dst} at {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_handles_intervals_near_the_largest_image_edge() {
+        let src = u32::MAX;
+        let dst = src as u64 - 1;
+        let w = Weights::new(src, dst, dst - 1, 1, Filter::Box).unwrap();
+        assert_eq!(w.start, [src as usize - 2]);
+        assert_eq!(w.of(0), &[1.0 / src as f64, dst as f64 / src as f64]);
     }
 
     /// 途中の値をすべて持つ素朴な 2 回の畳み込みで、`u8` のグレーを拡大縮小する。

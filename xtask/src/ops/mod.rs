@@ -346,8 +346,8 @@ pub(crate) const FILTER: EnumSpec = EnumSpec {
             name: "box",
             rust: "Box",
             doc: doc(
-                "Box (support 0.5); area average when shrinking.",
-                "箱 (台 0.5)。縮小では面積の平均になる。",
+                "Box (support 0.5). When shrinking, weight each source pixel by the area it shares with the output pixel.",
+                "箱 (台 0.5)。縮小では、出力画素と重なる面積に応じて入力画素を加重平均する。",
             ),
         },
         Variant {
