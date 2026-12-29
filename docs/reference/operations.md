@@ -887,7 +887,7 @@ Image file format.
 
 | Value | Description |
 |---|---|
-| `png` | PNG. |
-| `jpeg` | JPEG. |
-| `webp` | WebP (lossless when writing). |
-| `bmp` | BMP. |
+| `png` | PNG keeps alpha and gray, including 16-bit samples. |
+| `jpeg` | JPEG keeps gray but drops alpha without compositing. For a black background in Python, save `img.premultiply().to("rgb")`. Only 8-bit samples are supported. |
+| `webp` | Lossless WebP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported. |
+| `bmp` | BMP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported. |
