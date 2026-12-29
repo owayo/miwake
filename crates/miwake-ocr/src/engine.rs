@@ -10,7 +10,7 @@ use miwake_nn::{
     ColorConversion, InputSpec, Model, OutputValues, Resize, RunOptions, Tensor, Workspace,
 };
 
-use crate::binarize::{Ink, binarize_page};
+use crate::binarize::{Ink, binarize_page, normalize_polarity};
 use crate::classes::Classes;
 use crate::decode::{self, DecodeOptions, ListedFrom};
 use crate::diagnostics::{
@@ -498,26 +498,53 @@ impl Engine {
             return finish(Detection::Given, None, Vec::new());
         }
         execution.check()?;
-        let page = analyze(image, options, source, false)?;
-        if page.lines.candidates.is_empty() {
-            return finish(page.method, page.effective_detector_scale, Vec::new());
+        let mut end_marks = Vec::new();
+        let mut end_bars = Vec::new();
+        let mut end_glyphs = Vec::new();
+        let (gray, candidates, method, effective_detector_scale) = match source {
+            // 指定された横書きの行はグレーから直接読む。射影は診断用で、
+            // 二値画像から句読点の位置を直すのは縦書きの列だけ。
+            LineSource::Given(regions)
+                if regions.iter().all(|r| r.direction == Direction::Horizontal) =>
+            {
+                let mut gray = to_gray(image);
+                normalize_polarity(&mut gray);
+                (
+                    gray,
+                    layout::given_candidates(regions),
+                    Detection::Given,
+                    None,
+                )
+            }
+            _ => {
+                let page = analyze(image, options, source, false)?;
+                end_marks = page.lines.end_marks;
+                end_bars = page.lines.end_bars;
+                end_glyphs = page.lines.end_glyphs;
+                (
+                    page.gray,
+                    page.lines.candidates,
+                    page.method,
+                    page.effective_detector_scale,
+                )
+            }
+        };
+        if candidates.is_empty() {
+            return finish(method, effective_detector_scale, Vec::new());
         }
         execution.check()?;
-        let variants = page_variants(page.gray, options.mode, &page.lines.candidates);
+        let variants = page_variants(gray, options.mode, &candidates);
         let mask = self.decode_mask(options);
         let kana_page = kana::Page {
-            width: page.width,
-            height: page.height,
-            lines: source.detected_lines(page.lines.candidates.len()),
+            width: image.width(),
+            height: image.height(),
+            lines: source.detected_lines(candidates.len()),
         };
-        let end_marks = page.lines.end_marks;
-        let end_bars = page.lines.end_bars;
-        let end_glyphs = page.lines.end_glyphs;
         // 短い行を並べて読むときの行の数は、スレッドの数まで
         let most = parallel::thread_count_hint(execution.parallelism);
         // 行の入力とモデルの出力を抱える数を抑えながら、行を、入力を作るところから読む。行を 1 つ
         // 読み終えるたびに、次に読める行を始める ([`LineGate`])
-        let gate = LineGate::new(self, page.lines.candidates, most);
+        let gate = LineGate::new(self, candidates, most);
         // 行末の句読点の行と列の組か、横棒の枠の行か、横棒の隣の字の枠の行と、延ばした行の組が
         // あるページだけ、全部の行を読んだ後に組を決めるので、行の記録を残す。ほかのページは、
         // 行の結果だけを残す
@@ -559,7 +586,7 @@ impl Engine {
         if matches!(source, LineSource::Detect(_)) {
             lines.retain(|line| !is_blank(&line.text));
         }
-        finish(page.method, page.effective_detector_scale, lines)
+        finish(method, effective_detector_scale, lines)
     }
 
     /// 前処理とレイアウトの記録と、行ごとのモデルの入力を返す (診断と学習のため)。
@@ -3925,6 +3952,11 @@ mod tests {
         let given = engine.prepare_lines(&dark, &regions, &options).unwrap();
         assert!(given.inversion.inverted);
         assert_eq!(given.lines[0].inputs, page.lines[0].inputs);
+        let result = engine.recognize_lines(&dark, &regions, &options).unwrap();
+        assert_eq!(
+            result.lines,
+            [engine.trace_line(&given, 0, &options).unwrap().line]
+        );
 
         // 縦書きの列。4 つ目の升目には、右上に小さい点 (読点) だけがある
         let column = Image::from_fn_u8(40, 120, Layout::Gray, |x, y, _| {
