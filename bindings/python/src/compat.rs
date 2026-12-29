@@ -153,7 +153,18 @@ fn scores(
     };
     let out = run::cancellable(py, run::Call::start(), |call| {
         call.limit(&mut options);
-        miwake::matching::score_map_buf(&img, &tpl, &options)
+        let mut map = miwake::matching::score_map_buf(&img, &tpl, &options)?;
+        // OpenCV はマスクなしの TM_SQDIFF_NORMED だけ上限を 1 にする。
+        if metric == Metric::SsdNormed && matches!(options.mask, MaskMode::Off) {
+            for y in 0..map.height() {
+                for score in map.row_f32_mut(y) {
+                    if *score > 1.0 {
+                        *score = 1.0;
+                    }
+                }
+            }
+        }
+        Ok(map)
     });
     // 借りたバッファは GIL を持って手放す
     drop((options, img, tpl));

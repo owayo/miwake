@@ -101,6 +101,7 @@ def match_template(
     Returns:
         The scores, a writable float32 array of shape (H - h + 1, W - w + 1).
         With result=None, the array holds the matching output buffer directly.
+        TM_SQDIFF_NORMED caps the score at 1.0 only when mask is omitted or None.
 
     """
     numpy = _numpy()

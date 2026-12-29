@@ -340,6 +340,10 @@ _, score, _, (x, y) = cv2.minMaxLoc(result)
 受けない。値が 1 種類だけのテンプレートを `TM_CCOEFF_NORMED` で探すと、スコアが定まらないので
 `InvalidArgumentError` になる (マスクを省略した OpenCV は全位置で 1 を返す)。
 
+`TM_SQDIFF_NORMED` はマスクを省くとスコアの上限が 1.0 になる。マスクを渡した場合は
+全画素を選んでも 1.0 を超えることがある。通常の `Image.score_map` で
+`metric="ssd_normed"` を使うときは、マスクの有無にかかわらずこの上限はない。
+
 ## 例外
 
 miwake のエラーは、どれも `mw.Error` のサブクラスで、種類ごとに 1 つのクラスがある。組み込みの

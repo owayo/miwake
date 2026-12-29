@@ -378,6 +378,10 @@ as a color channel; drop it first. Masks hold 0 and nonzero (uint8) or 0 and 1 (
 weights. `TM_CCOEFF_NORMED` with a template of a single value raises `InvalidArgumentError`,
 because its score is undefined (unmasked OpenCV matching returns one at every position).
 
+Without a mask, `TM_SQDIFF_NORMED` caps the score at 1.0. With a mask, even one that
+includes every pixel, scores may exceed 1.0. The native `Image.score_map` method with
+`metric="ssd_normed"` has no such cap.
+
 ## Exceptions
 
 Every error of miwake is a subclass of `mw.Error`, one class per kind. Each also derives from

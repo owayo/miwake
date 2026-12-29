@@ -54,6 +54,7 @@ def reference(image: np.ndarray, templ: np.ndarray, method: int) -> np.ndarray:
                 v = ((win - tpl) ** 2).sum()
             elif method == compat.TM_SQDIFF_NORMED:
                 v = ((win - tpl) ** 2).sum() / np.sqrt((win**2).sum() * (tpl**2).sum())
+                v = min(v, 1.0)
             elif method == compat.TM_CCORR:
                 v = (win * tpl).sum()
             elif method == compat.TM_CCORR_NORMED:
@@ -92,6 +93,28 @@ def test_match_template_matches_the_formulas(method: int, channels: int) -> None
     expected = reference(image, templ, method)
     scale = max(1.0, float(np.abs(expected).max()))
     assert np.allclose(result, expected, rtol=1e-4, atol=1e-5 * scale)
+
+
+def test_sqdiff_normed_caps_only_unmasked_compat_scores() -> None:
+    """OpenCV 5.1.0 returns 1.0 without a mask and 198.005 with an all-ones mask."""
+    image = np.ones((4, 4), np.uint8)
+    templ = np.full((2, 2), 200, np.uint8)
+    method = compat.TM_SQDIFF_NORMED
+    result = compat.match_template(image, templ, method)
+    assert np.all(result == 1.0)
+
+    masked = compat.match_template(image, templ, method, mask=np.ones_like(templ))
+    native = mw.Image.from_buffer(image).score_map(
+        mw.Image.from_buffer(templ), metric="ssd_normed"
+    )
+    assert np.allclose(masked, 198.005)
+    assert np.allclose(np.asarray(native), 198.005)
+
+    image[2:] = 100
+    got = compat.match_template(image, templ, "ssd_normed", result=result)
+    assert got is result
+    assert np.allclose(got, reference(image, templ, method))
+    assert np.all(got[-1] == 0.5)
 
 
 def test_min_max_loc_finds_the_best_position() -> None:
