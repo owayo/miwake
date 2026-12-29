@@ -484,7 +484,7 @@ In Rust, `black`, `white`, `gamma`, `out_black`, `out_white` are given together 
 
 ### `gamma`
 
-Gamma correction, v' = v^(1/g). Values above 1 brighten the image.
+Gamma correction, v' = v^(1/g). Setting `g` above 1 brightens the midtones. For f32 images, this formula also applies to inputs above 1 without clamping. Negative inputs keep their sign with v' = -(-v)^(1/g).
 
 | | |
 |---|---|
@@ -627,7 +627,7 @@ Binarize: values above `value` become the maximum (1 for f32), the others 0.
 
 ### `posterize`
 
-Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+Reduce each channel to `levels` steps. With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first.
 
 | | |
 |---|---|

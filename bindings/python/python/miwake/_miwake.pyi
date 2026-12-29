@@ -553,7 +553,9 @@ class Image:
     def gamma(self, g: _Number, *, channels: _Channels = "color") -> Image:
         """Gamma correction, v' = v^(1/g).
 
-        Values above 1 brighten the image.
+        Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+        applies to inputs above 1 without clamping. Negative inputs keep their sign
+        with v' = -(-v)^(1/g).
 
         Args:
             g: Gamma. Range: greater than 0.
@@ -702,7 +704,10 @@ class Image:
         *,
         channels: _Channels = "color",
     ) -> Image:
-        """Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+        """Reduce each channel to `levels` steps.
+
+        With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+        clamp v to the range 0 to 1 first.
 
         Args:
             levels: Number of steps. Range: at least 2.
@@ -1627,7 +1632,9 @@ class Pipeline:
     def gamma(self, g: _Number, *, channels: _Channels = "color") -> Pipeline:
         """Gamma correction, v' = v^(1/g).
 
-        Values above 1 brighten the image.
+        Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+        applies to inputs above 1 without clamping. Negative inputs keep their sign
+        with v' = -(-v)^(1/g).
 
         Args:
             g: Gamma. Range: greater than 0.
@@ -1776,7 +1783,10 @@ class Pipeline:
         *,
         channels: _Channels = "color",
     ) -> Pipeline:
-        """Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+        """Reduce each channel to `levels` steps.
+
+        With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+        clamp v to the range 0 to 1 first.
 
         Args:
             levels: Number of steps. Range: at least 2.

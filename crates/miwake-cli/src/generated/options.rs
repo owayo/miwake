@@ -332,7 +332,7 @@ pub(crate) static OPS: &[OpOption] = &[
         slots: &[Slot::One(0), Slot::One(1)],
         value_name: "G,CHANNELS",
         help: "Gamma correction, v' = v^(1/g)",
-        long_help: "Gamma correction, v' = v^(1/g). Values above 1 brighten the image.\n\nThe value is items separated by commas, in this order, or name=value:\n  g: number; required. Gamma. Range: > 0.\n  channels: channels; default: color. Channels to change: \"color\" (the color\n    channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r,\n    g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of\n    channel indices in memory order.\n\nExample: --gamma 2.2",
+        long_help: "Gamma correction, v' = v^(1/g). Setting g above 1 brightens the midtones.\nFor f32 images, this formula also applies to inputs above 1 without\nclamping. Negative inputs keep their sign with v' = -(-v)^(1/g).\n\nThe value is items separated by commas, in this order, or name=value:\n  g: number; required. Gamma. Range: > 0.\n  channels: channels; default: color. Channels to change: \"color\" (the color\n    channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r,\n    g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of\n    channel indices in memory order.\n\nExample: --gamma 2.2",
     },
     OpOption {
         op: "brightness_contrast",
@@ -503,8 +503,8 @@ pub(crate) static OPS: &[OpOption] = &[
         ],
         slots: &[Slot::One(0), Slot::One(1)],
         value_name: "LEVELS,CHANNELS",
-        help: "Reduce each channel to levels steps: round(v × (L - 1)) / (L - 1)",
-        long_help: "Reduce each channel to levels steps: round(v × (L - 1)) / (L - 1).\n\nThe value is items separated by commas, in this order, or name=value:\n  levels: integer; required. Number of steps. Range: ≥ 2.\n  channels: channels; default: color. Channels to change: \"color\" (the color\n    channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r,\n    g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of\n    channel indices in memory order.\n\nExample: --posterize 4",
+        help: "Reduce each channel to levels steps",
+        long_help: "Reduce each channel to levels steps. With L = levels, the result is round(v\n× (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first.\n\nThe value is items separated by commas, in this order, or name=value:\n  levels: integer; required. Number of steps. Range: ≥ 2.\n  channels: channels; default: color. Channels to change: \"color\" (the color\n    channels; alpha is left as is), \"all\", \"alpha\", \"gray\", letters from r,\n    g, b, a and y (\"r\" is red for both RGB and BGR), or a bit mask of\n    channel indices in memory order.\n\nExample: --posterize 4",
     },
     OpOption {
         op: "lut",

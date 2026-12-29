@@ -253,7 +253,7 @@ miwake convert in.png out.webp --pipeline recipe.json --gray
 
 #### `--gamma`
 
-ガンマ補正。v' = v^(1/g)。1 より大きいと明るくなる。[リファレンス](operations.ja.md#gamma)
+ガンマ補正。v' = v^(1/g)。g が 1 より大きいと中間調が明るくなる。f32 の画像では、1 を超える値もそのまま式に通す。負の値は符号を保って v' = -(-v)^(1/g) とする。[リファレンス](operations.ja.md#gamma)
 
 `--gamma G,CHANNELS`
 
@@ -356,7 +356,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 
 #### `--posterize`
 
-各チャネルを levels 段に減らす。round(v × (L - 1)) / (L - 1)。[リファレンス](operations.ja.md#posterize)
+各チャネルを levels 段に減らす。L = levels として round(v × (L - 1)) / (L - 1) を求める。f32 の画像では、計算の前に v を 0〜1 に収める。[リファレンス](operations.ja.md#posterize)
 
 `--posterize LEVELS,CHANNELS`
 

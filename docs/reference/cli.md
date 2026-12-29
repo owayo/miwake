@@ -88,7 +88,7 @@ The output format is decided by the extension of `OUTPUT` (`.png`, `.jpg` or `.j
 | [`--normalize`](#--normalize) | `[=CHANNELS]` | `contrast_stretch` with black = 0.02 and white = 0.01, as ImageMagick's -normalize. |
 | [`--invert`](#--invert) | `[=CHANNELS]` | Invert, v' = 1 - v (maximum - v for integer samples). |
 | [`--threshold`](#--threshold) | `VALUE,CHANNELS` | Binarize: values above `value` become the maximum (1 for f32), the others 0. |
-| [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1). |
+| [`--posterize`](#--posterize) | `LEVELS,CHANNELS` | Reduce each channel to `levels` steps. |
 | [`--lut`](#--lut) | `TABLE...` | Apply a lookup table sampled evenly over 0 to 1 (at least 2 entries, linear interpolation in between). |
 | [`--draw-rect`](#--draw-rect) | `X,Y,WIDTH,HEIGHT,COLOR...` | Draw the outline of a rectangle, `thickness` pixels wide inside the rectangle (a thickness of half the width or height or more fills it). |
 | [`--draw-circle`](#--draw-circle) | `X,Y,RADIUS,COLOR...` | Draw a circle with its outline inside the radius. |
@@ -253,7 +253,7 @@ Example: `--levels 0.1,0.9,1.2` is `{"op": "levels", "black": 0.1, "white": 0.9,
 
 #### `--gamma`
 
-Gamma correction, v' = v^(1/g). Values above 1 brighten the image. [Reference](operations.md#gamma)
+Gamma correction, v' = v^(1/g). Setting `g` above 1 brightens the midtones. For f32 images, this formula also applies to inputs above 1 without clamping. Negative inputs keep their sign with v' = -(-v)^(1/g). [Reference](operations.md#gamma)
 
 `--gamma G,CHANNELS`
 
@@ -356,7 +356,7 @@ Example: `--threshold 0.5` is `{"op": "threshold", "value": 0.5}`.
 
 #### `--posterize`
 
-Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1). [Reference](operations.md#posterize)
+Reduce each channel to `levels` steps. With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images, clamp v to the range 0 to 1 first. [Reference](operations.md#posterize)
 
 `--posterize LEVELS,CHANNELS`
 

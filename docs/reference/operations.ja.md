@@ -484,7 +484,7 @@ Rust では `black`、`white`、`gamma`、`out_black`、`out_white` をまとめ
 
 ### `gamma`
 
-ガンマ補正。v' = v^(1/g)。1 より大きいと明るくなる。
+ガンマ補正。v' = v^(1/g)。g が 1 より大きいと中間調が明るくなる。f32 の画像では、1 を超える値もそのまま式に通す。負の値は符号を保って v' = -(-v)^(1/g) とする。
 
 | | |
 |---|---|
@@ -627,7 +627,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 
 ### `posterize`
 
-各チャネルを levels 段に減らす。round(v × (L - 1)) / (L - 1)。
+各チャネルを levels 段に減らす。L = levels として round(v × (L - 1)) / (L - 1) を求める。f32 の画像では、計算の前に v を 0〜1 に収める。
 
 | | |
 |---|---|

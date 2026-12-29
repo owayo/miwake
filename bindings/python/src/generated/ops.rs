@@ -1002,7 +1002,9 @@ impl crate::image::PyImage {
 
     /// Gamma correction, v' = v^(1/g).
     ///
-    /// Values above 1 brighten the image.
+    /// Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+    /// applies to inputs above 1 without clamping. Negative inputs keep their sign
+    /// with v' = -(-v)^(1/g).
     ///
     /// Args:
     ///     g: Gamma. Range: greater than 0.
@@ -1267,7 +1269,10 @@ impl crate::image::PyImage {
         Ok(crate::image::PyImage::new(result))
     }
 
-    /// Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+    /// Reduce each channel to `levels` steps.
+    ///
+    /// With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+    /// clamp v to the range 0 to 1 first.
     ///
     /// Args:
     ///     levels: Number of steps. Range: at least 2.
@@ -2000,7 +2005,9 @@ impl crate::pipeline::PyPipeline {
 
     /// Gamma correction, v' = v^(1/g).
     ///
-    /// Values above 1 brighten the image.
+    /// Setting `g` above 1 brightens the midtones. For f32 images, this formula also
+    /// applies to inputs above 1 without clamping. Negative inputs keep their sign
+    /// with v' = -(-v)^(1/g).
     ///
     /// Args:
     ///     g: Gamma. Range: greater than 0.
@@ -2236,7 +2243,10 @@ impl crate::pipeline::PyPipeline {
         Ok(self.then(miwake::Op::Threshold { value, channels }))
     }
 
-    /// Reduce each channel to `levels` steps: round(v × (L - 1)) / (L - 1).
+    /// Reduce each channel to `levels` steps.
+    ///
+    /// With L = `levels`, the result is round(v × (L - 1)) / (L - 1). For f32 images,
+    /// clamp v to the range 0 to 1 first.
     ///
     /// Args:
     ///     levels: Number of steps. Range: at least 2.
