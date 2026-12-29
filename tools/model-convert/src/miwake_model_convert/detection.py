@@ -46,7 +46,7 @@ def convert_detection(
     tolerance: golden.Tolerance = golden.Tolerance(0.003, 0.001),
     log: Callable[[str], None] = print,
 ) -> Result:
-    model, digest = read_onnx(path)
+    model, digest, external_data = read_onnx(path)
     original = ortexec.session(model, path.name)
     source = load(model, detection=True)
     h, w = Symbol("H", 32, 1088, 32), Symbol("W", 32, 1920, 32)
@@ -95,6 +95,7 @@ def convert_detection(
             **({"repository": repository} if repository else {}),
             **({"revision": revision} if revision else {}),
             "model": {"path": path.name, "sha256": digest},
+            **({"external_data": external_data} if external_data else {}),
             "license": license,
             "converter": {
                 "name": CONVERTER_NAME,

@@ -339,6 +339,10 @@ cargo run --release -p miwake-nn --example model_check -- detector.mwk --threads
 
 パスは上流の中の場所で、ローカルのパスは書かない。`provenance` の中では、どこでも知らないキーを無視する。
 
+ONNX のテンソルが外部データを使うときは、`provenance.external_data` に `{"path":"weights/conv.data","sha256":"..."}` のようなオブジェクトの配列を入れる。`path` は ONNX 本体からの相対パス (`location`) で、重複を除き、パスの昇順に並べる。`sha256` は未使用の部分を含むファイル全体の SHA-256 を小文字の 16 進数 64 桁で表す。`model.sha256` は引き続き ONNX 本体を対象にする。外部データがなければ `external_data` は書かない。
+
+`verify --onnx` はこの一覧と各ファイルの SHA-256 を照合する。出力のクラスが同じでも相違があれば検証は失敗する。一覧がない従来のファイルは、照合先の ONNX が外部データを使う場合に限り、外部データを照合できないと警告し、ほかの検査を続ける。Rust の読み手が変換後のファイルを実行する際は元データを必要としない。
+
 ## Rust から使う
 
 ```rust

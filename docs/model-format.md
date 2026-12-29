@@ -321,6 +321,10 @@ The converter runs the converted model with ONNX Runtime on a few inputs and sto
 
 Paths are locations in the upstream, never local paths. Unknown keys are ignored anywhere in `provenance`.
 
+For an ONNX model with external tensor data, `provenance.external_data` is an array of objects such as `{"path":"weights/conv.data","sha256":"..."}`. Each distinct ONNX `location` appears once, sorted by its relative path from the ONNX file. The digest covers the entire file, including unused bytes, and uses 64 lowercase hexadecimal digits. `model.sha256` still covers the ONNX file itself. The converter omits `external_data` for a single-file model.
+
+`verify --onnx` compares the recorded list and digests with the supplied model. A mismatch fails verification even when the output classes match. For older files without this list, the converter warns if the supplied ONNX uses external data and continues the other checks. The Rust reader can run a converted file without the source data.
+
 ## Using a model from Rust
 
 ```rust

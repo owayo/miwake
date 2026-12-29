@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import product
@@ -25,9 +26,9 @@ from typing import Any
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
+from onnx import external_data_helper as external
 from onnx import helper, numpy_helper
 from onnx.checker import ValidationError
-from onnx.external_data_helper import load_external_data_for_model
 
 from miwake_model_convert import golden, ortexec
 from miwake_model_convert.errors import InputError, first_line, read_file
@@ -194,7 +195,42 @@ def _constant_value(node: onnx.NodeProto) -> np.ndarray:
     raise ConversionError(f"Constant {label(node)} has an unsupported value attribute")
 
 
-def read_onnx(path: Path) -> tuple[onnx.ModelProto, str]:
+def _load_external_data(
+    model: onnx.ModelProto, directory: Path
+) -> list[dict[str, str]]:
+    """外部データを読み、ファイルごとに相対パスと SHA-256 を返す。"""
+    # onnx 1.24 の load_external_data_for_model と同じ列挙・パス検査・範囲検査を使う。
+    # 通常の読み込みでは location が消えるため、ファイル単位でまとめてから開く。
+    files: dict[str, list[tuple[onnx.TensorProto, external.ExternalDataInfo]]] = {}
+    for tensor in external._get_all_tensors(model):
+        if external.uses_external_data(tensor):
+            info = external.ExternalDataInfo(tensor)
+            if not isinstance(info.location, str):
+                raise ValueError("an external data location is not valid UTF-8")
+            files.setdefault(info.location, []).append((tensor, info))
+
+    records = []
+    for location, tensors in sorted(files.items()):
+        fd = external._open_external_data_fd(
+            str(directory), location, tensors[0][0].name, True
+        )
+        with os.fdopen(fd, "rb") as stream:
+            for tensor, info in tensors:
+                # offset が無いテンソルも、直前の読み取り位置によらず先頭から読む。
+                if info.offset is None:
+                    stream.seek(0)
+                tensor.raw_data = external._validate_external_data_file_bounds(
+                    stream, info, tensor.name
+                )
+            stream.seek(0)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        records.append({"path": location, "sha256": digest})
+    if files:
+        external.convert_model_from_external_data(model)
+    return records
+
+
+def read_onnx(path: Path) -> tuple[onnx.ModelProto, str, list[dict[str, str]]]:
     """ONNX のファイルを読む。
 
     拡張子によらず、ONNX の正式な形 (protobuf) として読む。外部データがあれば、
@@ -206,7 +242,7 @@ def read_onnx(path: Path) -> tuple[onnx.ModelProto, str]:
         path: ONNX のファイル。
 
     Returns:
-        ONNX のモデルと、読み込んだファイルの SHA-256。
+        ONNX のモデル、本体の SHA-256、外部ファイルごとの相対パスと SHA-256。
 
     Raises:
         ConversionError: ONNX のモデルとして読めないか、外部データを読めない。
@@ -221,14 +257,14 @@ def read_onnx(path: Path) -> tuple[onnx.ModelProto, str]:
         ) from None
     _check_names(model, path.name)
     try:
-        load_external_data_for_model(model, str(path.parent))
+        external_data = _load_external_data(model, path.parent)
     except (OSError, ValueError, ValidationError) as e:
         # 場所が無い・ディレクトリの外 (ValidationError)、範囲が合わない (ValueError)、
         # 開けない (OSError)
         raise ConversionError(
             f"cannot read the external data of {path.name}: {first_line(e)}"
         ) from None
-    return model, hashlib.sha256(data).hexdigest()
+    return model, hashlib.sha256(data).hexdigest(), external_data
 
 
 def load(model: onnx.ModelProto, *, detection: bool = False) -> OnnxGraph:
