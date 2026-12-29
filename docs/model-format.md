@@ -386,7 +386,7 @@ The options of `convert`:
 1. Reads the ONNX model. The file is binary protobuf whatever its extension (ONNX text formats are not read), and external data is read from the directory of the model. ONNX Runtime must accept the model at this point. The model has one NCHW input with fixed C and H, one output, and only the default operator domain. `Constant` nodes become constants.
 2. Runs ONNX Runtime at the probe widths and records every intermediate value.
 3. Folds the nodes whose inputs are all constants into constants, when the result is the same at every probe width.
-4. Folds the shape computations that start from `Shape` (`Shape`, `Gather`, `Concat`, `Unsqueeze`, `Squeeze`, `Slice`, `Cast`, `Add`, `Sub`, `Mul`, `Div`) into dimensions `floor((W * mul + add) / div)` that fit the measured values.
+4. Folds the shape computations that start from `Shape` (`Shape`, `Gather`, `Concat`, `Unsqueeze`, `Squeeze`, `Slice`, `Cast`, `Add`, `Sub`, `Mul`, `Div`) into dimensions `floor((W * mul + add) / div)` that fit the measured values. A node is folded only when every input comes from a shape or is a constant.
 5. Fuses a `BatchNormalization` that follows a `Conv` into the weights, in `float32`: `factor = scale / sqrt(var + eps)`, `W' = W * factor`, `b' = (b - mean) * factor + beta`. Fuses a `Relu` that follows a `Conv` into its activation.
 6. Fuses a LayerNorm written as `ReduceMean`, `Sub`, `Pow` (2), `ReduceMean`, `Add` (epsilon), `Sqrt`, `Div`, `Mul` (scale), `Add` (bias) over the last axis into `layer_norm`.
 7. Maps the remaining operators (table below) and fits the shape of every value to dimensions.
@@ -405,7 +405,7 @@ The converter stops with an error rather than guess. The same model, charset and
 | `Softmax` | `softmax` | Before opset 13, only over the last axis |
 | `Reshape`, `Squeeze`, `Unsqueeze` | `reshape` | The target shape does not depend on the data |
 | `Transpose`, `Concat` | `transpose`, `concat` | |
-| `Slice` | `slice` | Opset 10 or later, one axis, a positive step, bounds that are constants or come from shapes. The axis and the step are constants, or come from shapes and are the same at every width |
+| `Slice` | `slice` | Opset 10 or later, one axis, a positive step, bounds that are constants or come from shapes. After clamping, each bound must be one dimension formula at every accepted size, so a bound that bends such as `min(400, W)` is rejected. The axis and the step are constants, or come from shapes and are the same at every width |
 | `Add`, `Mul`, `Sigmoid` | `add`, `mul`, `sigmoid` | |
 | `BatchNormalization`, `Relu` | fused | Only right after a `Conv` |
 | `Identity` | forwards its input | Includes chains and the model output |

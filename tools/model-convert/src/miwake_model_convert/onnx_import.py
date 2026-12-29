@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import product
 from pathlib import Path
@@ -415,7 +416,11 @@ def shape_values(graph: OnnxGraph, probes: Probes) -> dict[str, list[Dim]]:
     for node in graph.nodes:
         if node.op_type not in SHAPE_OPS:
             continue
-        if node.op_type != "Shape" and not any(i in found for i in node.input):
+        # 入力が 1 つでもデータから決まるなら、測った値が形と同じでも、形からは決まらない
+        if node.op_type != "Shape" and not (
+            any(i in found for i in node.input)
+            and all(not i or i in found or i in graph.consts for i in node.input)
+        ):
             continue
         out = node.output[0]
         if any(out not in probes[w] for w in widths):
@@ -756,6 +761,22 @@ def _same_pad(
     return head, max(needed - head, 0)
 
 
+def _sizes(width: Symbol, height: Symbol | None) -> Iterator[tuple[int, ...]]:
+    """受ける入力の大きさを順に返す。
+
+    Args:
+        width: 幅の記号。
+        height: 高さの記号。文字認識のモデルでは None。
+
+    Returns:
+        幅だけの組か、高さと幅の組。
+
+    """
+    if height is None:
+        return ((w,) for w in width.values())
+    return product(height.values(), width.values())
+
+
 def _window_params(
     node: onnx.NodeProto,
     kernel: list[int],
@@ -789,11 +810,7 @@ def _window_params(
         raise ConversionError(f"{name}: only 2-D windows are supported")
     if min(stride) < 1 or min(kernel) < 1:
         raise ConversionError(f"{name}: strides and the kernel must be positive")
-    sizes = (
-        product(height.values(), width.values())
-        if height
-        else ((w,) for w in width.values())
-    )
+    sizes = _sizes(width, height)
     auto = attr(node, "auto_pad", "NOTSET")
     if auto in ("NOTSET", "VALID"):
         pad = [0] * 4 if auto == "VALID" else list(attr(node, "pads", [0] * 4))
@@ -1295,7 +1312,8 @@ class _Builder:
     def slice_params(self, node: onnx.NodeProto) -> dict[str, Any]:
         """Slice を 1 つの軸の `[start, end)` と step にする。
 
-        端は幅ごとに正規化してから、次元の式に当てはめる。
+        端は幅ごとに正規化してから、次元の式に当てはめる。式は、受けるすべての大きさで
+        実際の端と比べる。
 
         Args:
             node: Slice のノード。
@@ -1343,19 +1361,33 @@ class _Builder:
         if steps[0] < 1:
             raise ConversionError(f"{name}: only positive steps are supported")
         axis = self.axis_of(node, axes[0], node.input[0])
+
+        def clamped(dims: list[int], n: int) -> tuple[int, int]:
+            # 負の端は後ろから数え、軸の外にはみ出す端は切り詰める
+            s, e = starts[0].eval(dims), ends[0].eval(dims)
+            s = min(max(s + n if s < 0 else s, 0), n)
+            e = min(max(e + n if e < 0 else e, 0), n)
+            return s, max(e, s)
+
         begin, stop = {}, {}
         for w in sorted(self.probes):
             n = self.probes[w][node.input[0]].shape[axis]
-            s, e = (
-                starts[0].eval(list(w) if isinstance(w, tuple) else [w]),
-                ends[0].eval(list(w) if isinstance(w, tuple) else [w]),
-            )
-            s = min(max(s + n if s < 0 else s, 0), n)
-            e = min(max(e + n if e < 0 else e, 0), n)
-            begin[w], stop[w] = s, max(e, s)
+            begin[w], stop[w] = clamped(list(w) if isinstance(w, tuple) else [w], n)
         start_dim, end_dim = _fit_probe_dim(begin), _fit_probe_dim(stop)
         if start_dim is None or end_dim is None:
             raise ConversionError(f"{name}: the slice bounds are not linear in W")
+        # 定数の端は、軸がそれより長くなる大きさで初めて効く。測った大きさだけでは、`min(400, W)`
+        # が `W` に見える
+        length = self.src_dims(node)[axis]
+        for size in _sizes(self.width, self.height):
+            dims = list(size)
+            if clamped(dims, length.eval(dims)) != (
+                start_dim.eval(dims),
+                end_dim.eval(dims),
+            ):
+                raise ConversionError(
+                    f"{name}: the slice bounds are not linear at {size}"
+                )
         return {
             "axis": axis,
             "start": start_dim.to_json(),
