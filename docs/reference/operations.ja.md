@@ -77,7 +77,7 @@ Rust では `gray`、`orient`、`limit_pixels` をまとめて `options` (`&Open
 
 | | |
 |---|---|
-| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions) -> Result<()>` |
+| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with_sync(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions, sync_new_file: bool) -> Result<()>` |
 | Pipeline | 不可 |
 | feature | `codec` |
 
@@ -89,6 +89,7 @@ Rust では `quality`、`compression` をまとめて `options` (`&EncodeOptions
 | `format` | [`file_format`](#file_format) | 省略か null: ファイルの拡張子から決める | ファイルの形式。 |
 | `quality` | 整数 | 省略か null: 90 | JPEG の品質。90 未満では、色の情報を縦横とも半分の解像度で持つ (4:2:0)。ほかの形式では使わない。範囲: 1 以上 100 以下。 |
 | `compression` | 整数 | 省略か null: 符号化器の既定 (6 相当) | PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。範囲: 0 以上 9 以下。 |
+| `sync_new_file` | 真偽値 | `true` | 新規保存時にディスクへの同期を待つ。false ならハードリンクを作れる場合に同期を省く。電源断で画像が欠けたり、遅れて分かる容量不足を検出できなかったりする。置換時は必ず同期する。 |
 
 ### `encode`
 
@@ -856,7 +857,7 @@ resize で幅と高さの両方を指定したときの合わせ方。
 | 値 | 説明 |
 |---|---|
 | `nearest` | 最近傍。 |
-| `box` | 箱 (台 0.5)。縮小では面積の平均になる。 |
+| `box` | 箱 (台 0.5)。縮小では、出力画素と重なる面積に応じて入力画素を加重平均する。 |
 | `bilinear` | 双線形 (三角、台 1)。 |
 | `bicubic` | 双 3 次 (Catmull-Rom、a = -0.5、台 2)。 |
 | `mitchell` | Mitchell-Netravali (B = C = 1/3、台 2)。 |
@@ -887,7 +888,7 @@ resize で幅と高さの両方を指定したときの合わせ方。
 
 | 値 | 説明 |
 |---|---|
-| `png` | PNG。 |
-| `jpeg` | JPEG。 |
-| `webp` | WebP (書き出しは可逆)。 |
-| `bmp` | BMP。 |
+| `png` | PNG はアルファとグレーを保つ。16 ビットでも保存できる。 |
+| `jpeg` | JPEG はグレーを保ち、背景に合成せずにアルファを捨てる。Python で黒い背景に合成するには `img.premultiply().to("rgb")` を保存する。8 ビットのみ。 |
+| `webp` | WebP は可逆で書き出し、アルファを保つ。グレーは読み直すと RGB または RGBA になる。8 ビットのみ。 |
+| `bmp` | BMP はアルファを保つ。グレーは読み直すと RGB または RGBA になる。8 ビットのみ。 |

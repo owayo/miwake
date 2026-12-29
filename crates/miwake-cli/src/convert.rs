@@ -100,7 +100,7 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
             .chain(pipelines)
             .map(PathBuf::as_path),
     )?;
-    let (format, encode) = options::save(m)?;
+    let (format, encode, sync_new_file) = options::save(m)?;
     let format = output_format(output, format, json)?;
     // 値の誤りは、画像を読む前に見つける
     let steps = steps(m)?;
@@ -112,7 +112,7 @@ pub(crate) fn run(m: &ArgMatches, json: bool) -> std::result::Result<ExitCode, F
             .map_err(|e| e.with_context("standard output"))?;
         report::print_bytes(&bytes)?;
     } else {
-        img.save_with(output, Some(format), &encode)
+        img.save_with_sync(output, Some(format), &encode, sync_new_file)
             .map_err(|e| match e {
                 // ファイルの入出力エラーには保存先が付いている。
                 Error::Io(_) => e,

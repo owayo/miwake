@@ -101,9 +101,10 @@ class Image:
         """Make an image from a Pillow image without changing the pixels.
 
         Modes L, LA, RGB and RGBA are read as u8 (La and RGBa as premultiplied alpha), I;16 as
-        gray u16 and F as gray f32. Modes 1, P, PA and RGBX are first expanded to L, RGB or
-        RGBA. Other modes (CMYK, YCbCr, I, ...) raise UnsupportedFormatError; convert them
-        first. The ICC profile is kept.
+        gray u16 and F as gray f32. A transparent color in modes 1, L, P or RGB expands
+        to an alpha channel. Modes 1, P, PA and RGBX are expanded to L, LA, RGB or RGBA.
+        Other modes (CMYK, YCbCr, I, ...) raise UnsupportedFormatError. Convert them first.
+        The ICC profile is kept.
         """
     def to_pil(self) -> PIL.Image.Image:
         """Make a Pillow image (a copy of the pixels). Needs Pillow.
@@ -167,6 +168,7 @@ class Image:
         format: _FileFormat | None = None,
         quality: SupportsIndex | None = None,
         compression: SupportsIndex | None = None,
+        sync_new_file: bool = True,
     ) -> None:
         """Write the image to a file, embedding its ICC profile.
 
@@ -180,6 +182,10 @@ class Image:
             compression: PNG compression level; higher is smaller and slower. Ignored
                 by the other formats. Range: 0 to 9. Omitted or None: the encoder's
                 default (about 6).
+            sync_new_file: Wait for disk sync on new files. With false, skip it where
+                hard links work. A power loss can leave an incomplete file and delayed
+                disk space errors may go undetected. Replacements always wait. Defaults
+                to True.
         """
     def encode(
         self,

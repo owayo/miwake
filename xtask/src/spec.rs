@@ -430,6 +430,10 @@ impl OpSpec {
 
     /// `_with` のメソッドの名前。
     pub fn with_name(&self) -> String {
+        // save_with は同期を待つ従来の引数のまま残す。
+        if self.name == "save" {
+            return "save_with_sync".into();
+        }
         format!("{}_with", self.name)
     }
 

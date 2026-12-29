@@ -4,7 +4,8 @@
 /// 画像の操作のメソッド。`use miwake::prelude::*;` で使えるようになる。
 ///
 /// `name(必須の引数)` は省略できる引数を既定値にした形、`name_with(すべての引数)` は
-/// すべてを指定する形で、省略できる引数がある操作にだけある。どのメソッドも実装の
+/// すべてを指定する形で、省略できる引数がある操作にだけある。
+/// 保存の全引数は `save_with_sync` で指定する。どのメソッドも実装の
 /// クレートの関数をそのまま呼ぶ。miwake の外では実装できない。
 pub trait ImageExt: super::sealed::Sealed {
     /// 画像をファイルに書き出す。
@@ -13,11 +14,22 @@ pub trait ImageExt: super::sealed::Sealed {
     ///
     /// - `path`: 書き出すファイル。
     ///
-    /// 省略した引数は既定値になる (`format` は `None`、`options` は `&EncodeOptions::default()`)。すべての引数を取る形は [`save_with`](Self::save_with)。
+    /// 省略した引数は既定値になる (`format` は `None`、`options` は `&EncodeOptions::default()`、`sync_new_file` は `true`)。すべての引数を取る形は [`save_with_sync`](Self::save_with_sync)。
     ///
-    /// 実装は [`miwake_codec::write_file`]。
+    /// 実装は [`miwake_codec::write_file_with_sync`]。
     #[cfg(feature = "codec")]
     fn save(&self, path: impl AsRef<std::path::Path>) -> miwake_core::Result<()>;
+
+    /// 形式と圧縮方法を指定して保存する。新規保存でも同期を待つ。
+    #[cfg(feature = "codec")]
+    fn save_with(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        format: Option<miwake_codec::FileFormat>,
+        options: &miwake_codec::EncodeOptions,
+    ) -> miwake_core::Result<()> {
+        self.save_with_sync(path, format, options, true)
+    }
 
     /// 画像をファイルに書き出す。
     ///
@@ -26,16 +38,18 @@ pub trait ImageExt: super::sealed::Sealed {
     /// - `path`: 書き出すファイル。
     /// - `format`: ファイルの形式。
     /// - `options`: `quality`、`compression` をまとめた値。
+    /// - `sync_new_file`: 新規保存時にディスクへの同期を待つ。false ならハードリンクを作れる場合に同期を省く。電源断で画像が欠けたり、遅れて分かる容量不足を検出できなかったりする。置換時は必ず同期する。
     ///
     /// 省略できる引数を既定値にする形は [`save`](Self::save)。
     ///
-    /// 実装は [`miwake_codec::write_file`]。
+    /// 実装は [`miwake_codec::write_file_with_sync`]。
     #[cfg(feature = "codec")]
-    fn save_with(
+    fn save_with_sync(
         &self,
         path: impl AsRef<std::path::Path>,
         format: Option<miwake_codec::FileFormat>,
         options: &miwake_codec::EncodeOptions,
+        sync_new_file: bool,
     ) -> miwake_core::Result<()>;
 
     /// 画像を、指定した形式のファイルの中身 (バイト列) にする。
@@ -921,17 +935,18 @@ pub trait ImageExt: super::sealed::Sealed {
 impl ImageExt for miwake_core::Image {
     #[cfg(feature = "codec")]
     fn save(&self, path: impl AsRef<std::path::Path>) -> miwake_core::Result<()> {
-        self.save_with(path, None, &miwake_codec::EncodeOptions::default())
+        self.save_with_sync(path, None, &miwake_codec::EncodeOptions::default(), true)
     }
 
     #[cfg(feature = "codec")]
-    fn save_with(
+    fn save_with_sync(
         &self,
         path: impl AsRef<std::path::Path>,
         format: Option<miwake_codec::FileFormat>,
         options: &miwake_codec::EncodeOptions,
+        sync_new_file: bool,
     ) -> miwake_core::Result<()> {
-        miwake_codec::write_file(self, path, format, options)
+        miwake_codec::write_file_with_sync(self, path, format, options, sync_new_file)
     }
 
     #[cfg(feature = "codec")]

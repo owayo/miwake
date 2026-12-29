@@ -77,7 +77,7 @@ Write the image to a file, embedding its ICC profile.
 
 | | |
 |---|---|
-| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions) -> Result<()>` |
+| Rust | `img.save(path: impl AsRef<Path>) -> Result<()>`<br>`img.save_with_sync(path: impl AsRef<Path>, format: Option<FileFormat>, options: &EncodeOptions, sync_new_file: bool) -> Result<()>` |
 | Pipeline | no |
 | feature | `codec` |
 
@@ -89,6 +89,7 @@ In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptio
 | `format` | [`file_format`](#file_format) | omitted or null: decided by the file extension | File format. |
 | `quality` | integer | omitted or null: 90 | JPEG quality. Below 90, color is stored at half the resolution in each direction (4:2:0). Ignored by the other formats. Range: 1 to 100. |
 | `compression` | integer | omitted or null: the encoder's default (about 6) | PNG compression level; higher is smaller and slower. Ignored by the other formats. Range: 0 to 9. |
+| `sync_new_file` | boolean | `true` | Wait for disk sync on new files. With false, skip it where hard links work. A power loss can leave an incomplete file and delayed disk space errors may go undetected. Replacements always wait. |
 
 ### `encode`
 
@@ -856,7 +857,7 @@ Resampling filter.
 | Value | Description |
 |---|---|
 | `nearest` | Nearest neighbor. |
-| `box` | Box (support 0.5); area average when shrinking. |
+| `box` | Box (support 0.5). When shrinking, weight each source pixel by the area it shares with the output pixel. |
 | `bilinear` | Bilinear (triangle, support 1). |
 | `bicubic` | Bicubic (Catmull-Rom, a = -0.5, support 2). |
 | `mitchell` | Mitchell-Netravali (B = C = 1/3, support 2). |
@@ -887,7 +888,7 @@ Image file format.
 
 | Value | Description |
 |---|---|
-| `png` | PNG. |
-| `jpeg` | JPEG. |
-| `webp` | WebP (lossless when writing). |
-| `bmp` | BMP. |
+| `png` | PNG keeps alpha and gray, including 16-bit samples. |
+| `jpeg` | JPEG keeps gray but drops alpha without compositing. For a black background in Python, save `img.premultiply().to("rgb")`. Only 8-bit samples are supported. |
+| `webp` | Lossless WebP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported. |
+| `bmp` | BMP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported. |

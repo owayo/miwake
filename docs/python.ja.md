@@ -306,6 +306,8 @@ out = mw.Pipeline.from_json(text).run(img)
 `RGBA` (`La` と `RGBa` はアルファを掛けた色)、`I;16`、`F` はそのまま対応し、`1`、`P`、`PA`、
 `RGBX` は先に広げる。ほかのモードは `UnsupportedFormatError`。BGR の画像は Pillow 向けに RGB に
 並べ替える。ICC プロファイルは保つ。
+PNG の `tRNS` などで透明色が指定されていれば、`from_pil` は `1` と `L` をアルファ付きの
+グレーに、`RGB` と `P` を RGBA に広げる。すでにアルファがあればそちらを使う。
 
 ## OpenCV との互換
 

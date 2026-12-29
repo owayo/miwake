@@ -346,8 +346,8 @@ pub(crate) const FILTER: EnumSpec = EnumSpec {
             name: "box",
             rust: "Box",
             doc: doc(
-                "Box (support 0.5); area average when shrinking.",
-                "箱 (台 0.5)。縮小では面積の平均になる。",
+                "Box (support 0.5). When shrinking, weight each source pixel by the area it shares with the output pixel.",
+                "箱 (台 0.5)。縮小では、出力画素と重なる面積に応じて入力画素を加重平均する。",
             ),
         },
         Variant {
@@ -519,22 +519,34 @@ pub(crate) const FILE_FORMAT: EnumSpec = EnumSpec {
         Variant {
             name: "png",
             rust: "Png",
-            doc: doc("PNG.", "PNG。"),
+            doc: doc(
+                "PNG keeps alpha and gray, including 16-bit samples.",
+                "PNG はアルファとグレーを保つ。16 ビットでも保存できる。",
+            ),
         },
         Variant {
             name: "jpeg",
             rust: "Jpeg",
-            doc: doc("JPEG.", "JPEG。"),
+            doc: doc(
+                "JPEG keeps gray but drops alpha without compositing. For a black background in Python, save `img.premultiply().to(\"rgb\")`. Only 8-bit samples are supported.",
+                "JPEG はグレーを保ち、背景に合成せずにアルファを捨てる。Python で黒い背景に合成するには `img.premultiply().to(\"rgb\")` を保存する。8 ビットのみ。",
+            ),
         },
         Variant {
             name: "webp",
             rust: "WebP",
-            doc: doc("WebP (lossless when writing).", "WebP (書き出しは可逆)。"),
+            doc: doc(
+                "Lossless WebP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported.",
+                "WebP は可逆で書き出し、アルファを保つ。グレーは読み直すと RGB または RGBA になる。8 ビットのみ。",
+            ),
         },
         Variant {
             name: "bmp",
             rust: "Bmp",
-            doc: doc("BMP.", "BMP。"),
+            doc: doc(
+                "BMP keeps alpha. Gray reads back as RGB or RGBA. Only 8-bit samples are supported.",
+                "BMP はアルファを保つ。グレーは読み直すと RGB または RGBA になる。8 ビットのみ。",
+            ),
         },
     ],
 };

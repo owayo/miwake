@@ -5,19 +5,27 @@ use std::io::{self, BufWriter, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(path, |file, _| file.write_all(bytes), File::sync_all)
+pub(super) fn write(path: &Path, bytes: &[u8], sync_new_file: bool) -> io::Result<()> {
+    replace(
+        path,
+        sync_new_file,
+        |file, _| file.write_all(bytes),
+        File::sync_all,
+    )
 }
 
 /// 一時ファイルには行をまとめて書く。パイプやデバイスにはエンコードが成功してから送る。
 pub(super) fn write_buffered(
     path: &Path,
     size: usize,
+    sync_new_file: bool,
     encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
     replace(
         path,
+        sync_new_file,
         |file, temporary| encode_to(file, temporary, size, encode),
         File::sync_all,
     )
@@ -42,6 +50,7 @@ fn encode_to(
 
 fn replace(
     path: &Path,
+    sync_new_file: bool,
     write: impl FnOnce(&mut File, bool) -> io::Result<()>,
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -51,7 +60,7 @@ fn replace(
     options.write(true).create_new(true);
     #[cfg(unix)]
     let mut permissions = None;
-    match fs::metadata(path) {
+    let new_file = match fs::metadata(path) {
         Ok(meta) => {
             // ディレクトリへの書き込み権限だけで読み取り専用の画像を置換しない。
             let mut existing = File::options().write(true).open(path)?;
@@ -68,16 +77,23 @@ fn replace(
                     meta.permissions().mode() & 0o777,
                 ));
             }
+            false
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
         Err(e) => return Err(e),
-    }
+    };
 
     let (mut tmp, mut file) = create_temp(path, &options)?;
     write(&mut file, true)?;
     #[cfg(unix)]
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
+    }
+    // 書き込み中に別の保存が先に終わっても、ハードリンクなら上書きしない。
+    // 競合した場合やリンクを作れない環境では、従来どおり同期してから入れ替える。
+    if new_file && !sync_new_file && fs::hard_link(&tmp.path, path).is_ok() {
+        // TempPath が一時ファイルの名前だけを削除する。
+        return Ok(());
     }
     // 容量不足が同期まで分からない場合も、保存先を入れ替える前に検出する。
     sync(&file)?;
@@ -103,8 +119,11 @@ impl Drop for TempPath {
 
 /// 同じディレクトリで排他作成する。別の書き出しや中断した保存の一時ファイルは触らない。
 fn create_temp(path: &Path, options: &fs::OpenOptions) -> io::Result<(TempPath, File)> {
+    // 同時に保存するときも別々の番号を使い、同じ PID の古いファイルは飛ばす。
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    for n in 0..100 {
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!(".miwake-{pid}-{n}.tmp");
         if path
             .file_name()
@@ -127,7 +146,6 @@ fn create_temp(path: &Path, options: &fs::OpenOptions) -> io::Result<(TempPath, 
             Err(e) => return Err(e),
         }
     }
-    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(test)]
@@ -140,7 +158,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("image.png");
         fs::write(&path, b"original").unwrap();
-        let error = write_buffered(&path, 16, |file| {
+        let error = write_buffered(&path, 16, false, |file| {
             file.write_all(b"partial")?;
             file.flush()?;
             Err(io::ErrorKind::StorageFull.into())
@@ -150,13 +168,78 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
-        // 既存の一時ファイルに衝突しても上書きせず、別の名前を選ぶ。
+        // 画像の置換時も、別の保存の一時ファイルを残す。
         let other = dir.join(format!(".miwake-{}-0.tmp", std::process::id()));
         fs::write(&other, b"other").unwrap();
-        write(&path, b"complete").unwrap();
+        write(&path, b"complete", false).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert_eq!(fs::read(&other).unwrap(), b"other");
         fs::remove_file(other).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_new_files_can_skip_sync() {
+        let dir = std::env::temp_dir().join(format!("miwake-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("image.png");
+        let write = |file: &mut File, _| file.write_all(b"complete");
+        let fail_sync = |_: &File| Err(io::ErrorKind::StorageFull.into());
+
+        let err = replace(&path, true, write, fail_sync).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 保存先を調べた後、書き込み中に同じ名前のファイルができても同期する。
+        let err = replace(
+            &path,
+            false,
+            |file, _| {
+                file.write_all(b"complete")?;
+                fs::write(&path, b"other")
+            },
+            fail_sync,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let link = dir.join("link");
+        let can_link = fs::hard_link(&path, &link).is_ok();
+        if can_link {
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_file(&path).unwrap();
+        let result = replace(&path, false, write, fail_sync);
+        if can_link {
+            result.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"complete");
+            fs::remove_file(path).unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn save_preserves_a_hundred_stale_temp_files() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("miwake-stale-{pid}"));
+        fs::create_dir(&dir).unwrap();
+        let stale = |n| dir.join(format!(".miwake-{pid}-{n}.tmp"));
+        for n in 0..100 {
+            fs::write(stale(n), b"other").unwrap();
+        }
+
+        let path = dir.join("new.png");
+        write(&path, b"complete", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        for n in 0..100 {
+            assert_eq!(fs::read(stale(n)).unwrap(), b"other");
+            fs::remove_file(stale(n)).unwrap();
+        }
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -190,6 +273,7 @@ mod tests {
         };
         let error = replace(
             &path,
+            true,
             |file, temporary| {
                 encode_to(FailFlush(file), temporary, 32, |out| out.write_all(b"new"))
             },
@@ -200,6 +284,7 @@ mod tests {
         unchanged();
         let error = replace(
             &path,
+            false,
             |file, _| file.write_all(b"new"),
             |_| Err(io::ErrorKind::StorageFull.into()),
         )
@@ -207,7 +292,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         unchanged();
         let error = crate::guard_encode(crate::FileFormat::Bmp, || {
-            write_buffered(&path, 32, |out| {
+            write_buffered(&path, 32, false, |out| {
                 out.write_all(b"partial")?;
                 panic!("encoder failed")
             })?;

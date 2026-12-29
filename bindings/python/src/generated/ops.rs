@@ -363,7 +363,11 @@ impl crate::image::PyImage {
     ///     compression: PNG compression level; higher is smaller and slower. Ignored
     ///         by the other formats. Range: 0 to 9. Omitted or None: the encoder's
     ///         default (about 6).
-    #[pyo3(signature = (path, *, format = Kw::omitted(), quality = Kw::omitted(), compression = Kw::omitted()), text_signature = "($self, path, *, format=None, quality=None, compression=None)")]
+    ///     sync_new_file: Wait for disk sync on new files. With false, skip it where
+    ///         hard links work. A power loss can leave an incomplete file and delayed
+    ///         disk space errors may go undetected. Replacements always wait. Defaults
+    ///         to True.
+    #[pyo3(signature = (path, *, format = Kw::omitted(), quality = Kw::omitted(), compression = Kw::omitted(), sync_new_file = Kw::omitted()), text_signature = "($self, path, *, format=None, quality=None, compression=None, sync_new_file=True)")]
     fn save<'py>(
         &self,
         py: Python<'py>,
@@ -371,17 +375,20 @@ impl crate::image::PyImage {
         format: Kw<'py>,
         quality: Kw<'py>,
         compression: Kw<'py>,
+        sync_new_file: Kw<'py>,
     ) -> PyResult<()> {
         let path = convert::path(path, "path")?;
         let format = convert::optional(format, "format", enums::file_format)?;
         let quality = convert::optional(quality, "quality", convert::integer::<u8>(1, 100))?;
         let compression =
             convert::optional(compression, "compression", convert::integer::<u8>(0, 9))?;
+        let sync_new_file =
+            convert::or_default(sync_new_file, "sync_new_file", || true, convert::boolean)?;
         let options =
             build::save_options(quality, compression).map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
         run::compute(py, || {
-            miwake::codec::write_file(receiver, &path, format, &options)
+            miwake::codec::write_file_with_sync(receiver, &path, format, &options, sync_new_file)
         })
     }
 

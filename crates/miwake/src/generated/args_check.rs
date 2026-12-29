@@ -92,6 +92,10 @@ mod save {
     ) -> (Option<u8>, Option<u8>) {
         (options.quality, options.compression)
     }
+
+    pub(super) fn sync_new_file(value: bool) -> bool {
+        value
+    }
 }
 
 #[cfg(feature = "codec")]

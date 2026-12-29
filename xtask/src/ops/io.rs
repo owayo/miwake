@@ -206,13 +206,27 @@ pub(crate) const SAVE: OpSpec = OpSpec {
             )],
         ),
         ENCODE_OPTIONS,
+        single(
+            "sync_new_file",
+            RustTy::Copy("bool"),
+            true,
+            &[param(
+                "sync_new_file",
+                Ty::Bool,
+                Presence::Default(Lit::Bool(true)),
+                doc(
+                    "Wait for disk sync on new files. With false, skip it where hard links work. A power loss can leave an incomplete file and delayed disk space errors may go undetected. Replacements always wait.",
+                    "新規保存時にディスクへの同期を待つ。false ならハードリンクを作れる場合に同期を省く。電源断で画像が欠けたり、遅れて分かる容量不足を検出できなかったりする。置換時は必ず同期する。",
+                ),
+            )],
+        ),
     ],
     returns: Returns {
         rust: "()",
         fallible: true,
         doc: doc("Nothing.", "なし。"),
     },
-    call: Call::Function("miwake_codec::write_file"),
+    call: Call::Function("miwake_codec::write_file_with_sync"),
     facade: Facade::Ext,
     pipeline: false,
     feature: Some("codec"),

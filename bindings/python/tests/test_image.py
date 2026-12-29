@@ -1041,10 +1041,7 @@ def test_pillow_modes_that_are_read_directly(
 
 
 def test_pillow_modes_that_are_converted_first() -> None:
-    """1, P, PA and RGBX are converted with Pillow first.
-
-    P can have transparent palette entries. Other modes ignore transparency in info.
-    """
+    """1, P, PA and RGBX are converted with Pillow first."""
     rng = np.random.default_rng(2)
     rgba = PILImage.fromarray(rng.integers(0, 255, (2, 3, 4), dtype=np.uint8))
     for mode, target, layout in (
@@ -1065,15 +1062,44 @@ def test_pillow_modes_that_are_converted_first() -> None:
     palette.info["transparency"] = 0
     img = mw.Image.from_pil(palette)
     assert (img.layout, img.to_bytes()) == ("rgba", palette.convert("RGBA").tobytes())
-    for mode, transparency, layout in (
-        ("L", 0, "gray"),
-        ("LA", 0, "graya"),
-        ("RGB", (0, 0, 0), "rgb"),
-        ("RGBA", (0, 0, 0), "rgba"),
+
+
+@pytest.mark.parametrize(
+    ("mode", "pixels", "transparency", "layout"),
+    [
+        ("1", b"\x40", 0, "graya"),
+        ("1", b"\x40", 1, "graya"),
+        ("L", bytes([77, 82]), 77, "graya"),
+        ("RGB", bytes([10, 20, 30, 10, 20, 31]), (10, 20, 30), "rgba"),
+    ],
+)
+def test_from_pil_png_transparency(
+    tmp_path: Path,
+    mode: str,
+    pixels: bytes,
+    transparency: int | tuple[int, int, int],
+    layout: str,
+) -> None:
+    """A PNG color key expands to the same alpha channel as in miwake.open."""
+    path = tmp_path / "transparent.png"
+    PILImage.frombytes(mode, (2, 1), pixels).save(path, transparency=transparency)
+    with PILImage.open(path) as pil:
+        assert pil.mode == mode
+        img = mw.Image.from_pil(pil)
+    assert img.layout == layout
+    assert img.same_pixels(mw.open(path))
+
+
+def test_from_pil_keeps_existing_alpha() -> None:
+    """A transparency key does not override an explicit alpha channel."""
+    for mode, color, transparency, layout in (
+        ("LA", (0, 128), 0, "graya"),
+        ("RGBA", (0, 0, 0, 128), (0, 0, 0), "rgba"),
     ):
-        pil = PILImage.new(mode, (3, 2))
+        pil = PILImage.new(mode, (3, 2), color)
         pil.info["transparency"] = transparency
-        assert mw.Image.from_pil(pil).layout == layout
+        img = mw.Image.from_pil(pil)
+        assert (img.layout, img.to_bytes()) == (layout, pil.tobytes())
 
 
 def test_pillow_quantized_rgba_palette_keeps_alpha() -> None:
@@ -1288,6 +1314,27 @@ class FakePillow:
         return self.converted
 
 
+@pytest.mark.parametrize("im", [None, 123])
+def test_from_pil_rejects_objects_without_mode(im: object) -> None:
+    """The type error names the argument and the type received."""
+    message = f"im must be a PIL.Image.Image, not {type(im).__name__}"
+    with pytest.raises(TypeError, match=exactly(message)):
+        mw.Image.from_pil(im)
+
+
+@pytest.mark.parametrize("error", [AttributeError, RuntimeError])
+def test_from_pil_propagates_mode_errors(error: type[Exception]) -> None:
+    """A mode property can raise its own exception."""
+
+    class BrokenImage:
+        @property
+        def mode(self) -> str:
+            raise error("cannot read mode")
+
+    with pytest.raises(error, match=exactly("cannot read mode")):
+        mw.Image.from_pil(BrokenImage())
+
+
 def test_from_pil_reads_the_attributes_in_order() -> None:
     """from_pil reads the attributes of a Pillow image in a fixed order.
 
@@ -1295,22 +1342,26 @@ def test_from_pil_reads_the_attributes_in_order() -> None:
     converted image, and takes the ICC profile from the original image.
     """
     log: list[str] = []
-    rgba = FakePillow(log, "rgba", "RGBA", {"icc_profile": b"rgba"}, bytes(8))
-    p = FakePillow(
-        log, "p", "P", {"transparency": 0, "icc_profile": b"p"}, converted=rgba
-    )
-    img = mw.Image.from_pil(p)
-    assert (img.layout, img.to_bytes(), img.icc_profile) == ("rgba", bytes(8), b"p")
-    assert log == [
-        "p.mode",
-        "p.info",
-        "transparency in p.info",
-        "p.convert('RGBA')",
-        "rgba.size",
-        "rgba.tobytes()",
-        "p.info['icc_profile']",
-    ]
-    log.clear()
+    for mode, transparency, target, layout, data in (
+        ("P", 0, "RGBA", "rgba", bytes(8)),
+        ("1", 0, "LA", "graya", bytes(4)),
+        ("L", 0, "LA", "graya", bytes(4)),
+        ("RGB", (0, 0, 0), "RGBA", "rgba", bytes(8)),
+    ):
+        converted = FakePillow(log, "dst", target, {"icc_profile": b"dst"}, data)
+        info = {"transparency": transparency, "icc_profile": b"src"}
+        img = mw.Image.from_pil(FakePillow(log, "src", mode, info, converted=converted))
+        assert (img.layout, img.to_bytes(), img.icc_profile) == (layout, data, b"src")
+        assert log == [
+            "src.mode",
+            "src.info",
+            "transparency in src.info",
+            f"src.convert({target!r})",
+            "dst.size",
+            "dst.tobytes()",
+            "src.info['icc_profile']",
+        ]
+        log.clear()
     img = mw.Image.from_pil(FakePillow(log, "l", "L", {}, bytearray(b"\x05\x06")))
     assert (img.layout, img.to_bytes(), img.icc_profile) == ("gray", b"\x05\x06", None)
     assert log == [
@@ -1383,6 +1434,11 @@ def test_lossless_files_keep_the_pixels(
     rgba.save(path)
     assert mw.open(path).same_pixels(rgba)
     assert mw.open(str(path)).same_pixels(rgba)
+    another = tmp_path / f"another.{fmt}"
+    rgba.save(another, sync_new_file=False)
+    assert another.read_bytes() == path.read_bytes()
+    rgba.save(another, sync_new_file=False)
+    assert mw.open(another).same_pixels(rgba)
     data = rgba.encode(fmt)
     assert mw.decode(data).same_pixels(rgba)
     assert mw.decode(bytearray(data)).same_pixels(rgba)
