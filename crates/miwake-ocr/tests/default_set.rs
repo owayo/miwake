@@ -223,6 +223,21 @@ fn a_directory_without_a_set_keeps_classic_detection() {
 }
 
 #[test]
+fn a_broken_recognition_model_takes_precedence_over_a_broken_detector() {
+    let dir = directory(&[
+        (DEFAULT_MODEL_FILE, b"broken recognition"),
+        (DEFAULT_DETECTOR_FILE, b"broken detector"),
+        (DEFAULT_SET_FILE, RELEASED_SET.as_bytes()),
+    ]);
+    let classic = EngineOptions::new().detector(DetectorChoice::Classic);
+    let expected = open_error(dir.path(), &classic);
+    assert!(expected.1.contains(DEFAULT_SET_FILE));
+    assert!(expected.1.contains(DEFAULT_MODEL_FILE));
+    let err = Engine::open_dir(dir.path()).unwrap_err();
+    assert_eq!((err.kind(), err.to_string()), expected);
+}
+
+#[test]
 fn a_set_that_cannot_be_followed_is_an_error() {
     let default = EngineOptions::new();
     let classic = EngineOptions::new().detector(DetectorChoice::Classic);

@@ -160,9 +160,14 @@ const ENCODE_OPTIONS: Arg = Arg {
                     absent: doc("the encoder's default (about 6)", "符号化器の既定 (6 相当)"),
                 },
                 doc(
-                    "PNG compression level; higher is smaller and slower. Ignored by the other \
-                     formats.",
-                    "PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。",
+                    "PNG compression level. Level 0 stores pixels uncompressed, 1–2 favor speed, \
+                     and 3–9 use zlib-rs. Compared with miniz_oxide, photos usually encode faster. \
+                     For large areas of solid color, 3–6 can produce larger files and 9 can take \
+                     longer to produce a smaller file. Other formats ignore this setting.",
+                    "PNG の圧縮の強さ。0 は無圧縮、1〜2 は速度優先。3〜9 は zlib-rs で圧縮する。\
+                     従来の miniz_oxide と比べて写真は速く保存できることが多い。単色の面が多い画像では、\
+                     3〜6 で容量が増えたり、9 で容量が減る代わりに保存に時間がかかったりする。\
+                     ほかの形式では使わない。",
                 ),
             )
         },

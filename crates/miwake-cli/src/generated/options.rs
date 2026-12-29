@@ -755,8 +755,8 @@ pub(crate) static OUTPUT: &[Setting] = &[
         long: "compression",
         all_only: false,
         value_name: "COMPRESSION",
-        help: "PNG compression level; higher is smaller and slower",
-        long_help: "PNG compression level; higher is smaller and slower. Ignored by the other\nformats.\n\nValue: integer. Default: the encoder's default (about 6). Range: 0 to 9.",
+        help: "PNG compression level",
+        long_help: "PNG compression level. Level 0 stores pixels uncompressed, 1–2 favor speed,\nand 3–9 use zlib-rs. Compared with miniz_oxide, photos usually encode\nfaster. For large areas of solid color, 3–6 can produce larger files and 9\ncan take longer to produce a smaller file. Other formats ignore this\nsetting.\n\nValue: integer. Default: the encoder's default (about 6). Range: 0 to 9.",
     },
     Setting {
         param: Param {

@@ -73,10 +73,16 @@ impl Weights {
 
     /// すべての値が有限かどうか。
     pub(crate) fn all_finite(&self) -> bool {
+        // 区画の中では途中で抜けず、複数の要素をまとめて検査できるようにする。
+        fn check<T: Copy>(values: &[T], finite: impl Fn(T) -> bool) -> bool {
+            values
+                .chunks(4096)
+                .all(|chunk| chunk.iter().fold(true, |ok, &x| ok & finite(x)))
+        }
         match self {
-            Self::Float(v) => v.iter().all(|x| x.is_finite()),
-            Self::Half(v) => v.iter().all(|x| x.is_finite()),
-            Self::HalfStrips(s) => s.values.iter().all(|x| x.is_finite()),
+            Self::Float(v) => check(v, f32::is_finite),
+            Self::Half(v) => check(v, half::f16::is_finite),
+            Self::HalfStrips(s) => check(&s.values, half::f16::is_finite),
         }
     }
 }
@@ -358,42 +364,29 @@ impl Graph {
                 self.nodes.len() + self.values.len()
             )));
         }
-        for symbols in self.symbol_combinations() {
-            self.check_shapes_for(&symbols)?;
+        // 記号の値と各値の形は組ごとに上書きする。軸の数は宣言で決まっている。
+        let mut declared = self.shape_buffers();
+        let first: Vec<i64> = self
+            .symbols
+            .iter()
+            .map(|s| s.values().next().expect("validated symbol") as i64)
+            .collect();
+        let mut symbols = first.clone();
+        for _ in 0..combos {
+            self.check_shapes_for(&symbols, &mut declared)?;
+            // 最後の記号から順に次の倍数へ進め、上限を超えた桁だけ先頭に戻す。
+            for (i, s) in self.symbols.iter().enumerate().rev() {
+                symbols[i] += s.multiple_of as i64;
+                if symbols[i] <= s.max as i64 {
+                    break;
+                }
+                symbols[i] = first[i];
+            }
         }
         Ok(())
     }
 
-    /// 記号が取りうる値のすべての組。値はそれぞれ小さい順で、最後の記号が最も速く変わる。
-    fn symbol_combinations(&self) -> impl Iterator<Item = Vec<i64>> {
-        let lists: Vec<Vec<i64>> = self
-            .symbols
-            .iter()
-            .map(|s| s.values().map(|v| v as i64).collect())
-            .collect();
-        let mut index = Some(vec![0usize; lists.len()]);
-        std::iter::from_fn(move || {
-            let current = index.as_mut()?;
-            let symbols = current.iter().zip(&lists).map(|(&i, l)| l[i]).collect();
-            // 次の組へ (最後の記号から数え、一巡したら終わり)
-            let mut k = lists.len();
-            loop {
-                if k == 0 {
-                    index = None;
-                    break;
-                }
-                k -= 1;
-                current[k] += 1;
-                if current[k] < lists[k].len() {
-                    break;
-                }
-                current[k] = 0;
-            }
-            Some(symbols)
-        })
-    }
-
-    fn check_shapes_for(&self, symbols: &[i64]) -> Result<()> {
+    fn check_shapes_for(&self, symbols: &[i64], declared: &mut [Vec<usize>]) -> Result<()> {
         let at_symbols = || {
             self.symbols
                 .iter()
@@ -402,13 +395,12 @@ impl Graph {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let declared = self
-            .shapes(symbols)
+        self.fill_shapes(symbols, declared)
             .map_err(|e| Error::decode(format!("{e} (with {})", at_symbols())))?;
         let mut live = elements(&declared[self.input]);
         let mut peak = live;
         for (i, node) in self.nodes.iter().enumerate() {
-            let inferred = self.infer(node, &declared, symbols).map_err(|e| {
+            let inferred = self.infer(node, declared, symbols).map_err(|e| {
                 Error::decode(format!(
                     "{}: {e} (with {})",
                     node_label(i, node),
@@ -416,11 +408,11 @@ impl Graph {
                 ))
             })?;
             let out = &declared[node.output];
-            if inferred.shape != *out {
+            if inferred.shape() != out {
                 return Err(Error::decode(format!(
                     "{}: the output shape is {:?} but the model declares {:?} (with {})",
                     node_label(i, node),
-                    inferred.shape,
+                    inferred.shape(),
                     out,
                     at_symbols()
                 )));
@@ -467,34 +459,37 @@ impl Graph {
 
     /// 記号の値を入れて、すべての値の宣言された形を求める。
     pub(crate) fn shapes(&self, symbols: &[i64]) -> std::result::Result<Vec<Vec<usize>>, String> {
+        let mut shapes = self.shape_buffers();
+        self.fill_shapes(symbols, &mut shapes)?;
+        Ok(shapes)
+    }
+
+    fn shape_buffers(&self) -> Vec<Vec<usize>> {
         self.values
             .iter()
-            .enumerate()
-            .map(|(v, spec)| {
-                let mut count: u64 = 1;
-                let shape = spec
-                    .dims
-                    .iter()
-                    .map(|d| {
-                        let n = d
-                            .eval(symbols)
-                            .filter(|&n| (0..=MAX_VALUE_ELEMENTS as i64).contains(&n))
-                            .ok_or_else(|| {
-                                format!("value {v} ({}) has an invalid dimension", spec.name)
-                            })?;
-                        count = count.saturating_mul(n as u64);
-                        Ok(n as usize)
-                    })
-                    .collect::<std::result::Result<Vec<_>, String>>()?;
-                if count > MAX_VALUE_ELEMENTS {
-                    return Err(format!(
-                        "value {v} ({}) has {count} elements (limit {MAX_VALUE_ELEMENTS})",
-                        spec.name
-                    ));
-                }
-                Ok(shape)
-            })
+            .map(|spec| vec![0; spec.dims.len()])
             .collect()
+    }
+
+    fn fill_shapes(&self, symbols: &[i64], shapes: &mut [Vec<usize>]) -> InferResult<()> {
+        for (v, (spec, shape)) in self.values.iter().zip(shapes).enumerate() {
+            let mut count: u64 = 1;
+            for (d, size) in spec.dims.iter().zip(shape) {
+                let n = d
+                    .eval(symbols)
+                    .filter(|&n| (0..=MAX_VALUE_ELEMENTS as i64).contains(&n))
+                    .ok_or_else(|| format!("value {v} ({}) has an invalid dimension", spec.name))?;
+                *size = n as usize;
+                count = count.saturating_mul(n as u64);
+            }
+            if count > MAX_VALUE_ELEMENTS {
+                return Err(format!(
+                    "value {v} ({}) has {count} elements (limit {MAX_VALUE_ELEMENTS})",
+                    spec.name
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 入力 `r` の形。値の形は `values` から、定数の形はテンソルから取る。
@@ -509,7 +504,6 @@ impl Graph {
     fn infer(&self, node: &Node, values: &[Vec<usize>], symbols: &[i64]) -> InferResult<Inferred> {
         let shape = |slot: usize| self.input_shape(node.inputs[slot], values);
         let x = shape(0);
-        let plain = |shape: Vec<usize>| Ok(Inferred { shape, scratch: 0 });
         match &node.op {
             Op::Conv2d(p) => {
                 let bias = node.inputs.get(2).map(|&b| self.input_shape(b, values));
@@ -520,20 +514,20 @@ impl Graph {
                 let [n, c, h, w] = rank4(x, "input")?;
                 let oh = h.checked_mul(*sy).ok_or("resized height overflows")?;
                 let ow = w.checked_mul(*sx).ok_or("resized width overflows")?;
-                plain(vec![n, c, oh, ow])
+                Ok(Inferred::new(&[n, c, oh, ow]))
             }
             Op::GlobalAvgPool2d => {
                 let [n, c, h, w] = rank4(x, "input")?;
                 if h == 0 || w == 0 {
                     return Err("global_avg_pool2d needs a nonempty spatial plane".into());
                 }
-                plain(vec![n, c, 1, 1])
+                Ok(Inferred::new(&[n, c, 1, 1]))
             }
             Op::MatMul => infer_matmul(x, shape(1)),
             Op::LayerNorm { axis, .. } => infer_layer_norm(x, *axis, shape(1), shape(2)),
             Op::Softmax { axis } => {
                 axis_ok(x, *axis)?;
-                plain(x.to_vec())
+                Ok(Inferred::new(x))
             }
             Op::Reshape => {
                 let out = &values[node.output];
@@ -543,13 +537,17 @@ impl Graph {
                         "cannot reshape {x:?} ({a} elements) to {out:?} ({b} elements)"
                     ));
                 }
-                plain(out.clone())
+                Ok(Inferred::new(out))
             }
             Op::Transpose { perm } => {
                 if perm.len() != x.len() {
                     return Err(format!("perm {perm:?} does not match rank {}", x.len()));
                 }
-                plain(perm.iter().map(|&p| x[p]).collect())
+                let mut out = Inferred::new(x);
+                for (i, &p) in perm.iter().enumerate() {
+                    out.dims[i] = x[p];
+                }
+                Ok(out)
             }
             Op::Concat { axis } => infer_concat(*axis, x, (1..node.inputs.len()).map(shape)),
             Op::Slice {
@@ -558,16 +556,34 @@ impl Graph {
                 end,
                 step,
             } => infer_slice(x, *axis, start, end, *step, symbols),
-            Op::Binary(_) => plain(broadcast(x, shape(1))?),
-            Op::Unary(_) => plain(x.to_vec()),
+            Op::Binary(_) => broadcast(x, shape(1)),
+            Op::Unary(_) => Ok(Inferred::new(x)),
         }
     }
 }
 
 struct Inferred {
-    shape: Vec<usize>,
+    // 軸の数は読み込み時に検査済み。ノードごとにヒープを確保せず、先頭 rank 個だけ使う。
+    dims: [usize; MAX_RANK],
+    rank: usize,
     /// 作業領域の要素数 (行列の積で B を並べ直す領域)。
     scratch: u64,
+}
+
+impl Inferred {
+    fn new(shape: &[usize]) -> Self {
+        let mut dims = [0; MAX_RANK];
+        dims[..shape.len()].copy_from_slice(shape);
+        Self {
+            dims,
+            rank: shape.len(),
+            scratch: 0,
+        }
+    }
+
+    fn shape(&self) -> &[usize] {
+        &self.dims[..self.rank]
+    }
 }
 
 /// 畳み込みの出力の形と、im2col の行列を詰める作業領域 (depthwise は 0)。
@@ -609,8 +625,8 @@ fn infer_conv2d(
         0
     };
     Ok(Inferred {
-        shape: vec![n, m, out_h, out_w],
         scratch,
+        ..Inferred::new(&[n, m, out_h, out_w])
     })
 }
 
@@ -622,10 +638,7 @@ fn infer_pool2d(p: &Pool2d, x: &[usize]) -> InferResult<Inferred> {
         return Err("pooling padding must be smaller than the kernel".into());
     }
     let [out_h, out_w] = window2d([h, w], p.kernel, p.stride, p.pad)?;
-    Ok(Inferred {
-        shape: vec![n, c, out_h, out_w],
-        scratch: 0,
-    })
+    Ok(Inferred::new(&[n, c, out_h, out_w]))
 }
 
 /// 行列の積 `a × b` の出力の形と、右辺を詰める作業領域。
@@ -634,7 +647,7 @@ fn infer_matmul(a: &[usize], b: &[usize]) -> InferResult<Inferred> {
     if ra < 2 || rb < 2 {
         return Err(format!("matmul needs rank >= 2 (got {a:?} x {b:?})"));
     }
-    let (m, k) = (a[ra - 2], a[ra - 1]);
+    let k = a[ra - 1];
     let (k2, n) = (b[rb - 2], b[rb - 1]);
     if k != k2 {
         return Err(format!("inner dimensions differ: {a:?} x {b:?}"));
@@ -646,12 +659,10 @@ fn infer_matmul(a: &[usize], b: &[usize]) -> InferResult<Inferred> {
     }
     // 右が共通の行列なら並べ直しは 1 回、そうでなければ積ごと (同時に並ぶこともある)
     let items = if rb == 2 { 1 } else { elements(&a[..ra - 2]) };
-    let mut out = a[..ra - 2].to_vec();
-    out.extend([m, n]);
-    Ok(Inferred {
-        shape: out,
-        scratch: items.saturating_mul(gemm::packed_len(k as u64, n as u64)),
-    })
+    let mut out = Inferred::new(a);
+    out.dims[ra - 1] = n;
+    out.scratch = items.saturating_mul(gemm::packed_len(k as u64, n as u64));
+    Ok(out)
 }
 
 /// LayerNorm の出力の形 (入力と同じ)。係数とバイアスの要素数は、正規化する軸の要素数と同じ。
@@ -670,10 +681,7 @@ fn infer_layer_norm(
             ));
         }
     }
-    Ok(Inferred {
-        shape: x.to_vec(),
-        scratch: 0,
-    })
+    Ok(Inferred::new(x))
 }
 
 /// `x` に `rest` を順に `axis` でつないだ形。
@@ -683,7 +691,7 @@ fn infer_concat<'a>(
     rest: impl Iterator<Item = &'a [usize]>,
 ) -> InferResult<Inferred> {
     axis_ok(x, axis)?;
-    let mut out = x.to_vec();
+    let mut out = Inferred::new(x);
     for s in rest {
         let same_rest = s.len() == x.len()
             && s.iter()
@@ -695,14 +703,11 @@ fn infer_concat<'a>(
                 "cannot concatenate {s:?} with {x:?} on axis {axis}"
             ));
         }
-        out[axis] = out[axis]
+        out.dims[axis] = out.dims[axis]
             .checked_add(s[axis])
             .ok_or("concatenated axis overflows")?;
     }
-    Ok(Inferred {
-        shape: out,
-        scratch: 0,
-    })
+    Ok(out)
 }
 
 /// `x` の `axis` を `[start, end)` から `step` おきに切り出した形。
@@ -725,12 +730,9 @@ fn infer_slice(
             "slice [{s}, {e}) is outside axis {axis} of size {size}"
         ));
     }
-    let mut out = x.to_vec();
-    out[axis] = ((e - s) as usize).div_ceil(step);
-    Ok(Inferred {
-        shape: out,
-        scratch: 0,
-    })
+    let mut out = Inferred::new(x);
+    out.dims[axis] = ((e - s) as usize).div_ceil(step);
+    Ok(out)
 }
 
 pub(crate) fn node_label(i: usize, node: &Node) -> String {
@@ -789,24 +791,24 @@ fn window2d(
 }
 
 /// numpy の規則で 2 つの形を揃える。
-pub(crate) fn broadcast(a: &[usize], b: &[usize]) -> InferResult<Vec<usize>> {
+fn broadcast(a: &[usize], b: &[usize]) -> InferResult<Inferred> {
     let rank = a.len().max(b.len());
     let at = |s: &[usize], i: usize| {
         let off = rank - s.len();
         if i < off { 1 } else { s[i - off] }
     };
-    (0..rank)
-        .map(|i| {
-            let (x, y) = (at(a, i), at(b, i));
-            if x == y || y == 1 {
-                Ok(x)
-            } else if x == 1 {
-                Ok(y)
-            } else {
-                Err(format!("shapes {a:?} and {b:?} cannot be broadcast"))
-            }
-        })
-        .collect()
+    let mut out = Inferred::new(if a.len() >= b.len() { a } else { b });
+    for i in 0..rank {
+        let (x, y) = (at(a, i), at(b, i));
+        out.dims[i] = if x == y || y == 1 {
+            x
+        } else if x == 1 {
+            y
+        } else {
+            return Err(format!("shapes {a:?} and {b:?} cannot be broadcast"));
+        };
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -816,6 +818,25 @@ mod tests {
     use super::*;
     use crate::op::{Activation, Binary, PoolKind};
     use crate::testutil::{constant, graph, halves, node};
+
+    #[test]
+    fn nonfinite_weights_are_rejected_across_chunk_boundaries() {
+        use half::f16;
+
+        let len = 2 * 4096 + 7;
+        assert!(Weights::Float(vec![f32::MAX; len]).all_finite());
+        assert!(Weights::Half(vec![f16::MAX; len]).all_finite());
+        for i in [0, 4095, 4096, 4097, 8191, 8192, len - 1] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut floats = vec![0.0; len];
+                floats[i] = bad;
+                assert!(!Weights::Float(floats).all_finite(), "f32 at {i}");
+                let mut halves = vec![f16::ZERO; len];
+                halves[i] = f16::from_f32(bad);
+                assert!(!Weights::Half(halves).all_finite(), "f16 at {i}");
+            }
+        }
+    }
 
     /// 検証が報告する、同時に要る要素の数。上限以内で検証が通れば `None`。
     #[track_caller]
@@ -1191,11 +1212,41 @@ mod tests {
     }
 
     #[test]
+    fn only_multiples_inside_the_symbol_range_are_checked() {
+        let nodes = vec![node(
+            Op::Unary(crate::op::Unary::Sigmoid),
+            &[Ref::Value(0)],
+            1,
+        )];
+        let mut g = graph(&[&[4], &[4]], Vec::new(), nodes);
+        g.symbols = vec![Symbol {
+            name: "W".into(),
+            min: 3,
+            max: 10,
+            multiple_of: 4,
+        }];
+        g.values[0].dims[0] = Dim::Expr {
+            symbol: 0,
+            mul: 1,
+            add: 0,
+            div: 1,
+        };
+        // W=4 は宣言と合う。次に検査するのは W=8。
+        assert_eq!(
+            g.validate().unwrap_err().to_string(),
+            "node 0 (sigmoid): the output shape is [8] but the model declares [4] (with W=8)"
+        );
+    }
+
+    #[test]
     fn broadcast_follows_numpy() {
-        assert_eq!(broadcast(&[2, 3], &[3]).unwrap(), vec![2, 3]);
-        assert_eq!(broadcast(&[1, 3], &[2, 1]).unwrap(), vec![2, 3]);
-        assert_eq!(broadcast(&[0, 3], &[1, 3]).unwrap(), vec![0, 3]);
-        assert_eq!(broadcast(&[], &[4]).unwrap(), vec![4]);
+        assert_eq!(broadcast(&[2, 3], &[3]).unwrap().shape(), [2, 3]);
+        assert_eq!(broadcast(&[1, 3], &[2, 1]).unwrap().shape(), [2, 3]);
+        assert_eq!(broadcast(&[0, 3], &[1, 3]).unwrap().shape(), [0, 3]);
+        assert_eq!(broadcast(&[], &[4]).unwrap().shape(), [4]);
+        assert!(broadcast(&[], &[]).unwrap().shape().is_empty());
+        let full = [2; MAX_RANK];
+        assert_eq!(broadcast(&[1], &full).unwrap().shape(), full);
         assert!(broadcast(&[2, 3], &[3, 2]).is_err());
     }
 

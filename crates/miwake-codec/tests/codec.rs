@@ -557,6 +557,53 @@ fn png_round_trip_all_layouts_and_depths() {
 }
 
 #[test]
+fn png_compression_preserves_strided_views() {
+    for layout in [Layout::Gray, Layout::GrayA, Layout::Rgb, Layout::Rgba] {
+        for image in [pattern(37, 19, layout), pattern_u16(37, 19, layout)] {
+            let view = image.crop(Rect::new(3, 2, 29, 15)).unwrap();
+            let expected = pixels(&view);
+            for level in 0..=9 {
+                let opts = EncodeOptions {
+                    compression: Some(level),
+                    ..Default::default()
+                };
+                let bytes = encode(&view, FileFormat::Png, &opts).unwrap();
+                let decoded = dec(&bytes).image;
+                assert_eq!(decoded.layout(), layout);
+                assert_eq!(decoded.sample_type(), view.sample_type());
+                assert_eq!(pixels(&decoded), expected, "{layout:?} level {level}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_png_levels_keep_the_same_bytes_including_the_icc_profile() {
+    let mut buf = ImageBuf::new(113, 73, PixelFormat::new(SampleType::U16, Layout::Gray)).unwrap();
+    for y in 0..73 {
+        for (i, v) in buf.row_u16_mut(y).iter_mut().enumerate() {
+            *v = (i * 923 + y as usize * 317) as u16;
+        }
+    }
+    let profile: Vec<u8> = (0..3000).map(|i| (i * 7 % 251) as u8).collect();
+    let view = buf
+        .into_image()
+        .crop(Rect::new(5, 3, 103, 67))
+        .unwrap()
+        .with_icc_profile(Some(profile.into()));
+    // 圧縮の実装を切り替える前の PNG 全体の CRC。iCCP だけの差も検出する。
+    for (level, crc) in [(0, 0x7c83_d2f2), (1, 0x63d2_f094), (2, 0xb72b_6bee)] {
+        let opts = EncodeOptions {
+            compression: Some(level),
+            ..Default::default()
+        };
+        let bytes = encode(&view, FileFormat::Png, &opts).unwrap();
+        assert_eq!(common::crc32(&bytes), crc, "level {level}");
+        assert_eq!(dec(&bytes).image.icc_profile(), view.icc_profile());
+    }
+}
+
+#[test]
 fn png_compression_levels() {
     let img = pattern(31, 17, Layout::Rgba);
     let mut sizes = Vec::new();

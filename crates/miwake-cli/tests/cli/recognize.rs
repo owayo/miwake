@@ -226,6 +226,14 @@ fn a_set_that_names_a_missing_detector_is_an_error_unless_it_is_not_used() {
         classic["pages"][0]["detection"],
         json!({"method": "classic"})
     );
+    // 行を指定したときも、組の検出モデルは開かない。
+    dir.file("none.json", "[]");
+    for given in [&["--line"][..], &["--regions", "none.json"]] {
+        let args = [&["page.png"][..], given].concat();
+        let page = read(&dir, &args);
+        assert_eq!(page["pages"][0]["detection"]["method"], "given");
+        assert_eq!(page["models"]["detector"], Value::Null);
+    }
     // 読めない設定は、どの選び方でも誤り
     dir.file("miwake-ocr-default.txt", "format = 2\n");
     for option in [&[][..], &["--no-detector"]] {

@@ -415,7 +415,7 @@ black = 0.02、white = 0.01 の contrast_stretch (ImageMagick の -normalize と
 |---|---|---|---|
 | `--format FORMAT` | `png`、`jpeg`、`webp`、`bmp` ([`file_format`](operations.ja.md#file_format)) | ファイルの拡張子から決める | ファイルの形式。 |
 | `--quality QUALITY` | 整数 | 90 | JPEG の品質。90 未満では、色の情報を縦横とも半分の解像度で持つ (4:2:0)。ほかの形式では使わない。範囲: 1 以上 100 以下。 |
-| `--compression COMPRESSION` | 整数 | 符号化器の既定 (6 相当) | PNG の圧縮の強さ。大きいほど小さく遅い。ほかの形式では使わない。範囲: 0 以上 9 以下。 |
+| `--compression COMPRESSION` | 整数 | 符号化器の既定 (6 相当) | PNG の圧縮の強さ。0 は無圧縮、1〜2 は速度優先。3〜9 は zlib-rs で圧縮する。従来の miniz_oxide と比べて写真は速く保存できることが多い。単色の面が多い画像では、3〜6 で容量が増えたり、9 で容量が減る代わりに保存に時間がかかったりする。ほかの形式では使わない。範囲: 0 以上 9 以下。 |
 | `--sync-new-file SYNC_NEW_FILE` | `true` か `false` | `true` | 新規保存時にディスクへの同期を待つ。false ならハードリンクを作れる場合に同期を省く。電源断で画像が欠けたり、遅れて分かる容量不足を検出できなかったりする。置換時は必ず同期する。 |
 
 ### 出力
