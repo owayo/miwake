@@ -76,6 +76,23 @@ fn are_spaced_columns(rows: &[f64], width: usize, column_gap: usize, min_bands: 
         && glyph_gap * 2 <= height
 }
 
+/// 短い横書きの行が縦に積まれているか。帯の間の空きは、射影の鋭さと違って、左右の余白によらない。
+///
+/// 横書きでは行の間が字の間より広く、縦書きでは列の間が字の間より広いので、行の帯の間の空きが列の
+/// 帯の間の空きの 2 倍以上あれば、積まれていると見る。字の間が射影でつながって列の帯が 1 本になれば、
+/// 太さで見る。縦の 1 列なら字の高さと同じくらいなので、行の帯の高さの 1.5 倍以上あれば、横に 2 字以上
+/// 並んでいる。
+fn are_stacked_rows(rows: &[f64], columns: &[f64]) -> bool {
+    let Some((_, height, row_gap)) = band_spacing(rows, 1.0) else {
+        return false;
+    };
+    let minimum = column_ink_minimum(rows.len()) as f64;
+    match band_spacing(columns, minimum) {
+        Some((_, _, column_gap)) => row_gap >= 2 * column_gap,
+        None => columns.iter().filter(|&&ink| ink >= minimum).count() * 2 >= height * 3,
+    }
+}
+
 /// 縦長でないページで、明暗が逆の面の列を除くと、字の間隔が詰まり、列の間に広い余白がある
 /// 縦組み ([`has_spaced_columns`]) になるか。
 ///
@@ -469,7 +486,9 @@ fn projections(binary: &Plane) -> (Vec<f64>, Vec<f64>, OrientationInfo) {
 /// 射影の鋭さから見た向きと、ページの縦横比・列間隔・ルビの列も考慮して採った向き。
 ///
 /// - 縦長のページは、射影の鋭さが縦書きか、字が詰めて 1 列に並ぶか、射影の鋭さがどちらとも言えず
-///   細いルビの列が本文の右に付くなら ([`AnnotatedColumns::find`])、縦書きにする。
+///   細いルビの列が本文の右に付くなら ([`AnnotatedColumns::find`])、縦書きにする。ただし、短い横書きの
+///   行が縦に積まれていれば ([`are_stacked_rows`])、射影の鋭さは使わない。左右の余白が広いだけで
+///   縦書きに見えるため。
 /// - 縦長でないページは、本文の字の列の右に付いた細い列が、表の値ではなくルビなら、縦書きにする
 ///   ([`AnnotatedColumns::is_ruby_beside_glyph_columns`])。
 /// - どちらのページも、字の間隔が詰まって列の間に広い余白があれば ([`has_spaced_columns`])、
@@ -484,14 +503,15 @@ pub(super) fn detect_orientation(binary: &Plane, ink: Ink) -> OrientationInfo {
     let (rows, columns, mut info) = projections(binary);
     let detected = info.detected;
     let tall = info.looks_vertical;
-    // 縦長のページでは、射影の鋭さがどちらとも言えないときだけ、ルビの列の組を探す
+    let stacked = tall && detected == Orientation::Vertical && are_stacked_rows(&rows, &columns);
+    // 縦長のページでは、射影の鋭さがどちらとも言えないか、当てにできないときだけ、ルビの列の組を探す
     info.used = if (tall
-        && (detected == Orientation::Vertical
+        && ((detected == Orientation::Vertical && !stacked)
             || has_single_glyph_column(binary, ink, &rows, &columns)))
         || has_spaced_columns(&rows, &columns, 3)
-        || ((!tall || detected == Orientation::Mixed)
+        || ((!tall || stacked || detected == Orientation::Mixed)
             && AnnotatedColumns::find(binary, &columns).is_some_and(|annotated| {
-                tall || annotated.is_ruby_beside_glyph_columns(binary, ink)
+                (tall && !stacked) || annotated.is_ruby_beside_glyph_columns(binary, ink)
             }))
         || (!tall
             && ink == Ink::Strokes
