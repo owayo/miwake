@@ -8,6 +8,7 @@
 //! 各段階の矩形は [`LayoutInfo`] に記録する。
 
 mod glyphs;
+mod headings;
 mod margins;
 mod orientation;
 mod regions;
@@ -249,6 +250,9 @@ pub(crate) fn detect_lines(
     ink: Ink,
     ruby_separation: bool,
 ) -> Result<Lines> {
+    if let Some(lines) = headings::detect(gray, ruby_separation)? {
+        return Ok(lines);
+    }
     detect_page_lines(binary, gray, ink, ruby_separation, &[])
 }
 
