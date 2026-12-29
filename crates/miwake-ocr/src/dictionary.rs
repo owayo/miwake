@@ -37,9 +37,10 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
-    /// 辞書の文字列から作る。同じ誤読が 2 度あれば、先の行の置き換えを使う。辞書が大きすぎて
-    /// 組み立てられなければ [`Error::InvalidArgument`]。
+    /// 辞書の文字列から作る。先頭の BOM は読み飛ばす。同じ誤読が 2 度あれば、先の行の置き換えを
+    /// 使う。辞書が大きすぎて組み立てられなければ [`Error::InvalidArgument`]。
     pub fn parse(text: &str) -> Result<Dictionary> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut patterns = Vec::new();
         let mut replacements = Vec::new();
         for line in text.lines() {
@@ -69,9 +70,18 @@ impl Dictionary {
         })
     }
 
-    /// ファイルから読む。読めなければ [`Error::Io`]、UTF-8 でなければ [`Error::Decode`]。
+    /// ファイルから読む。エラーの種類は、読めなければ [`Io`](miwake_core::ErrorKind::Io)、
+    /// UTF-8 でなければ [`Decode`](miwake_core::ErrorKind::Decode)。
     pub fn open(path: impl AsRef<Path>) -> Result<Dictionary> {
-        let bytes = std::fs::read(path.as_ref())?;
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)
+            .map_err(|e| Error::from(e).with_context(path.display().to_string()))?;
+        if matches!(bytes.as_slice(), [0xff, 0xfe, ..] | [0xfe, 0xff, ..]) {
+            return Err(Error::decode(
+                "the correction dictionary is encoded as UTF-16. Save it as UTF-8",
+            )
+            .with_context(path.display().to_string()));
+        }
         let text = String::from_utf8(bytes)
             .map_err(|e| Error::decode(format!("the correction dictionary is not UTF-8: {e}")))?;
         Dictionary::parse(&text)
@@ -116,6 +126,31 @@ impl fmt::Debug for Dictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_initial_bom_is_skipped() {
+        let d = Dictionary::parse("\u{feff}仕柿\t仕事\n\u{feff}あ\tい\n").unwrap();
+        assert_eq!(d.correct("仕柿あ\u{feff}あ"), "仕事あい");
+    }
+
+    #[test]
+    fn opening_a_dictionary_reports_the_path_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrections.tsv");
+        let missing = Dictionary::open(&path).unwrap_err();
+        assert_eq!(missing.kind(), miwake_core::ErrorKind::Io);
+        assert!(missing.to_string().contains(&path.display().to_string()));
+
+        for utf16 in [b"\xff\xfex\0\t\0y\0", b"\xfe\xff\0x\0\t\0y"] {
+            std::fs::write(&path, utf16).unwrap();
+            let error = Dictionary::open(&path).unwrap_err();
+            assert_eq!(error.kind(), miwake_core::ErrorKind::Decode);
+            let text = error.to_string();
+            assert!(text.contains("UTF-16") && text.contains("UTF-8"), "{text}");
+        }
+        std::fs::write(&path, "\u{feff}仕柿\t仕事\n").unwrap();
+        assert_eq!(Dictionary::open(&path).unwrap().correct("仕柿"), "仕事");
+    }
 
     #[test]
     fn replaces_words_and_keeps_other_text() {

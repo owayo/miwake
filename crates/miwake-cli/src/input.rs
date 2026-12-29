@@ -35,6 +35,17 @@ pub(crate) fn read_raw(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// JSON 入力の先頭の BOM を調べる。UTF-8 なら読み飛ばし、UTF-16 なら保存し直すように伝える。
+pub(crate) fn json_bytes(bytes: &[u8]) -> Result<&[u8]> {
+    match bytes {
+        [0xef, 0xbb, 0xbf, rest @ ..] => Ok(rest),
+        [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => Err(Error::invalid(
+            "the JSON input is encoded as UTF-16. Save it as UTF-8",
+        )),
+        _ => Ok(bytes),
+    }
+}
+
 /// 画像を読む。`miwake::open` と同じく、形式は中身で判定し、EXIF の向きを画素に反映する。
 /// エラーには入力の名前を添える。
 pub(crate) fn image(path: &Path) -> Result<Image> {

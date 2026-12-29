@@ -222,6 +222,12 @@ fn a_pipeline_file_is_the_same_as_the_options() {
     dir.run(&["convert", "in.png", "saved.png", "--pipeline", "saved.json"])
         .success();
     assert!(dir.open("saved.png").same_pixels(&dir.open("options.png")));
+
+    // UTF-8 の BOM があっても同じ操作を当てる
+    dir.file("bom.json", format!("\u{feff}{pipeline}"));
+    dir.run(&["convert", "in.png", "bom.png", "--pipeline", "bom.json"])
+        .success();
+    assert!(dir.open("bom.png").same_pixels(&dir.open("saved.png")));
 }
 
 /// `--json` の形 (キーの順も)。`--json` が無ければ何も出さない。
