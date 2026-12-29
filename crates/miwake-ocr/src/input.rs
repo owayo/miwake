@@ -19,6 +19,33 @@ pub(crate) struct LineInput {
     pub content_width: usize,
 }
 
+/// 行の入力の幅の上限の、モデルが一度に受ける幅 ([`InputSpec::max_width`]) に対する倍率。
+///
+/// 配布しているモデルでは 8,192 画素で、縦横比がおよそ 170 の行まで縮めずに読む。これより長い行は、この
+/// 幅に収める。細長い飾りや罫線を行として読むときの、時間とメモリの上限にもなる。
+const LONGEST: usize = 4;
+
+/// 高さ `crop_height`・幅 `crop_width` の行画像を縮尺したときの、内容の幅と入力の幅。どちらかが 0 なら
+/// `None`。
+///
+/// モデルが一度に受ける幅に収まる行は、[`InputSpec::content_width`] と [`InputSpec::input_width`] の
+/// とおり。収まらない行は、横だけを縮めずに自然な幅のままにし ([`LONGEST`] 倍まで)、窓に分けて読む
+/// ([`crate::long_line`])。
+pub(crate) fn line_width(
+    spec: &InputSpec,
+    crop_width: usize,
+    crop_height: usize,
+) -> Option<(usize, usize)> {
+    let content = spec.content_width(crop_width, crop_height)?;
+    if content < spec.max_width {
+        return Some((content, spec.input_width(content)));
+    }
+    let scale = spec.height as f32 / crop_height as f32;
+    let natural = (crop_width as f32 * scale).round() as usize;
+    let content = natural.clamp(spec.max_width, spec.max_width * LONGEST);
+    Some((content, content.next_multiple_of(spec.width_multiple)))
+}
+
 /// 横書きの指定領域で、上下に同じ地が広く残るときだけ、拡縮する範囲を狭める。
 /// `rect` は画像内に収まることを呼び出し側で確認済み。返す行の座標は変えない。
 pub(crate) fn trim_row_margins(gray: &Plane, rect: Rect) -> Rect {
@@ -71,8 +98,7 @@ pub(crate) fn line_input(
     } else {
         (raw_w, raw_h)
     };
-    let content_width = spec.content_width(crop_w, crop_h)?;
-    let width = spec.input_width(content_width);
+    let (content_width, width) = line_width(spec, crop_w, crop_h)?;
     let height = spec.height;
     let plane = height * width;
     let mut data = vec![spec.pad_value; spec.channels * plane];
@@ -253,10 +279,39 @@ mod tests {
             assert!(line_input(&gray, &rect, false, &spec).is_none());
             assert!(line_input(&gray, &rect, true, &spec).is_none());
         }
-        // 長い行は最大の幅に収める
-        let gray = plane(1000, 8, |_, _| 0);
-        let input = line_input(&gray, &Rect::new(0, 0, 1000, 8), false, &spec).unwrap();
-        assert_eq!(input.content_width, spec.max_width);
-        assert_eq!(input.tensor.shape()[3], spec.max_width);
+    }
+
+    #[test]
+    fn long_lines_keep_their_width_up_to_four_times_the_model_width() {
+        let spec = spec();
+        assert_eq!(
+            (spec.height, spec.max_width, spec.width_multiple),
+            (8, 64, 8)
+        );
+        let gray = plane(1000, 8, |x, _| (x % 251) as u8);
+        // (矩形の幅, 内容の幅, 入力の幅)。高さがモデルと同じなので、縮めなければ矩形の幅のまま
+        for (width, content, input) in [
+            (63, 63, 64),
+            (64, 64, 64),
+            (65, 65, 72),
+            (200, 200, 200),
+            (256, 256, 256),
+            (257, 256, 256),
+            (1000, 256, 256),
+        ] {
+            let rect = Rect::new(0, 0, width, 8);
+            let line = line_input(&gray, &rect, false, &spec).unwrap();
+            assert_eq!(line.content_width, content, "{width}");
+            assert_eq!(line.tensor.shape(), [1, 3, 8, input], "{width}");
+            if width <= 256 {
+                let row = &line.tensor.data()[..input];
+                let want = (0..content).map(|x| spec.normalize.apply((x % 251) as f32));
+                assert!(row[..content].iter().copied().eq(want), "{width}");
+                assert!(
+                    row[content..].iter().all(|&v| v == spec.pad_value),
+                    "{width}"
+                );
+            }
+        }
     }
 }

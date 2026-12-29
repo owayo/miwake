@@ -430,6 +430,9 @@ pub struct PreparedLine {
     pub ruby: Vec<Rect>,
     /// モデルの入力 (`[1, C, H, W]`)。通常は 1 つ、[`Mode::Accurate`](crate::Mode::Accurate) では
     /// 元のグレー・画を太らせたもの・細らせたものの 3 つ。
+    ///
+    /// 長い行の幅は、モデルが一度に受ける幅 ([`InputSpec::max_width`](miwake_nn::InputSpec::max_width))
+    /// を超えることがある (4 倍まで)。その行は、重なりのある窓に分けてモデルを実行し、出力をつなぐ。
     pub inputs: Vec<Tensor>,
     /// 入力の中の、行の画像が占める幅 (右はモデルの埋め草)。
     pub content_width: usize,
@@ -479,7 +482,7 @@ pub struct Unextended {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct LineTrace {
-    /// モデルの出力 (入力ごと、`[1, T, C]`)。
+    /// モデルの出力 (入力ごと、`[1, T, C]`)。窓に分けて読んだ長い行では、つないだもの。
     pub outputs: Vec<Tensor>,
     /// 出力ごとの復号。
     pub decodes: Vec<DecodeTrace>,

@@ -230,7 +230,7 @@ x を、`axis` から最後までの軸をまとめた `inner` 個 (それらの
 
 #### 内容の幅と入力の幅
 
-行の縦横比を保って高さを `height` にそろえると、内容の幅は `cw = round(crop_w * (height / crop_h))` になる。ちょうど半分は 0 から遠い方へ丸める。`InputSpec::content_width` はこの値を `1..=max_width` に収める。高さ 48 のモデルなら、幅 100、高さ 32 の行は幅 150 になる。
+行の縦横比を保って高さを `height` にそろえると、内容の幅は `cw = round(crop_w * (height / crop_h))` になる。ちょうど半分は 0 から遠い方へ丸める。`InputSpec::content_width` はこの値を `1..=max_width` に収める。miwake の文字認識は、収まらない行を縮めずに、`max_width` 以下の窓に分けて実行し、出力をつなぐ ([OCR のガイド](ocr.ja.md#範囲や行を指定する))。高さ 48 のモデルなら、幅 100、高さ 32 の行は幅 150 になる。
 
 次に、`InputSpec::input_width` でモデルが受け付ける入力の幅 `W = max(min_width, ceil(cw / multiple) * multiple)` を求める。フレームを増やしたいときは `cw` より大きい幅を渡し、増えた列を `pad_value` で埋める。
 

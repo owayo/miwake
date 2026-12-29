@@ -22,6 +22,7 @@ use crate::gray::to_gray;
 use crate::input::{line_input, trim_row_margins};
 use crate::kana;
 use crate::layout::{self, Bar, Bars, Candidate, Lines, Target};
+use crate::long_line;
 use crate::model_path::{DEFAULT_DETECTOR_FILE, DEFAULT_MODEL_FILE, DEFAULT_SET_FILE, DefaultSet};
 use crate::morph::{thicken, thin};
 use crate::options::{Charset, Mode, Options};
@@ -804,11 +805,29 @@ impl Engine {
             Direction::Vertical => (height, width),
             _ => (width, height),
         };
-        self.spec
-            .content_width(width, height)
-            .map_or(self.spec.max_width, |content| {
-                self.spec.input_width(content)
-            })
+        crate::input::line_width(&self.spec, width, height)
+            .map_or(self.spec.max_width, |(_, width)| width)
+    }
+
+    /// 行の入力 1 つをモデルで読み、出力 (`[1, T, C]`) を返す。モデルが一度に受ける幅を超える入力は、窓に
+    /// 分けて読み、出力をつなぐ ([`long_line`])。
+    fn run_line(
+        &self,
+        input: &Tensor,
+        run: &RunOptions,
+        workspace: &mut Workspace,
+    ) -> Result<Tensor> {
+        if long_line::fits(input, &self.spec) {
+            return self.model.run_with(input, run, workspace);
+        }
+        let mut joined = long_line::Joined::default();
+        for window in long_line::windows(input, &self.spec) {
+            let part = window.slice(input, &self.spec)?;
+            let output = self.model.run_with(&part, run, workspace)?;
+            joined.push(&window, part.shape()[3], &output)?;
+            workspace.recycle(output);
+        }
+        joined.finish()
     }
 
     /// 行の候補から、読み方ごとのモデルの入力を作る。`page` は、ページのグレーの読み方ごとの面。
@@ -920,7 +939,9 @@ impl Engine {
             .chain(shorter_inputs)
             .map(|input| input.data().len())
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            // 長い行も、一度に読むのはモデルが受ける幅まで
+            .min(self.spec.shape(self.spec.max_width).iter().product());
         let mut lease = self.workspaces.lease(largest);
         let workspace = lease.workspace();
         // 診断では、入力を用意した後に文字を制限して復号し直すこともある。
@@ -985,7 +1006,7 @@ impl Engine {
         let mut decodes = Vec::with_capacity(inputs.len());
         let mut frames = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let output = self.model.run_with(input, &run, workspace)?;
+            let output = self.run_line(input, &run, workspace)?;
             frames.push(decode::frame_count(&output));
             decodes.push(decode::decode(
                 &output,
@@ -994,7 +1015,8 @@ impl Engine {
             ));
             if record {
                 outputs.push(output);
-            } else {
+            } else if long_line::fits(input, &self.spec) {
+                // つないだ出力は大きいので、作業領域に残さない
                 workspace.recycle(output);
             }
         }
@@ -2760,7 +2782,8 @@ mod tests {
             (58, 29, 32, 0x9aa3_5368_2a0f_9b25),
             (86, 43, 48, 0x1a10_ca16_7a8c_8425),
             (116, 58, 64, 0xfbac_22ef_05db_cd25),
-            (139, 64, 64, 0x174b_5bc2_f271_414d),
+            // モデルが一度に受ける幅 (64) を超える行は、縮めずに自然な幅のまま作る
+            (139, 70, 72, 0x3b71_e901_ce8d_2715),
         ];
         for parallelism in [Parallelism::Auto, Parallelism::Serial] {
             let options = Options {
@@ -2792,6 +2815,41 @@ mod tests {
                 [spaced.as_str(), spaced.as_str(), FLAG, FLAG, FLAG, FLAG]
             );
         }
+    }
+
+    #[test]
+    fn a_line_wider_than_the_model_is_read_as_one_line() {
+        let engine = tiny_engine();
+        // 高さ 8・幅 230 の横書きの行と、それを 90° 回した縦書きの行。モデルが一度に受ける幅は 64
+        let ink = |x: u32, y: u32| (2..6).contains(&y) && x % 7 < 4 && !(100..112).contains(&x);
+        let shade = |on: bool| if on { 0 } else { 255 };
+        let row = Image::from_fn_u8(230, 8, Layout::Gray, |x, y, _| shade(ink(x, y))).unwrap();
+        let column =
+            Image::from_fn_u8(8, 230, Layout::Gray, |x, y, _| shade(ink(y, 7 - x))).unwrap();
+        let frames = |image: &Image, direction| {
+            let region = LineRegion::new(image.bounds()).direction(direction);
+            let options = Options::default();
+            let prep = engine.prepare_lines(image, &[region], &options).unwrap();
+            assert_eq!(prep.lines[0].content_width, 230);
+            assert_eq!(prep.lines[0].inputs[0].shape(), [1, 3, 8, 232]);
+            let trace = engine.trace_line(&prep, 0, &options).unwrap();
+            assert_eq!(trace.line.bbox, image.bounds());
+            let read = engine.recognize_lines(image, &[region], &options).unwrap();
+            assert_eq!(read.lines, [trace.line]);
+            trace.outputs[0].clone()
+        };
+        // 出力は、行の全体を 1 度に読んだときと同じ数のフレームで、縦書きでも同じになる
+        let output = frames(&row, Direction::Horizontal);
+        let narrow = engine
+            .model
+            .run(
+                &Tensor::new(vec![1, 3, 8, 64], vec![0.0; 3 * 8 * 64]).unwrap(),
+                &RunOptions::default(),
+            )
+            .unwrap();
+        let per_column = decode::frame_count(&narrow) as f64 / 64.0;
+        assert_eq!(output.shape()[1] as f64, 232.0 * per_column);
+        assert_eq!(frames(&column, Direction::Vertical), output);
     }
 
     #[test]
