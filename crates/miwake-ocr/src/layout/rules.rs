@@ -56,12 +56,43 @@ fn smooth_gradient(gray: &Plane) -> bool {
             step = step
                 .max(value.abs_diff(row[x.saturating_sub(1)]))
                 .max(value.abs_diff(above[x]));
-            if step > 3 {
+            if step > 6 {
                 return false;
             }
         }
     }
-    high - low >= step * 8
+    if step <= 3 {
+        return high - low >= step * 8;
+    }
+    // 地が十分に変化していて、従来の上限 (3 階調) の 2 倍までの差だけなら、
+    // 細かな揺れか、淡い画の境界かを区別する。
+    high - low >= 3 * 8 && only_fine_ripples(gray)
+}
+
+/// 縦か横に並ぶ 3 組の隣接画素を比べる。3 階調を超える差は、その並びの中で
+/// 明暗の向きが反転するときだけ地の揺れとみなす。向きが揃う画や、周囲が平らな点は残す。
+fn only_fine_ripples(gray: &Plane) -> bool {
+    if gray.width < 3 || gray.height < 3 {
+        return false;
+    }
+    let edge = |a: usize, b: usize, stride: usize| {
+        let delta = |i: usize| i16::from(gray.data[a + i]) - i16::from(gray.data[b + i]);
+        let (x, y, z) = (delta(0), delta(stride), delta(2 * stride));
+        let low = x.min(y).min(z);
+        let high = x.max(y).max(z);
+        (high > 3 && low >= 0) || (low < -3 && high <= 0)
+    };
+    for y in 0..gray.height - 1 {
+        for x in 0..gray.width - 1 {
+            let i = y * gray.width + x;
+            if (y + 2 < gray.height && edge(i, i + 1, gray.width))
+                || (x + 2 < gray.width && edge(i, i + gray.width, 1))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 端へ向かって薄くなる罫線は、走査線ごとに明るさがほぼ一往復する。
@@ -327,6 +358,53 @@ mod tests {
         assert_eq!(line[0].width, 300);
         let long = binary(128, 32, |x, y| (16..112).contains(&x) && y == 16);
         assert_eq!(candidates(long).len(), 1);
+    }
+
+    #[test]
+    fn fine_ripples_on_a_gradient_do_not_define_a_line() {
+        use crate::testutil::tiny_engine;
+        use crate::{LineRegion, Options};
+
+        let engine = tiny_engine();
+        let options = Options::default();
+        for inverted in [false, true] {
+            let crop = plane(60, 20, |x, y| {
+                let wave = (3.0 * ((x + y) as f64 / 4.0).sin()).round() as i32;
+                let ripple = ((2 * x + 3 * y) % 5) as i32;
+                let value = (156 - (x / 6) as i32 + (y / 2) as i32 - wave - ripple) as u8;
+                if inverted { 255 - value } else { value }
+            });
+            let image = crop.to_image().unwrap();
+            let prep = engine.prepare(&image, &options).unwrap();
+            assert!(prep.lines.is_empty() && prep.layout.lines.is_empty());
+            let region = LineRegion::new(image.bounds());
+            let given = engine.prepare_lines(&image, &[region], &options).unwrap();
+            assert_eq!(given.layout.lines, [image.bounds()]);
+            assert_eq!(given.lines.len(), 1);
+        }
+    }
+
+    #[test]
+    fn faint_edges_and_short_marks_on_a_gradient_survive() {
+        // 地の明るさが大きく変わっても、わずか 4 階調の画や点の境界を消さない。
+        for (width, height) in [(1, 1), (5, 1), (1, 5), (8, 10)] {
+            let crop = plane(100, 20, |x, y| {
+                let mark = (40..40 + width).contains(&x) && (5..5 + height).contains(&y);
+                100 + (x / 3) as u8 - if mark { 4 } else { 0 }
+            });
+            assert!(!smooth_gradient(&crop), "{width}x{height}");
+        }
+        for dash in [false, true] {
+            let crop = plane(60, 20, |x, y| {
+                let ink = if dash {
+                    (22..38).contains(&x) && (9..11).contains(&y)
+                } else {
+                    (4..16).contains(&y) && (x == 22 || x == 32 || y == 10 && (22..32).contains(&x))
+                };
+                if ink { 152 } else { 156 }
+            });
+            assert_eq!(candidates(crop).len(), 1, "dash={dash}");
+        }
     }
 
     #[test]
