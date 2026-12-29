@@ -760,8 +760,10 @@ dependencies = [
 name = "miwake-codec"
 version = "26.12.130"
 dependencies = [
+ "flate2",
  "image-webp",
  "jpeg-encoder",
+ "miniz_oxide 0.9.1",
  "miwake-core",
  "png",
  "zune-core",

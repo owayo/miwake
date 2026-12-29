@@ -8,9 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# png が既定と段階 3〜9 の圧縮に使う flate2 で zlib-rs を有効にする。
+flate2.workspace = true
 image-webp.workspace = true
 jpeg-encoder.workspace = true
 miwake-core.workspace = true
+miniz_oxide.workspace = true
 png.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true

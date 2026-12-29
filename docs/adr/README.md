@@ -11,3 +11,4 @@
 | 0005 | [照合は呼び出したスレッドが始め、プールのスレッドが加わる](0005-search-starts-on-the-calling-thread.md) | 採用 |
 | 0006 | [長い行を縮めずに、重なりのある窓に分けて読む](0006-long-lines-are-read-in-windows.md) | 採用 |
 | 0007 | [新しい画像の保存でだけ同期を省けるようにする](0007-new-file-sync.md) | 採用 |
+| 0008 | [PNG の画素と ICC プロファイルで圧縮の実装を分ける](0008-png-compression.md) | 採用 |

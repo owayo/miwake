@@ -415,7 +415,7 @@ Example: `--draw-circle 30,20,12,1,0,0,thickness=3` is `{"op": "draw_circle", "c
 |---|---|---|---|
 | `--format FORMAT` | `png`, `jpeg`, `webp` or `bmp` ([`file_format`](operations.md#file_format)) | decided by the file extension | File format. |
 | `--quality QUALITY` | integer | 90 | JPEG quality. Below 90, color is stored at half the resolution in each direction (4:2:0). Ignored by the other formats. Range: 1 to 100. |
-| `--compression COMPRESSION` | integer | the encoder's default (about 6) | PNG compression level; higher is smaller and slower. Ignored by the other formats. Range: 0 to 9. |
+| `--compression COMPRESSION` | integer | the encoder's default (about 6) | PNG compression level. Level 0 stores pixels uncompressed, 1–2 favor speed, and 3–9 use zlib-rs. Compared with miniz_oxide, photos usually encode faster. For large areas of solid color, 3–6 can produce larger files and 9 can take longer to produce a smaller file. Other formats ignore this setting. Range: 0 to 9. |
 | `--sync-new-file SYNC_NEW_FILE` | `true` or `false` | `true` | Wait for disk sync on new files. With false, skip it where hard links work. A power loss can leave an incomplete file and delayed disk space errors may go undetected. Replacements always wait. |
 
 ### Output

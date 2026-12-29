@@ -179,9 +179,12 @@ class Image:
             quality: JPEG quality. Below 90, color is stored at half the resolution in
                 each direction (4:2:0). Ignored by the other formats. Range: 1 to 100.
                 Omitted or None: 90.
-            compression: PNG compression level; higher is smaller and slower. Ignored
-                by the other formats. Range: 0 to 9. Omitted or None: the encoder's
-                default (about 6).
+            compression: PNG compression level. Level 0 stores pixels uncompressed, 1–2
+                favor speed, and 3–9 use zlib-rs. Compared with miniz_oxide, photos
+                usually encode faster. For large areas of solid color, 3–6 can produce
+                larger files and 9 can take longer to produce a smaller file. Other
+                formats ignore this setting. Range: 0 to 9. Omitted or None: the
+                encoder's default (about 6).
             sync_new_file: Wait for disk sync on new files. With false, skip it where
                 hard links work. A power loss can leave an incomplete file and delayed
                 disk space errors may go undetected. Replacements always wait. Defaults
@@ -202,9 +205,12 @@ class Image:
             quality: JPEG quality. Below 90, color is stored at half the resolution in
                 each direction (4:2:0). Ignored by the other formats. Range: 1 to 100.
                 Omitted or None: 90.
-            compression: PNG compression level; higher is smaller and slower. Ignored
-                by the other formats. Range: 0 to 9. Omitted or None: the encoder's
-                default (about 6).
+            compression: PNG compression level. Level 0 stores pixels uncompressed, 1–2
+                favor speed, and 3–9 use zlib-rs. Compared with miniz_oxide, photos
+                usually encode faster. For large areas of solid color, 3–6 can produce
+                larger files and 9 can take longer to produce a smaller file. Other
+                formats ignore this setting. Range: 0 to 9. Omitted or None: the
+                encoder's default (about 6).
 
         Returns:
             Contents of the file.

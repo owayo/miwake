@@ -1,6 +1,5 @@
 //! PNG (png クレート)。
 
-use std::borrow::Cow;
 use std::io::{Cursor, ErrorKind, Write};
 use std::sync::Arc;
 
@@ -173,12 +172,21 @@ pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
     let mut info = Info::with_size(img.width(), img.height());
     info.color_type = color;
     info.bit_depth = depth;
-    info.icc_profile = img.icc_profile().map(Cow::Borrowed);
 
     let mut out = Vec::new();
     let mut encoder = Encoder::with_info(&mut out, info).map_err(encode_error)?;
     set_compression(&mut encoder, opts.compression);
     let mut writer = encoder.write_header().map_err(encode_error)?;
+    if let Some(profile) = img.icc_profile() {
+        // png は画素の圧縮段階にかかわらず iCCP にも flate2 を使う。
+        // 段階 0〜2 の出力を変えないよう、プロファイルは従来どおり miniz_oxide で圧縮する。
+        let mut data = miniz_oxide::deflate::compress_to_vec_zlib(profile, 6);
+        // png が使うプロファイル名「_」、終端の NUL、圧縮方式 0。
+        data.splice(..0, *b"_\0\0");
+        writer
+            .write_chunk(png::chunk::iCCP, &data)
+            .map_err(encode_error)?;
+    }
     writer
         .write_image_data(data.as_bytes())
         .map_err(encode_error)?;
