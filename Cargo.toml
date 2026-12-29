@@ -10,12 +10,9 @@ members = [
     "crates/miwake",
     "crates/miwake-cli",
     "bindings/python",
-    "bindings/ruby/ext/miwake",
     "xtask",
 ]
-# Python と Ruby の拡張は、それぞれ maturin と rb-sys がビルドする。
-# Ruby の拡張は Windows では x86_64-pc-windows-gnu 向けにしかリンクできないので、
-# 素の `cargo build` / `cargo test` の対象から外す。
+# Python 拡張は maturin でビルドするため、ルートの `cargo build` / `cargo test` の対象から外す。
 default-members = [
     "crates/miwake-core",
     "crates/miwake-ops",
@@ -57,12 +54,10 @@ half = "2.7.1"
 image-webp = "0.2.5"
 jpeg-encoder = "0.7.1"
 libm = "0.2.16"
-magnus = "0.9.4"
 png = "0.18.1"
 proptest = "1.12.0"
 pyo3 = "0.30.1"
 rayon = "1.12.0"
-rb-sys = "0.9.130"
 serde = { version = "1.0.230", features = ["derive"] }
 # float_roundtrip: JSON の小数を、最も近い f64 として読む。無いと、17 桁以上の数を 1 つ隣の f64 として
 # 読むことがある。クレートごとに指定すると、一緒にビルドするクレートで読み方が変わるので、ここで

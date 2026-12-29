@@ -158,11 +158,6 @@ checksum = "sha256:2f672c11688b2da2978d8cdad544ae6b8260e015a913f0890b57855da0d7a
 url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 provenance = "github-attestations"
 
-[[tools.ruby]]
-version = "4.0.10"
-backend = "core:ruby"
-specifiers = ["4.0.10"]
-
 [[tools.rust]]
 version = "1.100.1"
 backend = "core:rust"
@@ -171,7 +166,6 @@ specifiers = ["1.100.1"]
 [tools.rust.options]
 components = "clippy,rustfmt"
 profile = "minimal"
-targets = "x86_64-pc-windows-gnu"
 
 [[tools.uv]]
 version = "0.14.0"

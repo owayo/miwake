@@ -1,12 +1,15 @@
 [package]
 name = "miwake-ocr"
 description = "Text recognition (OCR) for miwake: line layout, line inputs and CTC decoding on top of miwake-nn"
-readme = "../../README.md"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 # ローカルのモデルで認識するだけなら HTTP クライアントは要らない。

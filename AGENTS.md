@@ -12,7 +12,7 @@ make ci
 
 - `make check` で整形、生成物の差分、Clippy を確認する。`make test` で Rust、モデル変換器、配布用スクリプトの試験を実行する。`make ci` は両方を実行する。
 - 画像操作の定義は `xtask/src/ops/` にある。定義を変えたら `cargo xtask codegen` で各言語の API とリファレンスを再生成し、差分を確認する。
-- ルートの `cargo test` は Python と Ruby の拡張を対象に含めない。Python 拡張のビルドと適合試験は [Python ガイド](docs/python.md#development) を参照する。CI は、配布と同じ方法で作った wheel でこの試験を実行する。
+- ルートの `cargo test` は Python 拡張を対象に含めない。Python 拡張のビルドと適合試験は [Python ガイド](docs/python.md#development) を参照する。CI は、配布と同じ方法で作った wheel でこの試験を実行する。
 - 実モデルを使う試験では、認識モデル `miwake-ocr-ja.mwk` のあるディレクトリを `MIWAKE_MODEL_DIR` に、検出モデルのファイルを `MIWAKE_TEST_DETECTOR` に指定して `cargo test --locked -- --ignored` を実行する。
 
 ## ヒストグラム

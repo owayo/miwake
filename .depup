@@ -1,5 +1,4 @@
 bindings/python
-bindings/ruby/ext/miwake
 crates/miwake
 crates/miwake-cli
 crates/miwake-codec
