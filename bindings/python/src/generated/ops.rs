@@ -357,7 +357,8 @@ impl crate::image::PyImage {
     ///     path: File to write.
     ///     format: File format. One of "png", "jpeg", "webp" or "bmp". Omitted or
     ///         None: decided by the file extension.
-    ///     quality: JPEG quality. Ignored by the other formats. Range: 1 to 100.
+    ///     quality: JPEG quality. Below 90, color is stored at half the resolution in
+    ///         each direction (4:2:0). Ignored by the other formats. Range: 1 to 100.
     ///         Omitted or None: 90.
     ///     compression: PNG compression level; higher is smaller and slower. Ignored
     ///         by the other formats. Range: 0 to 9. Omitted or None: the encoder's
@@ -388,7 +389,8 @@ impl crate::image::PyImage {
     ///
     /// Args:
     ///     format: File format. One of "png", "jpeg", "webp" or "bmp".
-    ///     quality: JPEG quality. Ignored by the other formats. Range: 1 to 100.
+    ///     quality: JPEG quality. Below 90, color is stored at half the resolution in
+    ///         each direction (4:2:0). Ignored by the other formats. Range: 1 to 100.
     ///         Omitted or None: 90.
     ///     compression: PNG compression level; higher is smaller and slower. Ignored
     ///         by the other formats. Range: 0 to 9. Omitted or None: the encoder's

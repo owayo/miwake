@@ -143,8 +143,10 @@ const ENCODE_OPTIONS: Arg = Arg {
                     absent: doc("90", "90"),
                 },
                 doc(
-                    "JPEG quality. Ignored by the other formats.",
-                    "JPEG の品質。ほかの形式では使わない。",
+                    "JPEG quality. Below 90, color is stored at half the resolution in each \
+                     direction (4:2:0). Ignored by the other formats.",
+                    "JPEG の品質。90 未満では、色の情報を縦横とも半分の解像度で持つ (4:2:0)。ほかの\
+                     形式では使わない。",
                 ),
             )
         },

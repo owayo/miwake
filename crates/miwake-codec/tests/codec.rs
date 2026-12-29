@@ -596,6 +596,39 @@ fn jpeg_round_trip_is_close() {
     }
 }
 
+/// 品質 90 未満では色差を縦横半分に間引く (4:2:0)。間引く画素の平均を残すので、1 px ごとに色の変わる縞も
+/// 1 px の線も、位置によらず元の色を平均した色に近くなる。
+#[test]
+fn jpeg_chroma_subsampling_averages_the_color() {
+    let read_back = |img: &Image| dec(&encode(img, FileFormat::Jpeg, &quality(89)).unwrap()).image;
+    for shift in 0..2u32 {
+        // 赤と青の縦の縞
+        let stripes = Image::from_fn_u8(64, 64, Layout::Rgb, |x, _, c| {
+            let on = if (x + shift).is_multiple_of(2) { 0 } else { 2 };
+            if c == on { 255 } else { 0 }
+        })
+        .unwrap();
+        let px = pixels(&read_back(&stripes));
+        let mean = [0, 1, 2].map(|c| px.iter().map(|p| p[c] as f64).sum::<f64>() / px.len() as f64);
+        assert!(
+            (mean[0] - 127.5).abs() < 8.0 && mean[1] < 24.0 && (mean[2] - 127.5).abs() < 8.0,
+            "stripes shifted by {shift}: {mean:?}"
+        );
+        // 白地に赤い横線
+        let at = 30 + shift;
+        let line = Image::from_fn_u8(64, 64, Layout::Rgb, |_, y, c| {
+            if y == at { [220, 0, 0][c] } else { 255 }
+        })
+        .unwrap();
+        let out = read_back(&line);
+        let px = &out.row(at)[32 * 3..][..3];
+        assert!(
+            px[0] > px[1].saturating_add(50) && px[0] > px[2].saturating_add(50),
+            "line at {at}: {px:?}"
+        );
+    }
+}
+
 #[test]
 fn jpeg_quality_option() {
     let img = smooth(32, 32, Layout::Rgb);

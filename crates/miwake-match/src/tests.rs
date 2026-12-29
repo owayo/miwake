@@ -14,7 +14,7 @@ use crate::prep::Prepared;
 use crate::reference;
 use crate::score::{corr_score, key_of};
 use crate::stop::Stop;
-use crate::window::{RowSums, SumsRow, fits_u32};
+use crate::window::{IntSample, RowSums, SumsRow, fits_u32};
 use crate::*;
 
 struct Rng(u64);
@@ -2288,6 +2288,124 @@ fn bound_holds_when_square_sums_exceed_u32() {
                         &format!("case={ci} mb={mb} kernels={}", ks.level.name()),
                     );
                 }
+            }
+        }
+    }
+}
+
+/// 枝刈りを使えるのは、上界のキーの計算に出る整数 (照合するチャネルの数 × 画素数² × 255² まで) が 2^53
+/// 未満の大きさまで。グレーは 372,181 画素、カラーは 214,879 画素。マスクがあれば 65,536 画素まで。
+#[test]
+fn pruning_is_limited_to_exact_template_sizes() {
+    let supported = |layout: Layout, w: u32, h: u32, masked: bool| {
+        let t = Image::from_fn_u8(w, h, layout, |_, _, _| 255).unwrap();
+        let mask = if masked {
+            let inside = |x, y, _| (x + y > 0) as u8;
+            MaskMode::Image(Image::from_fn_u8(w, h, Layout::Gray, inside).unwrap())
+        } else {
+            MaskMode::Off
+        };
+        BlockPlan::supported(&prepared(&t, &t, &mask, Metric::Ncc, 0.0))
+    };
+    // 372,181 = 21,893×17、372,182 = 186,091×2、214,879 = 30,697×7、214,880 = 632×340
+    assert!(supported(Layout::Gray, 21_893, 17, false));
+    assert!(!supported(Layout::Gray, 186_091, 2, false));
+    assert!(supported(Layout::Rgb, 30_697, 7, false));
+    assert!(!supported(Layout::Bgra, 632, 340, false));
+    assert!(supported(Layout::Rgb, 256, 256, true));
+    assert!(!supported(Layout::Rgb, 257, 256, true));
+}
+
+/// 65,536 画素を超えるマスクなしのテンプレートでも、上界と、枝刈りで選ぶ結果が基準と一致する。画素が
+/// ほぼ 255 で、和が最も大きくなる入力を使う。
+#[test]
+fn large_unmasked_templates_match_reference() {
+    let ks = Kernels::select();
+    for (layout, tw, th, metric) in [
+        (Layout::Gray, 610u32, 610u32, Metric::Zncc),
+        (Layout::Rgb, 463, 464, Metric::Zncc),
+        (Layout::Bgra, 257, 256, Metric::Ncc),
+        (Layout::GrayA, 257, 256, Metric::Ccoeff),
+    ] {
+        let img = near_max(tw + 1, th + 1, layout);
+        let t = img.crop(Rect::new(1, 1, tw, th)).unwrap().copy();
+        let prep = prepared(&img, &t, &MaskMode::Off, metric, 0.0);
+        assert!(BlockPlan::supported(&prep));
+        for mb in [16, BlockPlan::default_block(&prep)] {
+            let plan = BlockPlan::new(&prep, mb);
+            for metric in CORR {
+                let label = format!("{layout:?} {tw}x{th} mb={mb}");
+                assert_bound_in_tile(&img, &prep, &plan, metric, &ks, (0, 0, 2, 2), &label);
+            }
+        }
+        let base = MatchOptions {
+            metric,
+            mask: MaskMode::Off,
+            limit: Some(3),
+            ..MatchOptions::default()
+        };
+        check_all_paths(&img, &t, &base, &[None]);
+    }
+}
+
+/// マスクがあるときの窓の和は、画素ごとに数えた和と一致する。途中が途切れる行、全部外れた行、
+/// タイルをまたいだ使い回し、累積和をリングに持たない大きさ (500×600 の RGB) を見る。
+#[test]
+fn masked_window_sums_match_naive_sums() {
+    fn check<S: IntSample>(img: &Image, prep: &Prepared, sums: &mut RowSums, label: &str) {
+        for (xs, ys, tw, th) in [(0usize, 0usize, 3usize, 4usize), (2, 1, 4, 3)] {
+            sums.start::<S>(img, prep, xs, ys, tw);
+            for y in ys..ys + th {
+                sums.row::<S>(img, prep, y, &Kernels::select());
+                for x in 0..tw {
+                    let mut want = ([0u64; 3], 0u64);
+                    for ty in 0..prep.h {
+                        let row = S::row(img, y + ty);
+                        for tx in (0..prep.w).filter(|tx| prep.mask[ty * prep.w + tx] != 0) {
+                            for (k, &j) in prep.act.iter().enumerate() {
+                                let v = row[(xs + x + tx) * prep.cpp + j].get();
+                                want.0[k] += v;
+                                want.1 += v * v;
+                            }
+                        }
+                    }
+                    let (s, q) = sums.at(prep.c(), x);
+                    assert_eq!(
+                        (&s[..prep.c()], q),
+                        (&want.0[..prep.c()], want.1),
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+    let mut rng = Rng(285);
+    // 前の大きさの内容が残っていても正しいように、同じ作業領域を使い回す
+    let mut sums = RowSums::default();
+    for (layout, w, h) in [
+        (Layout::Gray, 23u32, 9u32),
+        (Layout::Rgb, 500, 600),
+        (Layout::GrayA, 8, 41),
+        (Layout::Bgra, 40, 17),
+        (Layout::Rgb, 200, 180),
+        (Layout::Gray, 1, 5),
+    ] {
+        let img = make_u8(&mut rng, w + 5, h + 3, layout, Kind::Noise);
+        let deep = to_u16(&img, &mut rng);
+        let bits: Vec<u8> = (0..w * h).map(|_| (rng.below(9) > 0) as u8).collect();
+        let mask = Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| {
+            bits[(y * w + x) as usize] * (y % 5 != 3) as u8
+        })
+        .unwrap();
+        for img in [&img, &deep] {
+            let t = img.crop(Rect::new(1, 1, w, h)).unwrap().copy();
+            let mask = MaskMode::Image(mask.clone());
+            let prep = prepared(img, &t, &mask, Metric::Ncc, 0.0);
+            let label = format!("{:?} {w}x{h}", img.format());
+            if img.sample_type() == SampleType::U8 {
+                check::<u8>(img, &prep, &mut sums, &label);
+            } else {
+                check::<u16>(img, &prep, &mut sums, &label);
             }
         }
     }

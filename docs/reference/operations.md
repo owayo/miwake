@@ -87,7 +87,7 @@ In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptio
 |---|---|---|---|
 | `path` | path | required | File to write. |
 | `format` | [`file_format`](#file_format) | omitted or null: decided by the file extension | File format. |
-| `quality` | integer | omitted or null: 90 | JPEG quality. Ignored by the other formats. Range: 1 to 100. |
+| `quality` | integer | omitted or null: 90 | JPEG quality. Below 90, color is stored at half the resolution in each direction (4:2:0). Ignored by the other formats. Range: 1 to 100. |
 | `compression` | integer | omitted or null: the encoder's default (about 6) | PNG compression level; higher is smaller and slower. Ignored by the other formats. Range: 0 to 9. |
 
 ### `encode`
@@ -105,7 +105,7 @@ In Rust, `quality`, `compression` are given together as `options` (`&EncodeOptio
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `format` | [`file_format`](#file_format) | required | File format. |
-| `quality` | integer | omitted or null: 90 | JPEG quality. Ignored by the other formats. Range: 1 to 100. |
+| `quality` | integer | omitted or null: 90 | JPEG quality. Below 90, color is stored at half the resolution in each direction (4:2:0). Ignored by the other formats. Range: 1 to 100. |
 | `compression` | integer | omitted or null: the encoder's default (about 6) | PNG compression level; higher is smaller and slower. Ignored by the other formats. Range: 0 to 9. |
 
 ## Geometry

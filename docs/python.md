@@ -154,6 +154,13 @@ the template, or its index when it has no name) and `index`. To make a `Match` y
 the same (`InvalidArgumentError` otherwise). `Matcher.find` and
 `Matcher.find_all` also take a NumPy array (or any buffer) as the input image; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
 
+With a correlation metric (`zncc` and the like; `auto` usually picks `zncc` for a large template),
+`find` and `find_all` skip hopeless positions early on 8-bit images, for templates of up to about
+210,000 pixels in color (463×463) and 370,000 pixels in gray (610×610). With transparency or a mask,
+the limit is 65,536 pixels (256×256). Larger templates and 16-bit images are scored at every
+position. On a 1280×720 RGB image, expect less than 100 ms within the limits and 1 to 2 seconds
+beyond them (Ryzen 7 5700X, 4 threads). To speed up a large template, crop it to a distinctive part.
+
 Use `hit.center_pixel` for integer click coordinates. It gives
 `(hit.x + hit.width // 2, hit.y + hit.height // 2)` in the searched image, including
 the offset of an `roi` passed to `find` or `find_all`.

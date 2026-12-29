@@ -156,7 +156,8 @@ pub struct Decoded {
 /// 書き出しの設定。
 #[derive(Clone, Debug, Default)]
 pub struct EncodeOptions {
-    /// JPEG の品質 (1〜100)。`None` なら 90。ほかの形式では無視する。
+    /// JPEG の品質 (1〜100)。`None` なら 90。90 未満では、色差を縦横半分の解像度で持つ (4:2:0)。
+    /// ほかの形式では無視する。
     pub quality: Option<u8>,
     /// PNG の圧縮の強さ (0〜9、大きいほど小さく遅い)。`None` なら既定 (6 相当)。
     /// ほかの形式では無視する。

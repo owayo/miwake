@@ -596,7 +596,7 @@ fn search(
             }
             None => BlockPlan::default_block(prep),
         };
-        // 枝刈りの準備はテンプレートの画素数 (上限 `bound::MAX_PIXELS`) に比例するだけなので、前で確かめれば足りる
+        // 枝刈りの準備はテンプレートの画素数 (上限は `BlockPlan::supported`) に比例するだけなので、前で確かめれば足りる
         stop.check()?;
         Some(if opts.block.is_none() {
             data.default_plan.get_or_init(|| BlockPlan::new(prep, mb))
