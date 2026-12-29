@@ -513,7 +513,7 @@ photo.jpg: format=jpeg width=4032 height=3024 layout=rgb sample=u8 orientation=6
 
 `miwake recognize IMAGE [--model-dir DIR] [--detector[=FILE] | --no-detector] [--detector-scale FACTOR] [--regions FILE | --line[=horizontal|vertical]] [--trim-line-margins] [--format text|json] [--mode auto|accurate] [--charset ja|full|jis] [--ruby] [--threads N]`
 
-既定の `--charset ja` は、復号の候補を日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白に絞る。中国語と共通の漢字も残る。モデルの全候補を使うには `--charset full` を指定する。従来の `--charset jis` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。
+既定の `--charset ja` は、復号の候補を日本語の漢字 (JIS X 0213 と Windows の拡張)、仮名、英字、数字、記号、空白に絞る。ギリシャ文字は、単位や記号に使い、英字と見分けの付くもの (α β γ δ θ λ μ π σ φ ω Γ Δ Θ Λ Π Σ Φ Ω) だけを残す。中国語と共通の漢字も残る。モデルの全候補を使うには `--charset full` を指定する。従来の `--charset jis` は別の文字表を使い、空白や一部の記号を候補から外す。ビーム探索も行わない。
 
 `ja` は、常用漢字表が新字体に添えている旧字体の一部 (「戰」「步」「學」など 95 字) も候補から外す。小さい字の「戦」を「戰」と読まないようにするため。外すのは、新字体の画像と取り違えやすい旧字体と、外しても新字体として読める旧字体 (一覧は `crates/miwake-ocr/src/ja_old_forms.txt`)。新字体と形が大きく違う旧字体 (「龍」「澤」「國」など) は、`ja` でも候補に残す。外した旧字体で書かれた字は、新字体として読めることが多いが、別の字になったり、欠けたりすることがある。旧字体も候補に残すには `--charset full` を指定する。`jis` は旧字体を外さない。
 
