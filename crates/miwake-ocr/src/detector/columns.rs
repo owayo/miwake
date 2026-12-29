@@ -24,6 +24,8 @@
 //!   横書きの行があるとき (1 字の見出しの 1 つにだけ説明があるメニュー)。字幅のそろう、隣の縦の列の
 //!   字は、表の値に数えない。
 //! - 四角の線で囲んだ字 (ボタン) の並び (囲んだ字が 2 つ以上で、半分以上) も、まとめない。
+//! - 2 桁の数のように、字が横に 2 つ以上並んだ枠が半分を超える並びも、まとめない。枠に余白が付くと
+//!   正方形に近くなるが、短い横書きの行が積まれたもの。
 //! - 上下の枠の間に、ほかの枠か、どちらの字のものでもないインク (別の本文や罫線) があれば、そこで
 //!   切る。
 //! - ルビの子と親の枠は、まとめない (まとめる前の枠で、仮に決める)。ルビの位置と大きさにあって、親に
@@ -274,6 +276,11 @@ fn gather_with(bounds: &[Rect], binary: &Plane, indexed: bool) -> Vec<Group> {
             .count();
         boxes < 2 || 2 * boxes < members.len()
     });
+    // 字が横に並んだ枠が半分を超える並びは、横書きの行が積まれたもの
+    chains.retain(|(members, _)| {
+        let rows = members.iter().filter(|&&i| holds_a_row(ink[i], binary));
+        2 * rows.count() <= members.len()
+    });
     // 1 字の枠を含む並びだけを列にする。縦長の枠を含む並びと、3 つ以上の 1 字の枠の並びを先に決め、
     // 2 つだけの 1 字の枠は、近くに縦書きの根拠 (縦長の枠か、先に決めた列) があるときだけ列にする
     let singles = |members: &[usize]| members.iter().filter(|&&i| single(i)).count();
@@ -320,6 +327,14 @@ fn gather_with(bounds: &[Rect], binary: &Plane, indexed: bool) -> Vec<Group> {
         }
     }
     groups
+}
+
+/// 枠のインクの範囲 `ink` が、横に並んだ 2 つ以上の字か。横長で、途中に空いた列があるかで見る。「一」や
+/// 「ー」も横長だが、空いた列は無い。
+fn holds_a_row(ink: Rect, binary: &Plane) -> bool {
+    let blank =
+        |x: u32| (ink.y..ink.bottom() as u32).all(|y| binary.at(x as usize, y as usize) != 0);
+    order::anchor(ink) == Some(Direction::Horizontal) && (ink.x..ink.right() as u32).any(blank)
 }
 
 /// インクが無いか、最も太い行を親にしても最も細い行がルビの太さを超えるときは、
@@ -936,6 +951,34 @@ mod tests {
     /// ページ `page` の矩形 `(x の範囲, y の範囲)` を、インク (0) で塗る。
     fn ink(page: &mut Plane, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) {
         paint(page, xs, ys, 0);
+    }
+
+    #[test]
+    fn stacked_two_digit_numbers_are_rows_but_wide_single_glyphs_are_a_column() {
+        // 14 px の 2 桁の数。枠は幅 20・高さ 16 で、中に幅 7・高さ 10 の字が 1 画素の空きで 2 つ並ぶ
+        let frames: Vec<Rect> = (0..5).map(|k| Rect::new(20, 10 + 22 * k, 20, 16)).collect();
+        let numbers = |narrow: usize| {
+            let mut page = blank(64, 130);
+            for k in 0..frames.len() {
+                let y = 13 + 22 * k;
+                // 「11」のように幅の狭い数は、横長にならない
+                let width = if k < narrow { 4 } else { 7 };
+                ink(&mut page, 22..22 + width, y..y + 10);
+                ink(&mut page, 23 + width..23 + 2 * width, y..y + 10);
+            }
+            page
+        };
+        for narrow in 0..=2 {
+            assert_eq!(gather(&frames, &numbers(narrow)), apart(5), "{narrow}");
+        }
+        // 半分以上が横長でなければ、1 字の列と見分けられない
+        assert_eq!(gather(&frames, &numbers(3)), [vec![0, 1, 2, 3, 4]]);
+        // 「一」や「ー」のような字は、横長でも途中に空いた列が無い
+        let mut bars = blank(64, 130);
+        for k in 0..frames.len() {
+            ink(&mut bars, 22..38, 17 + 22 * k..20 + 22 * k);
+        }
+        assert_eq!(gather(&frames, &bars), [vec![0, 1, 2, 3, 4]]);
     }
 
     #[test]

@@ -84,6 +84,56 @@ fn square_glyphs_in_a_single_column_can_outweigh_the_projections() {
     }
 }
 
+/// 横書きの短い行を `pitch` 行ごとに積んだページ。行は、幅 `glyph` の字を `gap` の空きで並べたもの。
+fn stacked_rows(
+    (left, width): (usize, usize),
+    (glyph, gap, count): (usize, usize, usize),
+    (height, pitch, rows): (usize, usize, usize),
+) -> Plane {
+    binary(width, rows * pitch, |x, y| {
+        let inside = (left..left + count * (glyph + gap)).contains(&x);
+        inside && (x - left) % (glyph + gap) < glyph && y % pitch < height
+    })
+}
+
+#[test]
+fn margins_do_not_turn_stacked_rows_into_columns() {
+    // 14 px の 2 桁の数のように、幅 7 の字が 1 画素の空きで 2 つ並ぶ高さ 10 の行を、22 行ごとに 5 つ
+    for left in [1, 6, 30] {
+        for width in [40, 50, 62, 73] {
+            let page = stacked_rows((left, left + width), (7, 1, 2), (10, 22, 5));
+            if !looks_vertical(page.width as u32, page.height as u32) {
+                continue;
+            }
+            assert_ne!(
+                detect_orientation(&page, Ink::Strokes).used,
+                Orientation::Vertical,
+                "margin {left}, width {width}"
+            );
+        }
+    }
+    // 字の間が射影でつながり、列の帯が 1 本になる行。幅 24 の帯を、高さ 11 で 7 つ
+    let page = binary(72, 7 * 16, |x, y| (8..32).contains(&x) && y % 16 < 11);
+    let info = detect_orientation(&page, Ink::Strokes);
+    assert_eq!(info.detected, Orientation::Vertical);
+    assert_ne!(info.used, Orientation::Vertical);
+}
+
+#[test]
+fn margins_leave_columns_vertical() {
+    // 横と縦を入れ替えると、字の間隔が詰まった縦の列になる。列の間は字の間より広い
+    for left in [1, 6, 30] {
+        let rows = stacked_rows((left, left + 150), (10, 2, 10), (10, 22, 3));
+        let page = binary(rows.height, rows.width, |x, y| rows.at(y, x) == 0);
+        assert!(looks_vertical(page.width as u32, page.height as u32));
+        assert_eq!(
+            detect_orientation(&page, Ink::Strokes).used,
+            Orientation::Vertical,
+            "margin {left}"
+        );
+    }
+}
+
 /// `#` をインクにした二値のページ。
 fn drawn(art: &str) -> Plane {
     let rows: Vec<_> = art.lines().map(str::as_bytes).collect();
