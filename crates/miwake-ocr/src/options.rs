@@ -2,17 +2,18 @@
 
 use miwake_core::{Error, Execution, Result};
 
+const MAX_BEAM_WIDTH: usize = 100;
+
 /// 認識の設定。
 ///
 /// ```
 /// use miwake_ocr::{Charset, Mode, Options};
 ///
 /// let options = Options {
-///     mode: Mode::Accurate,
 ///     charset: Charset::Jis,
 ///     ..Options::default()
 /// };
-/// assert_eq!(options.beam_width, 5);
+/// assert_eq!(options.mode, Mode::Auto);
 /// ```
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -33,11 +34,15 @@ pub struct Options {
     /// 選べるのは、指定した文字のうち `charset` にあるものだけ。[`Charset::Japanese`] が選ばない
     /// 旧字体は、ここに書いても選べない ([`Charset::Full`] と合わせる)。
     pub allowed_chars: Option<String>,
-    /// ビーム探索の幅。1 以下ならビーム探索をしない。既定は 5。
-    pub beam_width: usize,
-    /// 貪欲な復号の確信度がこの値より低い行だけ、ビーム探索を試す。有限の 0〜1。既定は 0.5。
+    /// ビーム探索の幅 (廃止予定)。0〜100。既定は 5。0 か 1 なら探索しない。
     ///
-    /// [`Charset::Jis`] または `allowed_chars` で文字を制限したときはビーム探索を使わない。
+    /// 現行の配布モデルでは、幅を広げても読みはほとんど変わらず、探索に時間がかかる。
+    /// [`Charset::Jis`] または [`Options::allowed_chars`] を指定したときは探索しない。
+    pub beam_width: usize,
+    /// ビーム探索のしきい値 (廃止予定)。有限の 0〜1。既定は 0.5。
+    ///
+    /// 貪欲な復号の確信度がこの値より低い行だけ、探索を試す。値を上げると探索する行が増えるが、
+    /// 現行の配布モデルでは読みはほとんど変わらない。探索しない条件は [`Options::beam_width`] を参照。
     pub beam_threshold: f32,
     /// 本文の上（縦書きでは右）のルビの矩形を返すか。親が一意な独立ルビは常に本文から外す。
     /// 領域を渡して読むとき ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) は使わない
@@ -49,7 +54,8 @@ pub struct Options {
     pub ruby_separation: bool,
     /// 中断の合図、期限、並列。
     ///
-    /// 中断と期限は、入口、前処理の後、行ごとの認識の前とモデルの実行の中、結果を返す前に確かめる。
+    /// 中断と期限は、入口、前処理の後、行ごとの認識の前、モデルの実行中、ビーム探索の
+    /// 各フレーム、結果を返す前に確かめる。
     pub execution: Execution,
 }
 
@@ -75,6 +81,12 @@ impl Options {
                 "allowed_chars must contain at least one character",
             ));
         }
+        if self.beam_width > MAX_BEAM_WIDTH {
+            return Err(Error::invalid(format!(
+                "beam_width must be in 0..={MAX_BEAM_WIDTH} (got {})",
+                self.beam_width
+            )));
+        }
         if !(self.beam_threshold.is_finite() && (0.0..=1.0).contains(&self.beam_threshold)) {
             return Err(Error::invalid(format!(
                 "beam_threshold must be a finite value in 0..=1 (got {})",
@@ -91,8 +103,13 @@ pub enum Mode {
     /// 行のグレーの画像を 1 度読む。
     #[default]
     Auto,
+    /// 非推奨。将来の版で廃止する予定。代わりに [`Mode::Auto`] を使う。
+    ///
     /// 行を、元のグレー・画を太らせたもの・細らせたものの 3 通りで読み、2 つ以上が一致した文字列を
-    /// 採る (確信度は一致したものの中で最大)。3 つとも違えば元のグレーの結果を採る。3 倍の時間がかかる。
+    /// 採る (確信度は一致したものの中で最大)。3 つとも違えば元のグレーの結果を採る。
+    ///
+    /// 画を太らせた画像と細らせた画像で同じ読み誤りがあると、元の画像で正しく読めても誤った結果を採る。
+    /// 実画面 23 枚の 605 行では、[`Mode::Auto`] の約 4 倍の時間がかかり、誤った字が 33 字から 40 字に増えた。
     Accurate,
 }
 
@@ -169,6 +186,30 @@ mod tests {
     use miwake_core::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn the_beam_width_is_limited_even_when_search_is_disabled() {
+        let defaults = Options::default();
+        assert_eq!((defaults.beam_width, defaults.beam_threshold), (5, 0.5));
+        for beam_width in [0, 1, 100] {
+            let options = Options {
+                beam_width,
+                ..Options::default()
+            };
+            assert!(options.validate().is_ok());
+        }
+        for beam_width in [101, usize::MAX] {
+            let options = Options {
+                beam_width,
+                beam_threshold: 0.0,
+                ..Options::default()
+            };
+            assert_eq!(
+                options.validate().unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+    }
 
     #[test]
     fn the_beam_threshold_must_be_a_finite_probability() {

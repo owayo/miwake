@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use miwake_core::{Error, Image, Layout, Parallelism, Rect, Result, SampleType, parallel};
-use miwake_nn::{Model, RunOptions, Symbol, Tensor, Workspace};
+use miwake_nn::{DetectionSpec, Model, RunOptions, Symbol, Tensor, Workspace};
 use miwake_ops::color::{depth, premultiply, to_layout};
 
 use crate::diagnostics::{
@@ -165,12 +165,9 @@ impl Detector {
         binary: &Plane,
         options: &Options,
         record: bool,
-    ) -> Result<(Lines, Option<DetectionInfo>)> {
+    ) -> Result<(Lines, f64, Option<DetectionInfo>)> {
         let spec = self.model.meta().detection().expect("checked when opening");
-        let scale = self
-            .scale
-            .min(spec.width.max as f64 / f64::from(image.width()))
-            .min(spec.height.max as f64 / f64::from(image.height()));
+        let scale = effective_scale(self.scale, image.width(), image.height(), spec);
         let width = dimension(image.width(), scale, &spec.width);
         let height = dimension(image.height(), scale, &spec.height);
         let bgr = bgr_on_white(image)?;
@@ -222,8 +219,14 @@ impl Detector {
             binary,
             options.ruby_separation,
         );
-        Ok((lines, info))
+        Ok((lines, scale, info))
     }
+}
+
+fn effective_scale(scale: f64, width: u32, height: u32, spec: &DetectionSpec) -> f64 {
+    scale
+        .min(spec.width.max as f64 / f64::from(width))
+        .min(spec.height.max as f64 / f64::from(height))
 }
 
 fn dimension(size: u32, scale: f64, axis: &Symbol) -> usize {
@@ -940,6 +943,19 @@ mod tests {
     }
 
     #[test]
+    fn effective_detector_scale_respects_both_input_limits() {
+        let model =
+            Model::from_bytes(include_bytes!("../../miwake-nn/tests/data/tiny-det.mwk")).unwrap();
+        let spec = model.meta().detection().unwrap();
+        assert_eq!(effective_scale(1.0, 1280, 720, spec), 1.0);
+        assert_eq!(effective_scale(1.0, 3840, 2160, spec), 0.5);
+        assert_eq!(effective_scale(0.25, 3840, 2160, spec), 0.25);
+        let tall = effective_scale(1.0, 1080, 12000, spec);
+        assert_eq!(tall, 1088.0 / 12000.0);
+        assert_eq!(format!("{tall:.2}"), "0.09");
+    }
+
+    #[test]
     fn component_bounds_clip_and_scale_each_axis_independently() {
         let mut map = vec![0.0; 32 * 32];
         for y in 8..14 {
@@ -1033,19 +1049,19 @@ mod tests {
             }
         };
         check_stops();
-        let (first, original) = read(&opts, true).unwrap();
+        let (first, _, original) = read(&opts, true).unwrap();
         assert_eq!(detector.cache.bytes(), (0, 0));
-        let (second, _) = read(&opts, false).unwrap();
+        let (second, _, _) = read(&opts, false).unwrap();
         let (held, allocated) = detector.cache.bytes();
         assert!(held > 0 && held <= DETECTOR_KEEP_BYTES);
         assert!(allocated > 0);
         check_stops();
-        let (third, _) = read(&opts, false).unwrap();
+        let (third, _, _) = read(&opts, false).unwrap();
         assert_eq!(detector.cache.bytes(), (held, allocated));
         assert_eq!(second.layout.lines, first.layout.lines);
         assert_eq!(third.layout.lines, first.layout.lines);
         // 診断が受け取った領域は、次のページで上書きしない。
-        let (_, recorded) = read(&opts, true).unwrap();
+        let (_, _, recorded) = read(&opts, true).unwrap();
         assert_eq!(recorded, original);
         assert!(detector.cache.bytes().0 < held);
         read(&opts, false).unwrap();

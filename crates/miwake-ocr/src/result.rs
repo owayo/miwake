@@ -12,6 +12,10 @@ pub struct OcrResult {
     pub height: u32,
     /// この画像の行を見つけるのに使った方式。
     pub detection: Detection,
+    /// 検出モデルの入力の上限に収めた後、幅と高さをそれぞれ丸める前の倍率。
+    /// [`Engine::recognize_in`](crate::Engine::recognize_in) では切り出した範囲に対する倍率。
+    /// 検出モデルを使わなかったときは `None`。
+    pub effective_detector_scale: Option<f64>,
     /// 読む順の行。文字が見つからなければ空。行を検出して読んだときは、何も読めなかった枠の行を
     /// 含まない。領域を渡して読んだとき
     /// ([`Engine::recognize_lines`](crate::Engine::recognize_lines)) は、領域と同じ順に 1 つずつ
@@ -28,6 +32,7 @@ pub enum Detection {
     /// 学習した検出 (DB の検出モデル)。
     Learned {
         /// 指定した入力の倍率。検出モデルの入力の上限に収まるように小さくする前の値。
+        /// 上限に収めた後の倍率は [`OcrResult::effective_detector_scale`]。
         scale: f64,
     },
     /// 行の検出をしていない。呼ぶ側が渡した領域を読んだ
@@ -91,6 +96,23 @@ impl From<&TextLine> for LineRegion {
 }
 
 impl OcrResult {
+    /// 画像の大きさ、検出の方式と入力の上限を反映した倍率、読む順に並べた行から認識の結果を作る。
+    pub fn new(
+        width: u32,
+        height: u32,
+        detection: Detection,
+        effective_detector_scale: Option<f64>,
+        lines: Vec<TextLine>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            detection,
+            effective_detector_scale,
+            lines,
+        }
+    }
+
     /// 行の文字列を読む順に改行 (LF) でつないだもの。
     pub fn full_text(&self) -> String {
         let mut text = String::new();
@@ -121,6 +143,25 @@ pub struct TextLine {
     /// ルビ (ふりがな) の矩形。[`Options::ruby_separation`](crate::Options::ruby_separation)
     /// が偽なら空。領域を渡して読んだ行でも空。ルビの文字はまだ読まない。
     pub ruby: Vec<Rect>,
+}
+
+impl TextLine {
+    /// 認識した文字列と位置、書字方向、確信度、ルビの矩形から 1 行を作る。
+    pub fn new(
+        text: String,
+        bbox: Rect,
+        direction: Direction,
+        confidence: f32,
+        ruby: Vec<Rect>,
+    ) -> Self {
+        Self {
+            text,
+            bbox,
+            direction,
+            confidence,
+            ruby,
+        }
+    }
 }
 
 /// 行の書字方向。
@@ -173,6 +214,7 @@ mod tests {
             width: 1,
             height: 1,
             detection: Detection::Classic,
+            effective_detector_scale: None,
             lines: Vec::new(),
         };
         assert_eq!(result.detection.name(), "classic");

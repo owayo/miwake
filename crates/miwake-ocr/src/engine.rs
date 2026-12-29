@@ -120,8 +120,8 @@ impl EngineOptions {
 ///
 /// エンジンは、行を読むのに使った認識モデルの作業領域を、次の行のために持ち続ける (行ごとに領域を
 /// 確保し直さない)。読み終えた後に抱える量は、合計で 40 MiB まで。それより大きい領域 (長い行を
-/// 読むのに要ったもの) は、読み終えたときに手放す。検出モデルの領域は、ページを読むたびに確保して
-/// 手放す。結果は、前に何を読んだかによらない。
+/// 読むのに要ったもの) は、読み終えたときに手放す。検出モデルは、同じ入力寸法が続くときに
+/// 作業領域を 1 つだけ、別に 64 MiB まで残す。結果は、前に何を読んだかによらない。
 ///
 /// ```no_run
 /// use miwake_ocr::{Engine, Options};
@@ -325,7 +325,7 @@ impl Engine {
     /// 検出モデルのファイルと、検出の入力の倍率。古典的な検出で読むエンジンでは `None`。
     ///
     /// 倍率は指定した値 (既定の組の値か、明示した値)。画像ごとに、検出モデルの入力の上限に収まる
-    /// ように小さくなることがある。
+    /// ように小さくなることがある。上限に収めた後の倍率は [`OcrResult::effective_detector_scale`]。
     pub fn detector(&self) -> Option<(&Path, f64)> {
         self.detector.as_ref().map(|d| (d.path(), d.scale()))
     }
@@ -380,9 +380,9 @@ impl Engine {
     /// 数は、同じ画像と設定の [`Engine::prepare`] の行の数より少ない (行の対応は
     /// [`Engine::result_lines`])。
     ///
-    /// 設定の誤りは [`Error::InvalidArgument`]。中断と期限は、入口、前処理の後、行ごとの認識の前と
-    /// モデルの実行の中、結果を返す前に確かめ、[`Error::Cancelled`] か [`Error::TimeLimit`] を返す
-    /// (途中までの結果は返さない)。
+    /// 設定の誤りは [`Error::InvalidArgument`]。中断と期限は、入口、前処理の後、行ごとの認識の前、
+    /// モデルの実行中、ビーム探索の各フレーム、結果を返す前に確かめる。中断か期限切れなら
+    /// [`Error::Cancelled`] か [`Error::TimeLimit`] を返す (途中までの結果は返さない)。
     pub fn recognize(&self, image: &Image, options: &Options) -> Result<OcrResult> {
         self.read(image, LineSource::Detect(self.detector.as_ref()), options)
     }
@@ -484,22 +484,23 @@ impl Engine {
     ) -> Result<OcrResult> {
         let execution = &options.execution;
         // 行が無いときも、結果を返す前に中断と期限を確かめる。
-        let finish = |detection, lines| {
+        let finish = |detection, effective_detector_scale, lines| {
             execution.check()?;
             Ok(OcrResult {
                 width: image.width(),
                 height: image.height(),
                 detection,
+                effective_detector_scale,
                 lines,
             })
         };
         if matches!(source, LineSource::Given([])) {
-            return finish(Detection::Given, Vec::new());
+            return finish(Detection::Given, None, Vec::new());
         }
         execution.check()?;
         let page = analyze(image, options, source, false)?;
         if page.lines.candidates.is_empty() {
-            return finish(page.method, Vec::new());
+            return finish(page.method, page.effective_detector_scale, Vec::new());
         }
         execution.check()?;
         let variants = page_variants(page.gray, options.mode, &page.lines.candidates);
@@ -558,7 +559,7 @@ impl Engine {
         if matches!(source, LineSource::Detect(_)) {
             lines.retain(|line| !is_blank(&line.text));
         }
-        finish(page.method, lines)
+        finish(page.method, page.effective_detector_scale, lines)
     }
 
     /// 前処理とレイアウトの記録と、行ごとのモデルの入力を返す (診断と学習のため)。
@@ -989,9 +990,9 @@ impl Engine {
     ///
     /// 小書きの仮名に直すのは、行が 1 つだけのページ (`kana_page`) の、下寄りの 1 文字の行だけ。
     ///
-    /// 中断と期限は、モデルの実行の中で確かめる。モデルの出力 (`outputs`) は、`record` のときだけ
-    /// 残す (行ごとに最大で数十 MB ある)。残さない出力の領域は、復号の後で作業領域 `workspace` に
-    /// 返し、次の実行に回す。
+    /// 中断と期限は、モデルの実行中とビーム探索の各フレームで確かめる。モデルの出力 (`outputs`) は、
+    /// `record` のときだけ残す (行ごとに最大で数十 MB ある)。残さない出力の領域は、復号の後で
+    /// 作業領域 `workspace` に返し、次の実行に回す。
     ///
     /// 読むのは、行 `line` の矩形 `rect` と、その入力 `inputs` (行の全体か、延ばす前の部分)。
     fn read_inputs(
@@ -1030,7 +1031,8 @@ impl Engine {
                 &output,
                 &self.classes,
                 decode_options(input),
-            ));
+                &options.execution,
+            )?);
             if record {
                 outputs.push(output);
             } else if long_line::fits(input, &self.spec) {
@@ -1550,6 +1552,7 @@ struct Page {
     binary: Plane,
     /// 行の検出に使った方式。
     method: Detection,
+    effective_detector_scale: Option<f64>,
     detection: Option<crate::diagnostics::DetectionInfo>,
     lines: Lines,
 }
@@ -1604,14 +1607,15 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
     let original = record.then(|| gray.clone());
     let (inversion, binary, binarization) = binarize_page(&mut gray);
     let ink = binarization.ink();
-    let (mut lines, method, detection) = match source {
+    let (mut lines, method, effective_detector_scale, detection) = match source {
         LineSource::Given(regions) => {
             let lines = layout::given_lines(&binary, regions);
-            (lines, Detection::Given, None)
+            (lines, Detection::Given, None, None)
         }
         LineSource::Detect(Some(db)) if crate::detector::is_page(image) => {
-            let (lines, detection) = db.detect(image, &gray, &binary, options, record)?;
-            (lines, Detection::Learned { scale: db.scale() }, detection)
+            let (lines, scale, detection) = db.detect(image, &gray, &binary, options, record)?;
+            let method = Detection::Learned { scale: db.scale() };
+            (lines, method, Some(scale), detection)
         }
         LineSource::Detect(_) => {
             let mut lines = if let Some(lines) = layout::vertical_panels::detect(
@@ -1637,7 +1641,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             // 行の枠に、上下の余白を含める (学習した検出の枠は、余白を含む)
             layout::include_row_margins(&binary, ink, &mut lines);
             layout::discard_crop_background(&gray, &mut lines);
-            (lines, Detection::Classic, None)
+            (lines, Detection::Classic, None, None)
         }
     };
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)。行末の句読点の組の番号は、
@@ -1673,6 +1677,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
         binarization,
         binary,
         method,
+        effective_detector_scale,
         detection,
         lines,
     })
@@ -3258,6 +3263,33 @@ mod tests {
     }
 
     #[test]
+    fn effective_detector_scale_depends_on_the_area_read() {
+        let detector =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../miwake-nn/tests/data/tiny-det.mwk");
+        let engine = tiny_engine().with_detector(detector, 1.0).unwrap();
+        let image = Image::from_fn_u8(128, 2176, Layout::Gray, |_, _, _| 255).unwrap();
+        let options = Options::default();
+        let page = engine.recognize(&image, &options).unwrap();
+        assert_eq!(page.detection, Detection::Learned { scale: 1.0 });
+        assert_eq!(page.effective_detector_scale, Some(0.5));
+
+        // 切り出した範囲はモデルの上限内。寸法を 32 の倍数に丸めても倍率は変わらない。
+        let area = Rect::new(0, 100, 120, 150);
+        let crop = engine.recognize_in(&image, area, &options).unwrap();
+        assert_eq!(crop.detection, page.detection);
+        assert_eq!(crop.effective_detector_scale, Some(1.0));
+        let small = engine
+            .recognize_in(&image, Rect::new(0, 0, 128, 64), &options)
+            .unwrap();
+        assert_eq!(small.detection, Detection::Classic);
+        assert_eq!(small.effective_detector_scale, None);
+        let given = engine
+            .recognize_lines(&image, &[LineRegion::new(area)], &options)
+            .unwrap();
+        assert_eq!(given.effective_detector_scale, None);
+    }
+
+    #[test]
     fn a_glyph_of_an_upper_and_a_lower_part_is_one_line() {
         // 1 字だけの 48 × 48 の画像。字は、上の部分 (3 本の縦画を横画でつないだ形。幅 20・高さ 8) と、
         // 3 画素あけた下の部分 (「口」の形。幅 28・高さ 21) からなる。上の部分は、下の部分に対して
@@ -3321,6 +3353,7 @@ mod tests {
                 width: blank.width(),
                 height: blank.height(),
                 detection: Detection::Classic,
+                effective_detector_scale: None,
                 lines: Vec::new(),
             };
             let result = engine.recognize(&blank, &options).unwrap();

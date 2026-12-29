@@ -15,6 +15,8 @@
 
 use std::cmp::Ordering;
 
+use miwake_core::{Execution, Result};
+
 use super::log_sum_exp;
 use crate::classes::Classes;
 use crate::diagnostics::Decoded;
@@ -53,9 +55,10 @@ pub(super) fn search(
     classes: &Classes,
     width: usize,
     mask: Option<&[bool]>,
-) -> Decoded {
+    execution: &Execution,
+) -> Result<Decoded> {
     if width == 0 || class_count <= 1 {
-        return Decoded::default();
+        return Ok(Decoded::default());
     }
     let mut beams = vec![Beam {
         prefix: String::new(),
@@ -67,6 +70,7 @@ pub(super) fn search(
     // 正規化の前に候補を絞る。作業領域はマスクがあるときだけ 1 フレーム分使う。
     let mut masked = Vec::new();
     for frame in data.chunks_exact(class_count) {
+        execution.check()?;
         let frame = if let Some(mask) = mask {
             masked.clear();
             masked.extend(frame.iter().zip(mask).map(
@@ -80,11 +84,12 @@ pub(super) fn search(
         };
         beams = step.run(&beams, frame, classes, width);
     }
+    execution.check()?;
     let Some(best) = beams.first() else {
-        return Decoded::default();
+        return Ok(Decoded::default());
     };
     let confidence = (best.score() / t as f64).exp() as f32;
-    Decoded::new(best.prefix.clone(), confidence)
+    Ok(Decoded::new(best.prefix.clone(), confidence))
 }
 
 /// フレームごとの作業領域。
@@ -325,6 +330,17 @@ mod tests {
 
     use super::*;
     use crate::testutil::{classes, one_hot};
+
+    fn search(
+        data: &[f32],
+        t: usize,
+        c: usize,
+        table: &Classes,
+        width: usize,
+        mask: Option<&[bool]>,
+    ) -> Decoded {
+        super::search(data, t, c, table, width, mask, &Execution::default()).unwrap()
+    }
 
     /// 定義どおりの実装 (接頭辞ごとの表を作り、すべての候補を並べ替える)。ビームを (確率の降順、
     /// 接頭辞の昇順) に並べ、その順に足す。

@@ -22,7 +22,8 @@
 //! ビーム探索は、旧エンジンと同じく、値を Softmax の前の値として扱い、もう一度 Softmax をかける。
 //! 確率に Softmax をかけるとクラスの差が小さくなり、選んでよいクラスが多いとき (既定の日本語の
 //! 文字集合など) は、ビーム探索の確信度が貪欲な復号を上回らず、結果は貪欲な復号のままになる。選んで
-//! よい文字を数個に絞ったときは、上回って結果が替わることがある。確率をそのまま使うように直しても、
+//! よい文字が数個しかないモデルでは、上回って結果が替わることがある。`allowed_chars` や
+//! [`crate::Charset::Jis`] で絞ったときは探索しない。確率をそのまま使うように直しても、
 //! 手元の実画面では読みが良くならなかった (全部の行に使うと、貪欲な復号より誤りが増えた) ので、
 //! 変えていない。
 
@@ -31,6 +32,7 @@ mod greedy;
 mod slash;
 mod tla;
 
+use miwake_core::{Execution, Result};
 use miwake_nn::Tensor;
 
 use crate::classes::Classes;
@@ -121,9 +123,10 @@ pub(crate) fn decode(
     output: &Tensor,
     classes: &Classes,
     options: DecodeOptions<'_>,
-) -> DecodeTrace {
+    execution: &Execution,
+) -> Result<DecodeTrace> {
     let Some((data, t, c)) = frames(output) else {
-        return DecodeTrace {
+        return Ok(DecodeTrace {
             greedy: Decoded::default(),
             spans: Vec::new(),
             tla: None,
@@ -132,7 +135,7 @@ pub(crate) fn decode(
             beam_used: false,
             result: Decoded::default(),
             decoder: Decoder::None,
-        };
+        });
     };
     // マスクはクラスの表と同じ長さ。出力のクラスの数がそれと違うモデルは読み込み時に弾いている
     let mask = options.mask.filter(|m| m.len() == c);
@@ -167,26 +170,26 @@ pub(crate) fn decode(
             trace.tla_used = true;
             trace.result = Decoded::new(tla.text, tla.confidence.max(greedy.confidence));
             trace.decoder = Decoder::Tla;
-            return trace;
+            return Ok(trace);
         }
     }
 
     // 確信度の低い行だけ、同じ候補でビーム探索を試す。貪欲な復号が空で、集計も見える文字を
     // 返さなかった行は、文字の無い行として扱い、試さない (モジュールの説明の方針)
     if !empty && greedy.confidence < options.beam_threshold && options.beam_width > 1 {
-        let beam = beam::search(data, t, c, classes, options.beam_width, mask);
+        let beam = beam::search(data, t, c, classes, options.beam_width, mask, execution)?;
         trace.beam = Some(beam.clone());
         if beam.confidence > greedy.confidence {
             // 旧エンジンと同じく、確信度は貪欲な復号の値を返す
             trace.beam_used = true;
             trace.result = Decoded::new(beam.text, greedy.confidence);
             trace.decoder = Decoder::Beam;
-            return trace;
+            return Ok(trace);
         }
     }
 
     trace.result = Decoded::new(greedy.text, greedy.confidence);
-    trace
+    Ok(trace)
 }
 
 /// `ln(exp(a) + exp(b))`。
@@ -205,6 +208,10 @@ fn log_sum_exp(a: f64, b: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::testutil::{classes, one_hot};
+
+    fn decode(output: &Tensor, classes: &Classes, options: DecodeOptions<'_>) -> DecodeTrace {
+        super::decode(output, classes, options, &Execution::default()).unwrap()
+    }
 
     fn output(values: Vec<f32>, t: usize, c: usize) -> Tensor {
         Tensor::new(vec![1, t, c], values).unwrap()
@@ -555,6 +562,34 @@ mod tests {
         assert!(trace.beam.is_none());
         assert_eq!(trace.decoder, Decoder::Greedy);
         assert_eq!(trace.result, trace.greedy);
+    }
+
+    #[test]
+    fn beam_search_propagates_cancellation_and_deadlines() {
+        use std::time::Instant;
+
+        use miwake_core::{Cancel, ErrorKind};
+
+        // 低い確信度で探索に入る。モデルを通さず、復号中の中断と期限だけを確かめる。
+        let classes = classes(&["a", "b"]);
+        let out = output([0.3, 0.4, 0.3].repeat(3), 3, 3);
+        let fail = |execution| {
+            super::decode(&out, &classes, options(None), &execution)
+                .unwrap_err()
+                .kind()
+        };
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let cancelled = Execution {
+            cancel: Some(cancel),
+            ..Execution::default()
+        };
+        let expired = Execution {
+            deadline: Some(Instant::now()),
+            ..Execution::default()
+        };
+        assert_eq!(fail(cancelled), ErrorKind::Cancelled);
+        assert_eq!(fail(expired), ErrorKind::TimeLimit);
     }
 
     #[test]
