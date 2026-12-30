@@ -4,7 +4,10 @@
 //! 上界のキーが暫定の最良 (またはしきい値) を下回る位置と、同点でも順位が後ろの位置を省く。
 //! `Map` では、各タイルが出力の画像の自分の部分に直接書く (画像全体の一時の領域を持たない)。
 
+mod fft;
+
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use miwake_core::simd::SimdLevel;
@@ -28,6 +31,8 @@ use crate::window::{IntSample, RowSums};
 
 /// タイルの幅。
 const TILE_W: usize = 256;
+/// 次の中断確認までに比べる要素数の目安。
+const CHECK_ELEMENTS: usize = 1 << 20;
 /// タイルの高さの範囲。並列のときはスレッドあたり 4 枚以上になるように、この範囲で決める。
 const TILE_H_MIN: usize = 16;
 const TILE_H_MAX: usize = 256;
@@ -63,6 +68,8 @@ pub(crate) enum Route {
 }
 
 pub(crate) struct Job<'a> {
+    /// 枝刈りで残る位置が多すぎるときは全位置を FFT で評価し直す。
+    pub budget: Option<&'a Budget>,
     pub map_edges: Option<&'a TemplateEdges>,
     pub img: &'a Image,
     pub prep: &'a Prepared,
@@ -91,11 +98,10 @@ impl Job<'_> {
     /// 次の中断確認までに評価する位置の数。マスクの外やアルファも読み得るので、
     /// 1 窓の全要素で見積もる。1 窓だけで目安を超えるときは位置ごとに確かめる。
     fn batch_width(&self) -> usize {
-        const ELEMENTS: usize = 1 << 20;
         if self.stop.cancel.is_none() && self.stop.deadline.is_none() {
             TILE_W
         } else {
-            (ELEMENTS / (self.prep.row_len() * self.prep.h)).max(1)
+            (CHECK_ELEMENTS / (self.prep.row_len() * self.prep.h)).max(1)
         }
     }
 }
@@ -164,6 +170,8 @@ enum MapPart<'m> {
 }
 
 struct TileOut {
+    /// 枝刈りの 1 段目で、上界がしきい値に達した位置の数。
+    passing: u64,
     tile: Tile,
     cands: Vec<Cand>,
     counts: Counts,
@@ -300,6 +308,9 @@ fn run_tiles(
     parallel::assist(helpers, || {
         let mut scr = Scratch::default();
         loop {
+            if job.budget.is_some_and(Budget::spent) {
+                break;
+            }
             let next = lock(&queue).next();
             let Some((i, (&tile, part))) = next else {
                 break;
@@ -365,6 +376,15 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
     // 残さなかった位置が暫定の最良に届くタイルだけを処理し直す。最良と同点にしか届かず、
     // タイルの全位置が最良より後ろなら、同点でも負けるので飛ばす
     let lead = best.map(|b| (b.key, b.y as usize, b.x as usize));
+    if best.is_none()
+        && let Some(budget) = job.budget
+    {
+        let passing: u64 = first.iter().map(|t| t.passing).sum();
+        if passing >= budget.limit {
+            budget.used.store(passing, Ordering::Relaxed);
+            return Ok((None, counts));
+        }
+    }
     let again: Vec<Tile> = first
         .iter()
         .filter(|t| {
@@ -392,9 +412,54 @@ fn run_best_pruned(job: &Job, bar: &AtomicKey, tiles: &[Tile]) -> Result<(Option
     Ok((best, counts))
 }
 
-pub(crate) fn run(job: &Job) -> Result<Outcome> {
+/// 直接積和の数を複数のタイルで共有する。上限到達時は途中結果を捨てる。
+pub(crate) struct Budget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl Budget {
+    fn spent(&self) -> bool {
+        self.used.load(Ordering::Relaxed) >= self.limit
+    }
+
+    fn consume(&self, n: u64) -> bool {
+        self.used.fetch_add(n, Ordering::Relaxed) + n >= self.limit
+    }
+}
+
+pub(crate) fn run(job: &Job, auto: bool) -> Result<Outcome> {
     let nx = job.img.width() as usize - job.prep.w + 1;
     let ny = job.img.height() as usize - job.prep.h + 1;
+    if auto && let Some(fft) = fft::Plan::choose(job, nx, ny) {
+        if job.route == Route::Direct {
+            return fft.run(job, nx, ny);
+        }
+        let budget = Budget {
+            used: AtomicU64::new(0),
+            limit: fft.windows,
+        };
+        let out = search_tiles(
+            &Job {
+                budget: Some(&budget),
+                ..*job
+            },
+            nx,
+            ny,
+        )?;
+        if !budget.spent() {
+            return Ok(out);
+        }
+        let bounded = out.counts.bounded;
+        drop(out);
+        let mut full = fft.run(job, nx, ny)?;
+        full.counts.bounded = bounded;
+        return Ok(full);
+    }
+    search_tiles(job, nx, ny)
+}
+
+fn search_tiles(job: &Job, nx: usize, ny: usize) -> Result<Outcome> {
     // 出力が 1 タイルに収まるなら、分割する前に走査順で最初の完全一致を探せる。
     // 完全一致のスコアは 1、差の二乗和は 0 なので、この位置に勝つ候補はない。
     let p = job.prep;
@@ -643,6 +708,7 @@ impl<'a, 'm> Sink<'a, 'm> {
         }
         counts.candidates = self.candidates;
         TileOut {
+            passing: 0,
             tile,
             cands: self.cands.into_vec(),
             counts,
@@ -1158,14 +1224,15 @@ const fn color_channels(cpp: usize) -> usize {
 
 /// 出力の行 `y` の、`x` から並ぶ `errors.len()` 個の位置について、要素の差の絶対値の最大を `errors` に
 /// 入れる (`errors` の初期値との最大を取る)。隣り合う位置をまとめて比べ、内側のループを SIMD にしやすくする。
-fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, errors: &mut [u8]) {
+/// `template` はテンプレート全体、連続する数行、または 1 行の一部。画像の位置 (x, y) はその先頭に合わせる。
+fn pixel_row_u8<const C: usize>(job: &Job, x: usize, y: usize, template: &[u8], errors: &mut [u8]) {
     let p = job.prep;
     // カラーはチャネルごとの最大差を最後にまとめる。画素を分解せず、画像の並びのまま
     // 16 画素ずつ差を取り、アルファの差は集計から除く。端の余りは直接 errors に集計する。
     let mut peaks = [[0u8; C]; TILE_W];
     let full = if C >= 3 { errors.len() / 16 * 16 } else { 0 };
     let peaks = &mut peaks[..full];
-    for (dy, template_row) in p.t8.chunks_exact(p.row_len()).enumerate() {
+    for (dy, template_row) in template.chunks(p.row_len()).enumerate() {
         let row = job.img.row((y + dy) as u32);
         for (dx, color) in template_row.as_chunks::<C>().0.iter().enumerate() {
             let start = (x + dx) * C;
@@ -1418,9 +1485,34 @@ fn best_pixel_rms_u8<const ALPHA: bool>(
     Ok(sink.finish(t, counts))
 }
 
+/// 出力の `width` 位置をまとめて比較したまま中断を確かめられるように、テンプレートを分ける。
+/// 何行かずつ進み、1 行だけで目安を超える場合に限って行内を画素単位で分ける。
+fn pixel_batches<const C: usize>(
+    template: &[u8],
+    row_len: usize,
+    width: usize,
+) -> impl Iterator<Item = (usize, usize, &[u8])> {
+    let pixels = CHECK_ELEMENTS / (width * C);
+    let rows = (pixels * C / row_len).max(1);
+    template
+        .chunks(rows * row_len)
+        .enumerate()
+        .flat_map(move |(i, group)| {
+            group
+                .chunks(pixels * C)
+                .enumerate()
+                .map(move |(j, part)| (j * pixels, i * rows, part))
+        })
+}
+
 /// 8 ビット画像の全画素を照合し、タイルの 1 行をスコアマップに書き込む。
 /// 全位置の値が要るので、しきい値による打ち切りも同点の判定も行わない。
-fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut [f32]) {
+fn pixel_map_row_u8<const C: usize>(
+    job: &Job,
+    x: usize,
+    y: usize,
+    output: &mut [f32],
+) -> Result<()> {
     let p = job.prep;
     // 1 行が 8 要素以上なら、窓の中で 8・16 要素ずつまとめて計算できる。
     // 細長い窓でも、二乗和が u32 に収まらないときは u64 で集計する窓のカーネルを使う。
@@ -1437,12 +1529,21 @@ fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut 
             .expect("unlimited window evaluation always completes");
             *out = pixel_rms_score(u64::from(diff), squares, &p.ts) as f32;
         }
-        return;
+        return Ok(());
     }
 
     let mut errors = [0; TILE_W];
     let errors = &mut errors[..output.len()];
-    pixel_row_u8::<C>(job, x, y, errors);
+    if (job.stop.cancel.is_some() || job.stop.deadline.is_some())
+        && p.t8.len() > CHECK_ELEMENTS / output.len()
+    {
+        for (dx, dy, part) in pixel_batches::<C>(&p.t8, p.row_len(), output.len()) {
+            job.check()?;
+            pixel_row_u8::<C>(job, x + dx, y + dy, part, errors);
+        }
+    } else {
+        pixel_row_u8::<C>(job, x, y, &p.t8, errors);
+    }
     if job.metric == Metric::PixelRms {
         let mut squares = [0; TILE_W];
         squares_row_u8::<C>(job, x, y, &mut squares[..output.len()]);
@@ -1454,6 +1555,7 @@ fn pixel_map_row_u8<const C: usize>(job: &Job, x: usize, y: usize, output: &mut 
             *out = pixel_score(u64::from(diff), 255) as f32;
         }
     }
+    Ok(())
 }
 
 /// 全画素を使う 8 ビット画像の `pixel` と `pixel_rms` を、1 行ずつまとめて照合する。
@@ -1471,8 +1573,9 @@ fn pixel_rows_u8<const C: usize>(
         simd: Some(SimdLevel::Scalar),
         ..Counts::default()
     };
-    // マップ以外は 4 画素以下の窓だけで、行単位で処理する。
-    let width = if job.mode == Mode::Map {
+    // pixel のマップはテンプレートの途中で中断を確かめる。1 窓ずつ評価する経路がある
+    // pixel_rms のマップだけ位置を分ける。マップ以外は 4 画素以下の窓だけ。
+    let width = if job.mode == Mode::Map && job.metric == Metric::PixelRms {
         job.batch_width()
     } else {
         tw
@@ -1482,13 +1585,13 @@ fn pixel_rows_u8<const C: usize>(
         let y = ys + yy;
         if job.mode == Mode::Map {
             counts.evaluated += cols.len() as u64;
-            pixel_map_row_u8::<C>(job, xs + cols.start, y, &mut sink.map_row(y)[cols]);
+            pixel_map_row_u8::<C>(job, xs + cols.start, y, &mut sink.map_row(y)[cols])?;
             continue;
         }
 
         let mut errors = [0; TILE_W];
         let errors = &mut errors[..tw];
-        pixel_row_u8::<C>(job, xs, y, errors);
+        pixel_row_u8::<C>(job, xs, y, &job.prep.t8, errors);
         // pixel は最大の差だけで全位置のスコアが決まる。
         if job.metric == Metric::Pixel {
             counts.evaluated += tw as u64;
@@ -1610,6 +1713,7 @@ fn tile_int<S: Elem>(
     scr.surv.clear();
     // 1 段目で残す候補の下限 (TOP_K 件そろうまでは負の無限大) と、外した候補の上界の最大
     let mut kth = f64::NEG_INFINITY;
+    let mut passing = 0;
     let mut rest = f64::NEG_INFINITY;
     let zero = [0u64; MAX_C];
     // 上界と差分による積和は、どちらも大きさを制限したテンプレートで行全体を一度に計算する。
@@ -1716,6 +1820,12 @@ fn tile_int<S: Elem>(
                 if row_max < b0 {
                     continue;
                 }
+                if collect && job.budget.is_some() {
+                    passing += scr.bound.work.key[..tw]
+                        .iter()
+                        .filter(|&&key| key >= b0)
+                        .count() as u64;
+                }
                 if collect && row_max < kth {
                     rest = rest.max(row_max);
                     continue;
@@ -1760,6 +1870,12 @@ fn tile_int<S: Elem>(
                         });
                     } else {
                         counts.evaluated += 1;
+                        if counts.evaluated.is_multiple_of(64)
+                            && job.budget.is_some_and(|b| b.consume(64))
+                        {
+                            counts.bounded = (tw * (yy + 1)) as u64;
+                            return Ok(sink.finish(t, counts));
+                        }
                         if let Some(score) =
                             eval_int::<S>(job, x, y, &s, q, u64::MAX, &mut counts.simd)
                         {
@@ -1773,6 +1889,7 @@ fn tile_int<S: Elem>(
     if collect {
         keep_top(&mut scr.surv, TOP_K, &mut rest);
         let mut out = sink.finish(t, counts);
+        out.passing = passing;
         out.top = std::mem::take(&mut scr.surv);
         out.rest = rest;
         return Ok(out);
@@ -1794,6 +1911,10 @@ fn tile_int<S: Elem>(
                 job.check()?;
                 let (x, y) = (v.x as usize, v.y as usize);
                 counts.evaluated += 1;
+                if counts.evaluated.is_multiple_of(64) && job.budget.is_some_and(|b| b.consume(64))
+                {
+                    break;
+                }
                 if let Some(score) = eval_int::<S>(job, x, y, &v.s, v.q, u64::MAX, &mut counts.simd)
                 {
                     sink.put(x, y, score);
@@ -1804,6 +1925,8 @@ fn tile_int<S: Elem>(
     }
     Ok(sink.finish(t, counts))
 }
+
+mod float;
 
 /// 平均を使わず、1 種類の和だけで決まる指標。基準実装と同じく、行、列、画像のチャネルの順に
 /// `f64` で足す。マスクの外やアルファの非有限値は、演算に入れる前に除く。
@@ -1836,9 +1959,32 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
     let prep = job.prep;
     let Tile { xs, ys, tw, th, .. } = t;
     let mut sink = Sink::new(job, bar, t, part);
-    for (yy, cols) in t.row_chunks(job.batch_width()) {
+    let mut put = |x, y, w: WStatsF| {
+        let score = float_score(job.metric, &w, &prep.tsf, prep.tol_f);
+        if matches!(job.metric, Metric::Pixel | Metric::PixelRms) {
+            sink.put_tied(x, y, score, mean_square_float(w.ssd, &prep.tsf));
+        } else {
+            sink.put(x, y, score);
+        }
+    };
+    let planes = float::Planes::new(job, t)?;
+    let (width, level) = if planes.is_some() {
+        (float::LANES, job.kernels.level)
+    } else {
+        (job.batch_width(), SimdLevel::Scalar)
+    };
+    for (yy, cols) in t.row_chunks(width) {
         job.check()?;
         let y = ys + yy;
+        if let Some(planes) = &planes {
+            // 右端で足りない分は直前の位置を計算し直す。採用するのは未処理の位置だけ。
+            let left = cols.end - float::LANES;
+            let stats = planes.stats(job, left, yy);
+            for xx in cols {
+                put(xs + xx, y, stats[xx - left]);
+            }
+            continue;
+        }
         for xx in cols {
             let x = xs + xx;
             let w = match (job.route, job.metric) {
@@ -1856,19 +2002,14 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
                 },
                 _ => reference::float_stats_at(job.img, prep, x, y),
             };
-            let score = float_score(job.metric, &w, &prep.tsf, prep.tol_f);
-            if matches!(job.metric, Metric::Pixel | Metric::PixelRms) {
-                sink.put_tied(x, y, score, mean_square_float(w.ssd, &prep.tsf));
-            } else {
-                sink.put(x, y, score);
-            }
+            put(x, y, w);
         }
     }
     let n = (tw * th) as u64;
     let counts = Counts {
         positions: n,
         evaluated: n,
-        simd: Some(SimdLevel::Scalar),
+        simd: Some(level),
         ..Counts::default()
     };
     Ok(sink.finish(t, counts))
@@ -1876,7 +2017,28 @@ fn tile_float(job: &Job, bar: &AtomicKey, t: Tile, part: MapPart<'_>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{RmsLimits, head_sum_limit};
+    use super::{CHECK_ELEMENTS, RmsLimits, TILE_W, head_sum_limit, pixel_batches};
+
+    /// 1 窓だけで目安を超えるときも、各回の比較を目安以内に収め、すべての画素を 1 回ずつ比べる。
+    #[test]
+    fn pixel_batches_bound_work_even_for_a_single_large_window() {
+        for (w, h, width) in [
+            (128, 128, TILE_W),
+            (1024, 342, 1),
+            (350_001, 1, 1),
+            (1600, 2, TILE_W),
+        ] {
+            let template = vec![0; w * h * 3];
+            let mut offset = 0;
+            for (dx, dy, part) in pixel_batches::<3>(&template, w * 3, width) {
+                assert_eq!((dy * w + dx) * 3, offset);
+                assert!(part.len().is_multiple_of(3));
+                assert!(part.len() * width <= CHECK_ELEMENTS);
+                offset += part.len();
+            }
+            assert_eq!(offset, template.len());
+        }
+    }
 
     /// 最大の差が `reach` を超える窓は、差の二乗和が最小 (1 要素だけが違うときの D²) でも、どちらの上限も
     /// 超える。`reach` 以下の窓は、二乗和が最小なら捨てられない。
