@@ -97,41 +97,59 @@ impl Luma for f32 {
 /// カラーの ICC プロファイルはグレーの画像には使えないので、引き継がない (色空間の印は残す)。
 pub fn gray(img: &Image, weights: GrayWeights) -> Result<Image> {
     let layout = img.layout();
-    let Some(rgb) = layout.rgb_indices() else {
+    if layout.is_gray() {
         return Ok(img.clone());
-    };
+    }
     let out_layout = if layout.has_alpha() {
         Layout::GrayA
     } else {
         Layout::Gray
     };
-    let mut buf = ImageBuf::new_like_format(img, img.format().with_layout(out_layout))?;
-    let alpha = layout.alpha_index();
+    gray_as(img, out_layout, weights)
+}
+
+/// カラー画像から輝度を計算する。出力の並びに従ってアルファを追加・保持・削除する。
+fn gray_as(img: &Image, layout: Layout, weights: GrayWeights) -> Result<Image> {
+    let mut buf = ImageBuf::new_like_format(img, img.format().with_layout(layout))?;
+    let alpha = layout.has_alpha();
     match img.sample_type() {
-        SampleType::U8 => gray_rows::<u8>(img, &mut buf, rgb, alpha, weights),
-        SampleType::U16 => gray_rows::<u16>(img, &mut buf, rgb, alpha, weights),
-        SampleType::F32 => gray_rows::<f32>(img, &mut buf, rgb, alpha, weights),
+        SampleType::U8 => gray_rows::<u8>(img, &mut buf, alpha, weights),
+        SampleType::U16 => gray_rows::<u16>(img, &mut buf, alpha, weights),
+        SampleType::F32 => gray_rows::<f32>(img, &mut buf, alpha, weights),
     }
     Ok(buf.into_image())
 }
 
-fn gray_rows<T: Luma>(
-    img: &Image,
-    buf: &mut ImageBuf,
-    rgb: [usize; 3],
-    alpha: Option<usize>,
-    weights: GrayWeights,
-) {
-    let n = img.channels();
-    let on = if alpha.is_some() { 2 } else { 1 };
-    pixel::map_rows::<T, T, _>(img, buf, |s, d| {
-        for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(on)) {
-            o[0] = T::luma(p[rgb[0]], p[rgb[1]], p[rgb[2]], weights);
-            if let Some(a) = alpha {
-                o[1] = p[a];
-            }
-        }
+fn gray_rows<T: Luma>(img: &Image, buf: &mut ImageBuf, alpha: bool, weights: GrayWeights) {
+    use GrayWeights::*;
+    let layout = img.layout();
+    pixel::map_rows::<T, T, _>(img, buf, |s, d| match weights {
+        Bt601 => gray_row(s, d, layout, alpha, |r, g, b| T::luma(r, g, b, Bt601)),
+        Bt709 => gray_row(s, d, layout, alpha, |r, g, b| T::luma(r, g, b, Bt709)),
+        Average => gray_row(s, d, layout, alpha, |r, g, b| T::luma(r, g, b, Average)),
     });
+}
+
+/// 重みと R・B の位置、アルファの有無を決めてから、固定長の画素を写す。
+fn gray_row<T: SampleMath>(
+    s: &[T],
+    d: &mut [T],
+    layout: Layout,
+    alpha: bool,
+    y: impl Fn(T, T, T) -> T,
+) {
+    let opaque = T::from_unit(1.0);
+    match (layout, alpha) {
+        (Layout::Rgb, false) => map_layout_row(s, d, |[r, g, b]| [y(r, g, b)]),
+        (Layout::Bgr, false) => map_layout_row(s, d, |[b, g, r]| [y(r, g, b)]),
+        (Layout::Rgba, false) => map_layout_row(s, d, |[r, g, b, _]| [y(r, g, b)]),
+        (Layout::Bgra, false) => map_layout_row(s, d, |[b, g, r, _]| [y(r, g, b)]),
+        (Layout::Rgb, true) => map_layout_row(s, d, |[r, g, b]| [y(r, g, b), opaque]),
+        (Layout::Bgr, true) => map_layout_row(s, d, |[b, g, r]| [y(r, g, b), opaque]),
+        (Layout::Rgba, true) => map_layout_row(s, d, |[r, g, b, a]| [y(r, g, b), a]),
+        (Layout::Bgra, true) => map_layout_row(s, d, |[b, g, r, a]| [y(r, g, b), a]),
+        _ => unreachable!("gray_as requires a color image"),
+    }
 }
 
 /// 出力のチャネルの値の出どころ。
@@ -141,8 +159,8 @@ enum Source {
     Channel(usize),
     /// 最大値 (不透明のアルファ)。
     Opaque,
-    /// 入力の R、G、B (この番号) から BT.601 の輝度。
-    Luma([usize; 3]),
+    /// 入力の R、G、B から BT.601 の輝度。
+    Luma,
 }
 
 /// 並び `from` から `to` に直すときの、出力のチャネルごとの出どころ。
@@ -159,7 +177,7 @@ fn layout_plan(from: Layout, to: Layout) -> Vec<Source> {
                 plan[dst[k]] = Source::Channel(0);
             }
         }
-        (None, Some(src)) => plan[0] = Source::Luma(src),
+        (None, Some(_)) => plan[0] = Source::Luma,
         (None, None) => plan[0] = Source::Channel(0),
     }
     if let Some(a) = to.alpha_index() {
@@ -181,6 +199,9 @@ pub fn to_layout(img: &Image, layout: Layout) -> Result<Image> {
         return Ok(img.clone());
     }
     let plan = layout_plan(from, layout);
+    if plan[0] == Source::Luma {
+        return gray_as(img, layout, GrayWeights::Bt601);
+    }
     let format = img.format().with_layout(layout);
     let mut buf = ImageBuf::new_like_format(img, format)?;
     match img.sample_type() {
@@ -207,14 +228,13 @@ fn map_layout_row<T: Sample, const N: usize, const M: usize>(
     }
 }
 
-fn convert_layout<T: Luma>(img: &Image, buf: &mut ImageBuf, plan: &[Source]) {
+fn convert_layout<T: SampleMath>(img: &Image, buf: &mut ImageBuf, plan: &[Source]) {
     use Source::{Channel as C, Opaque};
 
     let n = img.channels();
-    let on = plan.len();
     let opaque = T::from_unit(1.0);
     pixel::map_rows::<T, T, _>(img, buf, |s, d| {
-        // 輝度の計算が要らないときは、出どころの判定を画素のループの外で済ませる。
+        // 出どころの判定を画素のループの外で済ませる。
         match (n, plan) {
             (1, [C(0), Opaque]) => map_layout_row(s, d, |[y]| [y, opaque]),
             (2, [C(0)]) => map_layout_row(s, d, |[y, _]| [y]),
@@ -228,19 +248,7 @@ fn convert_layout<T: Luma>(img: &Image, buf: &mut ImageBuf, plan: &[Source]) {
             (3, [C(2), C(1), C(0), Opaque]) => map_layout_row(s, d, |[x, y, z]| [z, y, x, opaque]),
             (4, [C(0), C(1), C(2)]) => map_layout_row(s, d, |[x, y, z, _]| [x, y, z]),
             (4, [C(2), C(1), C(0)]) => map_layout_row(s, d, |[x, y, z, _]| [z, y, x]),
-            _ => {
-                for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(on)) {
-                    for (v, src) in o.iter_mut().zip(plan) {
-                        *v = match *src {
-                            Source::Channel(c) => p[c],
-                            Source::Opaque => opaque,
-                            Source::Luma([r, g, b]) => {
-                                T::luma(p[r], p[g], p[b], GrayWeights::Bt601)
-                            }
-                        };
-                    }
-                }
-            }
+            _ => unreachable!("unexpected layout conversion: {n} channels to {plan:?}"),
         }
     });
 }
@@ -275,20 +283,10 @@ fn scale_by_alpha<T: Sample>(
     alpha: usize,
     op: impl Fn(T, T) -> T + Sync,
 ) {
-    let n = img.channels();
-    pixel::map_rows::<T, T, _>(img, buf, |s, d| {
-        for (p, o) in s.chunks_exact(n).zip(d.chunks_exact_mut(n)) {
-            let a = p[alpha];
-            // アルファの前と後ろのチャネルを、画素の中で分岐せずに写す
-            let (before, rest) = o.split_at_mut(alpha);
-            for (o, &v) in before.iter_mut().zip(p) {
-                *o = op(v, a);
-            }
-            rest[0] = a;
-            for (o, &v) in rest[1..].iter_mut().zip(&p[alpha + 1..]) {
-                *o = op(v, a);
-            }
-        }
+    pixel::map_rows::<T, T, _>(img, buf, |s, d| match alpha {
+        1 => map_layout_row(s, d, |[y, a]| [op(y, a), a]),
+        3 => map_layout_row(s, d, |[x, y, z, a]| [op(x, a), op(y, a), op(z, a), a]),
+        _ => unreachable!("unexpected alpha index: {alpha}"),
     });
 }
 
@@ -478,14 +476,14 @@ pub fn merge(planes: &[Image], layout: Layout) -> Result<Image> {
     format.color_space = first.format().color_space;
     let mut buf = ImageBuf::new_like_format(first, format)?;
     fn go<T: Sample>(planes: &[Image], buf: &mut ImageBuf) {
-        let n = planes.len();
         pixel::for_each_row(buf, |y, out| {
             let out: &mut [T] = pixel::cast_mut(out);
-            for (c, plane) in planes.iter().enumerate() {
-                let src: &[T] = pixel::cast(plane.row(y));
-                for (o, &v) in out.chunks_exact_mut(n).zip(src) {
-                    o[c] = v;
-                }
+            match planes {
+                [a] => out.copy_from_slice(pixel::cast(a.row(y))),
+                [a, b] => merge_row(out, [a, b], y),
+                [a, b, c] => merge_row(out, [a, b, c], y),
+                [a, b, c, d] => merge_row(out, [a, b, c, d], y),
+                _ => unreachable!("unexpected plane count"),
             }
         });
     }
@@ -495,6 +493,18 @@ pub fn merge(planes: &[Image], layout: Layout) -> Result<Image> {
         SampleType::F32 => go::<f32>(planes, &mut buf),
     }
     Ok(buf.into_image())
+}
+
+/// 入力の各行から 1 サンプルずつ読み、出力の画素を一度で書く。
+fn merge_row<T: Sample, const N: usize>(out: &mut [T], planes: [&Image; N], y: u32) {
+    let rows = planes.map(|p| pixel::cast::<T>(p.row(y)));
+    let pixels = out.as_chunks_mut::<N>().0;
+    for row in rows {
+        assert_eq!(row.len(), pixels.len());
+    }
+    for (x, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = std::array::from_fn(|c| rows[c][x]);
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +910,8 @@ mod tests {
                 assert!(p.same_pixels(&channel(&img, i).unwrap()));
             }
             assert!(merge(&planes, layout).unwrap().same_pixels(&img));
+            let views: Vec<_> = planes.iter().map(testutil::strided).collect();
+            assert!(merge(&views, layout).unwrap().same_pixels(&img));
         }
         let img = noise_u8(3, 2, Layout::Bgr, 1);
         assert_eq!(

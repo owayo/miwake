@@ -355,16 +355,34 @@ pub(crate) fn decode_pixel(bytes: &[u8], sample: SampleType) -> Vec<f64> {
 /// `c × a / max` を最近接に丸める (`max` は奇数なので、ちょうど半分は起きない)。
 #[inline]
 pub(crate) fn premultiply_int(c: u32, a: u32, max: u32) -> u32 {
-    ((c as u64 * a as u64 + (max / 2) as u64) / max as u64) as u32
+    // max = 2^bits - 1。t = q × max + r とすると t >> bits は r < q なら q-1、
+    // それ以外は q。1 を足して補正すると上位 bits ビットがちょうど商 q になる。
+    // 最大でも 65535² + 32767 + 1 + 65535 < 2^32。
+    let bits = max.count_ones();
+    let t = c * a + max / 2;
+    (t + 1 + (t >> bits)) >> bits
 }
 
 /// `c × max / a` を最近接 (ちょうど半分は切り上げ) に丸めて `max` に収める。`a = 0` なら 0。
 #[inline]
 pub(crate) fn unpremultiply_int(c: u32, a: u32, max: u32) -> u32 {
-    if a == 0 {
-        0
+    // 先に色を a に収めると商は最大でも max。a = 0 のときも分子が 0 になり、
+    // 分母を 1 にして全画素を同じ式で扱える。
+    let numerator = c.min(a) * max + a / 2;
+    let divisor = a.max(1);
+    // 分子は u8 で 2^16 未満、u16 で 2^32 未満なので、それぞれ f32、f64 で正確に表せる。
+    // 商の丸め誤差は分子 × 相対誤差 / a < 1/a。整数でない商と次の整数との間隔は
+    // 1/a 以上なので、切り捨てで整数除算と同じ値になる。
+    if max == 255 {
+        // 2^23 を足すと f32 の間隔は 1 になり、最近接の整数が仮数部に入る。
+        // 切り上がった場合だけ 1 を引く。範囲を確認する整数キャストが要らない。
+        const TWO23: f32 = (1 << 23) as f32;
+        let q = numerator as f32 / divisor as f32;
+        let rounded = q + TWO23;
+        let nearest = rounded.to_bits() - TWO23.to_bits();
+        nearest - u32::from(rounded - TWO23 > q)
     } else {
-        ((c as u64 * max as u64 + (a / 2) as u64) / a as u64).min(max as u64) as u32
+        (numerator as f64 / divisor as f64) as u16 as u32
     }
 }
 
@@ -496,6 +514,44 @@ mod tests {
             // f64 のすべてのビット列、f32 から広げた値 (f32 から整数への変換が通る)、範囲の近くの値
             for v in [f64::from_bits(bits), f32::from_bits(single) as f64, raw, unit] {
                 prop_assert_eq!(rounding_mismatch(v), None);
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_scaling_matches_integer_division() {
+        fn check(c: u32, a: u32, max: u32) {
+            let (color, alpha, limit) = (c as u64, a as u64, max as u64);
+            let premul = (color * alpha + limit / 2) / limit;
+            let straight = (color * limit + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0)
+                .min(limit);
+            assert_eq!(premultiply_int(c, a, max) as u64, premul, "{c}, {a}, {max}");
+            assert_eq!(
+                unpremultiply_int(c, a, max) as u64,
+                straight,
+                "{c}, {a}, {max}"
+            );
+        }
+        for a in 0..=255 {
+            for c in 0..=255 {
+                check(c, a, 255);
+            }
+        }
+        // u16 は全アルファについて両端、半分、飽和の境界とその前後を調べる。
+        for a in 0..=65535u32 {
+            for c in [
+                0,
+                1,
+                a / 2,
+                a.saturating_sub(1),
+                a,
+                (a + 1).min(65535),
+                65534,
+                65535,
+            ] {
+                check(c, a, 65535);
             }
         }
     }

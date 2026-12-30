@@ -4,8 +4,9 @@
 //! 値は 0〜1 に正規化して扱う。整数の画像では `f64` で対応表 (`u8` は 256 項目、`u16` は
 //! 65,536 項目) を作る。自動レベル、引き伸ばし、ガンマ補正などで対象の `u16` サンプルが
 //! 65,536 個未満なら、表と同じ式を各サンプルに直接当てる。
-//! どちらも結果は OS・CPU・スレッド数によらずビット単位で
-//! 同じになる。べき乗などは `libm` で計算し、整数に直すときは最近接 (ちょうど半分は
+//! 整数の反転と 2 値化では、対応表を使わずにビット反転と比較で求める。
+//! いずれの結果も OS・CPU・スレッド数によらずビット単位で
+//! 同じになる。べき乗などは `libm` と同じ丸め結果にし、整数に直すときは最近接 (ちょうど半分は
 //! 切り上げ) に丸めて 0〜最大値に収める。`f32` の画像は値ごとに同じ式を `f64` で計算し、
 //! 範囲外の値の扱いは関数ごとに書く。
 //!
@@ -53,6 +54,16 @@ impl Default for Levels {
 /// `[black, white]` の外の値は端に寄る (式の `clamp` による)。
 pub fn levels(img: &Image, p: &Levels, ch: Channels) -> Result<Image> {
     let f = levels_curve(p)?;
+    if img.sample_type() == SampleType::F32 && p.gamma != 1.0 && p.gamma >= 0.25 {
+        let range = p.white - p.black;
+        return apply_power(
+            img,
+            ch,
+            1.0 / p.gamma,
+            |v| ((v - p.black) / range).clamp(0.0, 1.0),
+            |_, s| lerp(p.out_black, p.out_white, s),
+        );
+    }
     apply(img, ch, f)
 }
 
@@ -118,7 +129,48 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 /// `g > 1` で明るくなる。`f32` の負の値は符号を保って `-(-v)^(1/g)`、1 を超える値も
 /// そのまま式に通す。
 pub fn gamma(img: &Image, g: f64, ch: Channels) -> Result<Image> {
-    apply(img, ch, gamma_curve(g)?)
+    let f = gamma_curve(g)?;
+    if img.sample_type() == SampleType::F32 && g != 1.0 && g >= 0.25 {
+        return apply_power(
+            img,
+            ch,
+            1.0 / g,
+            |v| if v < 0.0 { -v } else { v },
+            |v, s| if v < 0.0 { -s } else { s },
+        );
+    }
+    apply(img, ch, f)
+}
+
+/// f32 では階調ごとの表を作れないので、累乗とその後の処理をまとめて丸める。
+fn apply_power(
+    img: &Image,
+    ch: Channels,
+    exponent: f64,
+    base: impl Fn(f64) -> f64 + Sync,
+    post: impl Fn(f64, f64) -> f64 + Sync,
+) -> Result<Image> {
+    on_straight(img, ch, |straight, mask| {
+        let n = straight.channels();
+        let every = mask == pixel::all_bits(straight.layout());
+        let mut buf = ImageBuf::new_like(straight);
+        pixel::map_rows::<f32, f32, _>(straight, &mut buf, |s, d| {
+            crate::power::map(
+                s,
+                d,
+                exponent,
+                |_, v| base(v as f64),
+                |i, v, power| {
+                    if every || mask & (1 << (i % n)) != 0 {
+                        power.round(|p| post(v as f64, p) as f32)
+                    } else {
+                        v
+                    }
+                },
+            )
+        });
+        Ok(Some(buf.into_image().inherit_metadata(straight)))
+    })
 }
 
 fn gamma_curve(g: f64) -> Result<impl Fn(f64) -> f64> {
@@ -538,7 +590,13 @@ fn stretch_ranks<T: Copy>(
 
 /// 反転。`v' = 1 - v` (整数は `max - v`)。`f32` の範囲外の値もそのまま式に通す。
 pub fn invert(img: &Image, ch: Channels) -> Result<Image> {
-    apply(img, ch, invert_value)
+    on_straight(img, ch, |img, mask| {
+        Ok(Some(match img.sample_type() {
+            SampleType::U8 => map_integer::<u8>(img, mask, |v| !v),
+            SampleType::U16 => map_integer::<u16>(img, mask, |v| !v),
+            SampleType::F32 => map_samples::<f32>(img, mask, |v| invert_value(v as f64) as f32),
+        }))
+    })
 }
 
 fn invert_value(v: f64) -> f64 {
@@ -548,7 +606,58 @@ fn invert_value(v: f64) -> f64 {
 /// 2 値化。`v > value` なら最大値 (`f32` は 1)、それ以外は 0。`value` は正規化した値で、
 /// 有限でなければエラー。
 pub fn threshold(img: &Image, value: f64, ch: Channels) -> Result<Image> {
-    apply(img, ch, threshold_curve(value)?)
+    let curve = threshold_curve(value)?;
+    on_straight(img, ch, |img, mask| {
+        Ok(Some(match img.sample_type() {
+            SampleType::U8 => threshold_integer::<u8>(img, mask, value),
+            SampleType::U16 => threshold_integer::<u16>(img, mask, value),
+            SampleType::F32 => map_samples::<f32>(img, mask, |v| curve(v as f64) as f32),
+        }))
+    })
+}
+
+/// 最大値になる最初の階調を探す。境界での丸めを対応表とそろえるため、
+/// `value × max` から逆算せず、各候補を同じ式で正規化して比べる。
+fn threshold_integer<T: IntSample + PartialOrd>(img: &Image, mask: u8, value: f64) -> Image {
+    let (mut lo, mut hi) = (0, T::MAX + 1);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if T::from_u32(mid).unit() > value {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let zero = T::from_u32(0);
+    if lo > T::MAX {
+        return map_integer(img, mask, |_| zero);
+    }
+    let cut = T::from_u32(lo);
+    map_integer(img, mask, |v| T::from_u32(u32::from(v >= cut) * T::MAX))
+}
+
+/// 反転と 2 値化は表を引かず、連続する整数の列に直接演算する。
+/// 一部のチャネルだけを変える場合は選択用のビット列を 1 行分作り、各行で使い回す。
+fn map_integer<T: IntSample>(img: &Image, mask: u8, op: impl Fn(T) -> T + Sync) -> Image {
+    let mut buf = ImageBuf::new_like(img);
+    if mask == pixel::all_bits(img.layout()) {
+        pixel::map_rows::<T, T, _>(img, &mut buf, |s, d| {
+            for (o, &v) in d.iter_mut().zip(s) {
+                *o = op(v);
+            }
+        });
+    } else {
+        let pattern: Vec<T> = (0..img.channels())
+            .map(|c| T::from_u32(if mask & (1 << c) != 0 { T::MAX } else { 0 }))
+            .collect();
+        let row = pattern.repeat(img.width() as usize);
+        pixel::map_rows::<T, T, _>(img, &mut buf, |s, d| {
+            for ((o, &v), &m) in d.iter_mut().zip(s).zip(&row) {
+                *o = T::from_u32((op(v).get() & m.get()) | (v.get() & !m.get()));
+            }
+        });
+    }
+    buf.into_image().inherit_metadata(img)
 }
 
 fn threshold_curve(value: f64) -> Result<impl Fn(f64) -> f64> {
@@ -774,6 +883,96 @@ mod tests {
 
     fn ramp() -> Image {
         Image::from_fn_u8(256, 1, Layout::Gray, |x, _, _| x as u8).unwrap()
+    }
+
+    #[test]
+    fn power_curves_match_scalar_libm_bits() {
+        let edges = [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.25_f32.next_down(),
+            0.25,
+            0.25_f32.next_up(),
+            1.0,
+            -1.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for layout in [Layout::Gray, Layout::Rgb, Layout::Rgba] {
+            let img = testutil::strided(&testutil::from_fn(137, 7, layout, |x, y, c| {
+                if y == 0 {
+                    edges[(x as usize + c) % edges.len()]
+                } else {
+                    (x as f32 - 19.0 + c as f32) / (24.0 * y as f32)
+                }
+            }));
+            for g in [f64::from_bits(1), 0.1, 0.25, 0.8, 1.0, 2.2, 8.0, f64::MAX] {
+                for ch in [Channels::Color, Channels::All] {
+                    let expected = apply(&img, ch, gamma_curve(g).unwrap()).unwrap();
+                    assert!(
+                        gamma(&img, g, ch).unwrap().same_pixels(&expected),
+                        "{layout:?} {g}"
+                    );
+                    for (out_black, out_white) in [(0.0, 1.0), (1.2, 0.01), (-1.0, 1.0)] {
+                        let p = Levels {
+                            black: -0.25,
+                            white: 0.75,
+                            gamma: g,
+                            out_black,
+                            out_white,
+                        };
+                        let expected = apply(&img, ch, levels_curve(&p).unwrap()).unwrap();
+                        assert!(
+                            levels(&img, &p, ch).unwrap().same_pixels(&expected),
+                            "{layout:?} {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_invert_and_threshold_match_normalized_comparisons() {
+        fn check<T: IntSample>() {
+            let middle = T::from_u32(T::MAX / 2).unit();
+            for layout in Layout::ALL {
+                let img = testutil::from_fn::<T>(17, 3, layout, |x, y, c| {
+                    let offset = (x + y + c as u32) as usize % 7;
+                    let mid = T::MAX / 2;
+                    T::from_u32([0, 1, mid - 1, mid, mid + 1, T::MAX - 1, T::MAX][offset])
+                });
+                let img = testutil::strided(&img);
+                for bits in 1..=pixel::all_bits(layout) {
+                    let ch = Channels::Mask(bits);
+                    let expected = apply(&img, ch, invert_value).unwrap();
+                    assert!(invert(&img, ch).unwrap().same_pixels(&expected));
+                    for value in [
+                        -1.0,
+                        0.0,
+                        middle.next_down(),
+                        middle,
+                        middle.next_up(),
+                        1.0_f64.next_down(),
+                        1.0,
+                        1.5,
+                    ] {
+                        let expected = apply(&img, ch, threshold_curve(value).unwrap()).unwrap();
+                        assert!(
+                            threshold(&img, value, ch).unwrap().same_pixels(&expected),
+                            "{layout:?}, {bits:b}, {value}"
+                        );
+                    }
+                }
+            }
+        }
+        check::<u8>();
+        check::<u16>();
     }
 
     #[test]
