@@ -1,8 +1,8 @@
 //! 計算の実行。GIL を離して計算し、miwake のエラーとパニックを例外にする。
 //!
 //! 中断できる計算 (テンプレートマッチングと文字認識) は、メインスレッドから呼ばれたときだけ、別の
-//! スレッドで計算し、呼び出し側は一定の間隔で GIL を取り直してシグナルを確かめる。短い直列の
-//! `find` は呼び出し元で計算し、前後にシグナルを確かめる。Ctrl-C
+//! スレッドで計算し、呼び出し側は一定の間隔で GIL を取り直してシグナルを確かめる。短い
+//! `find` と `find_all` は呼び出し元で計算を始め、前後にシグナルを確かめる。Ctrl-C
 //! (KeyboardInterrupt) が来たら中断の合図を立て、計算が止まるのを待ってから、その例外を送出する。
 //! シグナルを受けるのはメインスレッドだけなので、ほかのスレッドからの呼び出しはそのまま計算する。
 //!
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use miwake::matching::MatchOptions;
 use miwake::{Cancel, Image, Rect};
-use miwake_core::{Parallelism, parallel};
+use miwake_core::parallel;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 
@@ -61,35 +61,47 @@ where
     finish(py, outcome)
 }
 
-/// 最良の 1 件を探す。短い直列の探索では、プールとの往復に探索そのものと同じくらい時間がかかる。
-/// 全位置で全テンプレートを最後まで比べても小さい場合だけ、GIL を離してこのスレッドで計算する。
-/// 結果の数で後処理の時間が変わる `find_all` には使わない。
-pub(crate) fn best_match<'a, T: Send>(
+/// 最良の 1 件を探すか、しきい値を満たす全件を探すか。
+pub(crate) enum Search {
+    Best,
+    All,
+}
+
+impl Search {
+    /// 全位置で全テンプレートを最後まで比べても、途中のシグナル確認を省ける規模か。
+    fn is_small(&self, positions: u64, mut pixels: impl ExactSizeIterator<Item = u64>) -> bool {
+        // 1 画素のテンプレートでも走査する位置が多いときは定期的にシグナルを確かめる。
+        if positions > 1 << 16 {
+            return false;
+        }
+        // find_all は並べ替えと重なりの除去もある。全テンプレートの全位置が候補になる場合で数える。
+        if matches!(self, Self::All) && positions.saturating_mul(pixels.len() as u64) > 1 << 14 {
+            return false;
+        }
+        // 比較する画素数の合計と、小さい画像でも準備にかかるテンプレートの総画素数を制限する。
+        let budget = 1024.min((1u64 << 22) / positions.max(1));
+        pixels.try_fold(budget, u64::checked_sub).is_some()
+    }
+}
+
+/// 短い探索はプールとの往復を省き、GIL を離してこのスレッドで計算を始める。
+/// 通常の探索と同様に、必要に応じてプールの手の空いたスレッドも加わる。
+pub(crate) fn search<'a, T: Send>(
     py: Python<'_>,
     call: Call,
+    kind: Search,
     image: &Image,
     roi: Option<Rect>,
-    templates: impl IntoIterator<Item = &'a Image>,
+    templates: impl IntoIterator<Item = &'a Image, IntoIter: ExactSizeIterator>,
     f: impl FnOnce(Call) -> miwake::Result<T> + Send,
 ) -> PyResult<T> {
-    // 探索領域の面積は探索位置数の上限。全テンプレートの合計で比較する画素数を制限し、
-    // 1 画素のテンプレートでも走査する位置が多いときは定期的にシグナルを確かめる。
+    // 探索領域の面積はテンプレート 1 枚あたりの探索位置数の上限。
     let bounds = image.bounds();
     let positions = roi
         .filter(|r| !r.is_empty() && bounds.contains(r))
         .unwrap_or(bounds)
         .area();
-    // 小さい画像に大量のテンプレートを渡されたときは、準備だけでも長くかかる。
-    let max_template_pixels = 1024.min((1u64 << 22) / positions.max(1));
-    if positions <= 1 << 16
-        && parallel::thread_count_hint(Parallelism::Auto) == 1
-        && templates
-            .into_iter()
-            .try_fold(max_template_pixels, |budget, tpl| {
-                budget.checked_sub(tpl.pixel_count())
-            })
-            .is_some()
-    {
+    if kind.is_small(positions, templates.into_iter().map(Image::pixel_count)) {
         py.check_signals()?;
         let outcome = py.detach(move || catch_unwind(AssertUnwindSafe(|| f(call))));
         py.check_signals()?;
@@ -183,4 +195,22 @@ fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
     let me = get_ident.bind(py).call0()?;
     let main = main_thread.bind(py).call0()?.getattr("ident")?;
     me.eq(main)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Search;
+
+    #[test]
+    fn short_search_bounds_include_every_template() {
+        assert!(Search::Best.is_small(65_536, [64].into_iter()));
+        assert!(!Search::Best.is_small(65_537, [1].into_iter()));
+        assert!(!Search::Best.is_small(65_536, [64, 1].into_iter()));
+        assert!(Search::All.is_small(16_384, [256].into_iter()));
+        assert!(!Search::All.is_small(16_385, [1].into_iter()));
+        assert!(Search::All.is_small(8_192, [256, 256].into_iter()));
+        assert!(!Search::All.is_small(8_193, [1, 1].into_iter()));
+        assert!(!Search::All.is_small(8_192, [256, 257].into_iter()));
+        assert!(!Search::All.is_small(1_024, [1024, 1].into_iter()));
+    }
 }
