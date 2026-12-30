@@ -1139,6 +1139,21 @@ def test_pillow_icc_profile_is_non_empty_bytes() -> None:
     assert "icc_profile" not in plain.to_pil().info
 
 
+def assert_to_pil_copy(img: mw.Image, mode: str, expected: bytes) -> None:
+    """Check the pixels and profile, then write through Pillow's pixel access."""
+    img = img.with_icc_profile(b"profile")
+    original = img.to_bytes()
+    pil = img.to_pil()
+    assert (pil.mode, pil.size) == (mode, (img.width, img.height))
+    assert pil.tobytes() == expected
+    assert pil.info["icc_profile"] == b"profile"
+    pixels = pil.load()
+    assert pixels[0, 0] != pixels[1, 0]
+    pixels[0, 0] = pixels[1, 0]
+    assert pixels[0, 0] == pixels[1, 0]
+    assert img.to_bytes() == original
+
+
 @pytest.mark.parametrize(
     ("layout", "premultiplied", "mode", "order"),
     [
@@ -1168,9 +1183,7 @@ def test_to_pil_modes_of_u8_images(
     )
     data = array[:, :, 0] if layout == "gray" else array
     img = mw.Image.from_buffer(data, layout=layout).with_premultiplied(premultiplied)
-    pil = img.to_pil()
-    assert (pil.mode, pil.size) == (mode, (3, 2))
-    assert pil.tobytes() == array[:, :, order].tobytes()
+    assert_to_pil_copy(img, mode, array[:, :, order].tobytes())
 
 
 def test_to_pil_of_u16_and_f32_images() -> None:
@@ -1178,10 +1191,10 @@ def test_to_pil_of_u16_and_f32_images() -> None:
     u16 = np.arange(6, dtype=np.uint16).reshape(2, 3) * 4000 + 1
     f32 = np.array([[0.5, -1.25, 3.0], [1e-3, 7.0, 0.0]], np.float32)
     for premultiplied in (False, True):
-        pil = mw.Image.from_buffer(u16).with_premultiplied(premultiplied).to_pil()
-        assert (pil.mode, pil.tobytes()) == ("I;16", u16.astype("<u2").tobytes())
-        pil = mw.Image.from_buffer(f32).with_premultiplied(premultiplied).to_pil()
-        assert (pil.mode, np.asarray(pil).tolist()) == ("F", f32.tolist())
+        gray16 = mw.Image.from_buffer(u16).with_premultiplied(premultiplied)
+        assert_to_pil_copy(gray16, "I;16", u16.astype("<u2").tobytes())
+        gray32 = mw.Image.from_buffer(f32).with_premultiplied(premultiplied)
+        assert_to_pil_copy(gray32, "F", f32.tobytes())
     for sample_type, dtype in (("u16", np.uint16), ("f32", np.float32)):
         for layout, channels in (
             ("graya", 2),
@@ -1202,10 +1215,40 @@ def test_to_pil_of_u16_and_f32_images() -> None:
 def test_to_pil_of_a_view(rgb: mw.Image) -> None:
     """A crop with padded rows gives a Pillow image of its own pixels."""
     part = rgb.crop(x=3, y=2, width=5, height=4)
-    pil = part.to_pil()
-    assert (pil.mode, pil.size, pil.tobytes()) == ("RGB", (5, 4), part.to_bytes())
-    bgr = mw.Image.from_buffer(part, layout="bgr").to_pil()
-    assert bgr.tobytes() == np.asarray(part)[:, :, ::-1].tobytes()
+    assert_to_pil_copy(part, "RGB", part.to_bytes())
+    bgr = mw.Image.from_buffer(part, layout="bgr")
+    assert_to_pil_copy(bgr, "RGB", np.asarray(part)[:, :, ::-1].tobytes())
+
+
+def test_to_pil_passes_packed_images_directly(
+    rgb: mw.Image, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pillow receives the image itself and can request bytes on older versions."""
+    frombytes = PILImage.frombytes
+    inputs: list[object] = []
+
+    def bytes_only(mode: str, size: tuple[int, int], data: object) -> PILImage.Image:
+        inputs.append(data)
+        if not isinstance(data, bytes):
+            raise TypeError("expected bytes")
+        return frombytes(mode, size, data)
+
+    monkeypatch.setattr(PILImage, "frombytes", bytes_only)
+    assert rgb.to_pil().tobytes() == rgb.to_bytes()
+    assert inputs == [rgb, rgb.to_bytes()]
+
+    inputs.clear()
+    part = rgb.crop(x=3, y=2, width=5, height=4)
+    assert part.to_pil().tobytes() == part.to_bytes()
+    assert inputs == [part.to_bytes()]
+
+    inputs.clear()
+    bgr = part.relabel("bgr")
+    expected = np.asarray(part)[:, :, ::-1].tobytes()
+    assert bgr.to_pil().tobytes() == expected
+    assert isinstance(inputs[0], mw.Image)
+    assert inputs[0].layout == "rgb"
+    assert inputs[0].to_bytes() == expected
 
 
 class Info(dict):

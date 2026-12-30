@@ -100,9 +100,10 @@ passed by position or keyword; the others are keyword-only.
   `deadline` is a number of seconds or a `datetime.timedelta`.
 
 Operations release the GIL while they run, so several threads can process images at once.
-Template matching and text recognition on the main thread can be interrupted with Ctrl-C (`KeyboardInterrupt`).
-Template matching starts at once even while other threads run long computations, and its `deadline`
-counts from the call. It takes longer while few threads are free.
+Template matching and text recognition on the main thread respond to Ctrl-C (`KeyboardInterrupt`).
+Short `find` and `find_all` calls check for signals just before and after the search. Longer searches
+also check while they run. Template matching starts even when other threads are busy, and its
+`deadline` counts from the call. It takes longer while few threads are free.
 
 ### Sampling screen colors
 
@@ -161,12 +162,16 @@ the template, or its index when it has no name) and `index`. To make a `Match` y
 the same (`InvalidArgumentError` otherwise). `Matcher.find` and
 `Matcher.find_all` also take a NumPy array (or any buffer) as the input image; give `layout="bgr"` or `layout="bgra"` for OpenCV frames.
 
-With a correlation metric (`zncc` and the like; `auto` usually picks `zncc` for a large template),
-`find` and `find_all` skip hopeless positions early on 8-bit images, for templates of up to about
-210,000 pixels in color (463×463) and 370,000 pixels in gray (610×610). With transparency or a mask,
-the limit is 65,536 pixels (256×256). Larger templates and 16-bit images are scored at every
-position. On a 1280×720 RGB image, expect less than 100 ms within the limits and 1 to 2 seconds
-beyond them (Ryzen 7 5700X, 4 threads). To speed up a large template, crop it to a distinctive part.
+For large templates, `auto` usually selects `zncc`.
+For correlation metrics such as `zncc`, `find` and `find_all` can skip positions on 8-bit images
+when the best possible score there is too low. This works with templates up to about 210,000 pixels
+in color (463×463) and 370,000 pixels in gray (610×610). With transparency or a mask, the limit is
+65,536 pixels (256×256).
+
+Larger templates and 16-bit images are scored at every position. On 8-bit images, miwake can use a
+fast Fourier transform (FFT) to compute many scores together. This helps when few positions can be
+skipped or when you ask for a full `score_map`. To reduce the amount of work, set `roi` to the area
+where you expect a match or crop the template to a distinctive part.
 
 Use `hit.center_pixel` for integer click coordinates. It gives
 `(hit.x + hit.width // 2, hit.y + hit.height // 2)` in the searched image, including

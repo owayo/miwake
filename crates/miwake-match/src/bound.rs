@@ -170,8 +170,18 @@ impl BlockPlan {
             && (!prep.masked || prep.w * prep.h <= MAX_MASKED_PIXELS)
     }
 
-    /// 既定のブロックの一辺。ブロックの数が 16〜64 程度になる 2 のべき乗。
+    /// 既定のブロックの一辺。原則として、ブロックの数が 16〜64 程度になる 2 のべき乗。
     pub(crate) fn default_block(prep: &Prepared) -> usize {
+        // 小さい窓では、両辺を割り切れる 3×3 なら、2×2 より和の数を減らし、
+        // 端に余る画素の和も省ける。細長い窓では上界が緩くなるので各辺 3 個以上とする。
+        if !prep.masked
+            && prep.w * prep.h < 256
+            && prep.w.min(prep.h) >= 9
+            && prep.w.is_multiple_of(3)
+            && prep.h.is_multiple_of(3)
+        {
+            return 3;
+        }
         let side = ((prep.w * prep.h) as f64).sqrt() / 4.0;
         let mut mb = 2usize;
         while mb * 2 <= 32 && (mb * 2) as f64 <= side {

@@ -478,6 +478,59 @@ fn naive(
         .collect()
 }
 
+/// 8×8 で小さいテンプレートにも枝刈りを使う。マスクと細長い窓では
+/// ブロックが揃わない場合があるため、直接計算を残す。
+#[test]
+fn small_correlation_route_matches_direct_at_64_pixels() {
+    let mut rng = Rng(675);
+    for layout in [Layout::Gray, Layout::Rgb] {
+        let img = make_u8(&mut rng, 90, 38, layout, Kind::Smooth);
+        for (w, h, expected) in [
+            (7, 9, Path::Direct),
+            (8, 8, Path::Pruned),
+            (9, 9, Path::Pruned),
+            (12, 12, Path::Pruned),
+            (12, 15, Path::Pruned),
+            (13, 15, Path::Pruned),
+            (4, 16, Path::Pruned),
+            (64, 1, Path::Direct),
+            (15, 15, Path::Pruned),
+        ] {
+            let tpl = cut(&img, Rect::new(11, 8, w, h), &mut rng, 3);
+            let masked = MaskMode::Image(
+                Image::from_fn_u8(w, h, Layout::Gray, |x, y, _| u8::from((x + y) % 5 > 0)).unwrap(),
+            );
+            for (mask, path) in [(MaskMode::Alpha, expected), (masked, Path::Direct)] {
+                let opts = MatchOptions {
+                    mask,
+                    metric: Metric::Zncc,
+                    threshold: Threshold::Off,
+                    limit: Some(7),
+                    ..Default::default()
+                };
+                let direct = MatchOptions {
+                    path: Path::Direct,
+                    ..opts.clone()
+                };
+                let key = |m: Match| (m.x, m.y, m.score.to_bits());
+                let (best, report) = find_with_report(&img, &tpl, &opts).unwrap();
+                assert_eq!(best.map(key), find(&img, &tpl, &direct).unwrap().map(key));
+                assert_eq!(report.path, path, "{layout:?} {w}×{h}");
+                if path == Path::Pruned {
+                    let block = match (w, h) {
+                        (9, 9) | (12, 12) | (12, 15) | (15, 15) => 3,
+                        _ => 2,
+                    };
+                    assert_eq!(report.block, Some(block));
+                }
+                let (all, report) = find_all_with_report(&img, &tpl, &opts).unwrap();
+                assert_eq!(report.path, Path::Direct);
+                assert_eq!(hits(&all), hits(&find_all(&img, &tpl, &direct).unwrap()));
+            }
+        }
+    }
+}
+
 /// 基準のスコアの上位から、しきい値の候補を選ぶ。
 fn thresholds(scores: &[f64], metric: Metric) -> Vec<f64> {
     let mut s = scores.to_vec();
@@ -851,6 +904,92 @@ fn f32_scores_outside_the_nominal_range_follow_the_definitions() {
     };
     assert_eq!(found(-0.5), [(0, 1.0), (1, 0.0)]);
     assert_eq!(found(-1.0), [(0, 1.0), (1, 0.0), (2, -1.0)]);
+}
+
+/// 横にまとめて評価しても、位置と同点の順、スコアのビット列が変わらない。
+#[test]
+fn f32_adjacent_windows_match_reference() {
+    let check = |img: &Image, t: &Image, mask: MaskMode| {
+        for metric in Metric::ALL {
+            let run = |path| {
+                let opts = MatchOptions {
+                    metric,
+                    path,
+                    mask: mask.clone(),
+                    threshold: Threshold::Off,
+                    max_overlap: 1.0,
+                    tolerance: 0.2,
+                    ..Default::default()
+                };
+                let best = find(img, t, &opts).unwrap();
+                (
+                    hits(best.as_slice()),
+                    hits(&find_all(img, t, &opts).unwrap()),
+                    score_map(img, t, &opts).unwrap().to_packed_vec(),
+                )
+            };
+            assert_eq!(run(Path::Direct), run(Path::Reference), "{metric:?}");
+        }
+    };
+
+    // 加算順が結果に影響する数値を使い、16 位置の前後と次のタイルの端数を通す。
+    let values: Vec<_> = [1e20, -1.0, -1e20, 0.1, 1.0, -0.3, 0.25]
+        .into_iter()
+        .cycle()
+        .take(280)
+        .collect();
+    let t = gray_f32(&[1.0, 1.0, 1.0, -0.3, 0.7]);
+    for width in [15, 16, 17, 31, 32, 33, 273] {
+        check(&gray_f32(&values[..width + 4]), &t, MaskMode::Off);
+    }
+
+    // 切り抜いた画像、異なる色の並び、アルファで除く画素を含む。
+    let img = to_f32(&make_u8(&mut Rng(359), 43, 10, Layout::Rgba, Kind::Noise));
+    let img = img.crop(Rect::new(2, 1, 39, 7)).unwrap();
+    let t = Image::from_fn_u8(6, 4, Layout::Bgra, |x, y, c| {
+        if c == 3 {
+            ((x + y) % 2) as u8
+        } else {
+            (x + 7 * y + 41 * c as u32) as u8
+        }
+    })
+    .unwrap();
+    check(&img, &to_f32(&t), MaskMode::Alpha);
+    check(&img, &to_f32(&t), MaskMode::Off);
+
+    // マスクでテンプレートの NaN を除外。画像の非有限値はマスクの内側と外側を通る。
+    let mut values = values[..39].to_vec();
+    let t = gray_f32(&[1.0, f32::NAN, 0.1, 0.5]);
+    let mask = MaskMode::Image(gray_f32(&[1.0, 0.0, 1.0, 1.0]));
+    check(&gray_f32(&values), &t, mask.clone());
+    values[2] = f32::NAN;
+    values[15] = f32::INFINITY;
+    values[17] = f32::NEG_INFINITY;
+    check(&gray_f32(&values), &t, mask);
+}
+
+#[test]
+fn f32_batches_respect_cancel_and_deadline_granularity() {
+    // 2^20 要素の上限で、16 窓をまとめられる境界。17 位置目は右端の組で計算する。
+    let img = to_f32(&make_u8(&mut Rng(35), 272, 256, Layout::Gray, Kind::Noise));
+    for (w, expected) in [(256, Kernels::select().level), (257, SimdLevel::Scalar)] {
+        let t = img.crop(Rect::new(0, 0, w, 256)).unwrap();
+        for deadline in [false, true] {
+            let opts = MatchOptions {
+                metric: Metric::Ssd,
+                path: Path::Direct,
+                threshold: Threshold::Off,
+                max_overlap: 1.0,
+                cancel: (!deadline).then(Cancel::new),
+                deadline: deadline.then_some(Duration::from_secs(60)),
+                ..Default::default()
+            };
+            let (matches, report) = find_all_with_report(&img, &t, &opts).unwrap();
+            assert_eq!(report.simd, Some(expected));
+            assert_eq!(report.evaluated, u64::from(273 - w));
+            assert_eq!(matches.len(), report.evaluated as usize);
+        }
+    }
 }
 
 #[test]
@@ -2120,6 +2259,37 @@ fn pixel_maps_match_reference_across_row_and_tile_boundaries() {
     check_score_map_tiles(&img, &t, Metric::PixelRms, None);
 }
 
+/// テンプレートを数行ずつ、または 1 行の途中で分けても、全位置のスコアはビット単位で変わらない。
+#[test]
+fn pixel_map_keeps_the_same_bits_with_deadline_or_cancel() {
+    use miwake_core::Cancel;
+    use std::time::Duration;
+
+    let mut rng = Rng(360);
+    for (w, h) in [(128, 128), (1600, 2)] {
+        // 1 枚目は 256 位置、2 枚目は 16 位置と端の 1 位置。
+        let img = make_u8(&mut rng, w + 272, h, Layout::Rgb, Kind::Noise);
+        let tpl = img.crop(Rect::new(269, 0, w, h)).unwrap();
+        let opts = MatchOptions {
+            metric: Metric::Pixel,
+            ..MatchOptions::default()
+        };
+        let expected = score_map(&img, &tpl, &opts).unwrap();
+        for (deadline, cancel) in [
+            (Some(Duration::from_secs(60)), None),
+            (None, Some(Cancel::new())),
+        ] {
+            let limited = MatchOptions {
+                deadline,
+                cancel,
+                ..opts.clone()
+            };
+            let map = score_map(&img, &tpl, &limited).unwrap();
+            assert!(map.same_pixels(&expected), "{w}×{h}");
+        }
+    }
+}
+
 /// 1 列の窓でも、高さが 66,052 になると 255² の合計は u32 に収まらない。
 #[test]
 fn pixel_rms_map_handles_both_sides_of_the_u32_square_sum_limit() {
@@ -3269,6 +3439,7 @@ fn every_stage_checks_for_a_stop() {
             }
             for (s, kind) in [(stop, ErrorKind::Cancelled), (late, ErrorKind::TimeLimit)] {
                 let job = Job {
+                    budget: None,
                     map_edges: None,
                     img: &img,
                     prep: &prep,
@@ -3282,7 +3453,7 @@ fn every_stage_checks_for_a_stop() {
                     tpl: 0,
                     lead: None,
                 };
-                let e = engine::run(&job).err().expect("search");
+                let e = engine::run(&job, false).err().expect("search");
                 assert_eq!(e.kind(), kind, "{route:?} {mode:?}");
             }
         }
@@ -3363,6 +3534,7 @@ fn cancel_during_a_single_tile_row() {
         Some(0)
     };
     let job = Job {
+        budget: None,
         map_edges: None,
         img: &image,
         prep: &prep,
@@ -3379,7 +3551,7 @@ fn cancel_during_a_single_tile_row() {
         tpl: 0,
         lead: None,
     };
-    let result = engine::run(&job);
+    let result = engine::run(&job, false);
     assert!((1..=16).contains(&WINDOWS.load(Ordering::Relaxed)));
     assert_eq!(result.err().unwrap().kind(), ErrorKind::Cancelled);
 }
@@ -3574,7 +3746,7 @@ fn reported_simd_tracks_exact_calls_including_early_exits() {
             Threshold::Off
         )
         .simd,
-        scalar
+        selected
     );
     let small = img.crop(Rect::new(0, 0, 2, 2)).unwrap();
     assert_eq!(

@@ -562,6 +562,8 @@ def test_deadline(screen: mw.Image, icon_a: mw.Image) -> None:
     with pytest.raises(mw.TimeLimitError):
         screen.find(icon_a, deadline=0)
     with pytest.raises(mw.TimeLimitError):
+        screen.find_all(icon_a, deadline=0)
+    with pytest.raises(mw.TimeLimitError):
         mw.Matcher([icon_a]).find(screen, deadline=0)
     with pytest.raises(TimeoutError):
         mw.Matcher([icon_a]).find_all(screen, deadline=0)
@@ -587,7 +589,7 @@ def test_searches_run_in_parallel_threads(screen: mw.Image, icon_a: mw.Image) ->
 
 def test_ctrl_c_interrupts_a_long_search() -> None:
     """KeyboardInterrupt stops a search on the main thread promptly."""
-    # minutes of work, so the interrupt surely comes during the search
+    # Use absolute differences so the interrupt arrives during the search.
     rng = np.random.default_rng(7)
     big = mw.Image.from_buffer(rng.integers(0, 255, (3000, 3000), dtype=np.uint8))
     template = mw.Image.from_buffer(rng.integers(0, 255, (200, 200), dtype=np.uint8))
@@ -596,7 +598,7 @@ def test_ctrl_c_interrupts_a_long_search() -> None:
     timer.start()
     try:
         with pytest.raises(KeyboardInterrupt):
-            big.score_map(template, metric="ssd", deadline=60)
+            big.score_map(template, metric="sad", deadline=60)
     finally:
         timer.cancel()
     assert time.monotonic() - start < 30
@@ -638,23 +640,33 @@ def test_searches_do_not_wait_for_other_searches(
 ) -> None:
     """While other searches keep the pool busy, a search starts at once.
 
-    The deadline counts from the call and Ctrl-C works, on the main thread and on others.
+    The deadline counts from the call and Ctrl-C works on the main thread.
     """
     image, template = (mw.Image.from_buffer(a) for a in long_search)
     screen = image.crop(100, 200, 160, 120)
     icon = screen.crop(40, 30, 16, 16)
     expected = screen.find(icon)
     assert expected is not None
+    small = screen.crop(0, 0, 96, 96)
+    tile = small.crop(30, 40, 8, 8)
+    hit = mw.Match(30, 40, 8, 8, 1.0)
+    matcher = mw.Matcher([tile])
     with busy_pool(image, template, 4.0):
+        assert small.find(tile, deadline=2) == hit
+        assert small.find_all(tile, limit=1, deadline=2) == [hit]
+        assert matcher.find(small, deadline=2) == hit
+        assert matcher.find_all(small, limit=1, deadline=2) == [hit]
         assert screen.find(icon, deadline=2) == expected
         assert mw.Matcher([icon]).find(screen, deadline=2) is not None
         found: list[mw.Match | None] = []
-        worker = threading.Thread(target=lambda: found.append(screen.find(icon, deadline=2)))
+        worker = threading.Thread(
+            target=lambda: found.append(screen.find(icon, deadline=2))
+        )
         worker.start()
         worker.join()
         assert found == [expected]
         with pytest.raises(mw.TimeLimitError):
-            image.score_map(template, metric="ssd", deadline=0.1)
+            image.score_map(template, metric="sad", deadline=0.1)
         ctrl_c(lambda: image.score_map(template, metric="ssd", deadline=60))
 
 

@@ -30,6 +30,8 @@ use miwake_core::{ColorSpace, Error, Image, ImageBuf, Rect, Result, SampleType};
 
 use crate::pixel::{self, IntSample, SampleMath};
 
+mod box_reduce;
+
 /// 縦と横の両方を指定したときの合わせ方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Fit {
@@ -449,6 +451,8 @@ fn resample(img: &Image, t: Target, filter: Filter, linear: bool) -> Result<Imag
     let mut buf = ImageBuf::new(t.out_w, t.out_h, src.format())?;
     if filter == Filter::Nearest {
         nearest(&src, &t, same_w, same_h, &mut buf);
+    } else if let Some(block) = box_reduce::Block::new(&src, t, filter, linear) {
+        block.reduce(&src, &mut buf);
     } else {
         let h = match same_w {
             true => None,
@@ -1268,7 +1272,7 @@ fn resample_float<T: SampleMath>(src: &Image, axes: &Axes<'_>, linear: bool, buf
         channels: src.channels(),
         weighted,
         linear,
-        srgb_u8: if T::TYPE == SampleType::U8 && linear && weighted.is_none() {
+        srgb_u8: if T::TYPE == SampleType::U8 && linear && !weighted.is_some_and(|(_, pm)| pm) {
             SrgbU8::for_output(buf.width() as usize * buf.height() as usize * src.channels())
         } else {
             None
@@ -1287,12 +1291,95 @@ struct FloatKernel<T> {
     weighted: Option<(usize, bool)>,
     /// 色を sRGB からリニアにして計算し、sRGB に戻す。
     linear: bool,
-    /// アルファなしの u8 をリニアから sRGB に戻して丸める表。
+    /// 乗算済みでない u8 をリニアから sRGB に戻して丸める表。
     srgb_u8: Option<&'static SrgbU8>,
     _marker: PhantomData<fn() -> T>,
 }
 
 impl<T: SampleMath> FloatKernel<T> {
+    /// GrayA・RGBA・BGRA はいずれもチャネル数が 2 のべき乗で、末尾がアルファ。
+    #[inline]
+    fn alpha_index(&self, i: usize) -> usize {
+        debug_assert!(self.channels.is_power_of_two());
+        debug_assert_eq!(self.weighted.unwrap().0, self.channels - 1);
+        i | (self.channels - 1)
+    }
+
+    /// 整数の対応表を引けない場合。アルファを掛けた後の f32 まで含めて丸めを判定する。
+    fn load_linear(&self, row: &[T], out: &mut [f32]) {
+        let color = |i, v: T| {
+            if let Some((_, true)) = self.weighted {
+                let a = row[self.alpha_index(i)].unit();
+                if a > 0.0 { v.unit() / a } else { 0.0 }
+            } else {
+                v.unit()
+            }
+        };
+        crate::power::map(
+            row,
+            out,
+            2.4,
+            |i, v| (color(i, v) + 0.055) / 1.055,
+            |i, v, power| {
+                let a = if self.weighted.is_some() {
+                    let ai = self.alpha_index(i);
+                    let a = row[ai].raw();
+                    if i == ai {
+                        return a as f32;
+                    }
+                    if a == 0.0 {
+                        return 0.0;
+                    }
+                    a
+                } else {
+                    1.0
+                };
+                let s = color(i, v);
+                if s <= 0.040_45 {
+                    (s / 12.92 * a) as f32
+                } else {
+                    power.round(|p| (p * a) as f32)
+                }
+            },
+        );
+    }
+
+    /// u16 と f32 の逆変換。アルファで割ってから色を戻し、必要なら乗算し直す。
+    fn finish_linear(&self, acc: &[f64], out: &mut [T]) {
+        let color = |i, v| {
+            if self.weighted.is_some() {
+                v / acc[self.alpha_index(i)]
+            } else {
+                v
+            }
+        };
+        crate::power::map(acc, out, 1.0 / 2.4, color, |i, v, power| {
+            let alpha = if let Some((_, pm)) = self.weighted {
+                let ai = self.alpha_index(i);
+                let alpha = T::from_raw(acc[ai]);
+                if i == ai {
+                    return alpha;
+                }
+                if alpha.is_clear() {
+                    return T::from_raw(0.0);
+                }
+                pm.then_some(alpha)
+            } else {
+                None
+            };
+            let sample = |s| match alpha {
+                Some(a) => T::premultiplied(s, a),
+                None => T::from_unit(s),
+            };
+            let x = color(i, v);
+            if x <= 0.003_130_8 {
+                sample(x * 12.92)
+            } else {
+                power.round(|p| sample(1.055 * p - 0.055))
+            }
+        });
+    }
+
     /// 色の値を計算に使う値 (正規化した値。`linear` ならリニア) にする。
     #[inline]
     fn decode(&self, v: T) -> f64 {
@@ -1318,8 +1405,12 @@ impl<T: SampleMath> Kernel for FloatKernel<T> {
 
     fn load(&self, row: &[u8], out: &mut [f32]) {
         let row: &[T] = pixel::cast(row);
+        if self.linear && (T::TYPE == SampleType::F32 || self.weighted.is_some_and(|(_, pm)| pm)) {
+            self.load_linear(row, out);
+            return;
+        }
         let n = self.channels;
-        let Some((ai, premultiplied)) = self.weighted else {
+        let Some((ai, _)) = self.weighted else {
             for (o, &v) in out.iter_mut().zip(row) {
                 *o = self.decode(v) as f32;
             }
@@ -1333,10 +1424,6 @@ impl<T: SampleMath> Kernel for FloatKernel<T> {
                 } else if a == 0.0 {
                     // 透明な画素の色は混ぜない (f32 の NaN も持ち込まない)
                     0.0
-                } else if premultiplied {
-                    let au = p[ai].unit();
-                    let s = if au > 0.0 { p[c].unit() / au } else { 0.0 };
-                    pixel::srgb_to_linear(s) * a
                 } else {
                     self.decode(p[c]) * a
                 };
@@ -1380,15 +1467,33 @@ impl<T: SampleMath> Kernel for FloatKernel<T> {
     }
 
     fn finish(&self, acc: &[f64], _passes: u32, out: &mut [T]) {
+        if self.linear && T::TYPE != SampleType::U8 {
+            self.finish_linear(acc, out);
+            return;
+        }
         let n = self.channels;
-        let Some((ai, premultiplied)) = self.weighted else {
-            if let Some(table) = self.srgb_u8 {
-                let out: &mut [u8] = bytemuck::cast_slice_mut(out);
+        if let Some(table) = self.srgb_u8 {
+            let out: &mut [u8] = bytemuck::cast_slice_mut(out);
+            if let Some((ai, _)) = self.weighted {
+                // 非乗算の出力ではアルファの積和で割った後の色をそのまま表で丸められる。
+                for (o, a) in out.chunks_exact_mut(n).zip(acc.chunks_exact(n)) {
+                    let alpha = u8::from_raw(a[ai]);
+                    for c in 0..n {
+                        o[c] = if c == ai || alpha == 0 {
+                            alpha
+                        } else {
+                            table.encode(a[c] / a[ai])
+                        };
+                    }
+                }
+            } else {
                 for (o, &a) in out.iter_mut().zip(acc) {
                     *o = table.encode(a);
                 }
-                return;
             }
+            return;
+        }
+        let Some((ai, premultiplied)) = self.weighted else {
             for (o, &a) in out.iter_mut().zip(acc) {
                 *o = T::from_unit(self.encode(a));
             }
@@ -1886,11 +1991,11 @@ mod tests {
 
     #[test]
     fn linear_u8_resize_matches_direct_encoding() {
-        for layout in [Layout::Gray, Layout::Rgb, Layout::Bgr] {
+        for layout in Layout::ALL {
             let src = noise_u8(47, 37, layout, 41);
             let direct = FloatKernel::<u8> {
                 channels: src.channels(),
-                weighted: None,
+                weighted: layout.alpha_index().map(|ai| (ai, false)),
                 linear: true,
                 srgb_u8: None,
                 _marker: PhantomData,
@@ -1919,6 +2024,73 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn linear_conversion_matches_libm_before_and_after_alpha() {
+        let mut colors = vec![
+            0.0_f64,
+            -0.0,
+            -1.0,
+            f32::from_bits(1) as f64,
+            0.040_45,
+            0.003_130_8,
+            0.5,
+            1.2,
+            f32::MAX as f64,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for code in [0, 3000, 32_767, 65_534] {
+            let edge = pixel::srgb_to_linear((code as f64 + 0.5) / 65_535.0);
+            for i in edge.to_bits() - 32..=edge.to_bits() + 32 {
+                colors.push(f64::from_bits(i));
+            }
+        }
+        for weighted in [None, Some((1, false)), Some((1, true))] {
+            let kernel = FloatKernel::<f32> {
+                channels: 2,
+                weighted,
+                linear: true,
+                srgb_u8: None,
+                _marker: PhantomData,
+            };
+            let row: Vec<_> = colors.iter().flat_map(|&x| [x as f32, 0.375]).collect();
+            let mut result = vec![0.0_f32; row.len()];
+            kernel.load(bytemuck::cast_slice(&row), &mut result);
+            for (p, out) in row.as_chunks::<2>().0.iter().zip(result.as_chunks::<2>().0) {
+                let x = p[0] as f64;
+                let expected = match weighted {
+                    None => pixel::srgb_to_linear(x),
+                    Some((_, false)) => pixel::srgb_to_linear(x) * 0.375,
+                    Some((_, true)) => pixel::srgb_to_linear(x / 0.375) * 0.375,
+                };
+                assert_eq!(out[0].to_bits(), (expected as f32).to_bits());
+            }
+            let acc: Vec<_> = colors.iter().flat_map(|&x| [x, 0.375]).collect();
+            kernel.finish(&acc, 2, &mut result);
+            for (&x, out) in colors.iter().zip(result.as_chunks::<2>().0) {
+                let expected = match weighted {
+                    None => pixel::linear_to_srgb(x),
+                    Some((_, false)) => pixel::linear_to_srgb(x / 0.375),
+                    Some((_, true)) => pixel::linear_to_srgb(x / 0.375) * 0.375,
+                };
+                assert_eq!(out[0].to_bits(), (expected as f32).to_bits());
+            }
+        }
+        let kernel = FloatKernel::<u16> {
+            channels: 1,
+            weighted: None,
+            linear: true,
+            srgb_u8: None,
+            _marker: PhantomData,
+        };
+        let mut codes = vec![0; colors.len()];
+        kernel.finish(&colors, 2, &mut codes);
+        for (x, code) in colors.into_iter().zip(codes) {
+            assert_eq!(code, u16::from_unit(pixel::linear_to_srgb(x)));
         }
     }
 

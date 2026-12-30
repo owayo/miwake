@@ -74,7 +74,7 @@ pub enum Path {
     Auto,
     /// 全位置を定義どおりに計算する基準実装。試験と調査用で、遅い。
     Reference,
-    /// 全位置を整数のカーネルで厳密に計算する。
+    /// 全位置のスコアを求める。明示した場合、積和は FFT を使わずに直接計算する。
     Direct,
     /// ブロックの上界で位置を捨て、残りだけを厳密に計算する。使えない入力では `Direct` になる。
     Pruned,
@@ -201,6 +201,7 @@ impl Match {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MatchReport {
     /// 実際に通った経路 (`Reference`、`Direct`、`Pruned` のどれか)。
+    /// `Auto` で FFT を使った場合も、上界を求めたときは `Pruned`、それ以外は `Direct`。
     pub path: Path,
     /// 枝刈りのブロックの一辺。
     pub block: Option<u32>,
@@ -213,7 +214,8 @@ pub struct MatchReport {
     pub bounded: u64,
     /// スコアを確定せずに捨てた位置の数。差の計算を途中で打ち切った位置を含む。
     pub pruned: u64,
-    /// スコアを確定した位置の数。`evaluated + pruned == positions`。
+    /// スコアを確定した位置の数。FFT で全位置を評価し直したときは `positions` と同じ。
+    /// `evaluated + pruned == positions`。
     pub evaluated: u64,
     /// 探索が返した候補の数。数え方は入口で違う。
     ///
@@ -578,7 +580,17 @@ fn search(
         Path::Direct => Route::Direct,
         Path::Pruned if prunable => Route::Pruned,
         Path::Pruned => Route::Direct,
-        Path::Auto if prunable && prep.w * prep.h >= 256 => Route::Pruned,
+        // 小さい窓でも最良の 1 件を探すときは、良い候補が見つかるほど上界で捨てられる。
+        // 全件探索や、2×2 のブロックが取れない 1 行・1 列の窓、マスクのある窓は従来の境界を使う。
+        Path::Auto if prunable => {
+            let small = mode == Mode::Best && !prep.masked && prep.w.min(prep.h) >= 2;
+            let min_pixels = if small { 64 } else { 256 };
+            if prep.w * prep.h >= min_pixels {
+                Route::Pruned
+            } else {
+                Route::Direct
+            }
+        }
         Path::Auto => Route::Direct,
     };
     let custom_plan;
@@ -642,6 +654,7 @@ fn search(
         None
     };
     let job = Job {
+        budget: None,
         map_edges: edges.as_ref(),
         img: &area,
         prep,
@@ -655,7 +668,7 @@ fn search(
         tpl,
         lead: None,
     };
-    let mut out = engine::run(&job)?;
+    let mut out = engine::run(&job, opts.path == Path::Auto)?;
     for c in &mut out.cands {
         c.x += ox;
         c.y += oy;

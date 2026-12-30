@@ -1534,9 +1534,10 @@ impl crate::image::PyImage {
         let mut options = build::find_options(metric, threshold, tolerance, roi, mask, deadline)
             .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let result = run::best_match(
+        let result = run::search(
             py,
             run::Call::start(),
+            run::Search::Best,
             receiver,
             options.roi,
             [&template],
@@ -1633,10 +1634,18 @@ impl crate::image::PyImage {
         )
         .map_err(|e| errors::to_py(py, e))?;
         let receiver = self.image();
-        let result = run::cancellable(py, run::Call::start(), |call| {
-            call.limit(&mut options);
-            miwake::matching::find_all(receiver, &template, &options)
-        })?;
+        let result = run::search(
+            py,
+            run::Call::start(),
+            run::Search::All,
+            receiver,
+            options.roi,
+            [&template],
+            |call| {
+                call.limit(&mut options);
+                miwake::matching::find_all(receiver, &template, &options)
+            },
+        )?;
         Ok(result
             .into_iter()
             .map(crate::types::PyMatch::single)

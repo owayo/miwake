@@ -9,7 +9,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
 use miwake::{ColorSpace, Image, ImageBuf, Layout, PixelFormat, SampleType};
-use pyo3::exceptions::{PyAttributeError, PyBufferError, PyImportError};
+use pyo3::exceptions::{PyAttributeError, PyBufferError, PyImportError, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -336,9 +336,10 @@ impl PyImage {
     /// mode for color u16 or f32 images; convert them with depth(type="u8") first. The ICC
     /// profile is kept.
     #[pyo3(text_signature = "($self)")]
-    fn to_pil<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn to_pil<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
         let pil = pil_module(py)?;
-        let img = &self.image;
+        let img = slf.get().image();
         let Some((mode, reorder)) = pil_output(img.format()) else {
             return Err(errors::unsupported(
                 py,
@@ -349,24 +350,39 @@ impl PyImage {
                 ),
             ));
         };
-        let img = match reorder {
+        let source = match reorder {
             Some(layout) => {
                 let src = img.clone();
-                crate::run::compute(py, move || miwake::ops::color::to_layout(&src, layout))?
+                let reordered =
+                    crate::run::compute(py, move || miwake::ops::color::to_layout(&src, layout))?;
+                Bound::new(py, PyImage::new(reordered))?
             }
-            None => img.clone(),
+            None => slf,
         };
-        let data = if img.sample_type() == SampleType::U16 && cfg!(target_endian = "big") {
+        let img = source.get().image();
+        let size = (img.width(), img.height());
+        let from_bytes =
+            |data: &Bound<'py, PyAny>| pil.call_method1("frombytes", (mode, size, data));
+        let out = if img.sample_type() == SampleType::U16 && cfg!(target_endian = "big") {
             // I;16 はリトルエンディアン
             let mut v = img.to_packed_vec();
             for pair in v.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
-            PyBytes::new(py, &v)
+            from_bytes(PyBytes::new(py, &v).as_any())?
+        } else if img.is_packed() {
+            // frombytes が画素をコピーするので、連続した画像はバッファを直接渡す。
+            match from_bytes(source.as_any()) {
+                Err(e) if e.is_instance_of::<PyTypeError>(py) => {
+                    // 古い Pillow は bytes しか受け付けない。
+                    drop(e);
+                    from_bytes(packed_bytes(py, img)?.as_any())?
+                }
+                result => result?,
+            }
         } else {
-            packed_bytes(py, &img)?
+            from_bytes(packed_bytes(py, img)?.as_any())?
         };
-        let out = pil.call_method1("frombytes", (mode, (img.width(), img.height()), data))?;
         if let Some(icc) = img.icc_profile() {
             out.getattr("info")?
                 .set_item("icc_profile", PyBytes::new(py, icc))?;
