@@ -8,7 +8,10 @@
 | 0002 | [文字を指定した読みでは、指定の外の字を無関係な字に置き換えない](0002-unlisted-characters.md) | 採用 (0003 で一部変更) |
 | 0003 | [数字の区切りを桁に数えず、「1」と「/」を画の傾きで見分ける](0003-numeric-separators.md) | 採用 |
 | 0004 | [単色のボタンで検出から漏れた文字を補う](0004-button-labels.md) | 採用 |
-| 0005 | [照合は呼び出したスレッドが始め、プールのスレッドが加わる](0005-search-starts-on-the-calling-thread.md) | 採用 |
+| 0005 | [照合は呼び出したスレッドが始め、プールのスレッドが加わる](0005-search-starts-on-the-calling-thread.md) | 採用 (0011 で一部変更) |
 | 0006 | [長い行を縮めずに、重なりのある窓に分けて読む](0006-long-lines-are-read-in-windows.md) | 採用 |
 | 0007 | [新しい画像の保存でだけ同期を省けるようにする](0007-new-file-sync.md) | 採用 |
 | 0008 | [PNG の画素と ICC プロファイルで圧縮の実装を分ける](0008-png-compression.md) | 採用 |
+| 0009 | [JPEG のヘッダと走査データを分けて書く](0009-jpeg-encoding.md) | 採用 |
+| 0010 | [8 ビットの相関照合で積和の回数が多いときに FFT を使う](0010-correlation-fft.md) | 採用 |
+| 0011 | [Python の短い照合はメインスレッドからもその場で始める](0011-python-short-search.md) | 採用 |
