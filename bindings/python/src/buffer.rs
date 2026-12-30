@@ -300,11 +300,16 @@ impl Source {
         let size = self.sample_size();
         let channels = self.format.channels();
         let strides = self.strides;
-        let (width, height) = (rect.width as usize, rect.height as usize);
-        let packed_pixels = strides[2] == size as isize && strides[1] == (channels * size) as isize;
+        let packed_pixels = (channels == 1 || strides[2] == size as isize)
+            && strides[1] == (channels * size) as isize;
+        let copy_strided = match self.format.sample {
+            SampleType::U8 => row_copier::<1>(channels),
+            SampleType::U16 => row_copier::<2>(channels),
+            SampleType::F32 => row_copier::<4>(channels),
+        };
         with_critical_section(&copy_owner(data)?, || {
-            for y in 0..height {
-                let row = out.row_mut(y as u32);
+            for y in 0..rect.height {
+                let row = out.row_mut(y);
                 // SAFETY: rect は元画像に収まる。符号付きの間隔で求める各位置は [`Source`] の範囲 (1 次元は
                 // `raw_source` が長さを確かめた範囲、2・3 次元はエクスポートした側が有効と約束する
                 // 範囲) に入る。Py_buffer を持っている間は動かない。
@@ -314,21 +319,80 @@ impl Source {
                         .offset(rect.x as isize * strides[1]);
                     if packed_pixels {
                         std::ptr::copy_nonoverlapping(row_start, row.as_mut_ptr(), row.len());
-                        continue;
-                    }
-                    for x in 0..width {
-                        let px = row_start.offset(x as isize * strides[1]);
-                        for c in 0..channels {
-                            let src = px.offset(c as isize * strides[2]);
-                            let dst = row.as_mut_ptr().add((x * channels + c) * size);
-                            std::ptr::copy_nonoverlapping(src, dst, size);
-                        }
+                    } else {
+                        copy_strided(row_start, strides[1], strides[2], row);
                     }
                 }
             }
         });
         drop(self.buf);
         Ok((out.into_image(), cropped))
+    }
+}
+
+/// サンプルと画素のバイト数がコンパイル時に決まるよう、画像ごとにコピー関数を選ぶ。
+fn row_copier<const S: usize>(channels: usize) -> unsafe fn(*const u8, isize, isize, &mut [u8]) {
+    match channels {
+        1 => copy_row::<S, 1>,
+        2 => copy_row::<S, 2>,
+        3 => copy_row::<S, 3>,
+        4 => copy_row::<S, 4>,
+        _ => unreachable!("all layouts have 1 to 4 channels"),
+    }
+}
+
+/// 画素かチャネルの間隔が不規則な行を詰めて写す。
+///
+/// # Safety
+///
+/// `src` は切り出す行の先頭のサンプル。`dst` と同じ幅の各画素について、符号付きの
+/// バイト間隔で求める C チャネルの各 S バイトは読み取り可能で、`dst` と重ならない。
+unsafe fn copy_row<const S: usize, const C: usize>(
+    src: *const u8,
+    pixel_stride: isize,
+    channel_stride: isize,
+    dst: &mut [u8],
+) {
+    let pixels = dst.as_chunks_mut::<S>().0.as_chunks_mut::<C>().0;
+    // SAFETY: [u8; S] はアラインメントが 1 なので、先頭が S バイト境界にない入力も読める。
+    // 画素単位で読むのは C 個のサンプルが隙間なく並ぶときだけ。画素間の隙間は読まない。
+    unsafe {
+        if C == 1 || channel_stride == S as isize {
+            if pixel_stride == -((C * S) as isize) {
+                // 左右反転は間隔を定数にしてベクトル化できるようにする。
+                let first = src.cast::<[[u8; S]; C]>();
+                for (x, pixel) in pixels.iter_mut().enumerate() {
+                    *pixel = first.sub(x).read();
+                }
+            } else {
+                for (x, pixel) in pixels.iter_mut().enumerate() {
+                    *pixel = src
+                        .offset(x as isize * pixel_stride)
+                        .cast::<[[u8; S]; C]>()
+                        .read();
+                }
+            }
+        } else if channel_stride == -(S as isize) {
+            // 最後のチャネルがメモリ上の画素の先頭。サンプル内のバイト順は変えない。
+            let first = src.sub((C - 1) * S);
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                *pixel = first
+                    .offset(x as isize * pixel_stride)
+                    .cast::<[[u8; S]; C]>()
+                    .read();
+                pixel.reverse();
+            }
+        } else {
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let start = src.offset(x as isize * pixel_stride);
+                for (c, sample) in pixel.iter_mut().enumerate() {
+                    *sample = start
+                        .offset(c as isize * channel_stride)
+                        .cast::<[u8; S]>()
+                        .read();
+                }
+            }
+        }
     }
 }
 
