@@ -1,4 +1,10 @@
-//! JPEG (zune-jpeg で読み、jpeg-encoder で書く)。
+//! JPEG (zune-jpeg で読み、jpeg-encoder のヘッダと表で書く)。
+
+mod dct;
+mod scan;
+
+#[cfg(test)]
+mod encode_tests;
 
 use std::sync::Arc;
 
@@ -313,15 +319,23 @@ pub(crate) fn encode(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>> {
         )));
     }
     crate::convert::check_max_side(img, "JPEG", MAX_SIDE as u32)?;
-    // 上で 65535 以下と確かめたので u16 に収まる
-    let (width, height) = (img.width() as u16, img.height() as u16);
-    let layout = img.layout();
+    // 乗算済みの画像では、色を戻す Rows を通す。
+    if crate::convert::premultiplied_alpha(img).is_none()
+        && let Some(bytes) = scan::encode(img, quality, miwake_core::simd::level())?
+    {
+        return Ok(bytes);
+    }
+    encode_rows(img, quality)
+}
+
+fn encode_rows(img: &Image, quality: u8) -> Result<Vec<u8>> {
+    // encode で 65535 以下と確かめたので u16 に収まる
     let rows = Rows {
         img,
-        rgb: layout.rgb_indices(),
+        rgb: img.layout().rgb_indices(),
         alpha: crate::convert::premultiplied_alpha(img),
-        width,
-        height,
+        width: img.width() as u16,
+        height: img.height() as u16,
     };
     let mut out = Vec::new();
     let mut encoder = Encoder::new(&mut out, quality);
