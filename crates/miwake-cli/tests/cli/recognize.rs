@@ -76,13 +76,40 @@ fn blank_page_through_stdin_and_default_model() {
 }
 
 #[test]
+fn a_small_image_near_the_pixel_limit_is_read_without_the_detector_check() {
+    let dir = installed("recognize_small_limit");
+    let small = Image::from_fn_u8(128, 40, Layout::Gray, |x, y, _| {
+        if (20..100).contains(&x) && (12..28).contains(&y) && (x / 4 + y / 4) % 2 == 0 {
+            20
+        } else {
+            235
+        }
+    })
+    .unwrap();
+    dir.image("small.png", &small);
+    // 画像は上限に収まり、検出モデルで確かめるための余白を足すと超える
+    let args = [
+        "recognize",
+        "small.png",
+        "--model-dir",
+        ".",
+        "--format",
+        "json",
+    ];
+    let run = dir.run_with_env(&args, &[("MIWAKE_LIMIT_PIXELS", "10000")]);
+    let detection = &run.success().json()["pages"][0]["detection"];
+    assert_eq!(*detection, json!({"method": "classic"}));
+}
+
+#[test]
 fn the_default_set_of_the_model_directory_selects_the_detector() {
     let dir = installed("recognize_set");
-    // 無指定のページは、組の検出モデル (倍率 1) で読む。検出モデルを明示したときと同じ結果
+    // 無指定のページは、組の検出モデル (倍率 1。小さいページなので 1.5 倍に広げる) で読む。検出モデルを
+    // 明示したときと同じ結果
     let default = read(&dir, &["page.png"]);
     assert_eq!(
         default["pages"][0]["detection"],
-        json!({"method": "learned", "scale": 1.0, "effective_scale": 1.0})
+        json!({"method": "learned", "scale": 1.0, "effective_scale": 1.5})
     );
     assert_eq!(default["pages"][0]["lines"].as_array().unwrap().len(), 1);
     let models = &default["models"];
@@ -124,11 +151,14 @@ fn the_default_set_of_the_model_directory_selects_the_detector() {
         default["pages"][0]["detection"]
     );
 
-    let scaled = read(&dir, &["page.png", "--detector-scale", "1.5"]);
-    assert_eq!(
-        scaled["pages"][0]["detection"],
-        json!({"method": "learned", "scale": 1.5, "effective_scale": 1.5})
-    );
+    // 倍率を指定すれば、小さいページでもその倍率で読む
+    for scale in [1.0, 1.5] {
+        let scaled = read(&dir, &["page.png", "--detector-scale", &scale.to_string()]);
+        assert_eq!(
+            scaled["pages"][0]["detection"],
+            json!({"method": "learned", "scale": scale, "effective_scale": scale})
+        );
+    }
 
     // 環境変数のディレクトリでも、同じ組を読む
     let model_dir = dir.path("");

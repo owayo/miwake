@@ -82,16 +82,20 @@ The CLI (with or without `--model-dir`), Rust's `Engine::load_default()` and `En
 
 | Condition | Line detection |
 |---|---|
-| Page with the default settings | PP-OCRv6 small at scale 1 |
-| Short side at most 64 px or long side at most 96 px | Projection and connected components |
+| Page with the default settings | PP-OCRv6 small at scale 1 (1.5 for images about the size of part of a screen) |
+| Short side at most 64 px or long side at most 96 px | Projection and connected components. PP-OCRv6 small then checks where the text is |
 | No settings file | Projection and connected components, even with a detector file present |
 | `--no-detector` or Python's `OcrEngine(detector=False)` | Projection and connected components even for full pages |
+
+On small images, projection and connected components decide how many lines there are and where they break. The detector model then checks which of them hold text and how far the text extends. Lines made only of a border, the edge of a neighboring line or a background pattern are dropped. Patterns around the text are left out of the line box, and missed lines are added. Two lines joined by a decoration or a pattern are split. An icon about one character wide, set apart from the text, is left out unless it reads as a character. When the detector finds no text anywhere on a patterned background, only lines that read with high certainty are returned. This check always runs at scale 1, whatever scale is requested. It adds a 24 px margin on each side, so it is skipped for narrow images wider than 1,872 px or taller than 1,040 px. `--no-detector` and `OcrEngine(detector=False)` skip it too. The method is reported as `classic` in every case.
+
+Larger images are enlarged by 1.5 before detection when 1.5 times the width and height stays within the detector limits (1920×1088) and the input, with each side rounded to a multiple of 32, has no more pixels than 1280×704 (the input of a 1280×720 screen at scale 1), for example 853×480, 480×640 or 1000×200. Small text in part of a screen is then missed less often. An explicit `--detector-scale` or `detector_scale`, or a scale other than 1 in the settings file, is used as given.
 
 On wide crops up to 64 px high, projection and connected components filter out background gradients, even those with small fluctuations in brightness, and thin horizontal rules above or below the text. Consistent edges help distinguish faint strokes and short marks from the background. For small horizontal headings, classic detection checks inside detached borders when the border and the strokes fall on opposite sides of the background brightness. Small variations in the background are allowed. It filters out small corner fragments and the tip of a triangle extending from the bottom edge. If it finds no text or only a tiny speck on a faint vertical gradient, it looks for groups of strokes that stand out against both the top and bottom margins. A tapered side decoration is ignored only if removing it reveals at least two lines of text. If very faint, blurry text disappears, use `--line` or `--regions` to read a known text area directly.
 
 If the settings name a missing or broken model, miwake returns an error without switching models.
 
-Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. Use `--detector-scale 1.5` for small text if the scaled area fits the model. With `--format json`, `models` lists the loaded files. For learned detection, `pages[0].detection.scale` gives the requested scale and `effective_scale` gives the scale after fitting the input to 1920×1088, before rounding each dimension to a multiple of 32. Python and Rust report this second value as `effective_detector_scale`. The requested value remains in Python’s `page.detector_scale` and Rust’s `Detection::Learned { scale }`.
+Pass `--detector=FILE` or `OcrEngine(detector=path)` for a specific detector file. Use `--detector-scale 1.5` for small text if the scaled area fits the model. With `--format json`, `models` lists the loaded files. For learned detection, `pages[0].detection.scale` gives the requested scale and `effective_scale` gives the scale after enlarging a small image by 1.5 or fitting a large one to 1920×1088, before rounding each dimension to a multiple of 32. Python and Rust report this second value as `effective_detector_scale`. The requested value remains in Python’s `page.detector_scale` and Rust’s `Detection::Learned { scale }`.
 
 ## Furigana and line boundaries
 

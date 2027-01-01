@@ -155,6 +155,23 @@ pub(crate) struct Lines {
     /// 添字。延ばした行の順)。字の枠の行は、読みで確かめて結果から外すことがある ([`EndGlyph`])。
     /// 番号は、[`Lines::end_marks`] と同じに合わせる。
     pub end_glyphs: Vec<EndGlyph>,
+    /// 行の端で字の並びから離れた枠 ([`Aside`])。行を読む前に、単独で読んで確かめる。
+    pub asides: Vec<Aside>,
+    /// 小さい切り出しで、検出モデルの反応がどこにも無く、地も単色でないか。行は、読みが確かなときだけ
+    /// 残す。
+    pub doubtful: bool,
+}
+
+/// 小さい切り出しの横書きの行の端で、字の並びから離れている 1 字ほどの枠。見出しの横のヘルプの
+/// アイコンなどは、検出モデルも字と見る。単独で読んでも字にならなければ、行から外す。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Aside {
+    /// 行 (`candidates` の添字)。
+    pub line: usize,
+    /// 離れた枠。
+    pub part: Rect,
+    /// 離れた枠を外したときに、行に残す左右の範囲。離れた枠の無い側は限らない (0 と `u32::MAX`)。
+    pub rest: (u32, u32),
 }
 
 impl Lines {
@@ -184,7 +201,30 @@ impl Lines {
         self.layout
             .lines
             .retain(|_| *flags.next().expect("one flag per line"));
+        // 色面の記録は、最終の行と同じ並びのときだけ合わせる
+        if let Some(panels) = &mut self.layout.panel_refinement {
+            let mut flags = kept.iter();
+            if panels.origins.len() == kept.len() {
+                panels
+                    .origins
+                    .retain(|_| *flags.next().expect("one flag per origin"));
+            }
+            let mut flags = kept.iter();
+            if let Some(ruby) = panels.ruby.as_mut().filter(|r| r.len() == kept.len()) {
+                ruby.retain(|_| *flags.next().expect("one flag per ruby record"));
+            }
+        }
         let moved = |i: usize| position.get(i).copied().flatten();
+        self.asides = self
+            .asides
+            .iter()
+            .filter_map(|aside| {
+                Some(Aside {
+                    line: moved(aside.line)?,
+                    ..*aside
+                })
+            })
+            .collect();
         self.end_marks = self
             .end_marks
             .iter()
@@ -217,6 +257,36 @@ impl Lines {
                 })
             })
             .collect();
+    }
+}
+
+impl Lines {
+    /// 候補を `order` の順 (今の番号の並べ替え) に並べ直す。行末や行の端の組を持たない、射影と連結成分の
+    /// 行に使う。
+    pub(crate) fn reorder(&mut self, order: &[usize]) {
+        debug_assert!(
+            self.end_marks.is_empty() && self.end_bars.is_empty() && self.end_glyphs.is_empty()
+        );
+        debug_assert_eq!(order.len(), self.candidates.len());
+        fn permuted<T>(items: &mut Vec<T>, order: &[usize]) {
+            if items.len() == order.len() {
+                let mut old: Vec<_> = std::mem::take(items).into_iter().map(Some).collect();
+                items.extend(order.iter().filter_map(|&i| old[i].take()));
+            }
+        }
+        permuted(&mut self.candidates, order);
+        permuted(&mut self.layout.lines, order);
+        if let Some(panels) = &mut self.layout.panel_refinement {
+            permuted(&mut panels.origins, order);
+            if let Some(ruby) = &mut panels.ruby {
+                permuted(ruby, order);
+            }
+        }
+        for aside in &mut self.asides {
+            if let Some(line) = order.iter().position(|&i| i == aside.line) {
+                aside.line = line;
+            }
+        }
     }
 }
 
@@ -364,6 +434,8 @@ fn detect_page_lines(
         end_marks: Vec::new(),
         end_bars: Vec::new(),
         end_glyphs: Vec::new(),
+        asides: Vec::new(),
+        doubtful: false,
     })
 }
 
@@ -391,6 +463,8 @@ pub(crate) fn given_lines(binary: &Plane, regions: &[LineRegion]) -> Lines {
         end_marks: Vec::new(),
         end_bars: Vec::new(),
         end_glyphs: Vec::new(),
+        asides: Vec::new(),
+        doubtful: false,
     }
 }
 

@@ -225,7 +225,7 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 Use the default `mode="auto"` to read each line once. The deprecated `mode="accurate"` takes a majority vote across the original image and versions with thicker and thinner strokes. [On 605 lines](https://github.com/owayo/miwake/issues/298), this took about four times as long and increased character errors from 33 to 40.
 
-`detector` chooses how lines are found, and `detector_scale` scales the input of the detector (default: the scale of the set, or 1 for a detector given here). A scale without a detector is an error.
+`detector` chooses how lines are found, and `detector_scale` scales the input of the detector (default: the scale of the set, or 1 for a detector given here). When no scale is given and the default is 1, images about the size of part of a screen, such as 853×480 or 1000×200, are enlarged by 1.5 ([conditions](ocr.md#line-detection-and-model-selection)). A scale without a detector is an error.
 
 | Arguments | Line detection |
 |---|---|
@@ -235,7 +235,7 @@ Use the default `mode="auto"` to read each line once. The deprecated `mode="accu
 | `OcrEngine(detector="det.mwk")` | That detector model |
 | `OcrEngine("rec.mwk")` | Loads one recognition model without the set, with projection and connected components (`detector=True` is the detector in the same directory) |
 
-Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the requested scale for learned detection. `page.effective_detector_scale` is the scale after fitting the image or clipped ROI to the detector input limits, before rounding each dimension to a multiple of 32. Both values are `None` for classic detection and supplied regions. For [large or tall pages](ocr.md#reading-specific-regions-and-lines), detect lines in smaller areas to avoid shrinking the text.
+Images whose short side is 64 px or less, or whose long side is 96 px or less, use projection and connected components even with a detector model, which then only checks where the text is. `page.detection` is the method used for the image (`"learned"` or `"classic"`), and `page.detector_scale` is the requested scale for learned detection. `page.effective_detector_scale` is the scale after enlarging the image or clipped ROI by 1.5 or fitting it to the detector input limits, before rounding each dimension to a multiple of 32. Both values are `None` for classic detection and supplied regions. For [large or tall pages](ocr.md#reading-specific-regions-and-lines), detect lines in smaller areas to avoid shrinking the text.
 
 `OcrResult` and `TextLine` compare by value. Their `repr` shows the fields, including ruby boxes. You can copy them or save and restore them with `pickle` without loading the models again.
 

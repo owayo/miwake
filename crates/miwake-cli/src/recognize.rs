@@ -76,7 +76,7 @@ pub(crate) fn command() -> Command {
                 .long("detector-scale")
                 .value_name("FACTOR")
                 .value_parser(value_parser!(f64))
-                .help("Scale the detector input (default: the scale of the default set, or 1; capped by model dimensions)"),
+                .help("Scale the detector input (default: the scale of the default set, or 1, with 1 raised to 1.5 for images about the size of part of a screen; capped by model dimensions)"),
         )
         .arg(ROI.arg())
         .arg(

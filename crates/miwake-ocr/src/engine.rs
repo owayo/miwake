@@ -40,7 +40,7 @@ const LINES_IN_FLIGHT: usize = 4;
 ///
 /// ページの行を見つける方法は 2 つある。学習した検出 (DB の検出モデル) と、古典的な検出 (射影と
 /// 連結成分)。学習した検出を選んでも、小さい画像 (短い辺が 64 px 以下、または長い辺が 96 px 以下)
-/// は古典的な検出で読む。
+/// の行は古典的な検出で決め、字の有無と範囲だけを検出モデルで確かめる。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DetectorChoice {
@@ -76,7 +76,9 @@ pub struct EngineOptions {
     /// 行の検出に使うモデル。既定は [`DetectorChoice::Default`]。
     pub detector: DetectorChoice,
     /// 検出の入力の倍率 (正の有限の数)。`None` なら、既定の組の検出にはその組の倍率、明示した
-    /// 検出モデルには 1。検出モデルを使わない組み合わせで指定すると [`Error::InvalidArgument`]。
+    /// 検出モデルには 1。`None` で倍率が 1 のときは、画面の一部ほどの大きさの画像 (1.5 倍にした各辺が検出モデルの
+    /// 上限を超えず、32 の倍数に丸めた入力の画素数が 1,280 × 704 以下のもの) だけ 1.5 に上げる。検出モデルを使わない組み合わせで
+    /// 指定すると [`Error::InvalidArgument`]。
     pub detector_scale: Option<f64>,
 }
 
@@ -191,7 +193,13 @@ impl Engine {
         options.check_scale(detector.is_some())?;
         let engine = Engine::open(path)?;
         match detector {
-            Some(file) => engine.with_detector(file, options.detector_scale.unwrap_or(1.0)),
+            Some(file) => {
+                let mut engine =
+                    engine.with_detector(file, options.detector_scale.unwrap_or(1.0))?;
+                let enlarges = options.detector_scale.is_none();
+                engine.detector = engine.detector.map(|d| d.enlarging(enlarges));
+                Ok(engine)
+            }
             None => Ok(engine),
         }
     }
@@ -248,7 +256,8 @@ impl Engine {
             return open_recognition();
         };
         let open_detector = || {
-            let result = crate::detector::Detector::open(&file, factor);
+            let result = crate::detector::Detector::open(&file, factor)
+                .map(|detector| detector.enlarging(options.detector_scale.is_none()));
             if from_set {
                 result.map_err(named_by_set)
             } else {
@@ -330,7 +339,8 @@ impl Engine {
         })
     }
 
-    /// ページに使う行検出モデルと入力倍率を指定する。すでに付いている検出モデルは置き換える。
+    /// ページに使う行検出モデルと入力倍率を指定する。すでに付いている検出モデルは置き換える。倍率は、
+    /// 画像の大きさによらず `scale` のまま使う。
     pub fn with_detector(mut self, path: impl AsRef<Path>, scale: f64) -> Result<Self> {
         self.detector = Some(crate::detector::Detector::open(path.as_ref(), scale)?);
         Ok(self)
@@ -343,8 +353,9 @@ impl Engine {
 
     /// 検出モデルのファイルと、検出の入力の倍率。古典的な検出で読むエンジンでは `None`。
     ///
-    /// 倍率は指定した値 (既定の組の値か、明示した値)。画像ごとに、検出モデルの入力の上限に収まる
-    /// ように小さくなることがある。上限に収めた後の倍率は [`OcrResult::effective_detector_scale`]。
+    /// 倍率は指定した値 (既定の組の値か、明示した値)。画像ごとに、検出モデルの入力の上限に収まるように
+    /// 小さくなることと、指定が無ければ 1.5 倍になることがある ([`EngineOptions::detector_scale`])。実際に
+    /// 使った倍率は [`OcrResult::effective_detector_scale`]。
     pub fn detector(&self) -> Option<(&Path, f64)> {
         self.detector.as_ref().map(|d| (d.path(), d.scale()))
     }
@@ -536,7 +547,8 @@ impl Engine {
                 )
             }
             _ => {
-                let page = analyze(image, options, source, false)?;
+                let mut page = analyze(image, options, source, false)?;
+                self.settle_doubts(&mut page, options)?;
                 end_marks = page.lines.end_marks;
                 end_bars = page.lines.end_bars;
                 end_glyphs = page.lines.end_glyphs;
@@ -652,7 +664,8 @@ impl Engine {
         source.check(image)?;
         let execution = &options.execution;
         execution.check()?;
-        let page = analyze(image, options, source, true)?;
+        let mut page = analyze(image, options, source, true)?;
+        self.settle_doubts(&mut page, options)?;
         execution.check()?;
         let gray = page
             .original
@@ -845,6 +858,95 @@ impl Engine {
             }
         }
         Ok(true)
+    }
+
+    /// 小さい切り出しで、画素と検出モデルだけでは字かどうか決まらない所を、先に読んで決める。
+    ///
+    /// - 行の端で字の並びから離れた枠 ([`Lines::asides`])。見出しの横のヘルプのアイコンのように、絵の中の
+    ///   字や丸い形は、検出モデルも字と見る。行の全体を読むと、隣の字につられて確かな別の字になることがある
+    ///   (「イベント」の横のひし形を「マ」)。単独で読み、空か、不確かな 1 字になれば、行から外す。離れた
+    ///   数字や「×」は、単独でも読める。
+    /// - 検出モデルの反応がどこにも無い切り出し ([`Lines::doubtful`]) の行。読みが確かな行だけを残す。
+    ///
+    /// 境の値は、実際の画面の切り出しで決めた。離れた枠のアイコンはほとんどが 0.5 に届かず、数字と記号は
+    /// 超えた。反応の無い切り出しでは、絵や模様の読みの 96% が 0.9 に届かず、字の行はどれも超えた。
+    ///
+    /// 確かさは、読み方 ([`Mode`]) の入力ごとの値の最大。文字を指定した読みでは、指定した字だけの読みか、
+    /// 指定なしの読みの、どちらかが確かなら残す。
+    fn settle_doubts(&self, page: &mut Page, options: &Options) -> Result<()> {
+        if page.lines.asides.is_empty() && !page.lines.doubtful {
+            return Ok(());
+        }
+        // ビーム探索は、確かさを変えないので使わない
+        let free = Options {
+            allowed_chars: None,
+            beam_width: 1,
+            ..options.clone()
+        };
+        let listed = options.allowed_chars.is_some().then(|| Options {
+            beam_width: 1,
+            ..options.clone()
+        });
+        let ways: Vec<_> = std::iter::once(&free)
+            .chain(&listed)
+            .map(|way| (way, self.decode_mask(way)))
+            .collect();
+        let kana_page = kana::Page {
+            width: page.width,
+            height: page.height,
+            lines: None,
+        };
+        let accurate = match options.mode {
+            Mode::Auto => None,
+            Mode::Accurate => Some(variants(page.gray.clone(), options.mode)),
+        };
+        let planes = accurate
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&page.gray));
+        // 候補を読んだ字の数とその確かさが、どれかの読み方で `enough` を満たすか
+        let reads = |candidate: &Candidate, enough: fn(usize, f32) -> bool| -> Result<bool> {
+            for (way, mask) in &ways {
+                way.execution.check()?;
+                let source = LineSource::Detect(None);
+                let line = self.prepare_line(planes, candidate.clone(), way, source)?;
+                let trace = self.read_line(&line, kana_page, way, mask.as_deref(), true)?;
+                let count = trace.line.text.chars().filter(|c| !c.is_whitespace());
+                let sure = trace
+                    .outputs
+                    .iter()
+                    .zip(&trace.decodes)
+                    .map(|(output, read)| decode::certainty(output, &read.spans, mask.as_deref()))
+                    .fold(0.0, f32::max);
+                if enough(count.count(), sure) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if std::mem::take(&mut page.lines.doubtful) {
+            let mut kept = Vec::new();
+            for candidate in &page.lines.candidates {
+                if reads(candidate, |count, sure| count > 0 && sure >= 0.9)? {
+                    kept.push(candidate.rect);
+                }
+            }
+            page.lines.retain(|c| kept.contains(&c.rect));
+        }
+        for aside in std::mem::take(&mut page.lines.asides) {
+            let alone = Candidate {
+                rect: aside.part,
+                direction: Direction::Horizontal,
+                ruby: Vec::new(),
+                normalized: None,
+                unextended: None,
+            };
+            if !reads(&alone, |count, sure| {
+                count > 1 || (count == 1 && sure >= 0.5)
+            })? {
+                crate::detector::without_aside(&page.gray, &mut page.lines, &aside);
+            }
+        }
+        Ok(())
     }
 
     fn decode_mask(&self, options: &Options) -> Option<Cow<'_, [bool]>> {
@@ -1663,7 +1765,7 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             let method = Detection::Learned { scale: db.scale() };
             (lines, method, Some(scale), detection)
         }
-        LineSource::Detect(_) => {
+        LineSource::Detect(detector) => {
             let mut lines = if let Some(lines) = layout::vertical_panels::detect(
                 &gray,
                 binarization.threshold,
@@ -1687,7 +1789,12 @@ fn analyze(image: &Image, options: &Options, source: LineSource<'_>, record: boo
             // 行の枠に、上下の余白を含める (学習した検出の枠は、余白を含む)
             layout::include_row_margins(&binary, ink, &mut lines);
             layout::discard_crop_background(&gray, &mut lines);
-            (lines, Detection::Classic, None, None)
+            // 検出モデルがあれば、字の無い行を外し、字の範囲に合わせる
+            let detection = match detector {
+                Some(db) => db.confirm(image, &gray, options, &mut lines, record)?,
+                None => None,
+            };
+            (lines, Detection::Classic, None, detection)
         }
     };
     // 画素の無い矩形は読まない (検出した行はいつも画像の中にある)。行末の句読点の組の番号は、

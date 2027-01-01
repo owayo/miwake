@@ -260,10 +260,11 @@ class OcrEngine:
     path), False is classic detection, True is the detector model installed in the model
     directory (or next to the model), and a path is that detector model. detector_scale scales
     the input of the detector. It defaults to the scale of the set, or 1 for a detector given
-    here, and is an error without a detector.
+    here, and is an error without a detector. A default of 1 becomes 1.5 for images about the
+    size of part of a screen; the OCR guide gives the exact condition.
 
-    Images whose short side is 64 px or less, or whose long side is 96 px or less, are always
-    read with classic detection.
+    Images whose short side is 64 px or less, or whose long side is 96 px or less, always use
+    classic detection. The detector model, if any, then checks where the text is.
 
     Use the default mode="auto" to read each line once. The deprecated mode="accurate" votes
     across three readings. This can increase both running time and recognition errors.
@@ -410,7 +411,7 @@ class OcrResult:
 
     @property
     def effective_detector_scale(self) -> float | None:
-        """Scale after fitting the image or ROI to the detector limits, before rounding each dimension. None for classic or given lines."""
+        """Scale after enlarging a small image or ROI, or fitting a large one to the detector limits, before rounding each dimension. None for classic or given lines."""
 
     @property
     def lines(self) -> list[TextLine]:

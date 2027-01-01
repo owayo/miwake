@@ -87,15 +87,19 @@ fn a_directory_with_a_set_reads_pages_with_its_detector() {
     assert_eq!(engine.detector(), Some((detector.as_path(), 1.0)));
     assert!(engine.detector_model().is_some());
 
-    // ページは学習した検出で読む。認識モデルに検出モデルを明示して付けたエンジンと同じ結果
+    // ページは学習した検出で読む。小さいページなので、入力を 1.5 倍に広げる。検出モデルとその倍率を明示して
+    // 付けたエンジンと同じ行になる
     let learned = read(&engine, &page());
     assert_eq!(learned.detection, Detection::Learned { scale: 1.0 });
+    assert_eq!(learned.effective_detector_scale, Some(1.5));
     assert_eq!(learned.lines.len(), 1);
-    let explicit = Engine::open(&recognition)
-        .unwrap()
-        .with_detector(&detector, 1.0)
-        .unwrap();
-    assert_eq!(read(&explicit, &page()), learned);
+    let explicit = |scale| {
+        let engine = Engine::open(&recognition).unwrap();
+        read(&engine.with_detector(&detector, scale).unwrap(), &page())
+    };
+    assert_eq!(explicit(1.5).lines, learned.lines);
+    // 倍率を明示したエンジンは、小さいページでも広げない
+    assert_eq!(explicit(1.0).effective_detector_scale, Some(1.0));
 
     // 古典的な検出を選ぶと、組の検出モデルは読み込まない。認識モデルだけのエンジンと同じ結果
     let classic = EngineOptions::new().detector(DetectorChoice::Classic);
