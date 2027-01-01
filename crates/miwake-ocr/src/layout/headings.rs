@@ -158,7 +158,8 @@ fn bordered_body(gray: &Plane) -> Option<(Rect, Plane)> {
     if gray.data.iter().filter(|&&v| paper(v)).count() <= w * h / 2 {
         return None;
     }
-    let mut framed = false;
+    let mut light_frame = false;
+    let mut dark_frame = false;
     let mut edge = |bottom: bool| {
         let side = h / 4;
         for dy in 0..=h / 3 {
@@ -172,7 +173,8 @@ fn bordered_body(gray: &Plane) -> Option<(Rect, Plane)> {
                     .iter()
                     .all(|v| v.abs_diff(row[w / 2]) <= 8)
             {
-                framed = true;
+                light_frame |= row[w / 2] > ground;
+                dark_frame |= row[w / 2] < ground;
             } else if !row[side..w - side].iter().all(|&v| paper(v)) {
                 return None;
             }
@@ -181,7 +183,13 @@ fn bordered_body(gray: &Plane) -> Option<(Rect, Plane)> {
     };
     let top = edge(false)?;
     let bottom = edge(true)?;
-    if !framed {
+    // 枠と画がともに地より明るい、またはともに暗ければ、
+    // 通常の二値化で同じ側に残る。行の余白を取り直さない。
+    let body = &gray.data[top * w..(h - bottom) * w];
+    if !body
+        .iter()
+        .any(|&v| !paper(v) && ((light_frame && v < ground) || (dark_frame && v > ground)))
+    {
         return None;
     }
     let rect = Rect::new(0, top as u32, w as u32, (h - top - bottom) as u32);
@@ -519,6 +527,22 @@ mod tests {
             assert!(actual[0].y >= 8 && actual[0].bottom() <= 31);
             // 枠と本文の間に空行がなければ、文字の一部を削る危険がある。
             paint(&mut page, 72..74, 2..12, ink);
+            assert!(bordered_body(&page).is_none());
+        }
+    }
+
+    #[test]
+    fn frame_and_letters_on_the_same_side_of_the_ground_keep_their_margins() {
+        for (paper, ink, border) in [(72, 210, 212), (222, 32, 44)] {
+            let page = crate::testutil::plane(96, 30, |x, y| {
+                if y == 0 || y >= 28 {
+                    border
+                } else if glyphs((x, y), (8, 6), 4, (16, 2)) {
+                    ink
+                } else {
+                    paper + ((x + y) % 3) as u8
+                }
+            });
             assert!(bordered_body(&page).is_none());
         }
     }
