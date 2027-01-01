@@ -12,7 +12,8 @@ pub struct OcrResult {
     pub height: u32,
     /// この画像の行を見つけるのに使った方式。
     pub detection: Detection,
-    /// 検出モデルの入力の上限に収めた後、幅と高さをそれぞれ丸める前の倍率。
+    /// 小さい画像を広げるか、大きい画像を検出モデルの入力の上限に収めた後の、幅と高さをそれぞれ丸める
+    /// 前の倍率。
     /// [`Engine::recognize_in`](crate::Engine::recognize_in) では切り出した範囲に対する倍率。
     /// 検出モデルを使わなかったときは `None`。
     pub effective_detector_scale: Option<f64>,
@@ -27,12 +28,13 @@ pub struct OcrResult {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Detection {
-    /// 古典的な検出 (射影と連結成分)。検出モデルを付けたエンジンでも、小さい画像はこの方式で読む。
+    /// 古典的な検出 (射影と連結成分)。検出モデルを付けたエンジンでも、小さい画像の行はこの方式で決め、
+    /// 検出モデルは字の有無と範囲を確かめるのに使う。
     Classic,
     /// 学習した検出 (DB の検出モデル)。
     Learned {
-        /// 指定した入力の倍率。検出モデルの入力の上限に収まるように小さくする前の値。
-        /// 上限に収めた後の倍率は [`OcrResult::effective_detector_scale`]。
+        /// 指定した入力の倍率。画像の大きさに合わせて変える前の値。実際に使った倍率は
+        /// [`OcrResult::effective_detector_scale`]。
         scale: f64,
     },
     /// 行の検出をしていない。呼ぶ側が渡した領域を読んだ

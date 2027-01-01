@@ -36,11 +36,28 @@ use miwake_core::{Execution, Result};
 use miwake_nn::Tensor;
 
 use crate::classes::Classes;
-use crate::diagnostics::{DecodeTrace, Decoded, Decoder};
+use crate::diagnostics::{DecodeTrace, Decoded, Decoder, Span};
 
 /// 出力 `[1, T, C]` のフレームの数 (T)。軸が無ければ 0。
 pub(crate) fn frame_count(output: &Tensor) -> usize {
     output.shape().get(1).copied().unwrap_or(0)
+}
+
+/// 貪欲な復号が選んだ字の確かさ。字ごとに、その字の続くフレームの最大の確率を取り、平均する。字が無ければ 0。
+///
+/// 行の確信度はフレームごとの最大の平均で、字の無いフレームの確かさも入る。1 字だけの枠では、字が不確かでも
+/// 高くなるので、字かどうかを確かめるときはこちらを使う。
+pub(crate) fn certainty(output: &Tensor, spans: &[Span], mask: Option<&[bool]>) -> f32 {
+    let Some((data, _, classes)) = frames(output).filter(|_| !spans.is_empty()) else {
+        return 0.0;
+    };
+    let peak = |span: &Span| {
+        data[span.start * classes..span.end * classes]
+            .chunks_exact(classes)
+            .map(|frame| greedy::argmax(frame, mask).1)
+            .fold(0.0, f32::max)
+    };
+    spans.iter().map(peak).sum::<f32>() / spans.len() as f32
 }
 
 /// 出力 `[1, T, C]` のフレームの並び、T、C。T か C が 0 か、値が足りなければ `None`。

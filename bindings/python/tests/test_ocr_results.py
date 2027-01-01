@@ -103,8 +103,8 @@ def test_copy_and_pickle(image: mw.Image, detection: str) -> None:
         assert pickle.loads(pickle.dumps(line)) == line
 
 
-def test_detector_scale_is_capped_for_the_roi_and_survives_pickle() -> None:
-    """The requested scale remains available when the detector has to shrink the page."""
+def test_detector_scale_follows_the_area_read_and_survives_pickle() -> None:
+    """The requested scale remains available when the detector shrinks or enlarges the page."""
     image = mw.Image.from_buffer(np.full((2176, 128), 255, np.uint8))
     engine = mw.OcrEngine(MODEL, detector=DATA / "tiny-det.mwk")
     page = engine.recognize(image)
@@ -112,8 +112,13 @@ def test_detector_scale_is_capped_for_the_roi_and_survives_pickle() -> None:
     assert page.effective_detector_scale == 0.5
     assert "effective_detector_scale=0.5" in repr(page)
     assert pickle.loads(pickle.dumps(page)) == page
-    assert engine.recognize(image, roi=(0, 100, 120, 150)).effective_detector_scale == 1
+    # An area the size of part of a screen is enlarged, unless a scale is requested
+    part = engine.recognize(image, roi=(0, 100, 120, 150))
+    assert (part.detector_scale, part.effective_detector_scale) == (1.0, 1.5)
+    assert pickle.loads(pickle.dumps(part)) == part
+    fixed = mw.OcrEngine(MODEL, detector=DATA / "tiny-det.mwk", detector_scale=1)
+    assert fixed.recognize(image, roi=(0, 100, 120, 150)).effective_detector_scale == 1
     assert engine.recognize(image, roi=(0, 0, 128, 64)).effective_detector_scale is None
     assert engine.recognize_lines(image, []).effective_detector_scale is None
     with pytest.raises(mw.InvalidArgumentError, match="effective_detector_scale"):
-        mw.OcrResult._from_state(128, 2176, "learned", 1.0, 2.0, [])
+        mw.OcrResult._from_state(128, 2176, "learned", 1.0, 0.0, [])

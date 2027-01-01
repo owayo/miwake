@@ -5,6 +5,7 @@ mod bridges;
 mod buttons;
 mod columns;
 mod components;
+mod crops;
 mod merged;
 mod order;
 mod polarity;
@@ -26,9 +27,13 @@ use crate::plane::Plane;
 use crate::ruby;
 use crate::{Direction, Options};
 
+pub(crate) use crops::without_aside;
+
 pub(crate) struct Detector {
     model: Model,
     scale: f64,
+    /// 小さい画像の入力を [`ENLARGED`] 倍まで広げるか。呼ぶ側が倍率を指定したときは広げない。
+    enlarges: bool,
     path: PathBuf,
     cache: DetectionCache,
 }
@@ -137,9 +142,16 @@ impl Detector {
         Ok(Self {
             model,
             scale,
+            enlarges: false,
             path: path.to_owned(),
             cache: DetectionCache::new(DETECTOR_KEEP_BYTES),
         })
+    }
+
+    /// 小さい画像の入力を広げるかを決める ([`enlarged`])。
+    pub(crate) fn enlarging(mut self, enlarges: bool) -> Self {
+        self.enlarges = enlarges;
+        self
     }
 
     /// 検出モデルを読んだファイル。
@@ -167,46 +179,29 @@ impl Detector {
         record: bool,
     ) -> Result<(Lines, f64, Option<DetectionInfo>)> {
         let spec = self.model.meta().detection().expect("checked when opening");
-        let scale = effective_scale(self.scale, image.width(), image.height(), spec);
+        let scale = if self.enlarges {
+            enlarged(self.scale, image.width(), image.height(), spec)
+        } else {
+            self.scale
+        };
+        let scale = effective_scale(scale, image.width(), image.height(), spec);
         let width = dimension(image.width(), scale, &spec.width);
         let height = dimension(image.height(), scale, &spec.height);
         let bgr = bgr_on_white(image)?;
-        let input = detector_input(&bgr, width, height, options.execution.parallelism)?;
-        let run = RunOptions {
-            execution: options.execution.clone(),
-            ..RunOptions::default()
-        };
-        let (found, info) = self.cache.with([height, width], |mut workspace| {
-            // run_with でも領域の合計がモデルの実行上限を超えれば、miwake-nn が
-            // run と同じ割り当てに切り替える。検出器の待機上限とは別に検査される。
-            let map = match workspace.as_deref_mut() {
-                Some(ws) => self.model.run_with(&input, &run, ws),
-                None => self.model.run(&input, &run),
-            }?;
-            drop(input);
-            if map.shape() != [1, 1, height, width] {
-                return Err(Error::unsupported(
-                    "detector output must be a page-sized probability map",
-                ));
-            }
+        let (found, info) = self.respond(&bgr, [height, width], options, |map| {
             let found = regions(map.data(), width, height, image.width(), image.height())?;
-            let info = if record {
-                let scored =
-                    |regions: &[Region]| regions.iter().map(|r| (r.rect, r.score)).collect();
-                Some(DetectionInfo {
-                    width,
-                    height,
-                    probabilities: map.into_parts().1,
-                    regions: scored(&found.strong),
-                    weak: scored(&found.weak),
-                })
-            } else {
-                if let Some(ws) = workspace {
-                    ws.recycle(map);
-                }
-                None
+            if !record {
+                return Ok(((found, None), Some(map)));
+            }
+            let scored = |regions: &[Region]| regions.iter().map(|r| (r.rect, r.score)).collect();
+            let info = DetectionInfo {
+                width,
+                height,
+                probabilities: map.into_parts().1,
+                regions: scored(&found.strong),
+                weak: scored(&found.weak),
             };
-            Ok((found, info))
+            Ok(((found, Some(info)), None))
         })?;
         let bounds = buttons::complete(&bgr, &found);
         // 色のチャネルが無い画像では、色を見ない
@@ -220,6 +215,63 @@ impl Detector {
             options.ruby_separation,
         );
         Ok((lines, scale, info))
+    }
+
+    /// 画像 `bgr` を `[height, width]` の入力にして検出モデルを動かし、確率の地図 (行優先) を `read` に渡す。
+    /// `read` が読み終えた地図を返せば、その領域を次の検出に回す (診断に渡した地図は返さない)。
+    fn respond<T>(
+        &self,
+        bgr: &Image,
+        [height, width]: [usize; 2],
+        options: &Options,
+        read: impl FnOnce(Tensor) -> Result<(T, Option<Tensor>)>,
+    ) -> Result<T> {
+        let input = detector_input(bgr, width, height, options.execution.parallelism)?;
+        let run = RunOptions {
+            execution: options.execution.clone(),
+            ..RunOptions::default()
+        };
+        self.cache.with([height, width], |mut workspace| {
+            // run_with でも領域の合計がモデルの実行上限を超えれば、miwake-nn が
+            // run と同じ割り当てに切り替える。検出器の待機上限とは別に検査される。
+            let map = match workspace.as_deref_mut() {
+                Some(ws) => self.model.run_with(&input, &run, ws),
+                None => self.model.run(&input, &run),
+            }?;
+            drop(input);
+            if map.shape() != [1, 1, height, width] {
+                return Err(Error::unsupported(
+                    "detector output must be a page-sized probability map",
+                ));
+            }
+            let (result, map) = read(map)?;
+            if let (Some(ws), Some(map)) = (workspace, map) {
+                ws.recycle(map);
+            }
+            Ok(result)
+        })
+    }
+}
+
+/// 倍率の指定が無いときに、小さい画像の入力を広げる倍率。
+///
+/// 検出モデルは高さ 20 画素ほどの字を落とすことがある。画面の一部を切り出した画像では、1.5 倍にすると
+/// 見落としも読み違いも減った。2 倍では、飾りを字と見るほうが増えた。
+const ENLARGED: f64 = 1.5;
+/// 広げた後の入力の画素の数の上限。1,280 × 720 の画面を等倍で検出するときの入力と同じで、画面の一部の
+/// 検出が、画面の全体の検出より重くならない。
+const ENLARGED_PIXELS: usize = 1280 * 704;
+
+/// 呼ぶ側の指定が無い倍率 `scale` を、小さい画像では [`ENLARGED`] に上げた倍率。組の設定が等倍でなければ、
+/// その組の倍率を使う。
+fn enlarged(scale: f64, width: u32, height: u32, spec: &DetectionSpec) -> f64 {
+    let input = |size, axis| dimension(size, ENLARGED, axis);
+    let fits = effective_scale(ENLARGED, width, height, spec) == ENLARGED
+        && input(width, &spec.width) * input(height, &spec.height) <= ENLARGED_PIXELS;
+    if scale == 1.0 && fits {
+        ENLARGED
+    } else {
+        scale
     }
 }
 
@@ -887,6 +939,8 @@ fn arrange(
         end_marks,
         end_bars,
         end_glyphs,
+        asides: Vec::new(),
+        doubtful: false,
     }
 }
 
@@ -953,6 +1007,32 @@ mod tests {
         let tall = effective_scale(1.0, 1080, 12000, spec);
         assert_eq!(tall, 1088.0 / 12000.0);
         assert_eq!(format!("{tall:.2}"), "0.09");
+    }
+
+    #[test]
+    fn only_parts_of_a_screen_are_enlarged() {
+        let model =
+            Model::from_bytes(include_bytes!("../../miwake-nn/tests/data/tiny-det.mwk")).unwrap();
+        let spec = model.meta().detection().unwrap();
+        for (width, height, expected) in [
+            (440, 375, 1.5),
+            (853, 480, 1.5),
+            (900, 480, 1.0),
+            (1280, 720, 1.0),
+            (1136, 640, 1.0),
+            // 長い辺が入力の上限を超える帯は、広げずに読む
+            (1300, 80, 1.0),
+        ] {
+            assert_eq!(
+                enlarged(1.0, width, height, spec),
+                expected,
+                "{width}x{height}"
+            );
+        }
+        // 組の設定が等倍でなければ、そのまま使う
+        for scale in [0.5, 2.0] {
+            assert_eq!(enlarged(scale, 440, 375, spec), scale);
+        }
     }
 
     #[test]

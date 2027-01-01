@@ -78,6 +78,7 @@ pub(super) fn resolve(
 
 /// 隣の字との中間までを調べる。CTC の山は入力の横方向の標本の位置に対応する。
 /// 明暗の境を挟んで少ない側を文字とし、各行で画の中心を取る。影や枠の混ざる上下は除く。
+/// 山は字の中心とは限らず、中間の位置が隣の字にかかることがある。範囲の左右の端に接する画は、隣の字として除く。
 fn diagonal(input: &Tensor, frames: usize, left: usize, at: usize, right: usize) -> bool {
     let &[1, channels, h, w] = input.shape() else {
         return false;
@@ -95,7 +96,8 @@ fn diagonal(input: &Tensor, frames: usize, left: usize, at: usize, right: usize)
     let mut widest = 0;
     for y in band {
         let pixels = row(y);
-        let mut strokes = runs(0..pixels.len(), 0, |x| (pixels[x] > 0.0) == light_ink);
+        let mut strokes = runs(0..pixels.len(), 0, |x| (pixels[x] > 0.0) == light_ink)
+            .filter(|stroke| stroke.start > 0 && stroke.end < pixels.len());
         let Some(stroke) = strokes.next() else {
             continue;
         };
@@ -188,6 +190,22 @@ mod tests {
             wide.data_mut()[x..x + 6].fill(1.0);
         }
         assert_eq!(read(Some(&wide), 0.35, None).result.text, "212");
+    }
+
+    #[test]
+    fn the_edge_of_a_neighbor_does_not_hide_the_slash() {
+        // 調べる範囲は 20〜44 列。その左端と右端に、隣の数字の画が 1〜2 画素かかる
+        let mut input = stroke(1.0, |y| 43 - y / 2);
+        for y in 8..40 {
+            input.data_mut()[y * 72 + 14..y * 72 + 21 + y % 2].fill(1.0);
+            input.data_mut()[y * 72 + 43..y * 72 + 50].fill(1.0);
+        }
+        assert_eq!(read(Some(&input), 0.06, None).result.text, "2／2");
+        // 範囲の中に離れた画が 2 本あれば、斜線とは言えない
+        for y in 12..36 {
+            input.data_mut()[y * 72 + 40] = 1.0;
+        }
+        assert_eq!(read(Some(&input), 0.06, None).result.text, "212");
     }
 
     #[test]

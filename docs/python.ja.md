@@ -222,7 +222,7 @@ print(page.detection, engine.model_path, engine.detector_path)
 
 各行を 1 回読む既定の `mode="auto"` を使う。廃止予定の `mode="accurate"` は元の画像、画を太くした画像、細くした画像の読みで多数決を取る。[605 行での比較](https://github.com/owayo/miwake/issues/298) では所要時間が約 4 倍になり、誤った字が 33 字から 40 字に増えた。
 
-`detector` で行の検出を選ぶ。倍率は `detector_scale` で変える (既定は組の倍率、検出モデルを指定したときは 1)。検出モデルを使わない組み合わせで倍率を渡すとエラーになる。
+`detector` で行の検出を選ぶ。倍率は `detector_scale` で変える (既定は組の倍率、検出モデルを指定したときは 1)。指定がなく倍率が 1 のとき、画面の一部ほどの大きさの画像 (853×480 や 1000×200 など) は 1.5 倍に広げて検出する ([条件](ocr.ja.md#行検出とモデルの選択))。検出モデルを使わない組み合わせで倍率を渡すとエラーになる。
 
 | 指定 | 行の検出 |
 |---|---|
@@ -232,7 +232,7 @@ print(page.detection, engine.model_path, engine.detector_path)
 | `OcrEngine(detector="det.mwk")` | 指定の検出モデル |
 | `OcrEngine("rec.mwk")` | 認識モデルを 1 つだけ読む。組は読まず、射影と連結成分 (`detector=True` は同じディレクトリの検出モデル) |
 
-短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で検出する。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出に指定した倍率。`page.effective_detector_scale` は画像または画像内に収めた ROI を検出モデルの上限に収めてから、各辺を 32 の倍数に丸める前の倍率。射影と連結成分を使うときや行を指定したときはどちらも `None` になる。[大きな画像や縦長の画像](ocr.ja.md#範囲や行を指定する) は領域に分けて読むと縮小を避けられる。
+短い辺が 64 px 以下、または長い辺が 96 px 以下の画像は、検出モデルがあっても射影と連結成分で行を決め、文字の有無と範囲だけを検出モデルで確かめる。`page.detection` は、その画像で使った方式 (`"learned"` か `"classic"`)、`page.detector_scale` は学習済みの検出に指定した倍率。`page.effective_detector_scale` は、画像または画像内に収めた ROI を 1.5 倍に広げるか検出モデルの上限に収めた後の、各辺を 32 の倍数に丸める前の倍率。射影と連結成分を使うときや行を指定したときはどちらも `None` になる。[大きな画像や縦長の画像](ocr.ja.md#範囲や行を指定する) は領域に分けて読むと縮小を避けられる。
 
 ダイアログ内だけを検出するには `engine.recognize(image, roi=(120, 80, 360, 180))` のように指定する。
 `roi` は `Rect` または 0 以上の整数の組 `(x, y, 幅, 高さ)`。右端と下端は画像内に収め、重なりが空なら `InvalidArgumentError` になる。空白だけなら 0 行になる。
