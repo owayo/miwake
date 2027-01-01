@@ -22,26 +22,117 @@ pub(crate) fn discard_crop_background(gray: &Plane, lines: &mut Lines) {
     }
     // 上下の端に残った罫線やその影。本文も一緒に写り、罫線が画像の大半を横切る
     // ときだけ除く。単独の「一」「ー」や本文から離れた短い横画は残す。
-    if gray.width < 5 * gray.height || lines.candidates.len() < 2 {
+    if lines.candidates.len() < 2 {
         return;
     }
     let height = gray.height as u32;
     let width = gray.width as u32;
-    if !lines.candidates.iter().any(|c| {
-        c.direction == Direction::Horizontal
-            && c.rect.height >= height.div_ceil(2)
-            && c.rect.width >= width.div_ceil(2)
-    }) {
+    // 上下の端に触れ、本文の余白にかかるごく小さい隅の断片。
+    // 独立した点や短い横棒、同じ高さの文字列は残す。
+    if let [first, last] = lines.candidates.as_slice()
+        && first.direction == Direction::Horizontal
+        && last.direction == Direction::Horizontal
+    {
+        let (mut mark, mut body) = (first.rect, last.rect);
+        if mark.height > body.height {
+            std::mem::swap(&mut mark, &mut body);
+        }
+        let corner = mark.height <= height / 8
+            && mark.width <= height / 4
+            && (mark.x == 0 || mark.right() == u64::from(width))
+            && (mark.y == 0 || mark.bottom() == u64::from(height));
+        let touches = u64::from(mark.y) <= body.bottom()
+            && mark.bottom() >= u64::from(body.y)
+            && u64::from(mark.x) < body.right()
+            && mark.right() > u64::from(body.x);
+        if body.height >= height.div_ceil(2)
+            && body.width >= 2 * height
+            && ((touches && (corner || tab_tip(gray, mark)))
+                || (corner && tapered_corner(gray, mark)))
+        {
+            lines.retain(|c| c.rect != mark);
+            return;
+        }
+    }
+    if width < 3 * height
+        || !lines.candidates.iter().any(|c| {
+            c.direction == Direction::Horizontal
+                && c.rect.height >= height.div_ceil(2)
+                && c.rect.width >= width.div_ceil(2)
+        })
+    {
         return;
     }
     lines.retain(|c| {
         let b = c.rect;
         c.direction != Direction::Horizontal
             || b.height > height / 8
+            || (width < 5 * height
+                && (b.width != width || (b.y != 0 && b.bottom() != u64::from(height))))
             || b.width < width - width / 4
             || (b.y > height / 8 && b.bottom() < u64::from(height - height / 8))
             || !smooth_strip(gray, b)
     });
+}
+
+/// 本文から離れた隅の塗りは、画像の端から内側へ細くなる場合だけ除く。
+fn tapered_corner(gray: &Plane, b: Rect) -> bool {
+    let (w, h) = (gray.width, gray.height);
+    if b.height < 2 || b.width < 3 {
+        return false;
+    }
+    let mut previous = b.width as usize;
+    for dy in 0..b.height as usize {
+        let row = gray.row(if b.y == 0 { dy } else { h - 1 - dy });
+        let at = |x: usize| row[if b.x == 0 { x } else { w - 1 - x }];
+        let ink = |x| at(x).abs_diff(at(b.width as usize)) >= 32;
+        let n = (0..b.width as usize).take_while(|&x| ink(x)).count();
+        if n == 0 || n > previous || (dy == 0 && n < 3) || (n..b.width as usize).any(ink) {
+            return false;
+        }
+        previous = n;
+    }
+    previous <= 2
+}
+
+/// 下辺の中央に接する選択マークの先端。地と異なる連続した帯が
+/// 各行で左右に広がる場合だけを対象にする。点や横棒は残す。
+fn tab_tip(gray: &Plane, b: Rect) -> bool {
+    let (w, h) = (gray.width, gray.height);
+    if b.bottom() != h as u64
+        || b.height < 2
+        || b.height as usize > h / 5
+        || (u64::from(b.x) + b.right()).abs_diff(w as u64) > 3
+        || b.width < 2 * b.height
+        || b.width > 3 * b.height
+    {
+        return false;
+    }
+    let mut previous = w / 2..w / 2;
+    for y in b.y as usize..h {
+        let row = gray.row(y);
+        let ground = row[w / 4];
+        if ground.abs_diff(row[w - w / 4]) > 4 {
+            return false;
+        }
+        let mut spans = runs(0..w, 0, |x| row[x].abs_diff(ground) >= 32);
+        let Some(span) = spans.next() else {
+            return false;
+        };
+        let widens = if previous.is_empty() {
+            span.contains(&(w / 2)) && (2..=4).contains(&span.len())
+        } else {
+            span.start < previous.start
+                && span.end > previous.end
+                && previous.start - span.start <= 2
+                && span.end - previous.end <= 3
+        };
+        if spans.next().is_some() || !widens {
+            return false;
+        }
+        previous = span;
+    }
+    true
 }
 
 /// 全体の濃淡差に比べて隣り合う画素の差が小さいか。淡い文字でも境界があれば残す。
@@ -101,16 +192,23 @@ fn smooth_strip(gray: &Plane, rect: Rect) -> bool {
     (rect.y as usize..rect.bottom() as usize).all(|y| {
         let row = &gray.row(y)[rect.x as usize..rect.right() as usize];
         let (mut low, mut high, mut variation) = (row[0], row[0], 0usize);
-        for pair in row.windows(2) {
+        for (x, pair) in row.windows(2).enumerate() {
             let step = pair[0].abs_diff(pair[1]);
-            if step > 24 {
+            // 枠の端のぼかしは中央より急でも、帯全体の濃淡の往復は制限する。
+            let margin = row.len() / 6;
+            let limit = if x < margin || x + margin + 2 >= row.len() {
+                32
+            } else {
+                24
+            };
+            if step > limit {
                 return false;
             }
             variation += usize::from(step);
             low = low.min(pair[1]);
             high = high.max(pair[1]);
         }
-        variation <= 2 * usize::from(high - low) + row.len() / 2
+        high - low <= 2 || variation <= 2 * usize::from(high - low) + row.len() / 2
     })
 }
 
@@ -569,5 +667,52 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn detached_corner_fragments_must_taper() {
+        use crate::LineRegion;
+        use crate::layout::given_lines;
+        let page = plane(144, 32, |x, y| if x + y < 5 { 20 } else { 200 });
+        let body = LineRegion::new(Rect::new(0, 3, 144, 25));
+        let triangle = plane(144, 32, |x, y| if x + 5 * y < 6 { 20 } else { 200 });
+        assert!(tapered_corner(&triangle, Rect::new(0, 0, 7, 2)));
+        assert!(!tapered_corner(&page, Rect::new(0, 0, 7, 2)));
+        for (x, y, width, height, keep) in [
+            (0, 0, 6, 3, false),
+            (138, 0, 6, 3, false),
+            (0, 0, 6, 2, true),
+            (5, 0, 6, 3, true),
+            (0, 0, 12, 3, true),
+            (0, 0, 6, 7, true),
+        ] {
+            let part = LineRegion::new(Rect::new(x, y, width, height));
+            let mut lines = given_lines(&page, &[part, body]);
+            discard_crop_background(&page, &mut lines);
+            assert_eq!(lines.layout.lines.contains(&part.rect), keep);
+            assert!(lines.layout.lines.contains(&body.rect));
+        }
+    }
+
+    #[test]
+    fn centered_tip_must_widen_toward_the_bottom() {
+        let tip = Rect::new(74, 27, 12, 5);
+        let triangle = plane(160, 32, |x, y| {
+            if y >= 27 && x.abs_diff(80) <= y - 26 {
+                240
+            } else {
+                104
+            }
+        });
+        assert!(tab_tip(&triangle, tip));
+        let dash = plane(160, 32, |x, y| {
+            if y >= 27 && x.abs_diff(80) <= 4 {
+                240
+            } else {
+                104
+            }
+        });
+        assert!(!tab_tip(&dash, tip));
+        assert!(!tab_tip(&triangle, Rect::new(74, 26, 12, 5)));
     }
 }

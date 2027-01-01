@@ -1,4 +1,4 @@
-//! 小さな横書きの見出し。単色の地にある罫線や、行をまたぐ端の飾りを見分ける。
+//! 小さな横書きの見出し。罫線や、行をまたぐ端の飾りを見分ける。
 
 use std::ops::Range;
 
@@ -48,7 +48,7 @@ fn wedge(gray: &Plane, ground: u8, left: bool) -> Option<usize> {
     let width = |y| (0..w).take_while(|&x| at(x, y) == color).count();
     let (a, b) = (width(ys.start), width(ys.end - 1));
     let widest = a.max(b);
-    if a.min(b) > 2 || widest < 3 || widest > ys.len() / 4 {
+    if a.min(b) > 2 || widest < 3 || widest > ys.len() * 2 / 3 {
         return None;
     }
     let mut previous = a;
@@ -65,7 +65,7 @@ fn wedge(gray: &Plane, ground: u8, left: bool) -> Option<usize> {
             }
             previous = n;
         }
-        if !(n..widest + 2).all(|x| at(x, y) == ground) {
+        if !(n..(widest + 1).max(n + 2)).all(|x| at(x, y) == ground) {
             return None;
         }
     }
@@ -132,18 +132,181 @@ fn normalize(gray: &Plane, rect: Rect, ground: u8) -> Option<Plane> {
     Some(clean)
 }
 
+/// 圧縮や半透明の枠では、地と枠の濃度が数階調ずつ揺れる。
+/// 画像の上辺か下辺を横切る罫から、地だけの走査線までを枠とする。
+/// 罫の内側に残る左右の縦線は、中央に画があれば切り取らない。
+fn bordered_body(gray: &Plane) -> Option<(Rect, Plane)> {
+    let (w, h) = (gray.width, gray.height);
+    if !(12..=64).contains(&h) || w < 3 * h {
+        return None;
+    }
+    // 地と同じ濃さの上下端しかない普通の行は、ヒストグラムを取る前に除く。
+    if [0, h - 1].iter().all(|&y| {
+        gray.at(w / 2, y)
+            .abs_diff(gray.at(w / 2, if y == 0 { h / 6 } else { h - 1 - h / 6 }))
+            < 16
+    }) {
+        return None;
+    }
+    let flat = |row: &[u8]| row.iter().all(|v| v.abs_diff(row[w / 2]) <= 8);
+    if !flat(gray.row(0)) && !flat(gray.row(h - 1)) {
+        return None;
+    }
+    let histogram = gray.histogram(0..w, 0..h);
+    let ground = histogram.iter().enumerate().max_by_key(|(_, n)| **n)?.0 as u8;
+    let paper = |v: u8| v.abs_diff(ground) <= 4;
+    if gray.data.iter().filter(|&&v| paper(v)).count() <= w * h / 2 {
+        return None;
+    }
+    let mut framed = false;
+    let mut edge = |bottom: bool| {
+        let side = h / 4;
+        for dy in 0..=h / 3 {
+            let row = gray.row(if bottom { h - 1 - dy } else { dy });
+            if row.iter().all(|&v| paper(v)) {
+                return Some(dy);
+            }
+            if dy < h / 8
+                && row[w / 2].abs_diff(ground) >= 24
+                && row[side..w - side]
+                    .iter()
+                    .all(|v| v.abs_diff(row[w / 2]) <= 8)
+            {
+                framed = true;
+            } else if !row[side..w - side].iter().all(|&v| paper(v)) {
+                return None;
+            }
+        }
+        None
+    };
+    let top = edge(false)?;
+    let bottom = edge(true)?;
+    if !framed {
+        return None;
+    }
+    let rect = Rect::new(0, top as u32, w as u32, (h - top - bottom) as u32);
+    let snapped = gray.map(|v| if paper(v) { ground } else { v });
+    Some((rect, normalize(&snapped, rect, ground)?))
+}
+
+/// 濃淡のある端飾りは、二値化すると斜辺が現れる。角が丸いと最下部の
+/// 数行だけ斜辺が端から離れる。中央に画がなくなるところまでに限って調べる。
+fn shaded_wedge(gray: &Plane) -> Option<(Rect, Plane)> {
+    let (w, h) = (gray.width, gray.height);
+    if !(32..=96).contains(&h) || w < h * 3 / 2 || w > 4 * h {
+        return None;
+    }
+    if [0, w - 1]
+        .iter()
+        .all(|&x| (0..h).all(|y| gray.at(x, y).abs_diff(gray.at(x, 0)) < 24))
+    {
+        return None;
+    }
+    let threshold = otsu_threshold(&gray.histogram(0..w, 0..h), w * h);
+    let mut binary = binarize_at(gray, threshold);
+    let mut bottom = h;
+    for y in (h - h / 16..h).rev() {
+        let row = binary.row(y);
+        if row[h / 2..w - h / 2].contains(&0) {
+            break;
+        }
+        // 丸い枠の反対側の隅も数画素だけ写ることがある。
+        let corner = h.div_ceil(8);
+        if row[corner..h / 2].contains(&0) && row[w - h / 2..w - corner].contains(&0) {
+            return None;
+        }
+        bottom = y;
+    }
+    binary.data[bottom * w..].fill(255);
+    let (left, right) = if let Some(n) = wedge(&binary, 255, false) {
+        (0, w - n)
+    } else {
+        (wedge(&binary, 255, true)?, w)
+    };
+    let mut clean = gray.clone();
+    for row in clean.data.chunks_exact_mut(w) {
+        row[..left].fill(255);
+        row[right..].fill(255);
+    }
+    clean.data[bottom * w..].fill(255);
+    Some((
+        Rect::new(left as u32, 0, (right - left) as u32, bottom as u32),
+        clean,
+    ))
+}
+
 /// 枠を外すと横書きの語が残ること。三角形なら、実際に 2 行以上に分かれること。
 /// 単独の横棒や点、縦書きの列などは元のページで検出する。
 pub(super) fn detect(gray: &Plane, ruby: bool) -> Result<Option<Lines>> {
-    let Some((inside, ground)) = interior(gray) else {
+    let regular = interior(gray)
+        .and_then(|(inside, ground)| normalize(gray, inside, ground).map(|clean| (inside, clean)));
+    let Some((inside, clean)) = regular
+        .or_else(|| bordered_body(gray))
+        .or_else(|| shaded_wedge(gray))
+    else {
         return Ok(None);
     };
-    let Some(clean) = normalize(gray, inside, ground) else {
+    read_body(inside, clean, ruby)
+}
+
+/// 上下にゆるいグラデーションがあると、二値化で地と文字の縁がつながる。
+/// 通常の検出では本文が残らない場合に、上下の地より明るい画または暗い画を探す。
+pub(super) fn faint_word(gray: &Plane, ruby: bool) -> Result<Option<Lines>> {
+    let (w, h) = (gray.width, gray.height);
+    if !(16..=64).contains(&h) || w < 2 * h || w > 8 * h {
         return Ok(None);
-    };
+    }
+    let mut low = u8::MAX;
+    let mut high = 0;
+    for y in [0, h - 1] {
+        let row = gray.row(y);
+        let min = *row.iter().min().unwrap();
+        let max = *row.iter().max().unwrap();
+        if max - min > 8 {
+            return Ok(None);
+        }
+        low = low.min(min);
+        high = high.max(max);
+    }
+    let darkest = *gray.data.iter().min().unwrap();
+    let lightest = *gray.data.iter().max().unwrap();
+    if high - low < 8 || lightest - darkest > 80 {
+        return Ok(None);
+    }
+    let bright = lightest - high > low - darkest;
+    let contrast = (lightest - high).max(low - darkest);
+    if contrast < 12 {
+        return Ok(None);
+    }
+    let clean = gray.map(|value| {
+        let diff = if bright {
+            value.saturating_sub(high)
+        } else {
+            low.saturating_sub(value)
+        };
+        255 - (u16::from(diff) * 255 / u16::from(contrast)) as u8
+    });
+    // 隣り合う文字の間に隙間があり、同程度の字高の塊が横に並ぶ場合だけ読む。
+    let spans = runs(0..w, 0, |x| (0..h).any(|y| clean.at(x, y) < 128));
+    let mut letters = 0;
+    for cols in spans {
+        let Some(ys) = extent(0..h, |y| cols.clone().any(|x| clean.at(x, y) < 128)) else {
+            continue;
+        };
+        if cols.len() >= h / 4 && ys.len() >= h / 3 {
+            letters += 1;
+        }
+    }
+    if letters < 3 {
+        return Ok(None);
+    }
+    Ok(read_body(gray.bounds(), clean, ruby)?.filter(|l| l.candidates.len() == 1))
+}
+
+fn read_body(inside: Rect, clean: Plane, ruby: bool) -> Result<Option<Lines>> {
     let threshold = otsu_threshold(
-        &clean.histogram(0..gray.width, 0..gray.height),
-        gray.data.len(),
+        &clean.histogram(0..clean.width, 0..clean.height),
+        clean.data.len(),
     );
     let binary = binarize_at(&clean, threshold);
     let mut lines = detect_page_lines(&binary, &clean, Ink::Strokes, ruby, &[])?;
@@ -158,7 +321,7 @@ pub(super) fn detect(gray: &Plane, ruby: bool) -> Result<Option<Lines>> {
                 && rules::is_text_run(&binary, b, horizontal)
         })
         .count();
-    let needed = if inside.width == gray.width as u32 {
+    let needed = if inside.width == clean.width as u32 {
         1
     } else {
         2
@@ -336,5 +499,68 @@ mod tests {
         }
         paint(&mut page, 108..114, 48..50, 0);
         assert!(detect(&page, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn uneven_frame_and_side_stubs_leave_a_faint_word() {
+        for (paper, ink, border) in [(72, 110, 6), (180, 146, 250)] {
+            let mut page = crate::testutil::plane(156, 36, |x, y| {
+                let delta = ((x + 2 * y) % 3) as u8;
+                if y < 2 || !(8..31).contains(&y) && (x == 4 || x >= 153) {
+                    border + delta
+                } else if glyphs((x, y), (18, 9), 6, (18, 2)) {
+                    ink
+                } else {
+                    paper + delta
+                }
+            });
+            let actual = rows(&page, false);
+            assert_eq!(actual.len(), 1);
+            assert!(actual[0].y >= 8 && actual[0].bottom() <= 31);
+            // 枠と本文の間に空行がなければ、文字の一部を削る危険がある。
+            paint(&mut page, 72..74, 2..12, ink);
+            assert!(bordered_body(&page).is_none());
+        }
+    }
+
+    #[test]
+    fn shaded_diagonal_requires_two_separate_words() {
+        let mut page = crate::testutil::plane(132, 63, |x, y| {
+            if y >= 24 && x >= 131 - (y - 24) / 2 {
+                64 + (x % 8) as u8
+            } else if glyphs((x, y), (16, 9), 4, (18, 2)) {
+                66
+            } else {
+                226 + (x % 4) as u8
+            }
+        });
+        assert!(detect(&page, false).unwrap().is_none());
+        for y in 32..63 {
+            for x in 0..110 {
+                if glyphs((x, y), (16, 36), 4, (18, 2)) {
+                    page.data[y * 132 + x] = 66;
+                }
+            }
+        }
+        // 最下行には反対側の丸い角も写っている。
+        paint(&mut page, 0..8, 62..63, 65);
+        let actual = rows(&page, false);
+        assert_eq!(actual.len(), 2);
+        assert!(actual[0].bottom() <= u64::from(actual[1].y));
+        assert!(actual.iter().all(|r| r.right() <= 114));
+    }
+
+    #[test]
+    fn faint_word_requires_separate_letters_beyond_the_gradient() {
+        for count in [0, 1, 4] {
+            let page = crate::testutil::plane(124, 40, |x, y| {
+                if glyphs((x, y), (16, 10), count, (18, 2)) {
+                    164
+                } else {
+                    144 - (y / 2) as u8
+                }
+            });
+            assert_eq!(faint_word(&page, false).unwrap().is_some(), count == 4);
+        }
     }
 }

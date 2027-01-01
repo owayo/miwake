@@ -253,7 +253,20 @@ pub(crate) fn detect_lines(
     if let Some(lines) = headings::detect(gray, ruby_separation)? {
         return Ok(lines);
     }
-    detect_page_lines(binary, gray, ink, ruby_separation, &[])
+    let lines = detect_page_lines(binary, gray, ink, ruby_separation, &[])?;
+    // 二値化で文字の一部だけが小さな点として残ることもある。
+    // 元の点が復元した行に収まらなければ、独立した記号として残す。
+    let speck = match lines.candidates.as_slice() {
+        [] => None,
+        [line] if line.rect.height <= 2 && line.rect.width <= 4 => Some(line.rect),
+        _ => return Ok(lines),
+    };
+    if let Some(word) = headings::faint_word(gray, ruby_separation)?
+        && speck.is_none_or(|r| word.candidates[0].rect.intersection(&r) == Some(r))
+    {
+        return Ok(word);
+    }
+    Ok(lines)
 }
 
 /// 面の中と外を別の極性で二値化したページでは、面の境をはさむ 2 列をルビの親子にしない。
