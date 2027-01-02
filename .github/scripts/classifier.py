@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # The patch holds every trained layer, two bytes per weight.
-PATCH_LIMIT = 32 << 20
+PATCH_LIMIT = 48 << 20
 
 
 def restore_classifier(upstream: Path, patch: Path, adapter: dict) -> None:
