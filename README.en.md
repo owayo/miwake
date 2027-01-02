@@ -46,18 +46,18 @@ Find a button in a screenshot or read Japanese text inside a selected area. Imag
 
 ## Benchmarks
 
-We measured the Python APIs on a Ryzen 7 5700X. The table shows median times per screen, line or search from the second run.
+We measured the Python APIs on a Ryzen 7 5700X. The table shows median times per screen, line or search from the first of two full runs.
 
-| Task | Inputs | [miwake 26.12.128](https://github.com/owayo/miwake/releases/tag/v26.12.128) | Comparison |
+| Task | Inputs | [miwake 27.1.101](https://github.com/owayo/miwake/releases/tag/v27.1.101) | Comparison |
 |---|---:|---:|---|
-| Japanese OCR per screen | 23 screens | 0.68 s | PaddleOCR 3.8.0 (2.42 s) |
-| Recognition per cropped line | 605 lines | 16.2 ms | PaddleOCR 3.8.0 (59.5 ms) |
-| Full-screen search | 128 searches | 3.16 ms | OpenCV 4.14.0 (39.66 ms) / OpenCV 5.1.0 (26.67 ms) |
-| Small-template search | 6,410 searches | 4.3 µs | OpenCV 4.14.0 (287.6 µs) / OpenCV 5.1.0 (275.3 µs) |
+| Japanese OCR per screen | 23 screens | 0.68 s | PaddleOCR 3.8.0 (2.44 s) |
+| Recognition per cropped line | 605 lines | 15.7 ms | PaddleOCR 3.8.0 (59.6 ms) |
+| Full-screen search | 128 searches | 3.12 ms | OpenCV 4.14.0 (39.02 ms) / OpenCV 5.1.0 (26.29 ms) |
+| Small-template search | 6,410 searches | 4.2 µs | OpenCV 4.14.0 (288.2 µs) / OpenCV 5.1.0 (275.2 µs) |
 
 OCR and full-screen searches used four threads. Small-template searches used one thread with miwake’s `auto` and OpenCV’s squared difference.
 
-Across three runs, miwake’s median OCR time ranged from 0.68 to 0.77 seconds per screen. Its character error rate on cropped lines was **1.73%**. It returned the correct result for **91.4%** of full-screen searches and **99.67%** of small-template searches. [Accuracy breakdown and test conditions](docs/benchmarks.md)
+miwake’s character error rate on the 605 cropped lines was **1.37%**. It returned the correct result for **91.4%** of full-screen searches and **99.67%** of small-template searches. [Accuracy breakdown and test conditions](docs/benchmarks.md)
 
 ## Requirements
 
