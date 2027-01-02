@@ -57,7 +57,7 @@ def release_bytes(model: mwk.Container, recipe: dict) -> bytes:
     if adapter is not None:
         # Keep the digest of the actual converter input for verify --onnx.
         provenance["fine_tuning"] = {
-            "method": "PP-OCRv6 medium fine-tuning (last stage, neck and kanji classifier columns)",
+            "method": "PP-OCRv6 medium fine-tuning (last two stages, neck and kanji classifier columns)",
             "base_repository": recipe["repository"],
             "base_revision": revision,
             "base_model": recipe["model"],

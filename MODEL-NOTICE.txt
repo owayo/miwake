@@ -1,8 +1,8 @@
 PP-OCRv6 medium recognition model (miwake-ocr-ja.mwk)
 
 PaddlePaddle publishes the base graph, weights and character dictionary
-under the Apache License, Version 2.0. miwake fine-tuned the last stage of
-the feature extractor, the neck and the kanji columns of the CTC classifier
+under the Apache License, Version 2.0. miwake fine-tuned the last two stages
+of the feature extractor, the neck and the kanji columns of the CTC classifier
 using Japanese character and text-line images. The graph, the earlier stages,
 the normalization layers, and the blank, other columns and biases of the
 classifier are unchanged in the trained ONNX. miwake converts the model to
